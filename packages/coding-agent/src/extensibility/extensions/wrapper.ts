@@ -447,7 +447,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 
 			// A session with no UI of its own (a background request, a subagent) shows the
 			// prompt in the UI of the session it works for, named by the agent that asks.
-			const promptRelay = this.runner.promptRelay();
+			// (A stand-in runner that does not implement the relay has none.)
+			const promptRelay = this.runner.promptRelay?.();
 			// Provider safety checks fail closed without an interactive prompt. Unlike
 			// ordinary tier approval, no setting or yolo mode may bypass this gate.
 			if (!this.runner.hasUI() && !promptRelay) {
