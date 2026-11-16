@@ -34,7 +34,7 @@ Obfuscate-mode plain values and regex matches shorter than 8 characters are igno
 
 ## Where real values appear
 
-A value behind a placeholder is shown only where a person reads the session, and used only where a tool acts on it. Everything a model reads, and everything that is stored, keeps the placeholder.
+A value behind a placeholder is shown only where a person reads the session, and used only where a tool acts on it. What a model reads and what is stored keeps the placeholder; the table lists each place and the one exception inherited from upstream.
 
 | Place                                                                                                                          | Form                                                                                                |
 | ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
