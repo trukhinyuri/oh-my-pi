@@ -49,6 +49,8 @@ import {
 	type AgentToolResult,
 	type AgentTurnEndContext,
 	AppendOnlyContextManager,
+	ASIDE_MESSAGE_COMMIT,
+	ASIDE_MESSAGE_DISCARD,
 	type AsideMessage,
 	type BeforeToolCallContext,
 	type BeforeToolCallResult,
@@ -7351,6 +7353,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#titleGenerationAbortController.abort();
 		this.#abortAutolearnCapture();
 		this.#irc.flushPending();
+		// A finished background job's result still waiting for injection is not
+		// dropped with the rest of the queue: #recordUndeliveredAsyncResults writes
+		// it to the transcript once the turn in flight has been closed.
+		this.#undeliveredAsyncResults.push(...this.yieldQueue.drainLazy(ASYNC_RESULT_MESSAGE_TYPE));
 		this.yieldQueue.clear();
 		this.agent.setAsideMessageProvider(undefined);
 		this.agent.hasIrcInterrupts = undefined;
@@ -7378,11 +7384,56 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#disposeCall;
 	}
 
+	/**
+	 * Results of finished background jobs that were queued for injection when
+	 * disposal began (see beginDispose), one lazy batch per drain.
+	 */
+	readonly #undeliveredAsyncResults: Array<() => AgentMessage | null> = [];
+
+	/**
+	 * Write the results taken at beginDispose to the transcript as the
+	 * `async-result` messages their injection would have recorded. The process
+	 * that owned the jobs is going away and with it the only copy of a result
+	 * the model never saw; a resumed session reads it from the transcript, once,
+	 * with the next turn. Runs after the turn in flight was aborted, so the
+	 * message trails that turn instead of landing between a tool call and its
+	 * result. Each entry's delivery receipt settles as delivered.
+	 */
+	#recordUndeliveredAsyncResults(): void {
+		for (const build of this.#undeliveredAsyncResults.splice(0)) {
+			const message = build() as
+				| (AgentMessage & { [ASIDE_MESSAGE_COMMIT]?: () => void; [ASIDE_MESSAGE_DISCARD]?: (error: Error) => void })
+				| null;
+			if (!message) continue;
+			try {
+				if (message.role !== "custom") throw new Error(`Unexpected async result message role: ${message.role}`);
+				this.sessionManager.appendCustomMessageEntry(
+					message.customType,
+					message.content,
+					message.display,
+					message.details,
+					message.attribution ?? "agent",
+					message.timestamp,
+				);
+				message[ASIDE_MESSAGE_COMMIT]?.();
+				logger.debug("Undelivered background job results recorded in the transcript at dispose", {
+					jobIds: (message.details as AsyncResultDetails | undefined)?.jobs.map(job => job.jobId),
+				});
+			} catch (error) {
+				message[ASIDE_MESSAGE_DISCARD]?.(error instanceof Error ? error : new Error(String(error)));
+				logger.warn("Failed to record undelivered background job results at dispose", { error: String(error) });
+			}
+		}
+	}
+
 	async #disposeOwnedAsyncJobs(): Promise<void> {
 		// Unregister before cancelling: a job completing during teardown must
 		// dead-letter rather than enqueue a follow-up into a disposing session.
 		this.#unregisterAsyncDeliverySink?.();
 		this.#unregisterAsyncDeliverySink = undefined;
+		// Before the cancellation below bumps the delivery generation, which would
+		// make every result taken at beginDispose read as stale.
+		this.#recordUndeliveredAsyncResults();
 		const manager = this.#ownedAsyncJobManager;
 		// The shutdown reason is reserved for the top-level session that OWNS the
 		// manager — the genuine process/handled-shutdown path — so the task
