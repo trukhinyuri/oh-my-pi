@@ -1181,10 +1181,19 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 				// so let it run before returning. The grace bounds a retention step
 				// that hangs for another reason.
 				await Promise.race([this.#retentionSerial.run(async () => {}), Bun.sleep(DEFERRED_RETENTION_GRACE_MS)]);
-				logger.warn("Mnemopi: consolidate-on-dispose exceeded shutdown budget; detaching to background.", {
-					timeoutMs,
-					deferredOperations: scoped.owned.reduce((total, memory) => total + memory.deferredOperationCount, 0),
-				});
+				// Nothing is lost either way: unwritten operations are in the retain journal and replayed at the next
+				// open, and cut embeddings are re-derived then. Only a non-empty hand-over is worth a line above debug.
+				const deferredOperations = scoped.owned.reduce((total, memory) => total + memory.deferredOperationCount, 0);
+				if (deferredOperations > 0) {
+					logger.warn("Mnemopi: shutdown budget reached; pending writes handed to the retain journal.", {
+						timeoutMs,
+						deferredOperations,
+					});
+				} else {
+					logger.debug("Mnemopi: shutdown budget reached with nothing left to write; finishing in background.", {
+						timeoutMs,
+					});
+				}
 				// Defer close until the in-flight consolidate settles so SQLite
 				// writes don't race a closed handle. If the process exits first,
 				// the OS reclaims the handles. The final session's lease release

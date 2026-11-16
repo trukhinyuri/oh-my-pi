@@ -8,7 +8,7 @@ import { REGEX_EXTRACTION_MAX_INPUT_CHARS } from "../entities";
 import { EpisodicGraph } from "../episodic-graph";
 import { type ExtractedFactCategories, heuristicExtractFacts } from "../extraction";
 import { clampVeracity, VERACITY_WEIGHTS, type Veracity, VeracityConsolidator } from "../veracity-consolidation";
-import { scheduleEmbedding } from "./helpers";
+import { notifyListener, scheduleEmbedding } from "./helpers";
 import type { BeamMemoryState, BeamStats, JsonValue, MemoriaRetrieveResult, Metadata, SleepResult } from "./types";
 
 type Row = Record<string, unknown>;
@@ -284,7 +284,7 @@ function emitEvent(
 		importance,
 		metadata,
 	};
-	beam.eventEmitter?.(event);
+	notifyListener(beam.eventEmitter, event);
 	void beam.pluginManager?.emit?.(event);
 }
 

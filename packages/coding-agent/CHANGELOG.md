@@ -4,6 +4,7 @@
 
 ### Added
 
+- Print mode (`omp -p`) shows the real value behind a secret placeholder only when stdout is a terminal or `OMP_PRINT_RESTORE_SECRETS=1` is set; piped output (logs of unattended jobs, wrapper scripts) keeps placeholders, and `OMP_RPC_KEEP_PLACEHOLDERS=1` keeps them everywhere
 - `glob` takes `offset`: a limit notice names the offset of the next page, so matches past the result cap are reachable
 - Parallel sessions and subagents spread across a provider's accounts (`auth.loadBalance`, on by default): each starts on the healthy account serving the fewest active sessions in any local `omp` process and keeps it; subagents no longer inherit the parent's automatic account. Subagent fan-out is capped per model provider at what its pool can serve (`task.perAccountConcurrency`: off by default since the request gate queues; `0` automatic from healthy accounts and learned limits; explicit value authoritative); provider requests adapt to 429s (halve, honour Retry-After, regrow, queue instead of failing). The auth gateway follows `auth.loadBalance` too.
 - Added `omp remote doctor [host]` to check SSH remote-worker hosts (ssh, omp-ng version, git, repo mirror) without changing them
@@ -15,6 +16,8 @@
 
 ### Fixed
 
+- `glob` with `offset` reads only the page it needs from the scan and pages the first 100000 matches; a timed-out scan names no next offset
+- A background result that cannot be saved as an artifact keeps the inline limit, counts what is not shown and names `proc://<id>`
 - `glob` pages by path when `offset` is given, so a file modified between two pages is neither repeated nor skipped; an out-of-range `offset` is rejected
 - A truncated URL read no longer skips lines between its first page and the `:N` continuation; a remote archive lists every root entry
 - Feed digests name the feed URL, the directory scan-cap notice names the exact `glob` call, and a byte-cut archive listing keeps its continuation

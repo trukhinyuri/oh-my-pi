@@ -490,9 +490,14 @@ describe("AgentSession owner-routed async delivery", () => {
 		}
 	});
 
-	it("delivers the whole result when the follow-up artifact cannot be written", async () => {
-		// A preview with no artifact behind it is a dead end: the cut text exists
-		// nowhere else. When the artifact write keeps failing the result goes whole.
+	it.each([
+		["the artifact write keeps failing", true],
+		["the session has no artifact storage", false],
+	] as const)("keeps the inline limit and names the job route when %s", async (_case, writeFails) => {
+		// With no artifact behind it, an over-limit result used to be either a
+		// bare preview (the rest gone) or delivered whole (no limit at all). It
+		// now keeps head and tail inside the limit and says what is missing and
+		// where the job's output can still be read.
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
 		const agent = new Agent({
@@ -506,7 +511,8 @@ describe("AgentSession owner-routed async delivery", () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const manager = new AsyncJobManager({});
 		const sessionManager = SessionManager.inMemory();
-		const allocate = vi.spyOn(sessionManager, "allocateArtifactPath").mockRejectedValue(new Error("disk full"));
+		const allocate = vi.spyOn(sessionManager, "allocateArtifactPath");
+		if (writeFails) allocate.mockRejectedValue(new Error("disk full"));
 		AsyncJobManager.setInstance(manager);
 		session = new AgentSession({
 			agent,
@@ -517,7 +523,7 @@ describe("AgentSession owner-routed async delivery", () => {
 			asyncJobManager: manager,
 		});
 		try {
-			const body = `${"unsaved-output ".repeat(4000)}LAST-LINE-OF-OUTPUT`;
+			const body = `FIRST-LINE-OF-OUTPUT ${"head ".repeat(4000)}MIDDLE-OF-OUTPUT ${"tail ".repeat(4000)}LAST-LINE-OF-OUTPUT`;
 			manager.register("bash", "no artifact", async () => body, {
 				id: "no-artifact-job",
 				ownerId: "NoArtifactOwner",
@@ -530,9 +536,16 @@ describe("AgentSession owner-routed async delivery", () => {
 				throw new Error("Expected async delivery message");
 			}
 
+			expect(delivered.content).toContain("FIRST-LINE-OF-OUTPUT");
 			expect(delivered.content).toContain("LAST-LINE-OF-OUTPUT");
-			expect(delivered.content).not.toContain("Output truncated");
-			expect(allocate).toHaveBeenCalledTimes(2);
+			expect(delivered.content).not.toContain("MIDDLE-OF-OUTPUT");
+			// The inline limit is 12000 chars: everything past it is counted, not shown.
+			expect(delivered.content).toContain(
+				`[${body.length - 12_000} chars not shown; no artifact could be written; the job's output remains readable at proc://no-artifact-job while the job record is kept]`,
+			);
+			// The route holds the whole output: proc://<id> prints the job's result text.
+			expect(manager.getJob("no-artifact-job")?.resultText).toBe(body);
+			expect(allocate).toHaveBeenCalledTimes(writeFails ? 2 : 1);
 		} finally {
 			allocate.mockRestore();
 		}

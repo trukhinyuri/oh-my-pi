@@ -33,6 +33,21 @@ export const ASYNC_PREVIEW_MAX_CHARS = 4_000;
  */
 export const ASYNC_PREVIEW_TAIL_CHARS = 1_000;
 
+/**
+ * An over-limit async result that no artifact holds, cut to `maxChars`: its
+ * head and its tail with a notice between them. The notice counts what is not
+ * shown, says why there is no artifact link, and names `route` — where the
+ * whole output can still be read — when the caller knows one.
+ */
+export function boundAsyncResultWithoutArtifact(result: string, maxChars: number, route?: string): string {
+	if (result.length <= maxChars) return result;
+	const tailChars = Math.min(ASYNC_PREVIEW_TAIL_CHARS, Math.floor(maxChars / 4));
+	const headChars = maxChars - tailChars;
+	const hidden = result.length - headChars - tailChars;
+	const where = route ? `; the job's output remains readable at ${route} while the job record is kept` : "";
+	return `${result.slice(0, headChars)}\n\n[${hidden} chars not shown; no artifact could be written${where}]\n\n${result.slice(result.length - tailChars)}`;
+}
+
 export function resolveAsyncInlineResultMaxChars(): number {
 	if (process.env.NODE_ENV === "test" || process.env.BUN_ENV === "test") return ASYNC_INLINE_RESULT_MAX_CHARS;
 	const raw = process.env.PI_ASYNC_INLINE_RESULT_MAX_CHARS;

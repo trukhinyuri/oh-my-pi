@@ -132,6 +132,16 @@ export function printableEvent(event: AgentSessionEvent): unknown {
 }
 
 /**
+ * Whether print-mode output restores secret values behind redaction placeholders. A terminal is a person reading the
+ * answer; a pipe is a log, a wrapper script or another program, where a restored value would be stored or relayed.
+ * `OMP_PRINT_RESTORE_SECRETS=1` opts a piped run in; `OMP_RPC_KEEP_PLACEHOLDERS=1` keeps placeholders everywhere.
+ */
+export function shouldRestorePrintOutput(isTerminal: boolean = process.stdout.isTTY === true): boolean {
+	if ($flag("OMP_RPC_KEEP_PLACEHOLDERS")) return false;
+	return isTerminal || $flag("OMP_PRINT_RESTORE_SECRETS");
+}
+
+/**
  * Serialized print-mode stdout.
  *
  * process.stdout.write is fire-and-forget: a large final record (e.g. a
@@ -404,14 +414,20 @@ async function runPrintModeCore(
 		writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`);
 	});
 
-	// The JSON stream is read by the user (or a host showing it to one): frames
-	// carry real values. The session's own events keep redaction placeholders.
+	// Print output carries real values only when a person reads it: stdout is a terminal, or the caller asked for it
+	// (`OMP_PRINT_RESTORE_SECRETS=1`). Piped output (unattended jobs appending to logs, wrappers, other programs) keeps
+	// redaction placeholders, as do the session's own events; `OMP_RPC_KEEP_PLACEHOLDERS` forces placeholders.
+	const restoreForReader = shouldRestorePrintOutput();
 	const userEvents = new UserFacingEvents(session);
 	// Always subscribe to enable session persistence via _handleAgentEvent
 	session.subscribe(event => {
 		// In JSON mode, output all events
 		if (mode === "json") {
-			userEvents.deliver(event, shown => stdout.writeLine(`${JSON.stringify(printableEvent(shown))}\n`));
+			if (restoreForReader) {
+				userEvents.deliver(event, shown => stdout.writeLine(`${JSON.stringify(printableEvent(shown))}\n`));
+			} else {
+				stdout.writeLine(`${JSON.stringify(printableEvent(event))}\n`);
+			}
 		} else if (
 			event.type === "notice" &&
 			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||
@@ -676,7 +692,7 @@ async function runPrintModeCore(
 				if (content.type === "text") {
 					const cleaned = stripPartialScopeDirectives(content.text);
 					if (cleaned !== content.text && cleaned.trim().length === 0) continue;
-					stdout.writeLine(`${sanitizeText(restoreTextForUser(session, cleaned))}\n`);
+					stdout.writeLine(`${sanitizeText(restoreForReader ? restoreTextForUser(session, cleaned) : cleaned)}\n`);
 				} else if (printThoughts && content.type === "thinking") {
 					const cleaned = stripPartialScopeDirectives(content.thinking);
 					if (cleaned.trim().length > 0) {
