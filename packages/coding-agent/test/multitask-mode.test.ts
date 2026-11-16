@@ -85,7 +85,8 @@ describe("Multitask Mode", () => {
 
 	afterAll(() => registry.authStorage.close());
 
-	async function createTuiHarness(settings: Record<string, unknown> = {}) {
+	/** A session with no interactive UI around it: what print mode, RPC and ACP run. */
+	async function createSessionHarness(settings: Record<string, unknown> = {}) {
 		const dir = TempDir.createSync("@omp-multitask-mode-");
 		cleanups.push(() => dir.removeSync());
 		await Settings.init({ inMemory: true, cwd: dir.path() });
@@ -120,6 +121,11 @@ describe("Multitask Mode", () => {
 		cleanups.push(() => session.dispose());
 		const provider = createMockModel({ handler: () => ({ content: ["done"] }) });
 		session.agent.streamFn = provider.stream;
+		return { session, provider, dir };
+	}
+
+	async function createTuiHarness(settings: Record<string, unknown> = {}) {
+		const { session, provider, dir } = await createSessionHarness(settings);
 		const mode = new InteractiveMode(session, "test");
 		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
 		cleanups.push(() => mode.stop());
@@ -1037,6 +1043,19 @@ describe("Multitask Mode", () => {
 
 		await mode.sessionModes.set({ mode: "plan", action: "exit" });
 		expect(session.getEnabledToolNames()).toEqual(expect.arrayContaining(["read", "bash", "task"]));
+	});
+
+	it("does not arm Multitask or send its contract in a session without the interactive UI, whatever the startup default (print, RPC, ACP)", async () => {
+		const { session, provider } = await createSessionHarness({ "multitask.defaultOnStartup": true });
+		await session.prompt("Summarize the README.");
+		expect(session.getMultitaskModeState()?.enabled).not.toBe(true);
+		const sent = JSON.stringify(provider.calls.at(-1)?.context.messages ?? []);
+		expect(sent).toContain("Summarize the README.");
+		expect(sent).not.toContain("<multitask-mode>");
+		expect(sent).not.toContain("COORDINATOR");
+		expect(
+			session.messages.some(message => message.role === "custom" && message.customType === "multitask-mode-context"),
+		).toBe(false);
 	});
 
 	it("starts a new session in Multitask by default and reports the real Enter behaviour, limit and keys in /multitask status (T14, T15)", async () => {

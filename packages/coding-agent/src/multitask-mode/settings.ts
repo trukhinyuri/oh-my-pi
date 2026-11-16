@@ -12,8 +12,12 @@ export const cfgMultitaskEnabled = register({
 	},
 });
 
+// Starting in Multitask is the interactive default. A protocol host (RPC, ACP) drives its own modes:
+// it is pinned to the earlier value, so only its explicit request or configuration arms the overlay.
 export const cfgMultitaskDefaultOnStartup = register({
 	id: "multitask.defaultOnStartup",
+	protocolDefault: ["rpc", "acp"],
+	protocolDefaultValue: false,
 	type: "boolean",
 	default: true,
 	ui: {
