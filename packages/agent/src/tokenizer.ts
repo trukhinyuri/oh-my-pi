@@ -228,6 +228,13 @@ function countTokensNat(
 	}
 }
 
+/**
+ * Longest stretch {@link Tokenizer.countMessagesYielding} tokenizes before it
+ * yields to the event loop: half a 60 Hz frame, so a redraw is never more than
+ * one message late.
+ */
+const COUNT_SLICE_MS = 8;
+
 /** Verdict from {@link Tokenizer.checkTokenBudget}. */
 export interface TokenBudgetCheck {
 	/** Whether the text fits the budget. */
@@ -405,6 +412,31 @@ export class Tokenizer {
 	countMessages(messages: readonly AgentMessage[], options?: MessageCountOptions): number {
 		let total = 0;
 		for (const message of messages) total += this.countMessage(message, options);
+		return total;
+	}
+
+	/**
+	 * {@link countMessages} for a caller that shares its thread with a UI. A long
+	 * transcript is megabytes of text, and one synchronous pass over it pins the
+	 * event loop for the whole count. This counts in slices of at most
+	 * {@link COUNT_SLICE_MS} and yields a macrotask between them, so one message
+	 * is the longest uninterrupted stretch. Settled messages are memoized: a
+	 * later synchronous count of the same messages is a lookup.
+	 */
+	async countMessagesYielding(
+		messages: readonly AgentMessage[],
+		options?: MessageCountOptions,
+		signal?: AbortSignal,
+	): Promise<number> {
+		let total = 0;
+		let sliceStart = performance.now();
+		for (const message of messages) {
+			total += this.countMessage(message, options);
+			if (performance.now() - sliceStart < COUNT_SLICE_MS) continue;
+			await Bun.sleep(0);
+			signal?.throwIfAborted();
+			sliceStart = performance.now();
+		}
 		return total;
 	}
 

@@ -1,11 +1,12 @@
-import { describe, expect, test } from "bun:test";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { afterEach, describe, expect, test, vi } from "bun:test";
+import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
 	compact,
 	defaultConvertToLlm,
 	DEFAULT_COMPACTION_SETTINGS,
 	NativeCompactionError,
 	prepareCompaction,
+	promptBudgetTokens,
 	requestAnthropicNativeCompaction,
 	type CompactionPreparation,
 	type SessionEntry,
@@ -16,6 +17,7 @@ import {
 	type Context,
 	type Model,
 	type SimpleStreamOptions,
+	type Tool,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -98,6 +100,19 @@ function unfoldedMessages(context: Context): AgentMessage[] {
 	return context.messages.filter(
 		message => !("providerPayload" in message && message.providerPayload?.type === "anthropicCompaction"),
 	) as AgentMessage[];
+}
+
+/** A PNG header declaring `width`x`height`, padded to `bytes`: a screenshot's payload without its pixels. */
+function pngBase64(width: number, height: number, bytes: number): string {
+	const png = Buffer.alloc(bytes);
+	Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png);
+	png.writeUInt32BE(13, 8);
+	png.write("IHDR", 12, "latin1");
+	png.writeUInt32BE(width, 16);
+	png.writeUInt32BE(height, 20);
+	png[24] = 8;
+	png[25] = 6;
+	return png.toString("base64");
 }
 
 const wireModel = buildModel({
@@ -592,6 +607,122 @@ describe("bounded Anthropic native compaction", () => {
 		await expect(failure).rejects.toBeInstanceOf(NativeCompactionError);
 		await expect(failure).rejects.toThrow("prompt is too long");
 		expect(calls).toBe(0);
+	});
+});
+
+describe("native compaction local input estimate", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	test("counts tool declarations and images as the request bills them, not their in-memory bytes", async () => {
+		const window = 200_000;
+		const prep = preparation();
+		// A megabyte of screenshot is a megabyte of base64, but a 1024x768 image on the bill.
+		const screenshot = pngBase64(1024, 768, 900_000);
+		prep.messagesToSummarize[0] = {
+			role: "user",
+			attribution: "user",
+			content: [
+				{ type: "text", text: "what is on this screen?" },
+				{ type: "image", data: screenshot, mimeType: "image/png" },
+			],
+			timestamp: 1,
+		};
+		// The agent loop spreads the live tool object into the request, so its
+		// execution state rides along; the wire declares name, description and schema.
+		const executionState = {
+			session: { transcript: "state ".repeat(200_000) },
+			runner: { extensions: ["loaded ".repeat(20_000)] },
+		};
+		const liveTool: Tool = {
+			name: "read",
+			description: "Reads a file",
+			parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+			...executionState,
+		};
+		expect(JSON.stringify(liveTool).length).toBeGreaterThan(window * 4);
+		expect(screenshot.length).toBeGreaterThan(window * 4);
+		const requests: Context[] = [];
+		const result = await compact(prep, { ...model, contextWindow: window }, "sk-ant-test", undefined, undefined, {
+			oneshotRetry: false,
+			buildProviderContext: async (summarized, retained) => ({
+				systemPrompt: ["live system prompt"],
+				messages: defaultConvertToLlm(summarized),
+				retainedMessages: defaultConvertToLlm(retained),
+				tools: [liveTool],
+			}),
+			completeImpl: async (_model, context) => {
+				requests.push(context);
+				return summary();
+			},
+		});
+		// One request carrying the whole prefix: nothing was over budget.
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.messages).toHaveLength(prep.messagesToSummarize.length);
+		expect(result.firstKeptEntryId).toBe(prep.firstKeptEntryId);
+	});
+
+	test("folds a prefix whose estimate exceeds the input budget instead of failing", async () => {
+		// Eight 3k-token turns against a 20k window: the whole prefix cannot go
+		// in one request, any half of it can.
+		const prep = preparation("work ".repeat(2_400), 8);
+		const small = { ...model, contextWindow: 20_000 };
+		const budget = promptBudgetTokens(small.contextWindow, prep.settings);
+		const tokenizer = new Tokenizer(small);
+		expect(tokenizer.countMessages(prep.messagesToSummarize)).toBeGreaterThan(budget);
+		const accepted: Context[] = [];
+		const result = await compact(prep, small, "sk-ant-test", undefined, undefined, {
+			oneshotRetry: false,
+			completeImpl: async (_model, context) => {
+				accepted.push(context);
+				return summary();
+			},
+		});
+		expect(accepted.length).toBeGreaterThan(1);
+		for (const context of accepted) {
+			expect(tokenizer.countMessages(context.messages as AgentMessage[])).toBeLessThanOrEqual(budget);
+		}
+		// Every summarized message went out exactly once, in order, and the keep boundary did not move.
+		expect(accepted.flatMap(unfoldedMessages)).toEqual(prep.messagesToSummarize);
+		expect(result.firstKeptEntryId).toBe(prep.firstKeptEntryId);
+	});
+
+	test("keeps the event loop turning while it estimates a long transcript", async () => {
+		const prep = preparation("history", 40);
+		// Each message costs 5 ms to tokenize: one pass over the 79-message
+		// prefix pins the thread for ~400 ms.
+		const countMessage = Tokenizer.prototype.countMessage;
+		vi.spyOn(Tokenizer.prototype, "countMessage").mockImplementation(function (this: Tokenizer, message, options) {
+			const until = performance.now() + 5;
+			while (performance.now() < until);
+			return countMessage.call(this, message, options);
+		});
+		let lastTick = performance.now();
+		let longestStall = 0;
+		const tick = () => {
+			const now = performance.now();
+			longestStall = Math.max(longestStall, now - lastTick);
+			lastTick = now;
+		};
+		const timer = setInterval(tick, 1);
+		let requests = 0;
+		try {
+			await compact(prep, model, "sk-ant-test", undefined, undefined, {
+				oneshotRetry: false,
+				completeImpl: async () => {
+					requests++;
+					return summary();
+				},
+			});
+			// A stall that lasted until the request left no tick to record it.
+			tick();
+		} finally {
+			clearInterval(timer);
+		}
+		expect(requests).toBe(1);
+		// A redraw waits for one slice plus one message, not for the transcript.
+		expect(longestStall).toBeLessThan(100);
 	});
 });
 
