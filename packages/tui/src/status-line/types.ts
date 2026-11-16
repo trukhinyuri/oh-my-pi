@@ -4,6 +4,7 @@ import type { NativeNode, NativeUiEvent } from "../native/node";
 import type { ContextLineMode, StatusLinePreset, StatusLineSegmentId, StatusLineSeparatorStyle } from "./schema";
 import type { ActiveRepoContext, PromptCacheStatus, StatusLineSession } from "./host";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./loop";
+import type { BackgroundRequestCounts } from "../chat/background-request";
 
 export type { ContextLineMode, StatusLinePreset, StatusLineSegmentId, StatusLineSeparatorStyle };
 
@@ -121,6 +122,11 @@ export interface SegmentContext {
 	psiMode?: {
 		enabled: boolean;
 	} | null;
+	/**
+	 * The session's background requests counted by state; the `mode` segment
+	 * shows them beside the Multitask indicator. Null or absent when there are none.
+	 */
+	backgroundRequests?: BackgroundRequestCounts | null;
 	/** Modal editing state, or null when `tui.vimMode` is off. */
 	vim: {
 		mode: "insert" | "normal" | "visual" | "visual-line" | "replace";

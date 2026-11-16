@@ -1,4 +1,7 @@
 import { describe, expect, test, vi } from "bun:test";
+import * as fsSync from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { type Api, Effort, type Model, type ModelSpec } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -2252,8 +2255,11 @@ describe("resolveModelScope", () => {
 		// Upstream pauses google-antigravity (#18341); this fixture models the user who turned it back on.
 		setUnpausedProviders(["google-antigravity"]);
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		// A discovery cache of its own: the cold-cache assertions below must not see a catalog that another test
+		// file stored for the same placeholder credential in the shared cache.
+		const cacheDir = fsSync.mkdtempSync(path.join(os.tmpdir(), "model-resolver-cold-cache-"));
 		try {
-			const baseRegistry = new ModelRegistry(auth);
+			const baseRegistry = new ModelRegistry(auth, undefined, { cacheDbPath: path.join(cacheDir, "models.db") });
 			const allUnderlying = baseRegistry.getAvailable("all").map(model => `${model.provider}/${model.id}`);
 			expect(allUnderlying).toContain("google-antigravity/gemini-4-argon");
 			expect(allUnderlying).toContain("google-antigravity/gemini-3-pro-image");
@@ -2321,6 +2327,7 @@ describe("resolveModelScope", () => {
 		} finally {
 			warn.mockRestore();
 			auth.close();
+			fsSync.rmSync(cacheDir, { recursive: true, force: true });
 		}
 	});
 

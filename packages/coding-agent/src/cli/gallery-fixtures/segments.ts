@@ -118,6 +118,30 @@ function variantsFor(id: StatusLineSegmentId): readonly SegmentVariantSpec[] {
 				{ label: "prewalk active", context: { planMode: null, prewalk: { enabled: true } } },
 				{ label: "vibe active", context: { planMode: null, vibeMode: { enabled: true } } },
 				{ label: "multitask active", context: { planMode: null, multitaskMode: { enabled: true } } },
+				{
+					label: "multitask + goal",
+					context: {
+						planMode: null,
+						goalMode: { enabled: true, paused: false },
+						multitaskMode: { enabled: true },
+					},
+				},
+				{
+					label: "multitask + background requests",
+					context: {
+						planMode: null,
+						multitaskMode: { enabled: true },
+						backgroundRequests: { working: 2, needsInput: 1, done: 1, failed: 1, cancelled: 0, unread: 2 },
+					},
+				},
+				{
+					label: "background requests / narrow",
+					context: {
+						planMode: null,
+						width: 60,
+						backgroundRequests: { working: 2, needsInput: 1, done: 0, failed: 1, cancelled: 0, unread: 1 },
+					},
+				},
 				{ label: "psi active", context: { planMode: null, psiMode: { enabled: true } } },
 				{
 					label: "loop active",

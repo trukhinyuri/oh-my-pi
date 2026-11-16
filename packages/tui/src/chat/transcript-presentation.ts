@@ -15,6 +15,7 @@ import type { AnimationFrame, CompactTranscriptBlock } from "../chrome/transcrip
 import type { DaemonSnapshot } from "../tools/daemon";
 import type { TranscriptBlock, TranscriptPresentation, TranscriptPresenter } from "./extension-types";
 import type { LateDiagnosticsFile } from "./late-diagnostics-message";
+import { asyncResultJobs, asyncResultOutcome } from "./async-result-outcome";
 import {
 	type AdvisorMessageDetails,
 	type BashExecutionMessage,
@@ -464,11 +465,25 @@ function blockHead(block: WrappedTranscriptBlock): BlockHead {
 			};
 		}
 		case "async-result": {
-			const details = message.details as { jobId?: string; jobs?: { jobId?: string }[] } | undefined;
-			const jobs = details?.jobs?.length ? details.jobs : [details ?? {}];
+			const jobs = asyncResultJobs(message);
+			const outcomes = jobs.map(asyncResultOutcome);
 			const ids = jobs.map(job => job.jobId ?? "unknown").join(", ");
-			const title = jobs.length === 1 ? "Background job completed" : `${jobs.length} background jobs completed`;
-			return { ...plainHead("job", "omp.activity", title, ids), glyph: theme.fg("success", theme.status.success) };
+			// A batch is headed by its worst outcome, so a failure is never folded under a green "completed".
+			const worst =
+				outcomes.find(outcome => outcome.status === "failed") ??
+				outcomes.find(outcome => outcome.status === "cancelled") ??
+				outcomes[0]!;
+			const failed = outcomes.filter(outcome => outcome.status === "failed").length;
+			const title =
+				jobs.length === 1
+					? worst.heading
+					: failed > 0
+						? `${jobs.length} background jobs finished, ${failed} failed`
+						: worst.status === "cancelled"
+							? `${jobs.length} background jobs finished, some cancelled`
+							: `${jobs.length} background jobs completed`;
+			const detail = jobs.length === 1 && worst.title ? `${worst.title} · ${ids}` : ids;
+			return { ...plainHead("job", "omp.activity", title, detail), glyph: theme.fg(worst.color, worst.glyph) };
 		}
 		case LAUNCH_COMPLETION_MESSAGE_TYPE: {
 			const daemons = (message.details as { daemons?: DaemonSnapshot[] } | undefined)?.daemons ?? [];

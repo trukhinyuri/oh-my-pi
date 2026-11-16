@@ -35,9 +35,13 @@ import {
 	backgroundSessionRows,
 	completeQueuedTransfer,
 	dispatchQueuedMultitask,
+	planParentDeletion,
 	restoreBackgroundAssociations,
 	settlePromptResponse,
+	settleBackgroundRequestItem,
+	startBackgroundRequest,
 } from "./multitask-interaction.mjs";
+import { normalizeEnterWhileBusy, ompCapabilities, routePrompt } from "./prompt-routing.mjs";
 
 // ─── Paths & constants ────────────────────────────────────────────────────────
 
@@ -250,6 +254,8 @@ class DesktopStateStore {
 		data.automations = Array.isArray(data.automations) ? data.automations : [];
 		data.approvalMode = ["always-ask", "auto", "yolo"].includes(data.approvalMode) ? data.approvalMode : "yolo";
 		data.serviceTier = ["default", "fast", "ultrafast"].includes(data.serviceTier) ? data.serviceTier : "default";
+		// Desktop-only preference: "steer" keeps Enter in the running session, "background" restores fork-on-Enter.
+		data.multitaskEnterWhileBusy = normalizeEnterWhileBusy(data.multitaskEnterWhileBusy);
 		data.activeSessionId = typeof data.activeSessionId === "string" ? data.activeSessionId : "";
 		data.activeCwd = typeof data.activeCwd === "string" ? data.activeCwd : "";
 		data.defaultModelId = typeof data.defaultModelId === "string" ? data.defaultModelId : "";
@@ -1568,6 +1574,9 @@ async function buildBootstrap() {
 		currentThinkingId: thinkingOption?.currentValue ?? (st.defaultThinkingId || "auto"),
 		approvalMode: st.approvalMode,
 		serviceTier: st.serviceTier,
+		multitaskEnterWhileBusy: st.multitaskEnterWhileBusy,
+		// Negotiated per connection; an agent that is not connected has advertised nothing.
+		capabilities: ompCapabilities(acp.connected ? acp.initializeResult : null),
 		models,
 		thinkingOptions,
 		availableCommands: (activeRt?.availableCommands?.length ? activeRt.availableCommands : lastGlobalCommands).map(
@@ -3090,6 +3099,14 @@ function endTurn(rt, stopReason, err) {
 	if (store.data.activeSessionId !== rt.sessionId && !store.data.unreadSessionIds.includes(rt.sessionId)) {
 		store.update({ unreadSessionIds: [...store.data.unreadSessionIds, rt.sessionId] });
 	}
+	if (rt.activeTurns === 0 && rt.backgroundRequest) {
+		// Report the real ending of a background request in the thread that started it.
+		const parent = runtimes.get(rt.backgroundRequest.parentId);
+		const item = parent?.itemIndex.get(rt.backgroundRequest.itemId);
+		if (item && settleBackgroundRequestItem(item, { stopReason, error: err ? errorMessage(err) : undefined })) {
+			queueItemEmit(parent, item);
+		}
+	}
 	if (rt.activeTurns === 0) {
 		for (const item of rt.toolItems.values()) {
 			if (item.status === "in_progress") {
@@ -3126,6 +3143,89 @@ async function applyPendingDefaults(rt) {
 			// keep the agent's own default
 		}
 	}
+}
+
+/** Side effects of one background request for `startBackgroundRequest` (electron/multitask-interaction.mjs). */
+function backgroundRequestIo(rt, sessionId, params) {
+	const sourceId = () => rt.acpSessionId || sessionId;
+	return {
+		base: bootstrapModes(rt).currentModeId,
+		offline: rt.offline,
+		offlineError: acp.lastError || "omp acp is unavailable.",
+		capabilities: () => (acp.connected ? ompCapabilities(acp.initializeResult) : null),
+		connect: () => ensureAcpSession(rt),
+		overlayActive: () => bootstrapModes(rt).activeOverlays.includes("multitask"),
+		enableOverlay: () => bridge.setOverlay({ sessionId, overlay: "multitask", enabled: true }),
+		genId: () => genId("background"),
+		now: () => Date.now(),
+		feedback: item => {
+			if (rt.itemIndex.has(item.id)) queueItemEmit(rt, item);
+			else pushItem(rt, item);
+		},
+		forkChild: async item => {
+			const fork = await acp.request(
+				"session/fork",
+				{ sessionId: sourceId(), cwd: rt.cwd, mcpServers: [], _meta: { ompIndependent: true } },
+				300_000,
+			);
+			if (!fork?.sessionId || fork.sessionId === sourceId()) {
+				throw new Error("Backend did not create an independent background session.");
+			}
+			const child = getOrCreateRuntime(fork.sessionId, rt.cwd);
+			applySessionSetup(child, fork);
+			child.acpLoaded = true;
+			child.acpGeneration = acp.generation;
+			child.backgroundRequest = { parentId: sessionId, itemId: item.id };
+			store.data.backgroundSessions[child.sessionId] = {
+				parentId: sessionId,
+				sourceSessionId: sourceId(),
+				cwd: rt.cwd,
+			};
+			store.data.sessionTitles[child.sessionId] = item.title;
+			store.scheduleSave();
+			sessionIndex.upsertLive({ sessionId: child.sessionId, cwd: child.cwd, title: item.title });
+			return child.sessionId;
+		},
+		promptChild: childId => bridge.sendPrompt({ ...params, sessionId: childId, mode: "send" }),
+		transferQueued: async childId => {
+			const child = runtimes.get(childId);
+			const transferId = crypto.randomUUID();
+			child.queuedTransferToken = transferId;
+			beginTurn(child, { kind: "user", id: genId("user"), text: params.queuedText, timestamp: Date.now() });
+			try {
+				const result = await dispatchQueuedMultitask(acp.request.bind(acp), {
+					sessionId: sourceId(),
+					text: params.queuedText,
+					childSessionId: childId,
+					transferId,
+				});
+				if (!result?.accepted) {
+					child.queuedTransferToken = null;
+					endTurn(child, "error", new Error(result?.error || "Queued request was not accepted."));
+					return {
+						accepted: false,
+						error: result?.error || "Queued request was not accepted; original queue restored.",
+					};
+				}
+				child.admissionUncertain = false;
+				return { accepted: true };
+			} catch (error) {
+				if (child.activeTurns > 0) {
+					if (!child.queuedTransferToken || error.queueRestored) {
+						child.queuedTransferToken = null;
+						endTurn(child, "error", error);
+					} else if (!child.queuedAdmissionObserved) {
+						child.admissionUncertain = true;
+					}
+				}
+				throw error;
+			}
+		},
+		// A child that never took the work is closed and removed so a retry does not leave an empty twin.
+		discardChild: async childId => {
+			await bridge.deleteSession(childId, { backgroundRequests: "keep" });
+		},
+	};
 }
 
 function makeOfflineRuntime(cwd, reason) {
@@ -3292,6 +3392,11 @@ const bridge = {
 		if (Array.isArray(patch.pinnedSessionIds)) st.pinnedSessionIds = patch.pinnedSessionIds.map(String);
 		if (["always-ask", "auto", "yolo"].includes(patch.approvalMode)) st.approvalMode = patch.approvalMode;
 		if (["default", "fast", "ultrafast"].includes(patch.serviceTier)) st.serviceTier = patch.serviceTier;
+		// Desktop-only routing preference; it is never written to the agent's own configuration.
+		if (["steer", "background"].includes(patch.multitaskEnterWhileBusy)) {
+			st.multitaskEnterWhileBusy = patch.multitaskEnterWhileBusy;
+			scheduleBootstrapEmit();
+		}
 		if (Array.isArray(patch.pages)) st.pages = patch.pages;
 		if (Array.isArray(patch.projects)) {
 			st.projects = patch.projects
@@ -3427,8 +3532,21 @@ const bridge = {
 		return { sessionId: newId };
 	},
 
-	async deleteSession(sessionId) {
+	async deleteSession(sessionId, options) {
 		await ready;
+		// Running background requests are never dropped silently: the caller decides to cancel or keep them.
+		const deletion = planParentDeletion(
+			store.data.backgroundSessions,
+			sessionId,
+			runtimes,
+			acp.connected ? acp.generation : -1,
+			store.data.sessionTitles,
+			options?.backgroundRequests,
+		);
+		if (deletion.needsConfirmation) {
+			return { success: false, needsConfirmation: true, runningBackgroundRequests: deletion.running };
+		}
+		for (const childId of deletion.cancel) await bridge.cancelTurn(childId).catch(() => {});
 		const rt = runtimes.get(sessionId);
 		if (rt?.acpLoaded) {
 			await acp.request("session/close", { sessionId }, 10_000).catch(() => {});
@@ -3506,89 +3624,22 @@ const bridge = {
 		const attachments = Array.isArray(params?.attachments) ? params.attachments : [];
 		const rt = getOrCreateRuntime(sessionId);
 		const modeState = bootstrapModes(rt);
-		const requestedMode = params?.mode ?? "send";
-		const mode =
-			requestedMode === "send" && rt.activeTurns > 0
-				? modeState.currentModeId !== "plan" && modeState.activeOverlays.includes("multitask")
-					? "background"
-					: "steer"
-				: requestedMode;
+		// The same routing table the composer used (electron/prompt-routing.mjs), re-evaluated against the
+		// main process's own view of the turn: a turn that started meanwhile still reaches this session.
+		const route = routePrompt({
+			requested: params?.mode ?? "send",
+			running: rt.activeTurns > 0,
+			base: modeState.currentModeId,
+			overlays: modeState.activeOverlays,
+			enterWhileBusy: store.data.multitaskEnterWhileBusy,
+		});
+		if (route.error) return { outcome: "rejected", error: route.error };
+		const mode = route.mode;
 		if (mode === "background") {
-			if (bootstrapModes(rt).currentModeId === "plan") {
-				return {
-					outcome: "rejected",
-					error: "Plan mode is read-only. Approve the plan before starting background work.",
-				};
-			}
-			if (rt.offline) return { outcome: "offline", error: acp.lastError || "omp acp is unavailable." };
-			await ensureAcpSession(rt);
-			if (!bootstrapModes(rt).activeOverlays.includes("multitask")) {
-				await bridge.setOverlay({ sessionId, overlay: "multitask", enabled: true });
-			}
-			const fork = await acp.request(
-				"session/fork",
-				{
-					sessionId: rt.acpSessionId || sessionId,
-					cwd: rt.cwd,
-					mcpServers: [],
-					_meta: { ompIndependent: true },
-				},
-				300_000,
-			);
-			if (!fork?.sessionId || fork.sessionId === (rt.acpSessionId || sessionId)) {
-				throw new Error("Backend did not create an independent background session.");
-			}
-			const child = getOrCreateRuntime(fork.sessionId, rt.cwd);
-			applySessionSetup(child, fork);
-			child.acpLoaded = true;
-			child.acpGeneration = acp.generation;
-			store.data.backgroundSessions[child.sessionId] = {
-				parentId: sessionId,
-				sourceSessionId: rt.acpSessionId || sessionId,
-				cwd: rt.cwd,
-			};
-			store.scheduleSave();
-			store.data.sessionTitles[child.sessionId] = firstLine(text, 60) || "Background request";
-			sessionIndex.upsertLive({
-				sessionId: child.sessionId,
-				cwd: child.cwd,
-				title: store.data.sessionTitles[child.sessionId],
+			return startBackgroundRequest(backgroundRequestIo(rt, sessionId, params), {
+				text,
+				queuedText: params?.queuedText,
 			});
-			if (typeof params.queuedText === "string") {
-				const sourceId = rt.acpSessionId || sessionId;
-				const transferId = crypto.randomUUID();
-				child.queuedTransferToken = transferId;
-				beginTurn(child, { kind: "user", id: genId("user"), text: params.queuedText, timestamp: Date.now() });
-				try {
-					const result = await dispatchQueuedMultitask(acp.request.bind(acp), {
-						sessionId: sourceId,
-						text: params.queuedText,
-						childSessionId: child.sessionId,
-						transferId,
-					});
-					if (!result?.accepted) {
-						child.queuedTransferToken = null;
-						endTurn(child, "error", new Error(result?.error || "Queued request was not accepted."));
-						return {
-							outcome: "rejected",
-							error: result?.error || "Queued request was not accepted; original queue restored.",
-						};
-					}
-					child.admissionUncertain = false;
-					return { outcome: "started", sessionId: child.sessionId };
-				} catch (error) {
-					if (child.activeTurns > 0) {
-						if (!child.queuedTransferToken || error.queueRestored) {
-							child.queuedTransferToken = null;
-							endTurn(child, "error", error);
-						} else if (!child.queuedAdmissionObserved) {
-							child.admissionUncertain = true;
-						}
-					}
-					throw error;
-				}
-			}
-			return bridge.sendPrompt({ ...params, sessionId: child.sessionId, mode: "send" });
 		}
 		const userItem = {
 			kind: "user",

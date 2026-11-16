@@ -1,3 +1,145 @@
+import { missingBackgroundCapability, PLAN_BACKGROUND_ERROR } from "./prompt-routing.mjs";
+
+const BACKGROUND_TITLE_LIMIT = 60;
+const TERMINAL_REQUEST_STATES = ["completed", "failed", "cancelled"];
+
+/** One name per request everywhere it is shown: the first line of what was asked. */
+export function backgroundRequestTitle(text) {
+	const line = String(text ?? "")
+		.split("\n")
+		.map(part => part.trim())
+		.find(Boolean);
+	if (!line) return "Background request";
+	return line.length > BACKGROUND_TITLE_LIMIT ? `${line.slice(0, BACKGROUND_TITLE_LIMIT - 1)}…` : line;
+}
+
+/** The parent-thread item a background dispatch shows at once, before the child session exists. */
+export function createBackgroundRequestItem({ id, text, timestamp }) {
+	return { kind: "background_request", id, title: backgroundRequestTitle(text), status: "starting", timestamp };
+}
+
+/**
+ * Record how the child's turn really ended. A settled request is never rewritten, so a later turn in
+ * the same child cannot turn a failure into a success.
+ */
+export function settleBackgroundRequestItem(item, { stopReason, error } = {}) {
+	if (!item || TERMINAL_REQUEST_STATES.includes(item.status)) return false;
+	if (error || stopReason === "error" || stopReason === "refusal") {
+		item.status = "failed";
+		item.error = error || `The request stopped with ${stopReason}.`;
+	} else if (stopReason === "cancelled") {
+		item.status = "cancelled";
+	} else {
+		item.status = "completed";
+	}
+	item.completedAt = Date.now();
+	return true;
+}
+
+function isAdmitted(result) {
+	if (!result || typeof result !== "object" || result.error || result.stopReason === "refusal") return false;
+	return result.accepted === true || ["started", "injected", "completed"].includes(result.outcome);
+}
+
+/**
+ * Start one explicit background request for a parent session.
+ *
+ * Order matters for what the user sees and for what is left behind:
+ * refuse (Plan, offline, missing capability) before anything is created; show the request in the
+ * parent thread; only then connect, arm Multitask if the agent requires it (and say so), fork, and
+ * hand the work to the child. A child that never took the work is removed again; one that may have
+ * started is kept and reported as unknown rather than guessed at.
+ */
+export async function startBackgroundRequest(io, { text, queuedText }) {
+	const queued = typeof queuedText === "string";
+	if (io.base === "plan") return { outcome: "rejected", error: PLAN_BACKGROUND_ERROR };
+	if (io.offline) return { outcome: "offline", error: io.offlineError || "omp acp is unavailable." };
+	const known = io.capabilities();
+	const refusal = known ? missingBackgroundCapability(known, queued) : undefined;
+	if (refusal) return { outcome: "rejected", error: refusal };
+
+	const item = createBackgroundRequestItem({ id: io.genId(), text: queued ? queuedText : text, timestamp: io.now() });
+	io.feedback(item);
+	const fail = (message, status = "failed") => {
+		item.status = status;
+		item.error = message;
+		io.feedback(item);
+	};
+	let childId;
+	const discard = async () => {
+		const id = childId;
+		childId = undefined;
+		delete item.childSessionId;
+		if (id) await io.discardChild(id);
+	};
+	try {
+		await io.connect();
+		const negotiated = missingBackgroundCapability(io.capabilities(), queued);
+		if (negotiated) {
+			fail(negotiated);
+			return { outcome: "rejected", error: negotiated };
+		}
+		// The agent forks an independent session only from a source with Multitask armed.
+		if (!io.overlayActive()) {
+			await io.enableOverlay();
+			item.enabledOverlay = "multitask";
+			io.feedback(item);
+		}
+		childId = await io.forkChild(item);
+		item.childSessionId = childId;
+		io.feedback(item);
+		const result = queued ? await io.transferQueued(childId, item) : await io.promptChild(childId, item);
+		if (isAdmitted(result)) {
+			if (item.status === "starting") {
+				item.status = "running";
+				io.feedback(item);
+			}
+			return {
+				outcome: "started",
+				sessionId: childId,
+				requestItemId: item.id,
+				...(item.enabledOverlay ? { enabledOverlay: item.enabledOverlay } : {}),
+			};
+		}
+		const message =
+			result?.error || (queued ? "Queued request was not accepted; it stays queued." : "Request was not accepted.");
+		await discard();
+		fail(message);
+		return queued
+			? { outcome: "rejected", error: message }
+			: { ...result, outcome: result?.outcome || "rejected", error: message };
+	} catch (error) {
+		const message = error instanceof Error ? error.message : String(error);
+		// A queue transfer whose restore was not confirmed may have started in the child: keep it.
+		if (childId && queued && error?.queueRestored !== true) {
+			fail(`${message} It is unclear whether the request started; open it to check.`, "unknown");
+		} else {
+			await discard().catch(() => {});
+			fail(message);
+		}
+		throw error;
+	}
+}
+
+/**
+ * What deleting a parent does to its background requests. Running ones are never dropped silently:
+ * without an explicit decision the deletion waits for the user, who either cancels them or keeps them
+ * running as ordinary sessions.
+ */
+export function planParentDeletion(associations, parentId, runtimes, generation, titles, decision) {
+	const rows = backgroundSessionRows(associations, parentId, runtimes, generation, titles);
+	const running = rows
+		.filter(row => row.status === "running" || row.status === "waiting")
+		.map(row => ({ sessionId: row.id, title: row.displayName }));
+	const decided = decision === "cancel" || decision === "keep";
+	return {
+		needsConfirmation: running.length > 0 && !decided,
+		running,
+		cancel: decision === "cancel" ? running.map(row => row.sessionId) : [],
+		detach: rows.map(row => row.id),
+	};
+}
+
 /** A caller-known token fences delayed take replies and survives IPC response loss. */
 export async function dispatchQueuedMultitask(request, { sessionId, text, childSessionId, transferId }) {
 	if (typeof transferId !== "string" || !transferId) throw new Error("Queue transfer identity is required.");

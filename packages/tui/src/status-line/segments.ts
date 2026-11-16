@@ -27,6 +27,7 @@ import {
 	getContextUsageTone,
 } from "../chrome/context-thresholds";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import { hasBackgroundRequests } from "../chat/background-request";
 import { node, span } from "../native/describe";
 import { thinkingLevelToken } from "../theme/theme-class";
 import type { StatusLineSession } from "./host";
@@ -497,50 +498,135 @@ function formatLoopLimit(
 	return `${seconds}s left`;
 }
 
+/** Terminal width below which the background-request summary drops its words and shows counts. */
+export const BACKGROUND_SUMMARY_COUNTS_WIDTH = 100;
+
+/** One state of the background-request summary: its count, its words, its short mark, its colour. */
+interface BackgroundSummaryPart {
+	count: number;
+	words: string;
+	mark: string;
+	color: ThemeColor;
+	attention: boolean;
+}
+
+function backgroundSummaryParts(counts: NonNullable<SegmentContext["backgroundRequests"]>): BackgroundSummaryPart[] {
+	const parts: BackgroundSummaryPart[] = [
+		{ count: counts.working, words: "working", mark: theme.status.running, color: "accent", attention: false },
+		{ count: counts.needsInput, words: "needs input", mark: "?", color: "warning", attention: true },
+		{ count: counts.failed, words: "failed", mark: theme.status.error, color: "error", attention: true },
+		{ count: counts.done, words: "done", mark: theme.status.success, color: "success", attention: false },
+		{ count: counts.cancelled, words: "cancelled", mark: theme.status.aborted, color: "dim", attention: false },
+	];
+	return parts.filter(part => part.count > 0);
+}
+
+/** Lead glyph of the background-request summary; plain letters where the symbol preset is ASCII. */
+function backgroundSummaryGlyph(): string {
+	// biome-ignore lint/suspicious/noControlCharactersInRegex: the range is "all ASCII"
+	return theme.icon.multitask && /^[\x00-\x7f]+$/.test(theme.icon.multitask) ? "BG" : "⇶";
+}
+
+/**
+ * The session's background requests by state, as spans: `⇶ 2 working · 1 needs
+ * input · 1 failed · 1 done ●` on a wide terminal, `⇶ 2⟳ 1? 1✘ 1✔ ●` below
+ * {@link BACKGROUND_SUMMARY_COUNTS_WIDTH}. `●` marks results that have settled
+ * but not reached the main conversation yet. Empty when there are no requests.
+ */
+function backgroundSummarySpans(ctx: SegmentContext): TspSpan[] {
+	const counts = ctx.backgroundRequests;
+	if (!hasBackgroundRequests(counts) || !counts) return [];
+	const narrow = ctx.width < BACKGROUND_SUMMARY_COUNTS_WIDTH;
+	const spans: TspSpan[] = [span(`${backgroundSummaryGlyph()} `, "dim")];
+	backgroundSummaryParts(counts).forEach((part, index) => {
+		if (index > 0) spans.push(span(narrow ? " " : " · ", "dim"));
+		spans.push(span(narrow ? `${part.count}${part.mark}` : `${part.count} ${part.words}`, part.color));
+	});
+	if (counts.unread > 0) spans.push(span(" ●", "accent"));
+	return spans;
+}
+
+/** ANSI rendering of {@link backgroundSummarySpans}. */
+function backgroundSummaryText(ctx: SegmentContext): string {
+	return backgroundSummarySpans(ctx)
+		.map(part => (part.s ? theme.fg(part.s as ThemeColor, part.t) : part.t))
+		.join("");
+}
+
+/** The primary mode's label spans, without the Multitask indicator or the background summary. */
+function describePrimaryMode(ctx: SegmentContext): SegmentView | null {
+	const plan = ctx.planMode;
+	if (plan && (plan.enabled || plan.paused)) {
+		const psiSuffix = ctx.psiMode?.enabled ? ` · ${withIcon(theme.icon.psi, "Psi")}` : "";
+		return plan.paused
+			? segView([span(`Plan (paused)${psiSuffix}`, "warning")], "plan", "warning")
+			: segView([span(`Plan${psiSuffix}`, accentToken(ctx, "accent"))], "plan");
+	}
+	if (ctx.prewalk?.enabled) return segView([span("Prewalk", accentToken(ctx, "accent"))], "prewalk");
+	const goal = ctx.goalMode;
+	if (goal && (goal.enabled || goal.paused)) return describeGoalMode(ctx, goal);
+	if (ctx.vibeMode?.enabled) return segView([span("Vibe", accentToken(ctx, "accent"))], "agents");
+	if (ctx.psiMode?.enabled) return segView([span("Psi", accentToken(ctx, "accent"))], "psi");
+	return null;
+}
+
+/** The loop state as a segment view; null when no loop is armed. */
+function describeLoopMode(ctx: SegmentContext): SegmentView | null {
+	const loop = ctx.loopMode;
+	if (!loop) return null;
+	const paused = loop.state === "paused";
+	const stateLabel = loop.state === "waiting" ? "next prompt repeats" : loop.state;
+	const parts = [`Loop${loop.state === "waiting" ? ":" : ""} ${stateLabel}`];
+	const limit = formatLoopLimit(loop.limit, ctx.now?.getTime());
+	if (limit) parts.push(limit);
+	if (loop.condition) parts.push(summarizeLoopCondition(loop.condition, TRUNCATE_LENGTHS.SHORT));
+	return segView(
+		[span(parts.join(" "), paused ? "warning" : "customMessageLabel")],
+		paused ? "pause" : "loop",
+		paused ? "warning" : undefined,
+	);
+}
+
+/** The primary mode's ANSI label, without the Multitask indicator or the background summary. */
+function renderPrimaryMode(ctx: SegmentContext): string | undefined {
+	const pauseSuffix = theme.icon.pause ? ` ${theme.icon.pause}` : " (paused)";
+	const plan = ctx.planMode;
+	if (plan && (plan.enabled || plan.paused)) {
+		const label = plan.paused ? `Plan${pauseSuffix}` : "Plan";
+		const parts = [withIcon(theme.icon.plan, label)];
+		if (ctx.psiMode?.enabled) parts.push(withIcon(theme.icon.psi, "Psi"));
+		const content = parts.join(" · ");
+		return plan.paused ? theme.fg("warning", content) : accentFg(ctx, "accent", content);
+	}
+	if (ctx.prewalk?.enabled) return accentFg(ctx, "accent", withIcon(theme.icon.prewalk, "Prewalk"));
+	const goal = ctx.goalMode;
+	if (goal && (goal.enabled || goal.paused)) return renderGoalMode(ctx, goal).content;
+	if (ctx.vibeMode?.enabled) return accentFg(ctx, "accent", withIcon(theme.icon.agents, "Vibe"));
+	if (ctx.psiMode?.enabled) return accentFg(ctx, "accent", withIcon(theme.icon.psi, "Psi"));
+	return undefined;
+}
+
+/**
+ * The mode badge. The primary mode (Plan, Prewalk, Goal, Vibe, Psi) leads; the
+ * Multitask indicator follows it whenever Multitask is active — it is an
+ * overlay, so it shows beside every mode instead of only when no other mode is
+ * on — and the session's background requests by state close the badge. Loop
+ * shows when nothing else does.
+ */
 const modeSegment: StatusLineSegment = {
 	id: "mode",
 	render(ctx) {
-		const pauseSuffix = theme.icon.pause ? ` ${theme.icon.pause}` : " (paused)";
-
-		const plan = ctx.planMode;
-		if (plan && (plan.enabled || plan.paused)) {
-			const label = plan.paused ? `Plan${pauseSuffix}` : "Plan";
-			const parts = [withIcon(theme.icon.plan, label)];
-			if (ctx.psiMode?.enabled) parts.push(withIcon(theme.icon.psi, "Psi"));
-			if (ctx.multitaskMode?.enabled) parts.push(withIcon(theme.icon.multitask, "Multitask"));
-			const content = parts.join(" · ");
-			return {
-				content: plan.paused ? theme.fg("warning", content) : accentFg(ctx, "accent", content),
-				visible: true,
-			};
+		const parts: string[] = [];
+		const primary = renderPrimaryMode(ctx);
+		if (primary) parts.push(primary);
+		const paused = ctx.planMode?.paused === true;
+		if (ctx.multitaskMode?.enabled) {
+			const label = withIcon(theme.icon.multitask, "Multitask");
+			parts.push(paused ? theme.fg("warning", label) : accentFg(ctx, "accent", label));
 		}
-
-		const prewalk = ctx.prewalk;
-		if (prewalk?.enabled) {
-			const content = withIcon(theme.icon.prewalk, "Prewalk");
-			return { content: accentFg(ctx, "accent", content), visible: true };
-		}
-
-		const goal = ctx.goalMode;
-		if (goal && (goal.enabled || goal.paused)) {
-			return renderGoalMode(ctx, goal);
-		}
-
-		const vibe = ctx.vibeMode;
-		if (vibe?.enabled) {
-			const content = withIcon(theme.icon.agents, "Vibe");
-			return { content: accentFg(ctx, "accent", content), visible: true };
-		}
-
-		const psi = ctx.psiMode;
-		const multitask = ctx.multitaskMode;
-		if (psi?.enabled || multitask?.enabled) {
-			const parts: string[] = [];
-			if (psi?.enabled) parts.push(withIcon(theme.icon.psi, "Psi"));
-			if (multitask?.enabled) parts.push(withIcon(theme.icon.multitask, "Multitask"));
-			const content = parts.join(" · ");
-			return { content: accentFg(ctx, "accent", content), visible: true };
-		}
+		const summary = backgroundSummaryText(ctx);
+		if (summary) parts.push(summary);
+		if (parts.length > 0) return { content: parts.join(theme.fg(paused ? "warning" : "dim", " · ")), visible: true };
 
 		const loop = ctx.loopMode;
 		if (loop) {
@@ -548,54 +634,38 @@ const modeSegment: StatusLineSegment = {
 			const color: ThemeColor = loop.state === "paused" ? "warning" : "customMessageLabel";
 			const stateLabel = loop.state === "waiting" ? "next prompt repeats" : loop.state;
 			const label = `Loop${loop.state === "waiting" ? ":" : ""} ${stateLabel}`;
-			const parts = [withIcon(icon, label)];
+			const loopParts = [withIcon(icon, label)];
 			const limit = formatLoopLimit(loop.limit, ctx.now?.getTime());
-			if (limit) parts.push(limit);
+			if (limit) loopParts.push(limit);
 			if (loop.condition) {
-				parts.push(summarizeLoopCondition(loop.condition, TRUNCATE_LENGTHS.SHORT));
+				loopParts.push(summarizeLoopCondition(loop.condition, TRUNCATE_LENGTHS.SHORT));
 			}
-			return { content: theme.fg(color, parts.join(" ")), visible: true };
+			return { content: theme.fg(color, loopParts.join(" ")), visible: true };
 		}
 
 		return { content: "", visible: false };
 	},
 	describe(ctx) {
-		const plan = ctx.planMode;
-		if (plan && (plan.enabled || plan.paused)) {
-			const psiSuffix = ctx.psiMode?.enabled ? ` · ${withIcon(theme.icon.psi, "Psi")}` : "";
-			const multitaskSuffix = ctx.multitaskMode?.enabled ? ` · ${withIcon(theme.icon.multitask, "Multitask")}` : "";
-			const suffixes = `${psiSuffix}${multitaskSuffix}`;
-			return plan.paused
-				? segView([span(`Plan (paused)${suffixes}`, "warning")], "plan", "warning")
-				: segView([span(`Plan${suffixes}`, accentToken(ctx, "accent"))], "plan");
+		const primary = describePrimaryMode(ctx);
+		const paused = ctx.planMode?.paused === true;
+		const spans: TspSpan[] = primary ? [...primary.spans] : [];
+		const join = () => {
+			if (spans.length > 0) spans.push(span(" · ", paused ? "warning" : "dim"));
+		};
+		if (ctx.multitaskMode?.enabled) {
+			join();
+			// With no other mode the segment's own icon is Multitask's; beside one, the glyph travels in the text.
+			const label = primary ? withIcon(theme.icon.multitask, "Multitask") : "Multitask";
+			spans.push(span(label, paused ? "warning" : accentToken(ctx, "accent")));
 		}
-		if (ctx.prewalk?.enabled) return segView([span("Prewalk", accentToken(ctx, "accent"))], "prewalk");
-		const goal = ctx.goalMode;
-		if (goal && (goal.enabled || goal.paused)) return describeGoalMode(ctx, goal);
-		if (ctx.vibeMode?.enabled) return segView([span("Vibe", accentToken(ctx, "accent"))], "agents");
-		if (ctx.psiMode?.enabled && ctx.multitaskMode?.enabled) {
-			return segView(
-				[span(`Psi · ${withIcon(theme.icon.multitask, "Multitask")}`, accentToken(ctx, "accent"))],
-				"psi",
-			);
+		const summary = backgroundSummarySpans(ctx);
+		if (summary.length > 0) {
+			join();
+			spans.push(...summary);
 		}
-		if (ctx.psiMode?.enabled) return segView([span("Psi", accentToken(ctx, "accent"))], "psi");
-		if (ctx.multitaskMode?.enabled) return segView([span("Multitask", accentToken(ctx, "accent"))], "multitask");
-		const loop = ctx.loopMode;
-		if (loop) {
-			const paused = loop.state === "paused";
-			const stateLabel = loop.state === "waiting" ? "next prompt repeats" : loop.state;
-			const parts = [`Loop${loop.state === "waiting" ? ":" : ""} ${stateLabel}`];
-			const limit = formatLoopLimit(loop.limit, ctx.now?.getTime());
-			if (limit) parts.push(limit);
-			if (loop.condition) parts.push(summarizeLoopCondition(loop.condition, TRUNCATE_LENGTHS.SHORT));
-			return segView(
-				[span(parts.join(" "), paused ? "warning" : "customMessageLabel")],
-				paused ? "pause" : "loop",
-				paused ? "warning" : undefined,
-			);
-		}
-		return null;
+		if (spans.length === 0) return describeLoopMode(ctx);
+		const icon = primary?.icon ?? (ctx.multitaskMode?.enabled ? "multitask" : undefined);
+		return segView(spans, icon, primary?.tone);
 	},
 };
 

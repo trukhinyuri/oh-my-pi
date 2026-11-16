@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useMemo, useCallback } from "react";
 import { requireAccepted } from "../multitask-interaction";
 import type {
+	BackgroundRequestTimelineItem,
 	OmpTimelineItem,
 	UserTimelineItem,
 	AssistantTimelineItem,
@@ -24,6 +25,7 @@ import {
 	derivePsiCardMetrics,
 	dispatchPlanApprove,
 	dispatchPlanBuildInParallel,
+	planDecisionContent,
 	dispatchPlanRefine,
 	dispatchPsiCommit,
 	dispatchPsiNodeUpdate,
@@ -67,6 +69,8 @@ export interface ThreadTimelineProps {
 	onOpenChangesTab?: (filePath?: string) => void;
 	onOpenInPage?: (title: string, content: string, language?: string) => void;
 	onInspectSubagent?: (subagent: OmpSubagentInfo) => void;
+	/** Opens the child session of a background request shown in this thread. */
+	onOpenSession?: (sessionId: string) => void;
 	className?: string;
 }
 
@@ -1759,6 +1763,69 @@ const ElicitationCard = React.memo(function ElicitationCard({
 	);
 }, areTimelineRowPropsEqual);
 
+const BACKGROUND_REQUEST_STATUS: Record<BackgroundRequestTimelineItem["status"], { label: string; color: string }> = {
+	starting: { label: "Starting…", color: "#339cff" },
+	running: { label: "Running", color: "#339cff" },
+	completed: { label: "Completed", color: "#40c977" },
+	failed: { label: "Failed", color: "var(--app-color-accent-red)" },
+	cancelled: { label: "Cancelled", color: "#9e9e9e" },
+	unknown: { label: "Not confirmed", color: "#f59e0b" },
+};
+
+/**
+ * The parent thread's record of one background request: shown the moment it is dispatched, linked to
+ * the child session once that exists, and updated with the child's real ending.
+ */
+const BackgroundRequestRow = React.memo(function BackgroundRequestRow({
+	item,
+	onOpenSession,
+}: {
+	item: BackgroundRequestTimelineItem;
+	onOpenSession?: (sessionId: string) => void;
+}): React.ReactElement {
+	const status = BACKGROUND_REQUEST_STATUS[item.status] ?? BACKGROUND_REQUEST_STATUS.unknown;
+	const childSessionId = item.childSessionId;
+	return (
+		<div
+			data-testid="background-request"
+			data-status={item.status}
+			style={{
+				margin: "8px 0",
+				padding: "8px 12px",
+				borderRadius: 10,
+				border: "1px solid rgba(255,255,255,0.08)",
+				backgroundColor: "rgba(255,255,255,0.03)",
+				fontSize: 12.5,
+			}}
+		>
+			<div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+				<span style={{ color: "var(--color-text-tertiary)" }}>Background request</span>
+				<span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+					{item.title}
+				</span>
+				<span role="status" style={{ color: status.color, fontWeight: 600 }}>
+					{status.label}
+				</span>
+				{childSessionId && onOpenSession && (
+					<button type="button" className="codex-tray-btn" onClick={() => onOpenSession(childSessionId)}>
+						Open
+					</button>
+				)}
+			</div>
+			{item.enabledOverlay === "multitask" && (
+				<div style={{ marginTop: 4, color: "var(--color-text-tertiary)" }}>
+					Multitask was turned on for this session to start it. Turn it off in the composer if you do not want it.
+				</div>
+			)}
+			{item.error && (
+				<div role="alert" style={{ marginTop: 4, color: status.color }}>
+					{item.error}
+				</div>
+			)}
+		</div>
+	);
+});
+
 interface PlanReviewCardProps {
 	item: PlanTimelineItem;
 	onRespondElicitation: (
@@ -1806,13 +1873,7 @@ const PlanReviewCard = React.memo(function PlanReviewCard({
 					"This plan has no pending approval request. Ask for a fresh plan proposal before executing.",
 				);
 			}
-			await onRespondElicitation(item.elicitationRequestId, "accept", {
-				value:
-					decision === "approve_parallel" ? "Approve and build in parallel (Multitask)" : "Approve and execute",
-				decision,
-				...(decision === "approve_parallel" ? { multitask: true } : {}),
-				...(decision === "refine" ? { feedback: refineNote.trim() } : {}),
-			});
+			await onRespondElicitation(item.elicitationRequestId, "accept", planDecisionContent(decision, refineNote));
 			setLocalChoice(
 				decision === "refine"
 					? `Refined: ${refineNote.trim()}`
@@ -2736,9 +2797,13 @@ export function ThreadTimeline({
 	onOpenChangesTab,
 	onOpenInPage,
 	onInspectSubagent,
+	onOpenSession,
 	className = "",
 }: ThreadTimelineProps): React.ReactElement {
 	const timelineItems = items ?? timeline ?? [];
+	const openSessionRef = useRef(onOpenSession);
+	openSessionRef.current = onOpenSession;
+	const stableOnOpenSession = useCallback((id: string) => openSessionRef.current?.(id), []);
 	const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 	const [autoScrollLocked, setAutoScrollLocked] = useState(true);
 	const [inspectedSubagent, setInspectedSubagent] = useState<OmpSubagentInfo | null>(null);
@@ -3285,6 +3350,8 @@ export function ThreadTimeline({
 				<div style={{ maxWidth: "var(--thread-content-max-width, 768px)", margin: "0 auto" }}>
 					{timelineItems.map(item => {
 						switch (item.kind) {
+							case "background_request":
+								return <BackgroundRequestRow key={item.id} item={item} onOpenSession={stableOnOpenSession} />;
 							case "user":
 								return (
 									<UserMessageRow

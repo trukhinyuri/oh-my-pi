@@ -42,7 +42,14 @@ import {
 import { canReuseCachedPr, createPrCacheContext, isSamePrCacheContext, type PrCacheContext } from "./git-utils";
 import { summarizeUsageResetCredits } from "../overlays/usage-display";
 import { getPreset } from "./presets";
-import { describeSegment, renderSegment, type SegmentContext } from "./segments";
+import { BACKGROUND_SUMMARY_COUNTS_WIDTH, describeSegment, renderSegment, type SegmentContext } from "./segments";
+import {
+	type BackgroundRequestCounts,
+	type BackgroundRequestView,
+	backgroundRequestsNeedAttention,
+	countBackgroundRequests,
+	hasBackgroundRequests,
+} from "../chat/background-request";
 import { promptCacheBrief } from "./prompt-cache";
 import type { TspMeterMark, TspProps } from "@oh-my-pi/pi-wire";
 import type { NativeNode, NativeUiEvent } from "../native/node";
@@ -662,6 +669,17 @@ interface GitViewTaggedRepo extends VcsRepo {
 // StatusLineComponent
 // ═══════════════════════════════════════════════════════════════════════════
 
+function sameBackgroundRequestCounts(a: BackgroundRequestCounts, b: BackgroundRequestCounts): boolean {
+	return (
+		a.working === b.working &&
+		a.needsInput === b.needsInput &&
+		a.done === b.done &&
+		a.failed === b.failed &&
+		a.cancelled === b.cancelled &&
+		a.unread === b.unread
+	);
+}
+
 export class StatusLineComponent<TSession extends StatusLineSession = StatusLineSession>
 	implements Component, ComposerFactsSource
 {
@@ -788,6 +806,8 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#goalModeStatus: { enabled: boolean; paused: boolean } | null = null;
 	#vibeModeStatus: { enabled: boolean } | null = null;
 	#multitaskModeStatus: { enabled: boolean } | null = null;
+	/** The session's background requests by state; null when there are none. */
+	#backgroundRequests: BackgroundRequestCounts | null = null;
 	#psiModeStatus: { enabled: boolean } | null = null;
 	#vimStatus: SegmentContext["vim"] = null;
 	/**
@@ -1224,6 +1244,22 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		if (this.#multitaskModeStatus === next || this.#multitaskModeStatus?.enabled === next?.enabled) return;
 		this.#multitaskModeStatus = next;
 		this.#invalidateStatusLineRenderCache();
+	}
+
+	/**
+	 * The session's background requests (working, waiting for input, or settled
+	 * but not yet delivered), as the host collected them from the agent registry
+	 * and the job manager. The `mode` segment shows their counts by state.
+	 * Returns whether the counts changed.
+	 */
+	setBackgroundRequests(requests: readonly BackgroundRequestView[]): boolean {
+		const next = countBackgroundRequests(requests);
+		const prev = this.#backgroundRequests;
+		const empty = !hasBackgroundRequests(next);
+		if (empty ? prev === null : prev !== null && sameBackgroundRequestCounts(prev, next)) return false;
+		this.#backgroundRequests = empty ? null : next;
+		this.#invalidateStatusLineRenderCache();
+		return true;
 	}
 
 	setPsiModeStatus(status: { enabled: boolean } | undefined): void {
@@ -2743,6 +2779,7 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			goalStatusInFooter: this.#goalModeStatus ? this.host.goalStatusInFooter(this.session) : false,
 			vibeMode: this.#vibeModeStatus,
 			multitaskMode: this.#multitaskModeStatus,
+			backgroundRequests: this.#backgroundRequests,
 			psiMode: this.#psiModeStatus,
 			vim: this.#vimStatus,
 			collab: this.#collabStatus,
@@ -3213,6 +3250,12 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			}
 			if (subagentBadge) rightParts.unshift(subagentBadge);
 		}
+		// Requests that need input or failed stay visible even when the bar has no
+		// `mode` segment to carry them: a stand-in badge leads the right group.
+		const needsAttention = backgroundRequestsNeedAttention(ctx.backgroundRequests);
+		const attentionBadge =
+			needsAttention && layout !== "plain-left" && !leftSegIds.includes("mode") && !rightSegIds.includes("mode");
+		if (attentionBadge) rightParts.unshift(renderSegment("mode", { ...ctx, multitaskMode: null }).content);
 		const topFillWidth = Math.max(0, width);
 		// These arrays are local to this render; overflow handling can mutate them.
 		const left = leftParts;
@@ -3280,10 +3323,21 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 					rightWidths[nameIdx] = nameWidth;
 				}
 			}
+			// A request that needs input or failed must stay on the bar: the part
+			// that carries it (the `mode` segment, or the stand-in badge) is dropped last.
+			let keptRight = attentionBadge
+				? 0
+				: needsAttention && rightSegIds.includes("mode")
+					? rightSegIds.indexOf("mode") + (right.length - rightSegIds.length)
+					: -1;
 			while (totalWidth() > topFillWidth && right.length > 0) {
-				const removedWidth = rightWidths[right.length - 1];
-				right.pop();
-				rightWidths.pop();
+				let dropIdx = right.length - 1;
+				if (dropIdx === keptRight) dropIdx--;
+				if (dropIdx < 0) break;
+				const removedWidth = rightWidths[dropIdx];
+				right.splice(dropIdx, 1);
+				rightWidths.splice(dropIdx, 1);
+				if (dropIdx < keptRight) keptRight--;
 				rightWidth = right.length > 0 ? rightWidth - removedWidth - rightSepWidth - 2 : 0;
 			}
 			// Shrink path before dropping left segments — path is the only elastic segment
@@ -3328,18 +3382,63 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 				// just the model segment, hiding the path before less-critical left
 				// segments such as model/mode/collab were removed.
 				for (let i = leftSegIds.length - 1; i >= 0; i--) {
-					if (leftSegIds[i] !== "path") return i;
+					if (leftSegIds[i] !== "path" && !(needsAttention && leftSegIds[i] === "mode")) return i;
 				}
-				return left.length - 1;
+				// Only the path and the attention-carrying mode are left: the path goes first.
+				for (let i = leftSegIds.length - 1; i >= 0; i--) {
+					if (leftSegIds[i] !== "mode" || !needsAttention) return i;
+				}
+				return -1;
 			};
 
 			while (totalWidth() > topFillWidth && left.length > 0) {
 				const dropIdx = leftOverflowDropIndex();
+				if (dropIdx < 0) break;
 				const removedWidth = leftWidths[dropIdx];
 				left.splice(dropIdx, 1);
 				leftWidths.splice(dropIdx, 1);
 				leftSegIds.splice(dropIdx, 1);
 				leftWidth = left.length > 0 ? leftWidth - removedWidth - leftSepWidth - 2 : 0;
+			}
+		}
+
+		if (topFillWidth > 0 && needsAttention && totalWidth() > topFillWidth) {
+			// Nothing else is left to drop. Shed the mode labels, then every state
+			// that is not waiting on the user, and only then cut what remains.
+			const group = left.length > 0 ? left : right;
+			const widths = left.length > 0 ? leftWidths : rightWidths;
+			if (group.length === 1) {
+				const setPart = (content: string): void => {
+					const next = visibleWidth(content);
+					if (left.length > 0) leftWidth += next - widths[0];
+					else rightWidth += next - widths[0];
+					group[0] = content;
+					widths[0] = next;
+				};
+				const counts = ctx.backgroundRequests;
+				const bare: SegmentContext = {
+					...ctx,
+					width: Math.min(ctx.width, BACKGROUND_SUMMARY_COUNTS_WIDTH - 1),
+					planMode: null,
+					prewalk: null,
+					goalMode: null,
+					vibeMode: null,
+					psiMode: null,
+					multitaskMode: null,
+					loopMode: null,
+				};
+				setPart(renderSegment("mode", bare).content);
+				if (totalWidth() > topFillWidth && counts) {
+					setPart(
+						renderSegment("mode", {
+							...bare,
+							backgroundRequests: { ...counts, working: 0, done: 0, cancelled: 0, unread: 0 },
+						}).content,
+					);
+				}
+				if (totalWidth() > topFillWidth) {
+					setPart(truncateToWidth(group[0], Math.max(1, widths[0] - (totalWidth() - topFillWidth))));
+				}
 			}
 		}
 

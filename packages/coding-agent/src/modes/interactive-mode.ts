@@ -402,7 +402,9 @@ import {
 	getInspectableSubagentCount,
 	getRunningSubagentBadgeAgentIds,
 	getRunningSubagentBadgeRegistry,
+	pinnedHudExpandedByDefault,
 } from "@oh-my-pi/pi-tui/overlays/running-subagent-badge";
+import { collectBackgroundRequests } from "@oh-my-pi/pi-tui/chat/background-request";
 import { type ObservableSession, SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import { createSessionTeardown, type SessionTeardown } from "./session-teardown";
 import { sanitizeStatusText } from "@oh-my-pi/pi-tui/chrome/shared";
@@ -5211,7 +5213,18 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 		}
 		const costChanged = this.statusLine.setSubagentTreeCost(treeCost);
-		const changed = agentsChanged || costChanged || inspectableChanged;
+		// Background requests by state, for the status line: read-only, from the
+		// same registry plus this session's own job rows (a guest mirrors neither).
+		const backgroundRequests = this.collabGuest
+			? []
+			: collectBackgroundRequests({
+					agents: AgentRegistry.global().list(),
+					jobs: this.session.getAsyncJobSnapshot({ recentLimit: 50 }),
+				});
+		const requestsChanged = this.statusLine.setBackgroundRequests(backgroundRequests);
+		// The badge sync can run while the mode is still being constructed, before its controllers exist.
+		this.#eventController?.noteBackgroundRequests(backgroundRequests);
+		const changed = agentsChanged || costChanged || inspectableChanged || requestsChanged;
 		if (changed && options.requestRender !== false) this.ui.requestRender();
 		return changed;
 	}
@@ -5989,7 +6002,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (mode === "off") return undefined;
 		const sessions = this.#observerRegistry.getSessions();
 		const running = sessions.filter(isHudSubagent);
-		const expanded = this.#pinnedHudOverride ?? (mode === "full" || this.multitaskModeEnabled);
+		// Multitask expands the HUD only while it is in effect: armed but suspended (under Vibe) it must not.
+		const expanded =
+			this.#pinnedHudOverride ??
+			pinnedHudExpandedByDefault(mode, this.multitaskModeEnabled, this.multitaskModeSuspended);
 		const livePreview = cfgDisplaySubagentLivePreview.get(settings);
 		const hubKey = appKey(this.keybindings, "app.agents.hub") || undefined;
 		const lines = renderSubagentHudLines(sessions, this.ui?.terminal?.columns ?? 120, expanded, livePreview, hubKey);
