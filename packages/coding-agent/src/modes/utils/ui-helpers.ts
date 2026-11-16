@@ -9,6 +9,7 @@ import { StatusNotice } from "@oh-my-pi/pi-tui/chrome/status-notice";
 import { QueuedMessagesBand } from "@oh-my-pi/pi-tui/prompt/queued-messages";
 import { previewLine, TRUNCATE_LENGTHS } from "@oh-my-pi/pi-tui/render/render-utils";
 import { logger } from "@oh-my-pi/pi-utils";
+import * as updateNotice from "../../cli/update-notice";
 import type { AdvisorMessageDetails } from "../../advisor";
 import { InternalUrlRouter } from "../../internal-urls";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type CollabPromptDetails } from "../../collab/protocol";
@@ -1376,24 +1377,23 @@ export class UiHelpers {
 	}
 
 	showNewVersionNotification(newVersion: string): void {
-		const title = "Update Available";
-		const prefix = `New version ${newVersion} is available. Run: `;
-		const command = "omp update";
+		// A fork build names the upstream release to merge and offers no self-update command.
+		const { title, lead, text, command } = updateNotice.newVersionNotice(newVersion);
 		const native = noticeRow(
 			"info",
 			[
-				span("Update available", "strong"),
-				span(` · New version ${newVersion} is available. Run `),
-				span(command, "code"),
+				span(lead, "strong"),
+				span(` · ${command ? text.replace(/: $/, " ") : text}`),
+				...(command ? [span(command, "code")] : []),
 			],
 			{ icon: "download" },
 		);
 		this.ctx.present(
 			new TranscriptNotice(native, [
 				new DynamicBorder(text => theme.fg("warning", text)),
-				new Text(`${title}\n${prefix}${command}`, 1, 0).setStyleFn(
+				new Text(`${title}\n${text}${command ?? ""}`, 1, 0).setStyleFn(
 					() =>
-						`${theme.bold(theme.fg("warning", title))}\n${theme.fg("muted", prefix)}${theme.fg("accent", command)}`,
+						`${theme.bold(theme.fg("warning", title))}\n${theme.fg("muted", text)}${command ? theme.fg("accent", command) : ""}`,
 				),
 				new DynamicBorder(text => theme.fg("warning", text)),
 			]),

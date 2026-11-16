@@ -59,7 +59,10 @@ export class XdProtocolHandler implements ProtocolHandler {
 	readonly scheme = "xd";
 	readonly spec: SchemeSpec = {
 		backing: "device",
+		// A device name is taken as written wherever it is dispatched to; only a `read` of
+		// a listing, a usage page or a doc topic pages through it by lines.
 		selectors: "none",
+		readSelectors: "lines",
 		immutable: true,
 		compactTranscript: true,
 		write: { via: "handler", payload: "text", scope: "device", tier: deviceWriteTier },

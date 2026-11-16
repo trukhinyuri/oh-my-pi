@@ -1,11 +1,12 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { EventEmitter } from "node:events";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { FileChangeType, type FileEvent } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/utils";
 import { WatchedFilesForwarder } from "@oh-my-pi/pi-coding-agent/lsp/watched-files";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 
 /**
  * Real filesystem events need a wall-clock bound; every wait ends as soon as the event arrives. Generous
@@ -309,5 +310,117 @@ describe("WatchedFilesForwarder", () => {
 		// Another program edits it afterwards: that change is new to the server.
 		fsSync.writeFileSync(own, "export const edited = 1;\n");
 		await waitForEvent(sent, { uri: fileToUri(own), type: FileChangeType.Changed });
+	});
+});
+
+/**
+ * `fs.watch` replaced by a watcher that never reports by itself, so a test delivers the events: the
+ * runtime can hand a listener an event with no name (`null` or `undefined`), which the OS watcher
+ * cannot be made to do on demand.
+ */
+describe("WatchedFilesForwarder with hand-delivered watcher events", () => {
+	type Listener = (eventType: string, filename: unknown) => void;
+	const cleanups: Array<() => void> = [];
+	afterEach(() => {
+		for (const cleanup of cleanups.splice(0)) cleanup();
+	});
+
+	/** `recursiveLimit`: recursive watches fail as they do when Linux runs out of inotify watches. */
+	function setup(recursiveLimit = false): {
+		root: string;
+		sent: FileEvent[];
+		forwarder: WatchedFilesForwarder;
+		listeners: Map<string, Listener>;
+	} {
+		const tempDir = TempDir.createSync("@omp-lsp-watched-files-");
+		const root = tempDir.path();
+		const sent: FileEvent[] = [];
+		const listeners = new Map<string, Listener>();
+		const watchSpy = spyOn(fsSync, "watch").mockImplementation(((
+			dir: string,
+			options: { recursive?: boolean },
+			listener: Listener,
+		) => {
+			if (recursiveLimit && options.recursive) {
+				throw Object.assign(new Error("ENOSPC: no space left on device, watch"), { code: "ENOSPC" });
+			}
+			listeners.set(dir, listener);
+			return Object.assign(new EventEmitter(), { close: () => {} });
+		}) as never);
+		const forwarder = new WatchedFilesForwarder({ roots: () => [root], send: changes => void sent.push(...changes) });
+		cleanups.push(() => {
+			forwarder.close();
+			watchSpy.mockRestore();
+			tempDir.removeSync();
+		});
+		return { root, sent, forwarder, listeners };
+	}
+
+	async function waitForUri(sent: FileEvent[], uri: string): Promise<void> {
+		const deadline = Date.now() + EVENT_TIMEOUT_MS;
+		while (!sent.some(change => change.uri === uri)) {
+			if (Date.now() > deadline) throw new Error(`no ${uri} among ${JSON.stringify(sent)}`);
+			await Bun.sleep(20);
+		}
+	}
+
+	it.each([
+		["undefined", undefined],
+		["null", null],
+	])("rescans instead of throwing when an event arrives with the name %s", async (_label, missingName) => {
+		const { root, sent, forwarder, listeners } = setup();
+		await forwarder.register("ts", { watchers: [{ globPattern: "**/*.ts" }] });
+		const listener = listeners.get(root);
+		if (!listener) throw new Error(`no watcher on ${root}: ${[...listeners.keys()].join(", ")}`);
+
+		// Written with no event delivered: only a rescan can find it.
+		const file = path.join(root, "lost.ts");
+		await fs.writeFile(file, "export {};\n");
+		expect(() => listener("rename", missingName)).not.toThrow();
+
+		await waitForUri(sent, fileToUri(file));
+	});
+
+	it.skipIf(process.platform !== "linux")(
+		"rescans instead of throwing when a per-directory watch delivers an event with no name",
+		async () => {
+			const { root, sent, forwarder, listeners } = setup(true);
+			await forwarder.register("ts", { watchers: [{ globPattern: "**/*.ts" }] });
+			const listener = listeners.get(root);
+			if (!listener) throw new Error(`no watcher on ${root}: ${[...listeners.keys()].join(", ")}`);
+
+			const file = path.join(root, "lost.ts");
+			await fs.writeFile(file, "export {};\n");
+			expect(() => listener("rename", undefined)).not.toThrow();
+
+			await waitForUri(sent, fileToUri(file));
+		},
+	);
+
+	it("keeps an exception of a watcher callback out of the event loop and logs it once", async () => {
+		const { root, sent, forwarder, listeners } = setup();
+		const errorSpy = spyOn(logger, "error").mockImplementation(() => {});
+		cleanups.push(() => errorSpy.mockRestore());
+		await forwarder.register("ts", { watchers: [{ globPattern: "**/*.ts" }] });
+		const listener = listeners.get(root);
+		if (!listener) throw new Error(`no watcher on ${root}: ${[...listeners.keys()].join(", ")}`);
+		const poisoned = {
+			toString(): string {
+				throw new Error("synthetic watcher failure");
+			},
+		};
+
+		expect(() => listener("rename", poisoned)).not.toThrow();
+		expect(() => listener("change", poisoned)).not.toThrow();
+
+		const failures = errorSpy.mock.calls.filter(([message]) => String(message).includes("watcher callback failed"));
+		expect(failures).toHaveLength(1);
+		expect(JSON.stringify(failures[0][1])).toContain("synthetic watcher failure");
+
+		// The watch survives the failure: a later event is still reported.
+		const file = path.join(root, "after.ts");
+		await fs.writeFile(file, "export {};\n");
+		listener("rename", "after.ts");
+		await waitForUri(sent, fileToUri(file));
 	});
 });

@@ -41,6 +41,7 @@ import {
 	type UpdateChannel,
 } from "./build-service";
 import { managedInstallName } from "./managed-install";
+import * as updateNotice from "./update-notice";
 import {
 	DEFAULT_NPM_REGISTRY,
 	loadNpmRegistryResolver,
@@ -2351,6 +2352,13 @@ async function runManagedUpdate(
  * fails, or when another update holds the install lock.
  */
 export async function runUpdateCommand(opts: UpdateOptions): Promise<UpdateOutcome> {
+	// Before anything is looked up: a fork build is never replaced by the stock release unasked,
+	// by this command or by the background update that runs it.
+	const forkRefusal = updateNotice.forkUpdateRefusal(opts);
+	if (forkRefusal) {
+		console.log(chalk.yellow(forkRefusal));
+		return { kind: "unsupported", reason: forkRefusal };
+	}
 	const ompPath = resolveOmpPath();
 	const manager = ompPath ? await managedInstallName(ompPath) : undefined;
 	if (manager) {

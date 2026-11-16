@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as themeModule from "@oh-my-pi/pi-tui/theme";
+import * as updateNotice from "@oh-my-pi/pi-coding-agent/cli/update-notice";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import type { Component } from "@oh-my-pi/pi-tui";
@@ -81,6 +82,10 @@ describe("lazy status color re-resolves on theme switch", () => {
 				presented = component;
 			},
 		};
+		// The stock notice carries the accent-coloured command; a fork build's has none
+		// (see cli/update-notice.test.ts), so the recolouring is checked on the stock one.
+		const stockNotice = updateNotice.newVersionNotice("1.2.3", "omp");
+		vi.spyOn(updateNotice, "newVersionNotice").mockReturnValue(stockNotice);
 		new UiHelpers(context as InteractiveModeContext).showNewVersionNotification("1.2.3");
 		const notification = presented;
 		if (!notification) throw new Error("Update notification was not presented");

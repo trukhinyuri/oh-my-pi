@@ -133,6 +133,12 @@ interface DirectoryTree {
 	remove(dir: string): void;
 }
 
+/**
+ * The entry name of an `fs.watch` event. The runtime can deliver the event
+ * with no name at all, as `null` or as `undefined`, whatever the types say.
+ */
+type WatchedName = string | Buffer | null | undefined;
+
 interface Watch {
 	/** Set by `close`; callbacks the watcher had already queued are ignored. */
 	closed: boolean;
@@ -246,6 +252,8 @@ export class WatchedFilesForwarder {
 	#flushDeadline?: NodeJS.Timeout;
 	#resyncTimer?: NodeJS.Timeout;
 	#closed = false;
+	/** A watcher callback threw; said once, so a recurring failure does not flood the log. */
+	#callbackFailed = false;
 	/** The running sync passes; a request during them runs one more pass before it settles. */
 	#syncRun?: Promise<void>;
 	#syncAgain = false;
@@ -495,7 +503,7 @@ export class WatchedFilesForwarder {
 	): { watch: Watch; armed: Promise<void> } {
 		let watcher: DirectoryWatcher | undefined;
 		const watch = newWatch(() => watcher?.close());
-		const armed = DirectoryWatcher.start(dir, recursive, (error: Error | null, batch: DirectoryChanges) => {
+		const onBatch = this.#contained(dir, (error: Error | null, batch: DirectoryChanges) => {
 			if (this.#closed || watch.closed) return;
 			if (error) return ended(error);
 			if (batch.overflow) return this.#lost(watch, dir, recursive);
@@ -521,7 +529,8 @@ export class WatchedFilesForwarder {
 					renamedFrom = undefined;
 				}
 			}
-		}).then(
+		});
+		const armed = DirectoryWatcher.start(dir, recursive, onBatch).then(
 			started => {
 				// Closed while it was starting: stop it now.
 				if (watch.closed) started.close();
@@ -535,12 +544,36 @@ export class WatchedFilesForwarder {
 	}
 
 	#openFsWatch(dir: string, recursive: boolean, ended: (error: unknown) => void): Watch {
-		const watcher = fs.watch(dir, { recursive, persistent: false }, (eventType, filename) =>
-			this.#fsEvent(watch, dir, recursive, dir, eventType, filename, false),
+		const watcher = fs.watch(
+			dir,
+			{ recursive, persistent: false },
+			this.#contained(dir, (eventType: string, filename: WatchedName) =>
+				this.#fsEvent(watch, dir, recursive, dir, eventType, filename, false),
+			),
 		);
 		const watch = newWatch(() => watcher.close());
 		watcher.on("error", ended);
 		return watch;
+	}
+
+	/**
+	 * `callback` as a watcher callback that cannot throw into the event loop,
+	 * where an exception is uncaught and ends the process. The failure is
+	 * logged once per forwarder; the changes of that event go unreported.
+	 */
+	#contained<A extends unknown[]>(dir: string, callback: (...args: A) => void): (...args: A) => void {
+		return (...args) => {
+			try {
+				callback(...args);
+			} catch (error) {
+				if (this.#callbackFailed) return;
+				this.#callbackFailed = true;
+				logger.error("LSP watched-files watcher callback failed; the changes of that event go unreported", {
+					dir,
+					error: error instanceof Error ? (error.stack ?? error.message) : String(error),
+				});
+			}
+		};
 	}
 
 	/**
@@ -560,10 +593,17 @@ export class WatchedFilesForwarder {
 			if (watch.closed || watchers.has(key)) return;
 			let watcher: fs.FSWatcher;
 			try {
-				watcher = fs.watch(dir, { persistent: false }, (eventType, filename) => {
-					const known = filename !== null && watchers.has(foldCase(path.join(dir, filename.toString())));
-					this.#fsEvent(watch, root, true, dir, eventType, filename, known);
-				});
+				watcher = fs.watch(
+					dir,
+					{ persistent: false },
+					this.#contained(dir, (eventType: string, filename: WatchedName) => {
+						const known =
+							filename !== null &&
+							filename !== undefined &&
+							watchers.has(foldCase(path.join(dir, filename.toString())));
+						this.#fsEvent(watch, root, true, dir, eventType, filename, known);
+					}),
+				);
 			} catch (error) {
 				if (dir === root) throw error;
 				if (!skipped) {
@@ -604,12 +644,12 @@ export class WatchedFilesForwarder {
 		recursive: boolean,
 		dir: string,
 		eventType: string,
-		filename: string | Buffer | null,
+		filename: WatchedName,
 		known: boolean,
 	): void {
 		if (this.#closed || watch.closed) return;
 		// A missing name means the watcher lost changes.
-		if (filename === null) return this.#lost(watch, root, recursive);
+		if (filename === null || filename === undefined) return this.#lost(watch, root, recursive);
 		watch.seenAt = Date.now();
 		const target = path.join(dir, filename.toString());
 		if (eventType === "change") return this.#record(target, true, true);

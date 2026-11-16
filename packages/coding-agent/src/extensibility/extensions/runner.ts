@@ -39,6 +39,7 @@ import type { MemoryRuntimeContext } from "../../memory-backend";
 import { type Theme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
+import type { PromptRelay } from "../../session/prompt-relay";
 import type { SessionManager } from "../../session/session-manager";
 import { addFileDeleteFallback, addFileWriteFallback } from "../../tools/file-write-fallback";
 import type { BranchHandler, NavigateTreeHandler, NewSessionHandler } from "../session-handler-types";
@@ -1239,6 +1240,22 @@ export class ExtensionRunner {
 
 	hasUI(): boolean {
 		return this.#uiContext !== noOpUIContext;
+	}
+
+	#promptRelay?: () => PromptRelay | undefined;
+
+	/**
+	 * Give a session that has no UI of its own the way to its prompts' relay
+	 * (see `session/prompt-relay`): asked at each prompt, so a UI its ancestors
+	 * gained or lost since is taken into account.
+	 */
+	setPromptRelay(resolve: (() => PromptRelay | undefined) | undefined): void {
+		this.#promptRelay = resolve;
+	}
+
+	/** The relay that shows this session's prompts in an ancestor's UI, when it has no UI and an ancestor does. */
+	promptRelay(): PromptRelay | undefined {
+		return this.hasUI() ? undefined : this.#promptRelay?.();
 	}
 
 	/**

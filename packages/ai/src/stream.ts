@@ -526,7 +526,8 @@ function waitForProviderInFlightSignal(provider: string, signal?: AbortSignal): 
 	signal?.addEventListener("abort", onAbort, { once: true });
 	try {
 		watcher = fsSync.watch(providerInFlightDir(provider), (_event, filename) => {
-			if (filename === ".wakeup" || filename === null) {
+			// An event with no name (`null` or `undefined`) may be the wakeup.
+			if (filename === ".wakeup" || filename === null || filename === undefined) {
 				finish(resolve);
 			}
 		});
