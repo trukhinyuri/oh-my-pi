@@ -189,11 +189,16 @@ describe("AgentSession silent-abort marker stamping", () => {
 
 		session.markPlanInternalAbortPending();
 
-		// Use the obfuscated text as the message content so the deobfuscation walk
-		// produces a different content array, exercising the spread-copy branch.
+		// Answer text is restored on the session's own message; a tool-call argument
+		// is restored on the display copy only. The obfuscated argument makes the
+		// deobfuscation walk produce a different content array, exercising the
+		// spread-copy branch.
 		const message: AssistantMessage = {
 			...makeAbortedAssistantMessage(),
-			content: [{ type: "text", text: obfuscatedText } as TextContent],
+			content: [
+				{ type: "text", text: obfuscatedText } as TextContent,
+				{ type: "toolCall", id: "call-1", name: "probe", arguments: { value: obfuscatedText } },
+			],
 		};
 		session.agent.emitExternalEvent({ type: "message_end", message });
 		// `#emitSessionEvent` awaits an extension queue + extension dispatch; flush
@@ -229,11 +234,22 @@ describe("AgentSession silent-abort marker stamping", () => {
 		// Prove the obfuscator branch actually ran by asserting the emitted message
 		// is a distinct object (post-spread) AND its content was deobfuscated back to
 		// the secret text. If the obfuscator branch had been skipped, `emittedMessage`
-		// would be `===` to `message` and the content text would still carry the
-		// placeholder.
+		// would be `===` to `message` and the tool-call argument would still carry
+		// the placeholder.
 		expect(emittedMessage).not.toBe(message);
 		const emittedText = (emittedMessage.content[0] as TextContent).text;
 		expect(emittedText).toBe("hello SECRET_VALUE world");
+		const emittedCall = emittedMessage.content[1];
+		expect(emittedCall?.type === "toolCall" ? emittedCall.arguments : undefined).toEqual({
+			value: "hello SECRET_VALUE world",
+		});
+
+		// The session's own message — what print mode, RPC and the session file
+		// read — holds the real answer text; its tool call stays as the provider
+		// wrote it.
+		expect((message.content[0] as TextContent).text).toBe("hello SECRET_VALUE world");
+		const storedCall = message.content[1];
+		expect(storedCall?.type === "toolCall" ? storedCall.arguments : undefined).toEqual({ value: obfuscatedText });
 
 		// Flag is consumed.
 		expect(session.isPlanInternalAbortPending).toBe(false);

@@ -250,10 +250,12 @@ import vibeModeActivePrompt from "../prompts/system/vibe-mode-active.md" with { 
 import multitaskModeActivePrompt from "../prompts/system/multitask-mode-active.md" with { type: "text" };
 import psiModeActivePrompt from "../prompts/system/psi-mode-active.md" with { type: "text" };
 import {
+	deobfuscateAgentMessages,
 	deobfuscateAssistantContent,
 	deobfuscateSessionContext,
 	deobfuscateToolArguments,
 	obfuscateProviderContext,
+	restoreAssistantTextInPlace,
 } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
@@ -5211,6 +5213,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (event.type === "message_end" && event.message.role === "assistant") {
 			event.message.completedAt = Date.now();
 			this.#tools.bindReplyToCapturedPrompt(event.message);
+			// The model echoes redaction placeholders it was shown. Restore them in the
+			// session's copy of the answer before anything reads or persists it: print
+			// mode, RPC, a parent reading a subagent's last text and the session file
+			// all take the answer from here, and none of them is a display listener.
+			// The agent loop replays its own provider-authored message inside the run,
+			// and `obfuscateMessages` re-obfuscates assistant text on every later request.
+			if (this.#obfuscator) restoreAssistantTextInPlace(this.#obfuscator, event.message);
 		}
 		// Turn-boundary maintenance awaits this commit before draining steering;
 		// extension notifications must not own or delay the persistence work.
@@ -5220,13 +5229,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 
 		// Deobfuscate assistant message content for display emission — the LLM echoes back
-		// obfuscated placeholders, but listeners (TUI, extensions, exporters) must see real
-		// values. The original event.message stays obfuscated so the persistence path below
-		// writes `$$HASH$$` tokens to the session file; convertToLlm re-obfuscates outbound
-		// traffic on the next turn. Walks text, thinking, and toolCall arguments/intent.
+		// obfuscated placeholders, but listeners (TUI, extensions, exporters, JSON/RPC
+		// streams) must see real values. Answer text was already restored in place above;
+		// tool-call arguments/intent are restored on this display copy only, so the
+		// persisted call stays as the provider wrote it. `turn_end` carries the agent
+		// loop's provider-authored message, not the session's copy, so it gets the same
+		// treatment; convertToLlm re-obfuscates outbound traffic on the next turn.
 		let displayEvent: AgentEvent = event;
 		const obfuscator = this.#obfuscator;
-		if (obfuscator && event.type === "message_end" && event.message.role === "assistant") {
+		if (
+			obfuscator &&
+			(event.type === "message_end" || event.type === "turn_end") &&
+			event.message.role === "assistant"
+		) {
 			const message = event.message;
 			const deobfuscatedContent = deobfuscateAssistantContent(obfuscator, message.content);
 			if (deobfuscatedContent !== message.content) {
@@ -6518,8 +6533,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// `yielded` alone also covers queued steer/follow-up and IRC continuations,
 		// which `#flushPendingAgentEnd` re-tags non-terminal.
 		const awaitingAsyncWork = options?.willContinue === true && options.awaitingAsyncWork === true;
+		// `agent_end` lists the agent loop's provider-authored messages; listeners
+		// (JSON print mode, RPC clients) read the run's answer from it.
+		const displayMessages = this.#obfuscator?.hasSecrets()
+			? deobfuscateAgentMessages(this.#obfuscator, event.messages)
+			: event.messages;
 		await this.#emitSessionEvent({
 			...event,
+			messages: displayMessages,
 			isTerminal: !options?.willContinue,
 			yielded: !options?.willContinue || awaitingAsyncWork,
 			...(awaitingAsyncWork ? { awaitingAsyncWork } : {}),

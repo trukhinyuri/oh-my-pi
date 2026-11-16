@@ -19,6 +19,7 @@
 // (candidate 3) so a wip/final flip never changes the stable prefix.
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { PLACEHOLDER_RE } from "../secrets/placeholder";
 import { formatSessionHistoryMarkdown, type ToolIOTransform } from "../session/session-history-format";
 
 /**
@@ -44,6 +45,22 @@ export function advisorToolIOTransform(
 			obfuscator.redactionPrefixEnd!(text, limit, sharedRegexSecretValues);
 	}
 	return transform;
+}
+
+/**
+ * Closing line of an update whose text carries redaction placeholders. The
+ * advisor reads the primary's answer through the secret boundary, so a value
+ * the agent wrote in full reaches it as `$$…$$`; without the label it reports
+ * the placeholder as the agent's defect.
+ */
+export const ADVISOR_REDACTION_NOTE =
+	"[redaction — each `$$…$$` token above was substituted in your copy of the transcript only; the agent's text and the user's view hold the real value there. Not an agent error; never ask the agent to change it]";
+
+const ADVISOR_PLACEHOLDER_RE = new RegExp(PLACEHOLDER_RE.source);
+
+/** Append {@link ADVISOR_REDACTION_NOTE} when `text` carries a redaction placeholder. */
+export function withAdvisorRedactionNote(text: string): string {
+	return ADVISOR_PLACEHOLDER_RE.test(text) ? `${text}\n\n${ADVISOR_REDACTION_NOTE}` : text;
 }
 
 /** Render options shared by the advisor single-block and multi-message paths. */
@@ -106,6 +123,10 @@ export function renderAdvisorDeltaChunks(
 			return null;
 		}
 		for (let i = 0; i < chunks.length; i++) chunks[i].content[0].text = individuallyObfuscated[i];
+		// One label per update, at its end (byte-equal to the single-block render).
+		if (individuallyObfuscated.some(text => ADVISOR_PLACEHOLDER_RE.test(text))) {
+			chunks[chunks.length - 1].content[0].text += `\n\n${ADVISOR_REDACTION_NOTE}`;
+		}
 	}
 	chunks[0].content[0].text = `${heading}\n\n${chunks[0].content[0].text}`;
 	if (opts.wip) {
