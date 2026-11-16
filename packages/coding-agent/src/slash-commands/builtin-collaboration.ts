@@ -3,6 +3,7 @@ import { Spacer } from "@oh-my-pi/pi-tui";
 import { APP_NAME, formatAge } from "@oh-my-pi/pi-utils";
 import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
 import { CollabGuestLink } from "../collab/guest";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CollabHost } from "../collab/host";
 import { type CollabHostSnapshot, listCollabHosts } from "../collab/registry";
 import { settings } from "../config/settings";
@@ -15,6 +16,7 @@ import { extractLastCodeBlock, extractLastCommand, extractLastLink } from "@oh-m
 import { applyBrowserModeChange } from "../tools/browser";
 import { shortenPath, TRUNCATE_LENGTHS, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
 import { openPath } from "../utils/open";
+import { restoreMessagesForUser } from "../secrets/message-transform";
 import { copyToClipboard } from "../utils/clipboard";
 import { refreshStatusLine } from "./builtin-modes";
 import { CollabQrCodeComponent, collabBrowserLink } from "@oh-my-pi/pi-tui/chrome/collab-qrcode";
@@ -26,6 +28,12 @@ import { cfgBrowserEnabled, cfgBrowserHeadless } from "../tools/browser/settings
 import { cfgShareRedactSecrets, cfgShareServerUrl, cfgShareStore } from "../commands/settings";
 
 /** Join hint printed by /collab: compact terminal link + clickable browser deep link. */
+/** The transcript as its user reads it: what `/copy` puts on the clipboard carries real values. */
+function clipboardMessages(runtime: { ctx: InteractiveModeContext }): AgentMessage[] {
+	const session = runtime.ctx.session;
+	return restoreMessagesForUser(session, session.messages);
+}
+
 function collabLinkHint(host: CollabHost, heading: string, view = false): string {
 	const bullet = theme.fg("accent", theme.format.bullet);
 	const link = view ? host.viewLink : host.link;
@@ -584,7 +592,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				return;
 			}
 			if (arg === "code") {
-				const block = extractLastCodeBlock(runtime.ctx.session.messages);
+				const block = extractLastCodeBlock(clipboardMessages(runtime));
 				if (!block) {
 					runtime.ctx.showStatus("No code block to copy.");
 					clearSubmittedText(runtime);
@@ -596,7 +604,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				return;
 			}
 			if (arg === "cmd" || arg === "command") {
-				const lastCommand = extractLastCommand(runtime.ctx.session.messages);
+				const lastCommand = extractLastCommand(clipboardMessages(runtime));
 				if (!lastCommand) {
 					runtime.ctx.showStatus("No command to copy.");
 					clearSubmittedText(runtime);
@@ -608,7 +616,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				return;
 			}
 			if (arg === "link" || arg === "url") {
-				const link = extractLastLink(runtime.ctx.session.messages);
+				const link = extractLastLink(clipboardMessages(runtime));
 				if (!link) {
 					runtime.ctx.showStatus("No link to copy.");
 					clearSubmittedText(runtime);
@@ -637,7 +645,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 				clearSubmittedText(runtime);
 				return;
 			}
-			const link = extractLastLink(runtime.ctx.session.messages);
+			const link = extractLastLink(clipboardMessages(runtime));
 			if (!link) {
 				runtime.ctx.showStatus("No link to open.");
 				clearSubmittedText(runtime);

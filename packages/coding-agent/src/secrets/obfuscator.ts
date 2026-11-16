@@ -257,6 +257,9 @@ export class SecretObfuscator {
 	/** First obfuscate index minted for each secret value (`#findObfuscateIndex` without a scan). */
 	#obfuscateIndexBySecret = new TrackedMap<string, number>(this.#revision);
 
+	/** Values the running {@link #obfuscateDirtyText} pass minted, for its closing literal sweep. */
+	#mintedThisPass: string[] | undefined;
+
 	/** Regex values seen in the current obfuscate input, used to keep friendly labels from exposing normalized matches that are discovered later in the same pass. */
 	#currentRegexSecretValues = new SecretValueSet();
 
@@ -443,6 +446,22 @@ export class SecretObfuscator {
 		this.#generatedPlaceholders.add(placeholder);
 		this.#mintedSecretValues.add(secret);
 		if (!this.#obfuscateIndexBySecret.has(secret)) this.#obfuscateIndexBySecret.set(secret, index);
+		// A regex finds its value only in the context it was written for (a
+		// lookbehind, a word boundary, an introducer such as `Bearer `). Once
+		// minted, the value is a secret wherever it occurs: restored display
+		// text, a tool that printed its restored argument, an answer that names
+		// it bare. Register it with the literal phase so every later pass
+		// redacts it by value. Short chunks stay regex-only, like short plain
+		// secrets: they would redact ordinary words.
+		if (secret.length >= MIN_OBFUSCATE_SECRET_LEN && !this.#plainMappings.has(secret)) {
+			this.#plainMappings.set(secret, this.#obfuscateIndexBySecret.get(secret) ?? index);
+			this.#mintedThisPass?.push(secret);
+		}
+	}
+
+	/** Changes whenever a secret, placeholder or replacement is registered. */
+	get registryRevision(): number {
+		return this.#revision.value;
 	}
 
 	/** Drop literal-derived caches built for older literal mappings. */
@@ -791,6 +810,16 @@ export class SecretObfuscator {
 	}
 
 	#obfuscateDirtyText(text: string): string {
+		const outerMinted = this.#mintedThisPass;
+		this.#mintedThisPass = [];
+		try {
+			return this.#obfuscateDirtyTextPass(text, this.#mintedThisPass);
+		} finally {
+			this.#mintedThisPass = outerMinted;
+		}
+	}
+
+	#obfuscateDirtyTextPass(text: string, minted: string[]): string {
 		let result = text;
 		// `origin` runs parallel to `result` (one tag char per result char): "I" for
 		// bytes carried from the INPUT (placeholders from a PRIOR obfuscate() call)
@@ -966,6 +995,22 @@ export class SecretObfuscator {
 				for (const secretValue of this.#collectRegexSecretValues(result)) {
 					this.#currentRegexSecretValues.add(secretValue);
 				}
+			}
+		}
+		// 4. A value minted above was not a known literal when phase 2 ran, so
+		// its occurrences outside the regex's context are still raw in this text.
+		if (minted.length > 0) {
+			for (const secret of [...minted].sort((a, b) => b.length - a.length)) {
+				const index = this.#findObfuscateIndex(secret);
+				const mapping = index === undefined ? undefined : this.#obfuscateMappings.get(index);
+				if (mapping === undefined) continue;
+				({ text: result, origin } = this.#replaceOutsidePlaceholdersTracked(
+					result,
+					origin,
+					secret,
+					this.#placeholderForCurrentInput(mapping.placeholder),
+					"F",
+				));
 			}
 		}
 		({ text: result, origin } = this.#stabilizeReplaceRegexPlaceholderSpillover(result, origin));

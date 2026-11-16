@@ -10,6 +10,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { SessionContext } from "../session/session-context";
+import type { SessionEntry } from "../session/session-entries";
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
 import { collectJsonRegexSecretValues, mapJsonStrings } from "./placeholder-scan";
 import { SecretValueSet } from "./placeholder";
@@ -99,6 +100,76 @@ export function deobfuscateAssistantContent(
 		return block;
 	});
 	return changed ? result : content;
+}
+
+/** What a user-facing edge needs from a session to restore placeholders in its copies. */
+export interface SecretRestoringSession {
+	/** The session's obfuscator; absent when secrets are off (and on test doubles). */
+	readonly obfuscator?: SecretObfuscator;
+}
+
+/**
+ * `text` as the session's user should read it: redaction placeholders replaced
+ * by their values. For user-facing edges only — a terminal, the clipboard, a
+ * host UI. The result is never stored, sent to a provider, summarised, retained
+ * in memory or handed to another model: those keep the placeholder form.
+ */
+export function restoreTextForUser(session: SecretRestoringSession, text: string): string {
+	const obfuscator = session.obfuscator;
+	return obfuscator?.hasSecrets() ? obfuscator.deobfuscate(text) : text;
+}
+
+/** Copies of `messages` as the session's user should read them; see {@link restoreTextForUser}. */
+export function restoreMessagesForUser(session: SecretRestoringSession, messages: AgentMessage[]): AgentMessage[] {
+	const obfuscator = session.obfuscator;
+	return obfuscator?.hasSecrets() ? deobfuscateAgentMessages(obfuscator, messages) : messages;
+}
+
+/**
+ * `entry` as a transcript shows it: a copy with placeholders restored in
+ * model-authored text (assistant content, compaction and branch summaries).
+ * The stored entry keeps the provider-authored form.
+ */
+export function deobfuscateSessionEntry(obfuscator: SecretObfuscator, entry: SessionEntry): SessionEntry {
+	if (entry.type === "message" && entry.message.role === "assistant") {
+		const content = deobfuscateAssistantContent(obfuscator, entry.message.content);
+		return content === entry.message.content ? entry : { ...entry, message: { ...entry.message, content } };
+	}
+	if (entry.type === "compaction") {
+		const summary = obfuscator.deobfuscate(entry.summary);
+		const shortSummary = entry.shortSummary === undefined ? undefined : obfuscator.deobfuscate(entry.shortSummary);
+		return summary === entry.summary && shortSummary === entry.shortSummary
+			? entry
+			: { ...entry, summary, shortSummary };
+	}
+	if (entry.type === "branch_summary") {
+		const summary = obfuscator.deobfuscate(entry.summary);
+		return summary === entry.summary ? entry : { ...entry, summary };
+	}
+	return entry;
+}
+
+/** Copies of session `entries` as the session's user should read them; see {@link restoreTextForUser}. */
+export function restoreEntriesForUser<T extends SessionEntry>(session: SecretRestoringSession, entries: T[]): T[] {
+	const obfuscator = session.obfuscator;
+	if (!obfuscator?.hasSecrets()) return entries;
+	return entries.map(entry => deobfuscateSessionEntry(obfuscator, entry) as T);
+}
+
+/**
+ * Restore placeholders in a compaction result on a copy made for a user-facing
+ * edge. The summary is model-written from obfuscated context; the stored entry
+ * keeps it as written.
+ */
+export function deobfuscateCompactionSummary<T extends { summary: string; shortSummary?: string }>(
+	obfuscator: SecretObfuscator | undefined,
+	result: T,
+): T {
+	if (!obfuscator?.hasSecrets()) return result;
+	const summary = obfuscator.deobfuscate(result.summary);
+	const shortSummary = result.shortSummary === undefined ? undefined : obfuscator.deobfuscate(result.shortSummary);
+	if (summary === result.summary && shortSummary === result.shortSummary) return result;
+	return { ...result, summary, shortSummary };
 }
 
 /**
@@ -686,7 +757,23 @@ export function obfuscateMessages(obfuscator: SecretObfuscator, messages: Messag
 	return obfuscator.batch(() => obfuscateMessageBatch(obfuscator, messages));
 }
 
+/** Most redaction passes over one batch: a pass that mints nothing is final. */
+const MAX_REDACTION_PASSES = 3;
+
 function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]): Message[] {
+	// A value is a known literal only once some message mints it. When a later
+	// message does, an earlier one holding the same value outside the regex's
+	// context went out raw: redact the batch again with the mint known.
+	let result = messages;
+	for (let pass = 0; pass < MAX_REDACTION_PASSES; pass++) {
+		const revision = obfuscator.registryRevision;
+		result = obfuscateMessagePass(obfuscator, messages);
+		if (obfuscator.registryRevision === revision) break;
+	}
+	return result;
+}
+
+function obfuscateMessagePass(obfuscator: SecretObfuscator, messages: Message[]): Message[] {
 	const sharedRegexSecretValues = collectMessageRegexSecretValues(obfuscator, messages);
 	let changed = false;
 	const result = messages.map((message): Message => {

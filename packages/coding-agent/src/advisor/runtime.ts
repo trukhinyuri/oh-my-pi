@@ -16,7 +16,12 @@ import {
 	formatSessionHistoryMarkdown,
 	PRIMARY_CONTEXT_CUSTOM_TYPES,
 } from "../session/session-history-format";
-import { ADVISOR_RENDER_OPTIONS, advisorToolIOTransform, renderAdvisorDeltaChunks } from "./delta-split";
+import {
+	ADVISOR_RENDER_OPTIONS,
+	advisorToolIOTransform,
+	renderAdvisorDeltaChunks,
+	withAdvisorRedactionNote,
+} from "./delta-split";
 import { fingerprintMessage } from "./message-fingerprint";
 
 /** Upper bound for one advisor retry sleep, including a provider `Retry-After` hint. */
@@ -1083,7 +1088,7 @@ export class AdvisorRuntime {
 				includeThinking,
 				transformExpandedToolIO: advisorToolIOTransform(obfuscator, this.#advisorRegexSecretValues),
 			});
-			md = obfuscator.obfuscate(md, this.#advisorRegexSecretValues);
+			md = withAdvisorRedactionNote(obfuscator, obfuscator.obfuscate(md, this.#advisorRegexSecretValues));
 		}
 		// Candidate 3: keep the heading byte-identical between wip and final turns
 		// and put the WIP marker at the END of the batch, so a wip/final flip

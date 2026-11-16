@@ -78,6 +78,7 @@ import { SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-obser
 import { theme } from "@oh-my-pi/pi-tui/theme";
 import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } from "../../plan-mode/approved-plan";
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
+import { restoreMessagesForUser } from "../../secrets/message-transform";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
@@ -3875,7 +3876,13 @@ export class AcpAgent implements Agent {
 		const cwd = record.session.sessionManager.getCwd();
 		const replayedToolCallIds = new Set<string>();
 		const replayedToolCallArgs = new Map<string, unknown>();
-		for (const message of record.session.sessionManager.buildSessionContext().messages as ReplayableMessage[]) {
+		// The client shows this history to its user: replay copies with redaction
+		// placeholders restored, as the live stream delivered them.
+		const history = restoreMessagesForUser(
+			record.session,
+			record.session.sessionManager.buildSessionContext().messages,
+		);
+		for (const message of history as ReplayableMessage[]) {
 			for (const notification of this.#messageToReplayNotifications(
 				record.protocolSessionId,
 				message,

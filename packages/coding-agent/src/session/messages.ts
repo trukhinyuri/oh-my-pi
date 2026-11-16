@@ -240,6 +240,23 @@ export function buildTitleDriftTurns(messages: readonly AgentMessage[]): TitleDr
 	return turns;
 }
 
+/**
+ * The title and recent turns as the drift judge may read them. The judge is
+ * another model: `redact` is the session's provider boundary, applied to every
+ * text it is sent. Live state can hold display text — a rebuild after
+ * compaction or a model switch restores placeholders — so this is not a no-op.
+ */
+export function buildTitleDriftJudgeInput(
+	title: string,
+	messages: readonly AgentMessage[],
+	redact: (text: string) => string,
+): { title: string; recent: TitleDriftTurn[] } {
+	return {
+		title: redact(title),
+		recent: buildTitleDriftTurns(messages).map(turn => ({ ...turn, text: redact(turn.text) })),
+	};
+}
+
 function titleDriftTurn(message: AgentMessage | undefined): TitleDriftTurn | undefined {
 	if (!message) return undefined;
 	let role: TitleDriftTurn["role"];

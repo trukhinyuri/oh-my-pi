@@ -11,7 +11,6 @@ import type { Settings } from "../config/settings";
 import { InternalUrlRouter, type LocalProtocolOptions } from "../internal-urls";
 import { deobfuscateSessionContext, obfuscateMessages } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
-import { stripPendingSecretPlaceholderSuffix } from "../secrets/placeholder";
 import { normalizeModelContextImages } from "../utils/image-loading";
 import { imageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
 import { describeAttachedImagesForTextModel, shouldDescribeImagesForTextModel } from "../utils/image-vision-fallback";
@@ -203,13 +202,6 @@ export class SessionProviderBoundary {
 		const obfuscator = this.#host.obfuscator();
 		if (!obfuscator?.hasSecrets()) return text;
 		return obfuscator.deobfuscate(text);
-	}
-
-	/** Deobfuscates a streamed delta and removes an incomplete secret placeholder suffix. */
-	deobfuscateDelta(text: string): string {
-		const deobfuscated = this.deobfuscateText(text);
-		if (!this.#host.obfuscator()?.hasSecrets()) return deobfuscated;
-		return stripPendingSecretPlaceholderSuffix(deobfuscated);
 	}
 
 	/** Converts side-request messages through the session's secret boundary. */

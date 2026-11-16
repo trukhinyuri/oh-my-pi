@@ -21,6 +21,7 @@ import { resolveMCPTimeoutMs } from "../mcp/timeout";
 import { type AgentSession, type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../session/agent-session";
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
+import { restoreTextForUser } from "../secrets/message-transform";
 import { isSilentAbort } from "../session/messages";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
@@ -665,11 +666,13 @@ async function runPrintModeCore(
 				}
 			}
 			// Output text content; narration the provider returned as thinking is part of the reply.
+			// The session's message keeps redaction placeholders; stdout is where the
+			// user reads the answer, so the values go back in here and nowhere else.
 			for (const content of presentNarrationAsAnswer(proseMsg).content) {
 				if (content.type === "text") {
 					const cleaned = stripPartialScopeDirectives(content.text);
 					if (cleaned !== content.text && cleaned.trim().length === 0) continue;
-					stdout.writeLine(`${sanitizeText(cleaned)}\n`);
+					stdout.writeLine(`${sanitizeText(restoreTextForUser(session, cleaned))}\n`);
 				} else if (printThoughts && content.type === "thinking") {
 					const cleaned = stripPartialScopeDirectives(content.thinking);
 					if (cleaned.trim().length > 0) {

@@ -31,6 +31,8 @@ import { formatSessionHistoryMarkdown, type ToolIOTransform } from "../session/s
 export interface AdvisorObfuscator {
 	obfuscate(text: string, sharedRegexSecretValues?: ReadonlySet<string>): string;
 	redactionPrefixEnd?(text: string, limit: number, sharedRegexSecretValues?: ReadonlySet<string>): number;
+	/** Restores this obfuscator's own placeholders; tells them from text that only looks like one. */
+	deobfuscate?(text: string): string;
 }
 
 /** The advisor's tool-I/O redaction, sharing one batch's regex secret values. */
@@ -44,6 +46,29 @@ export function advisorToolIOTransform(
 			obfuscator.redactionPrefixEnd!(text, limit, sharedRegexSecretValues);
 	}
 	return transform;
+}
+
+/**
+ * Closing line of an update whose text carries redaction placeholders. The
+ * advisor reads the primary's answer through the secret boundary, so a value
+ * the agent wrote in full reaches it as `$$…$$`; without the label it reports
+ * the placeholder as the agent's defect.
+ */
+export const ADVISOR_REDACTION_NOTE =
+	"[redaction — each `$$…$$` token above was substituted in your copy of the transcript only; the agent's text and the user's view hold the real value there. Not an agent error; never ask the agent to change it]";
+
+/**
+ * Whether `text` carries a placeholder this obfuscator minted. Text that only
+ * has the shape (`$$VERSION$$` in a template, display math) is the agent's own
+ * and gets no label.
+ */
+function carriesRedaction(obfuscator: AdvisorObfuscator, text: string): boolean {
+	return obfuscator.deobfuscate !== undefined && text.includes("$$") && obfuscator.deobfuscate(text) !== text;
+}
+
+/** Append {@link ADVISOR_REDACTION_NOTE} when `text` carries a placeholder `obfuscator` minted. */
+export function withAdvisorRedactionNote(obfuscator: AdvisorObfuscator, text: string): string {
+	return carriesRedaction(obfuscator, text) ? `${text}\n\n${ADVISOR_REDACTION_NOTE}` : text;
 }
 
 /** Render options shared by the advisor single-block and multi-message paths. */
@@ -106,6 +131,10 @@ export function renderAdvisorDeltaChunks(
 			return null;
 		}
 		for (let i = 0; i < chunks.length; i++) chunks[i].content[0].text = individuallyObfuscated[i];
+		// One label per update, at its end (byte-equal to the single-block render).
+		if (individuallyObfuscated.some(text => carriesRedaction(opts.obfuscator!, text))) {
+			chunks[chunks.length - 1].content[0].text += `\n\n${ADVISOR_REDACTION_NOTE}`;
+		}
 	}
 	chunks[0].content[0].text = `${heading}\n\n${chunks[0].content[0].text}`;
 	if (opts.wip) {
