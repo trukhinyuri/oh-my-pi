@@ -422,6 +422,7 @@ import {
 	type AsyncResultEntry,
 	buildAsyncResultBatchMessage,
 	renderStructuredJson,
+	boundAsyncResultWithoutArtifact,
 	resolveAsyncInlineResultMaxChars,
 } from "./async-job-delivery";
 import { type BashExecuteOptions, BashRunner, type BashRunnerHost } from "./bash-runner";
@@ -4150,7 +4151,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// must not enqueue — the suppression marker alone is unreliable because
 		// job-id reuse clears it.
 		const epoch = this.#asyncDeliveryEpoch;
-		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta);
+		// The job manager keeps a finished job's whole result text until it
+		// evicts the record; `proc://<id>` reads it from there.
+		const formatted = await this.#formatAsyncResultForFollowUp(text, job?.latestDetails?.meta, `proc://${jobId}`);
 		const json =
 			job?.structured && job.structured.status !== "valid" ? renderStructuredJson(job.structured) : undefined;
 		const structuredJson = json === undefined ? undefined : await this.#formatAsyncResultForFollowUp(json);
@@ -4276,7 +4279,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return dedupeEphemeralReply(reply, Number.POSITIVE_INFINITY);
 	}
 
-	async #formatAsyncResultForFollowUp(result: string, meta?: OutputMeta): Promise<string> {
+	async #formatAsyncResultForFollowUp(result: string, meta?: OutputMeta, route?: string): Promise<string> {
 		const configuredAsyncMax = cfgAsyncInlineResultMaxChars.get(this.settings);
 		if (
 			configuredAsyncMax !== cfgAsyncInlineResultMaxChars.default &&
@@ -4291,11 +4294,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previewMaxChars = Math.max(ASYNC_PREVIEW_MAX_CHARS, Math.floor(maxInlineChars / 3));
 		// Strip the already-rendered source notice before taking the smaller preview,
 		// then retain its capture warning once even when the original footer is elided.
-		// A failed capture left `result` as the only copy of this output. Cutting
-		// it to a preview would drop text that no artifact holds, so it goes whole
-		// (it is already bounded by the producing tool's inline cap and carries
-		// the capture warning in its own footer).
-		if (meta?.artifactError) return result;
+		// A failed capture left `result` as the only copy of this output, and no
+		// artifact can stand behind a preview of it. It still obeys the inline
+		// limit: head and tail (the tail carries the capture warning in the
+		// tool's own footer) around a notice that counts the cut and names where
+		// the job's output can still be read.
+		if (meta?.artifactError) return boundAsyncResultWithoutArtifact(result, maxInlineChars, route);
 		const preview = `${result.slice(0, previewMaxChars)}\n\n[Output truncated. Showing first ${previewMaxChars.toLocaleString()} characters.]`;
 		// The producing tool's output sink already mirrored the raw stream to an
 		// artifact; `result` is its elided inline body, so link the raw capture.
@@ -4309,8 +4313,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}).content;
 			return `${headTail}\nFull output: artifact://${rawArtifactId}`;
 		}
-		// One retry covers a transient write failure. Past that the whole result
-		// is delivered: a preview with no artifact behind it would be a dead end.
+		// One retry covers a transient write failure. Past that — or in a session
+		// with no artifact storage — the result keeps the inline limit as a hard
+		// ceiling and says so: a bare preview would be a dead end, the whole
+		// result an unbounded one.
 		for (let attempt = 0; attempt < 2; attempt++) {
 			try {
 				const { path: artifactPath, id: artifactId } = await this.sessionManager.allocateArtifactPath("async");
@@ -4324,7 +4330,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				});
 			}
 		}
-		return result;
+		return boundAsyncResultWithoutArtifact(result, maxInlineChars, route);
 	}
 
 	// =========================================================================

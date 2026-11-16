@@ -48,13 +48,13 @@ const MAX_LIMIT = 200;
 const DEFAULT_GLOB_TIMEOUT_MS = 5000;
 /** Largest result count the native glob takes (an unsigned 32-bit field). */
 const MAX_NATIVE_RESULTS = 0xffff_ffff;
-/** Largest `offset` accepted: any real match list ends far below it, and sums with a limit stay exact. */
-const MAX_OFFSET = 0xffff_ffff;
-
-/** Code-unit order: the same for every call, whatever the locale or the files' modification times. */
-function comparePaths(left: string, right: string): number {
-	return left < right ? -1 : left > right ? 1 : 0;
-}
+/**
+ * How far path-ordered paging reaches: `offset + limit` stays at or below it.
+ * A page is cut from the first `offset + limit + 1` matches of the scan, so
+ * this bounds what one call reads and holds; a pattern with more matches is
+ * paged by narrowing it (one subdirectory at a time).
+ */
+const MAX_PAGED_MATCHES = 100_000;
 
 /**
  * Pluggable operations for the find tool.
@@ -115,6 +115,20 @@ export interface GlobToolOptions {
 	stat?: typeof fs.promises.stat;
 	/** Native and user-facing scan timeout. Override only in tests. */
 	timeoutMs?: number;
+}
+
+/** Concatenates per-root match lists in the order given, dropping a path a previous root already listed. */
+function mergeInScanOrder(perTarget: ReadonlyArray<ReadonlyArray<{ path: string }>>): string[] {
+	const seen = new Set<string>();
+	const merged: string[] = [];
+	for (const group of perTarget) {
+		for (const entry of group) {
+			if (seen.has(entry.path)) continue;
+			seen.add(entry.path);
+			merged.push(entry.path);
+		}
+	}
+	return merged;
 }
 
 interface GlobTarget {
@@ -305,16 +319,17 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 			// file modified between two calls changes rank, which would repeat one
 			// entry and skip another; its path does not move.
 			const requestedOffset = offset ?? 0;
-			if (
-				!Number.isSafeInteger(Math.floor(requestedOffset)) ||
-				requestedOffset < 0 ||
-				requestedOffset > MAX_OFFSET
-			) {
-				throw new ToolError(`Offset must be a whole number from 0 to ${MAX_OFFSET}`);
+			if (!Number.isFinite(requestedOffset) || requestedOffset < 0) {
+				throw new ToolError("Offset must be a non-negative whole number");
 			}
 			const pageOffset = Math.floor(requestedOffset);
 			/** An explicit `offset` (0 included) asks for a page of the path-ordered list. */
 			const pathOrdered = offset !== undefined;
+			if (pathOrdered && pageOffset + effectiveLimit > MAX_PAGED_MATCHES) {
+				throw new ToolError(
+					`offset pages the first ${MAX_PAGED_MATCHES} matches in path order; offset=${pageOffset} with limit=${effectiveLimit} goes past that. Narrow the path or pattern (one subdirectory at a time) to page the rest`,
+				);
+			}
 			// A request above the hard cap is silently reduced today; say so up
 			// front so `limit=1000` no longer reads as "200 is all there is" (#13263).
 			const clampNotice =
@@ -394,8 +409,16 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				const limited = files.slice(pageOffset, pageEnd);
 				const moreResults = opts?.exactTotal ? files.length > pageEnd : files.length >= pageEnd;
 				const baseOutput = formatGroupedPaths(limited);
+				// The next page must itself fit under the paging ceiling; past it the
+				// way forward is a narrower pattern, and the page says so.
+				const pagingEnds = pathOrdered && moreResults && !opts?.timedOut && pageEnd >= MAX_PAGED_MATCHES;
 				const trailingNotes: string[] = [];
 				if (notice) trailingNotes.push(notice);
+				if (pagingEnds) {
+					trailingNotes.push(
+						`Path-ordered paging ends at ${MAX_PAGED_MATCHES} matches and more exist; narrow the path or pattern (one subdirectory at a time) to list the rest`,
+					);
+				}
 				if (clampNotice) trailingNotes.push(clampNotice);
 				if (missingPathsNote) trailingNotes.push(missingPathsNote);
 				const rawOutput = trailingNotes.length > 0 ? `${baseOutput}\n\n${trailingNotes.join("\n")}` : baseOutput;
@@ -417,14 +440,18 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				// `offset` is the continuation that always works. A path-ordered page
 				// names the next one; a newest-first page names offset 0, the start
 				// of the path-ordered list that holds every match exactly once.
+				// A scan that timed out names no continuation at all: its list is
+				// partial, so an offset into it would repeat or skip entries on the
+				// next call. The timeout notice says how to get a complete listing.
 				const cappedSuggestion = Math.min(effectiveLimit * 2, maxLimit);
-				const resultLimitInput = moreResults
-					? {
-							reached: effectiveLimit,
-							suggestion: cappedSuggestion > effectiveLimit ? cappedSuggestion : null,
-							nextOffset: pathOrdered || opts?.backendOrder ? pageEnd : 0,
-						}
-					: undefined;
+				const resultLimitInput =
+					moreResults && !opts?.timedOut
+						? {
+								reached: effectiveLimit,
+								suggestion: cappedSuggestion > effectiveLimit ? cappedSuggestion : null,
+								...(pagingEnds ? {} : { nextOffset: pathOrdered || opts?.backendOrder ? pageEnd : 0 }),
+							}
+						: undefined;
 				const resultBuilder = toolResult(details).limits({ resultLimit: resultLimitInput });
 				const truncation = await resultBuilder.boundedText(rawOutput, {
 					maxBytes: DEFAULT_MAX_BYTES,
@@ -639,12 +666,13 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 							path: target.searchPath,
 							fileType: target.directoryOnly ? natives.FileType.Dir : undefined,
 							hidden: includeHidden,
-							// Newest-first: one past the page proves whether more matches
-							// exist, so the limit notice is never a false alarm on an exact
-							// fit. Path order takes every match: the page is cut here from
-							// one sorted list, never from a native prefix whose order could
-							// differ, and the count stays clear of the native 32-bit field.
-							maxResults: pathOrdered ? undefined : Math.min(effectiveLimit + 1, MAX_NATIVE_RESULTS),
+							// One past the page proves whether more matches exist, so the
+							// limit notice is never a false alarm on an exact fit. Without
+							// the mtime ranking the scan returns matches in byte order of
+							// their paths and cuts that list itself, so a path-ordered page
+							// reads `offset + limit + 1` matches at most (never more than
+							// MAX_PAGED_MATCHES + 1) and is sliced here in the scan's order.
+							maxResults: Math.min((pathOrdered ? pageOffset : 0) + effectiveLimit + 1, MAX_NATIVE_RESULTS),
 							sortByMtime: !pathOrdered,
 							gitignore: useGitignore,
 							// parseFindPattern explicitly prepends "**/" when the user's
@@ -659,7 +687,10 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 							timeoutMs,
 							filesystem: urlFilesystem.shellFilesystem(),
 						},
-						makeOnMatch(formatTargetMatch),
+						// The scan reports matches only once it has finished, so a
+						// preview adds nothing to a path-ordered page but a second copy
+						// of a list that can run to MAX_PAGED_MATCHES entries.
+						pathOrdered ? undefined : makeOnMatch(formatTargetMatch),
 					);
 					throwIfAborted(signal);
 					const out: Array<{ path: string; mtime: number }> = [];
@@ -696,8 +727,20 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				// Drain the partial matches accumulated during streaming and return them
 				// instead of throwing — empty results after a multi-second wait force the
 				// caller to retry blind, which is the worst possible outcome.
+				if (pathOrdered) {
+					// Only the roots that finished have matches; a root that timed out
+					// contributes none. The list is partial, so no next offset is named.
+					const partialPaths = mergeInScanOrder(perTarget);
+					const timeoutNotice = globTimeoutNotice(partialPaths.length, timeoutMs);
+					return buildResult(partialPaths, {
+						notice: `${timeoutNotice}${timeoutNotice.endsWith(".") ? "" : "."} Offset paging needs a complete scan, so no next page is named: narrow the path or pattern and page again.`,
+						forceTruncated: true,
+						timedOut: true,
+						exactTotal: true,
+					});
+				}
 				const partial = onUpdateMatches.map((entry, index) => ({ p: entry, m: onUpdateMtimes[index] ?? 0 }));
-				partial.sort(pathOrdered ? (a, b) => comparePaths(a.p, b.p) : (a, b) => b.m - a.m);
+				partial.sort((a, b) => b.m - a.m);
 				const sortedPaths = partial.map(entry => entry.p);
 				return buildResult(sortedPaths, {
 					notice: globTimeoutNotice(sortedPaths.length, timeoutMs),
@@ -705,6 +748,14 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					timedOut: true,
 					exactTotal: true,
 				});
+			}
+
+			if (pathOrdered) {
+				// Each root's matches arrive in the scan's path order, already cut to
+				// what this page needs. Keeping that order (roots in the order given)
+				// makes a page a plain slice: no second sort over the list, and the
+				// same slice boundaries on every call.
+				return buildResult(mergeInScanOrder(perTarget), { exactTotal: true });
 			}
 
 			// Merge per-target results: native glob already ranks each target's own
@@ -719,7 +770,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					merged.push(entry);
 				}
 			}
-			merged.sort(pathOrdered ? (a, b) => comparePaths(a.path, b.path) : (a, b) => b.mtime - a.mtime);
+			merged.sort((a, b) => b.mtime - a.mtime);
 			return buildResult(
 				merged.map(entry => entry.path),
 				{ exactTotal: true },

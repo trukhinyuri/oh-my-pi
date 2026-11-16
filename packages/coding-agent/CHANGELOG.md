@@ -15,6 +15,8 @@
 
 ### Fixed
 
+- `glob` with `offset` reads only the page it needs from the scan and pages the first 100000 matches; a timed-out scan names no next offset
+- A background result that cannot be saved as an artifact keeps the inline limit, counts what is not shown and names `proc://<id>`
 - `glob` pages by path when `offset` is given, so a file modified between two pages is neither repeated nor skipped; an out-of-range `offset` is rejected
 - A truncated URL read no longer skips lines between its first page and the `:N` continuation; a remote archive lists every root entry
 - Feed digests name the feed URL, the directory scan-cap notice names the exact `glob` call, and a byte-cut archive listing keeps its continuation
