@@ -12,7 +12,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { attemptEditAutoRepair } from "@oh-my-pi/pi-coding-agent/edit/auto-repair";
 import { sessionJudge } from "@oh-my-pi/pi-coding-agent/eval/judgment-bridge";
 import { builtinCredentialSecretEntries, SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
-import { redactForRoundTrip } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
+import { redactForRoundTrip, secretBoundaryOf } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { PLACEHOLDER_RE } from "@oh-my-pi/pi-coding-agent/secrets/placeholder";
 import { runSharpshooterConsolidation } from "@oh-my-pi/pi-coding-agent/sharpshooter/consolidate";
 import { appendSharpshooterDelta } from "@oh-my-pi/pi-coding-agent/sharpshooter/queue";
@@ -527,6 +527,44 @@ describe("restoring a helper model's reply", () => {
 		expect(plain.restore('key = "$$DEPLOYKEY_AB12CD34EF56:L$$"')).toBeUndefined();
 		// Other `$$` text passes through.
 		expect(plain.restore("echo $$ and $$VERSION$$")).toBe("echo $$ and $$VERSION$$");
+	});
+});
+
+describe("a process without a session of its own", () => {
+	it("gives a remote worker's label request a boundary over the host's own secrets", async () => {
+		const secrets = obfuscator();
+		const built = secretBoundaryOf(secrets);
+		if (!built) throw new Error("Expected a boundary over configured secrets");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+		const auth = createInMemoryAuthStorage();
+		auth.keys.setRuntime("anthropic", "test-key");
+		const settings = Settings.isolated({ modelRoles: { tiny: `${model.provider}/${model.id}` } });
+		const requests: string[] = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
+			const sent = requestText(context);
+			requests.push(sent);
+			return createAssistantMessage(`Rotate key ${PLACEHOLDER.exec(sent)?.[0] ?? "MISSING"}`);
+		});
+
+		const label = await generateTaskLabel(
+			`Rotate the deploy key ${PLAIN} on staging and report what changed.`,
+			new ModelRegistry(auth),
+			settings,
+			"0-Worker",
+			undefined,
+			undefined,
+			undefined,
+			built,
+		);
+		auth.close();
+
+		expect(requests.length).toBeGreaterThan(0);
+		for (const sent of requests) expect(hasRaw(sent)).toBe(false);
+		expect(label).toBe("Rotate key [redacted]");
+		// Nothing to redact: no boundary, so the label path is exactly the one without secrets.
+		expect(secretBoundaryOf(undefined)).toBeUndefined();
+		expect(secretBoundaryOf(new SecretObfuscator([], "k".repeat(64)))).toBeUndefined();
 	});
 });
 

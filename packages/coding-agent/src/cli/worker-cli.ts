@@ -6,7 +6,7 @@ import * as readline from "node:readline";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import { isRecord, ptree } from "@oh-my-pi/pi-utils";
-import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import { getAgentDir, VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { ensureRemoteDepsCache, formatCombinedBaselinePatch, sha256Hex } from "../remote/repo-sync";
@@ -20,6 +20,9 @@ import {
 	validatePatchPaths,
 } from "../remote/run-spec";
 import { discoverAuthStorage } from "../sdk";
+import { buildSecretObfuscator } from "../secrets";
+import { secretBoundaryOf } from "../secrets/message-transform";
+import { cfgSecretsEnabled } from "../secrets/settings";
 import { resolveRemoteGatewayEnv } from "../session/auth-broker-config";
 import { AuthStorage, SqliteAuthCredentialStore } from "../session/auth-storage";
 import type { ExecutorOptions } from "../task/executor";
@@ -286,11 +289,18 @@ export async function executeRemoteWorkerSpec(
 				if (!remoteGateway) {
 					await modelRegistry.hydrateCredentialScopedModelCaches();
 				}
+				// A run spec cannot carry the dispatching session's boundary, so the label request — sent before
+				// the subagent's session exists — reads the assignment through this host's own secrets, as that
+				// session's model will.
+				const secretBoundary = cfgSecretsEnabled.get(settings)
+					? secretBoundaryOf(await buildSecretObfuscator(worktreeDir, getAgentDir()))
+					: undefined;
 				const baseOptions: ExecutorOptions = {
 					cwd: worktreeDir,
 					agent: spec.agent,
 					task: spec.task,
 					assignment: spec.assignment,
+					secretBoundary,
 					context: spec.context,
 					planReference: spec.planReference,
 					description: spec.description,

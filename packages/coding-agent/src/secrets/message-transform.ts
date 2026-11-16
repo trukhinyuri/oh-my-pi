@@ -237,6 +237,43 @@ export function redactForRoundTrip(
 	};
 }
 
+/**
+ * `redacted` (text already in provider form) as it may outlive the process: a
+ * value the obfuscator redacts is named `[redacted]`, and so is a placeholder
+ * of its shape that no longer resolves. The result holds neither a value nor a
+ * token.
+ */
+export function storageFormOfRedactedText(obfuscator: SecretObfuscator, redacted: string): string {
+	if (!redacted.includes("$$")) return redacted;
+	let stored = redacted.replace(new RegExp(PLACEHOLDER_RE.source, "g"), token =>
+		obfuscator.deobfuscate(token) === token ? token : "[redacted]",
+	);
+	// A placeholder of ours that no longer resolves (written by an earlier
+	// process) is as dead in a store as a live one.
+	for (const token of obfuscator.unresolvedPlaceholders(stored)) stored = stored.replaceAll(token, "[redacted]");
+	return stored;
+}
+
+/** The pair of redactions a run needs before any session of its own exists; see {@link secretBoundaryOf}. */
+export interface ProcessSecretBoundary {
+	redactForModel(text: string): string;
+	redactForStorage(text: string): string;
+}
+
+/**
+ * A secret boundary over one obfuscator, for a process that sends text to a
+ * model or stores it before it has a session: a remote worker labelling the
+ * assignment it was handed. Undefined when there is nothing to redact.
+ */
+export function secretBoundaryOf(obfuscator: SecretObfuscator | undefined): ProcessSecretBoundary | undefined {
+	if (!obfuscator?.hasSecrets()) return undefined;
+	const redactForModel = (text: string): string => obfuscator.obfuscate(text);
+	return {
+		redactForModel,
+		redactForStorage: text => storageFormOfRedactedText(obfuscator, redactForModel(text)),
+	};
+}
+
 /** What a user-facing edge needs from a session to restore placeholders in its copies. */
 export interface SecretRestoringSession {
 	/** The session's obfuscator; absent when secrets are off (and on test doubles). */

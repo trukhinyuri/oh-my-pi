@@ -257,9 +257,9 @@ import {
 	restoreTextForUser,
 	deobfuscateToolArguments,
 	obfuscateProviderContext,
+	storageFormOfRedactedText,
 } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
-import { PLACEHOLDER_RE } from "../secrets/placeholder";
 import { PlaceholderStreamRestorer } from "../secrets/placeholder-stream";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
@@ -3873,15 +3873,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	redactForStorage(text: string): string {
 		const obfuscator = this.#obfuscator;
 		if (!obfuscator?.hasSecrets()) return text;
-		const redacted = this.#obfuscateTextForProvider(text) ?? text;
-		if (!redacted.includes("$$")) return redacted;
-		let stored = redacted.replace(PLACEHOLDER_RE, token =>
-			obfuscator.deobfuscate(token) === token ? token : "[redacted]",
-		);
-		// A placeholder of ours that no longer resolves (written by an earlier
-		// process) is as dead in a store as a live one.
-		for (const token of obfuscator.unresolvedPlaceholders(stored)) stored = stored.replaceAll(token, "[redacted]");
-		return stored;
+		return storageFormOfRedactedText(obfuscator, this.#obfuscateTextForProvider(text) ?? text);
 	}
 
 	/**
