@@ -1297,6 +1297,24 @@ export class ExtensionUiController {
 			this.ctx.editorContainer.addChild(askDialog);
 			this.ctx.editorContainer.addChild(this.ctx.editor);
 			this.ctx.ui.setFocus(askDialog);
+			// A message submitted from the draft beneath the dialog answers it as free text, the
+			// same answer its own "Other" field gives, instead of closing the question unanswered.
+			const answerTyped = (text: string): boolean => {
+				if (closed) return false;
+				settle({
+					kind: "submit",
+					results: questions.map(question => ({
+						id: question.id,
+						question: question.question,
+						options: question.options.map(option => option.label),
+						multi: question.multi === true,
+						selectedOptions: [],
+						customInput: text,
+					})),
+				});
+				return true;
+			};
+			this.ctx.answerOpenAskDialog = answerTyped;
 			if (dialogOptions?.onMounted) {
 				this.ctx.ui.renderNow();
 				dialogOptions.onMounted();
@@ -1306,6 +1324,7 @@ export class ExtensionUiController {
 
 			return () => {
 				closed = true;
+				if (this.ctx.answerOpenAskDialog === answerTyped) this.ctx.answerOpenAskDialog = undefined;
 				askDialog?.dispose();
 				promptEditor?.dispose();
 				promptResolve?.(undefined);

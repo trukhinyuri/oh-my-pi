@@ -199,6 +199,34 @@ describe("ExtensionUiController Ask dialog input", () => {
 		});
 	});
 
+	it("answers the open question list with a message typed in the composer, as its free-text answer", async () => {
+		const harness = makeHarness();
+		const pending = harness.controller.showAskDialog([
+			{ id: "store", question: "Which store?", options: [{ label: "Redis" }, { label: "Postgres" }] },
+		]);
+		const answer = harness.ctx.answerOpenAskDialog;
+		if (!answer) throw new Error("Expected the open question list to accept a typed answer");
+
+		expect(answer("Postgres, but keep the old table")).toBe(true);
+		expect(await pending).toEqual({
+			kind: "submit",
+			results: [
+				{
+					id: "store",
+					question: "Which store?",
+					options: ["Redis", "Postgres"],
+					multi: false,
+					selectedOptions: [],
+					customInput: "Postgres, but keep the old table",
+				},
+			],
+		});
+		// Settled: the composer is back and the next message is an ordinary one.
+		expect(harness.getFocused()).toBe(harness.editor);
+		expect(harness.ctx.answerOpenAskDialog).toBeUndefined();
+		expect(answer("late")).toBe(false);
+	});
+
 	it("discards a cancelled prompt's late paste after a new custom editor opens", async () => {
 		const harness = makeHarness();
 		const clipboard = Promise.withResolvers<string>();
