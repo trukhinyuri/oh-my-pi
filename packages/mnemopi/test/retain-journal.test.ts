@@ -247,7 +247,7 @@ describe("a remember that never got the bank's operation lease", () => {
 });
 
 describe("replaying the retain journal", () => {
-	it("sets an entry that cannot be applied aside once and still applies the entries after it", async () => {
+	it("tries an entry that fails for an unknown reason once more at the next open, then sets it aside", async () => {
 		const poisoned = deferredRetain("the poisoned note", "poisoned-id") as { options: Record<string, unknown> };
 		// Well-formed as an entry, but no row can be written from it.
 		poisoned.options.source = { not: "a string" };
@@ -262,10 +262,18 @@ describe("replaying the retain journal", () => {
 		);
 		const dir = retainJournalDir(dbPath);
 
-		const next = open();
-		await next.flushExtractions();
-		next.close();
+		// First failure: the cause may have been passing, so the entry stays for one more try —
+		// and the entries after it are not held up.
+		const first = open();
+		await first.flushExtractions();
+		first.close();
 		expect(rowsInWriteOrder().map(row => row.content)).toEqual(["the first good note", "the second good note"]);
+		expect(fs.readdirSync(dir).sort()).toEqual(["000000000000002-1-000000#0.retry", "000000000000002-1-000000.json"]);
+
+		// Second failure: set aside with the reason.
+		const second = open();
+		await second.flushExtractions();
+		second.close();
 		const aside = fs.readdirSync(dir);
 		expect(aside).toEqual(["000000000000002-1-000000#0.failed"]);
 		const record = JSON.parse(fs.readFileSync(path.join(dir, aside[0]), "utf8")) as {
@@ -276,12 +284,72 @@ describe("replaying the retain journal", () => {
 		expect(record.error.length).toBeGreaterThan(0);
 		const setAsideAt = fs.statSync(path.join(dir, aside[0])).mtimeMs;
 
-		// Not tried again: the record is the one written the first time, and nothing new appears.
+		// Not tried again: the record is the one written before, and nothing new appears.
 		const later = open();
 		await later.flushExtractions();
 		expect(fs.readdirSync(dir)).toEqual(aside);
 		expect(fs.statSync(path.join(dir, aside[0])).mtimeMs).toBe(setAsideAt);
 		expect(rowsInWriteOrder()).toHaveLength(2);
+	});
+
+	it("sets an entry that is not an entry aside at once, without a second try", async () => {
+		putJournalFile(
+			"000000000000001-1-000000.json",
+			JSON.stringify([
+				deferredRetain("the first good note", "good-1"),
+				{ kind: "retain", sessionId: "bank" },
+				deferredRetain("the second good note", "good-2"),
+			]),
+		);
+
+		const next = open();
+		await next.flushExtractions();
+		expect(rowsInWriteOrder().map(row => row.content)).toEqual(["the first good note", "the second good note"]);
+		expect(fs.readdirSync(retainJournalDir(dbPath))).toEqual(["000000000000001-1-000000#1.failed"]);
+	});
+
+	it("applies a good entry although a listener of the bank's events throws", async () => {
+		putJournalFile(
+			"000000000000001-1-000000.json",
+			JSON.stringify([deferredRetain("heard by a broken listener", "ok-1")]),
+		);
+
+		const next = open();
+		// Installed before the replay reaches its first write.
+		Object.defineProperty(next.beam, "eventEmitter", {
+			value: () => {
+				throw new Error("listener failed");
+			},
+		});
+		await next.flushExtractions();
+		expect(rowsInWriteOrder().map(row => row.content)).toEqual(["heard by a broken listener"]);
+		expect(fs.existsSync(retainJournalDir(dbPath))).toBe(false);
+	});
+
+	it("hands an inherited fact extraction on under the session that asked for it", async () => {
+		const writer = open();
+		const id = await writer.remember("Ada maintains the billing service.", { source: "test" });
+		writer.close();
+		putJournalFile(
+			"000000000000001-1-000000.json",
+			JSON.stringify([
+				{ kind: "extract", sessionId: "one-off-run", memoryId: id, content: "Ada maintains the billing service." },
+			]),
+		);
+		const dir = retainJournalDir(dbPath);
+
+		// This owner picks the extraction up, but its model never answers before it has to leave.
+		const never = Promise.withResolvers<string>();
+		const passing = open({ complete: () => never.promise });
+		for (let waited = 0; fs.existsSync(dir) && waited < 200; waited++) await Bun.sleep(5);
+		expect(passing.deferPendingOperations()).toBe(1);
+		passing.close();
+
+		const [name] = fs.readdirSync(dir);
+		expect(JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"))).toEqual([
+			{ kind: "extract", sessionId: "one-off-run", memoryId: id, content: "Ada maintains the billing service." },
+		]);
+		never.resolve("");
 	});
 
 	it("publishes a complete staging file its owner never published and removes a torn one", async () => {

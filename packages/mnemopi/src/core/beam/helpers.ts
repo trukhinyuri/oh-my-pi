@@ -5,7 +5,7 @@ import { cjkFtsTerms, containsSpacelessCjk, ftsQueryTerms, hasCjk, isCjkChar, re
 import { currentEmbeddingModel, embed } from "../embeddings";
 import { getMnemopiRuntimeOptions, mnemopiDebugEnabled, withMnemopiRuntimeOptions } from "../runtime-options";
 import { buildExactVectorIndex, searchExactVectorIndex } from "../vector-index";
-import type { BeamMemoryState, JsonValue, Metadata } from "./types";
+import type { BeamEvent, BeamMemoryState, JsonValue, Metadata } from "./types";
 
 export type Vector = number[];
 
@@ -716,6 +716,20 @@ export {
 	quantizeInt8,
 } from "../binary-vectors";
 export { cjkFtsTerms, containsSpacelessCjk, ftsQueryTerms, recallTokens, sha256Hex16 };
+
+/**
+ * Tell the bank's event listener about `event`. A listener observes writes; it does not take
+ * part in them: one that throws is reported and the write goes on, so a broken listener can
+ * neither roll a stored row back nor skip the embedding and extraction scheduled after it.
+ */
+export function notifyListener(listener: ((event: BeamEvent) => void) | undefined, event: BeamEvent): void {
+	if (listener === undefined) return;
+	try {
+		listener(event);
+	} catch (error) {
+		logger.warn("mnemopi: event listener failed", { event: event.type, error: String(error) });
+	}
+}
 
 /** Identifies one freshly stored memory whose embedding still needs to be derived. */
 export interface EmbedItem {

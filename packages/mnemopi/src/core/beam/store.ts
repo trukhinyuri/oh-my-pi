@@ -15,6 +15,7 @@ import {
 	scheduleEmbedding,
 	vecAvailable,
 	vecInsert,
+	notifyListener,
 } from "./helpers";
 import type {
 	BeamEvent,
@@ -150,7 +151,7 @@ function emitEvent(beam: BeamMemoryState, type: string, data: EventPayload): voi
 		candidate.emitEvent(type, data);
 		return;
 	}
-	beam.eventEmitter?.(event);
+	notifyListener(beam.eventEmitter, event);
 	void beam.pluginManager?.emit?.(event);
 }
 
@@ -330,7 +331,7 @@ async function runFactExtraction(beam: BeamMemoryState, memoryId: string, conten
 	}
 	// A cancelled owner keeps the entry: it was handed to the next owner of the bank, and a
 	// model call that returns after the cancellation must not look like finished work.
-	if (beam.ownerSignal?.aborted !== true && beam.pendingFactExtractions?.get(memoryId) === content) {
+	if (beam.ownerSignal?.aborted !== true && beam.pendingFactExtractions?.get(memoryId)?.content === content) {
 		beam.pendingFactExtractions.delete(memoryId);
 	}
 }
@@ -346,7 +347,7 @@ async function runFactExtraction(beam: BeamMemoryState, memoryId: string, conten
  */
 export function scheduleFactExtraction(beam: BeamMemoryState, memoryId: string, content: string): void {
 	if (content.trim() === "") return;
-	beam.pendingFactExtractions?.set(memoryId, content);
+	beam.pendingFactExtractions?.set(memoryId, { content, sessionId: beam.sessionId });
 	const runtimeOptions = getMnemopiRuntimeOptions();
 	const task = withMnemopiRuntimeOptions(runtimeOptions, () => runFactExtraction(beam, memoryId, content));
 	const pending = beam.pendingExtractions;

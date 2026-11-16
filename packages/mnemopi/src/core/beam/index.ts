@@ -20,6 +20,7 @@ import {
 	sleep,
 	sleepAllSessions,
 } from "./consolidate";
+import { notifyListener } from "./helpers";
 import { factRecall, formatContext, recall, recallEnhanced } from "./recall";
 import { initBeam } from "./schema";
 import {
@@ -48,6 +49,7 @@ import type {
 	ImportStats,
 	MemoriaRetrieveResult,
 	Metadata,
+	PendingFactExtraction,
 	RecallEnhancedOptions,
 	RecallOptions,
 	RecallResult,
@@ -131,7 +133,7 @@ export class BeamMemory implements BeamMemoryState {
 	readonly caches: BeamCaches;
 	readonly config: BeamConfig;
 	readonly pendingExtractions: Set<Promise<void>> = new Set();
-	readonly pendingFactExtractions: Map<string, string> = new Map();
+	readonly pendingFactExtractions: Map<string, PendingFactExtraction> = new Map();
 	#closed = false;
 
 	constructor(options?: BeamMemoryOptions);
@@ -359,7 +361,7 @@ export class BeamMemory implements BeamMemoryState {
 			sessionId: this.sessionId,
 			timestamp: new Date().toISOString(),
 		};
-		this.eventEmitter?.(event);
+		notifyListener(this.eventEmitter, event);
 		void this.pluginManager?.emit?.(event);
 	}
 

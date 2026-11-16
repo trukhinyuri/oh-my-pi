@@ -50,8 +50,13 @@ export type DeferredEntry = DeferredRetain | DeferredExtraction;
 
 const ENTRY_SUFFIX = ".json";
 const STAGING_SUFFIX = ".tmp";
-/** Entries that could not be read (`.corrupt`) or applied (`.failed`): kept for inspection, never retried. */
-const ASIDE_SUFFIXES = [".corrupt", ".failed"];
+/** An entry that failed once for a reason that may pass: the next open gives it one more try. */
+const RETRY_SUFFIX = ".retry";
+/**
+ * Entries that could not be read (`.corrupt`) or applied (`.failed`), kept for inspection and
+ * never retried, and retry notes whose journal file is long gone.
+ */
+const ASIDE_SUFFIXES = [".corrupt", ".failed", RETRY_SUFFIX];
 /** A staging file this old belongs to an owner that stopped between writing it and publishing it. */
 const STALE_STAGING_MS = 10 * 60_000;
 /** How long a set-aside entry is kept before it is removed. */
@@ -185,6 +190,48 @@ export function setAsideDeferredEntry(file: string, index: number, entry: unknow
 	return target;
 }
 
+/** Whether the journal file is still there; under the bank's lease only another owner finishing it removes it. */
+export function deferredFileExists(file: string): boolean {
+	return fs.existsSync(file);
+}
+
+function retryNotePath(file: string, index: number): string {
+	return `${file.slice(0, -ENTRY_SUFFIX.length)}#${index}${RETRY_SUFFIX}`;
+}
+
+/** Entries of `file` that already failed once and were left for one more try. */
+export function retriedEntries(file: string): Set<number> {
+	const prefix = `${path.basename(file, ENTRY_SUFFIX)}#`;
+	const retried = new Set<number>();
+	let names: string[];
+	try {
+		names = fs.readdirSync(path.dirname(file));
+	} catch (error) {
+		if (isEnoent(error)) return retried;
+		throw error;
+	}
+	for (const name of names) {
+		if (!name.startsWith(prefix) || !name.endsWith(RETRY_SUFFIX)) continue;
+		const index = Number(name.slice(prefix.length, -RETRY_SUFFIX.length));
+		if (Number.isInteger(index)) retried.add(index);
+	}
+	return retried;
+}
+
+/** Note that entry `index` of `file` failed with `error` and gets one more try at the next open. */
+export function noteRetry(file: string, index: number, error: string): void {
+	writeDurably(retryNotePath(file, index), JSON.stringify({ failedAt: new Date().toISOString(), error }));
+}
+
+/** Drop the retry note of an entry that is settled: applied, or set aside for good. */
+export function clearRetry(file: string, index: number): void {
+	try {
+		fs.unlinkSync(retryNotePath(file, index));
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
+}
+
 /** What {@link sweepRetainJournal} did. */
 export interface RetainJournalSweep {
 	/** Complete staging files of an owner that stopped before publishing them, now published. */
@@ -263,6 +310,16 @@ export function isTransientStorageError(error: unknown): boolean {
 	);
 }
 
+/**
+ * Whether `error` says this entry can never be written, whatever the state of the bank: the
+ * database rejects the row itself. Anything that is neither this nor transient is unknown, and
+ * an unknown failure gets one more try before the entry is set aside.
+ */
+export function isPermanentStorageError(error: unknown): boolean {
+	const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+	return typeof code === "string" && /^SQLITE_(CONSTRAINT|TOOBIG|MISMATCH)/.test(code);
+}
+
 /** Drop an applied entry, and the directory once it holds nothing. */
 export function removeDeferredEntry(file: string): void {
 	try {
@@ -283,8 +340,12 @@ export function deferredEntryName(file: string, index: number): string {
 	return index === 0 ? base : `${base}#${index}`;
 }
 
+const appliedTableReady = new WeakSet<Database>();
+
 /** Created on the first replay, so a bank that never had deferred work carries no extra table. */
 function ensureAppliedTable(db: Database): void {
+	if (appliedTableReady.has(db)) return;
+	appliedTableReady.add(db);
 	db.run(`
 		CREATE TABLE IF NOT EXISTS deferred_operations_applied (
 			entry TEXT PRIMARY KEY,
