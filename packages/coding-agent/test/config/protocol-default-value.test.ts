@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { cfgAdvisorEnabled, cfgAdvisorReviewMode } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgMultitaskDefaultOnStartup } from "@oh-my-pi/pi-coding-agent/multitask-mode/settings";
 import { cfgTaskIsolationEnabled, cfgTaskMaxConcurrency } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { CHILD_RUNTIME_ENV } from "../helpers/child-runtime";
 
@@ -45,6 +46,19 @@ describe("protocol hosts pin neutral values, not omp-ng's interactive defaults",
 		const result = JSON.parse(out.trim().split("\n").at(-1) ?? "{}");
 		expect(result.interactive).toEqual([true, "agent-end", true, 16]);
 		expect(result.pinned).toEqual([false, "turn", false, 32]);
+	});
+
+	it("keeps Multitask off at startup for RPC and ACP hosts while interactive sessions start in it", () => {
+		expect(cfgMultitaskDefaultOnStartup.definition.protocolDefault).toEqual(["rpc", "acp"]);
+		const interactive = Settings.isolated();
+		const host = Settings.isolated();
+		cfgMultitaskDefaultOnStartup.pinDefault(host);
+		expect(cfgMultitaskDefaultOnStartup.get(interactive)).toBe(true);
+		expect(cfgMultitaskDefaultOnStartup.get(host)).toBe(false);
+		// A host that configures it still gets what it asked for.
+		const configured = Settings.isolated({ "multitask.defaultOnStartup": true });
+		cfgMultitaskDefaultOnStartup.pinDefault(configured);
+		expect(cfgMultitaskDefaultOnStartup.get(configured)).toBe(true);
 	});
 
 	it("leaves a configured value alone", () => {

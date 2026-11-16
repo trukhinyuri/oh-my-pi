@@ -17,7 +17,10 @@ const BASE_SETTINGS = {
 	"async.enabled": false,
 	"bash.autoBackground.enabled": false,
 	"bashInterceptor.enabled": false,
-	"bash.patterns": [{ match: "rm -rf *", approval: "deny" }],
+	"bash.patterns": [
+		{ match: "rm -rf *", approval: "deny" },
+		{ match: "*pkill*omp*", approval: "prompt" },
+	],
 } as const;
 
 function emptyWorkspaceTree(cwd: string) {
@@ -139,6 +142,25 @@ describe("tools.approvalMode setting", () => {
 				settings,
 			} as AgentToolContext),
 		).rejects.toThrow(/requires approval but no interactive UI available/);
+	});
+
+	it("names the bash pattern that asks under yolo with no UI, and not the settings that cannot lift it", async () => {
+		// As in a headless subagent, which always runs in yolo mode: the pattern matched text
+		// inside a quoted argument of an otherwise harmless command.
+		const settings = approvalSettings({ "tools.approvalMode": "yolo" });
+		const refusal = bashTool()
+			.execute("yolo-pattern-prompt", { command: "echo 'the rule is only for pkill omp'" }, undefined, undefined, {
+				settings,
+			} as AgentToolContext)
+			.then(
+				() => "",
+				(error: unknown) => (error instanceof Error ? error.message : String(error)),
+			);
+		const message = await refusal;
+		expect(message).toContain("requires approval but no interactive UI available");
+		expect(message).toContain("Prompt required by bash pattern: *pkill*omp*");
+		expect(message).not.toContain("Set tools.approvalMode: yolo");
+		expect(message).not.toContain("allow to config");
 	});
 
 	it("write mode still prompts exec-tier tools", async () => {

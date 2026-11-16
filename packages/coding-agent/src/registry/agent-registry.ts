@@ -13,6 +13,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { AgentAwaits, type AgentAwaitsApi } from "./agent-awaits";
 import { oneLineLabel } from "@oh-my-pi/pi-tui/tools/task";
+import type { BackgroundRequestContract } from "@oh-my-pi/pi-tui/chat/background-request";
 
 import { MAIN_AGENT_ID, type AgentStatus, type AgentMetricsSummary } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
 export { MAIN_AGENT_ID };
@@ -63,6 +64,30 @@ export interface AgentHistorySummary {
 	nestedPatchPaths?: string[];
 }
 
+/**
+ * An agent that waits for the user: a prompt it could not show itself is waiting
+ * in, or shown by, the UI of the session it works for. Surfaces show such an
+ * agent as {@link NEEDS_INPUT_STATE} instead of its lifecycle `status`, which
+ * stays `running` (its turn is still in flight).
+ */
+export interface AgentNeedsInput {
+	kind: "approval" | "question";
+	/** One line saying what is asked. */
+	summary: string;
+	/** When the prompt was raised (ms epoch). */
+	since: number;
+}
+
+/** State name of an agent whose ref carries `needsInput`. */
+export const NEEDS_INPUT_STATE = "needs_input";
+
+/** What a surface shows for `ref`: {@link NEEDS_INPUT_STATE} while it waits for the user, else its status. */
+export function agentDisplayState(
+	ref: Pick<AgentRef, "status" | "needsInput">,
+): AgentStatus | typeof NEEDS_INPUT_STATE {
+	return ref.needsInput ? NEEDS_INPUT_STATE : ref.status;
+}
+
 export interface AgentRef {
 	id: string;
 	/** Unique per ref object, minted by the owning registry; `register`/`reopen` mint a new one. */
@@ -84,6 +109,15 @@ export interface AgentRef {
 	history?: AgentHistorySummary;
 	/** Run lifecycle milestones (launch is {@link createdAt}). */
 	lifecycle?: AgentRunLifecycle;
+	/**
+	 * Set on the agent of a Multitask background request: its job id, short title and current
+	 * state (`running | needs_input | completed | failed | cancelled`, `error` when failed).
+	 * Written by the request's controller through {@link AgentRegistry.setBackgroundRequest};
+	 * the status line and the Agent Hub only read it.
+	 */
+	backgroundRequest?: BackgroundRequestContract;
+	/** Set while the agent waits for the user's answer to a relayed prompt. */
+	needsInput?: AgentNeedsInput;
 }
 
 export type AgentRefExpectation = AgentRef | AgentSessionHandle;
@@ -156,6 +190,17 @@ export interface AgentRegistryApi {
 	staleAcceptedRuns(): AgentRef[];
 	/** Record a short activity gist for the work-aware roster. */
 	setActivity(id: string, activity: string): void;
+	/**
+	 * Write a background request's contract onto its agent's entry and announce the change
+	 * (`metadata_changed`). Local registries only: a worker's proxy does not carry it.
+	 */
+	setBackgroundRequest?(id: string, request: BackgroundRequestContract): boolean;
+	/**
+	 * Mark `id` as waiting for the user (or, with `undefined`, as no longer
+	 * waiting) and notify listeners. Optional: a registry that does not track it
+	 * loses only the state shown beside the agent.
+	 */
+	setNeedsInput?(id: string, needsInput: AgentNeedsInput | undefined): void;
 	/** Attach a live session to `id` when it still matches `expected`. */
 	attachSession(
 		id: string,
@@ -264,7 +309,7 @@ export class AgentRegistry implements AgentRegistryApi {
 	reopen(id: string, expected: AgentRef): AgentRef | undefined {
 		const current = this.#refs.get(id);
 		if (current !== expected || current.status !== "aborted" || current.session) return undefined;
-		return this.register({
+		const reopened = this.register({
 			id,
 			displayName: current.displayName,
 			kind: current.kind,
@@ -276,6 +321,9 @@ export class AgentRegistry implements AgentRegistryApi {
 			...(current.home !== undefined ? { home: current.home } : {}),
 			history: current.history,
 		});
+		// A reopened background request keeps the name it went by.
+		if (current.backgroundRequest) reopened.backgroundRequest = { ...current.backgroundRequest };
+		return reopened;
 	}
 
 	/** Attach transcript-derived identity and telemetry without changing lifecycle state. */
@@ -396,6 +444,24 @@ export class AgentRegistry implements AgentRegistryApi {
 	 * intent text can neither break the roster nor smuggle terminal escapes —
 	 * every caller is safe without sanitizing at its own call site.
 	 */
+	setBackgroundRequest(id: string, request: BackgroundRequestContract): boolean {
+		const ref = this.#refs.get(id);
+		if (!ref) return false;
+		const previous = ref.backgroundRequest;
+		if (
+			previous &&
+			previous.jobId === request.jobId &&
+			previous.title === request.title &&
+			previous.status === request.status &&
+			previous.error === request.error
+		) {
+			return true;
+		}
+		ref.backgroundRequest = { ...request };
+		this.#emit({ type: "metadata_changed", ref });
+		return true;
+	}
+
 	setActivity(id: string, activity: string): void {
 		const ref = this.#refs.get(id);
 		if (!ref) return;
@@ -404,6 +470,15 @@ export class AgentRegistry implements AgentRegistryApi {
 		ref.lastActivity = Date.now();
 		if (ref.activity === gist) return;
 		ref.activity = gist;
+	}
+
+	setNeedsInput(id: string, needsInput: AgentNeedsInput | undefined): void {
+		const ref = this.#refs.get(id);
+		if (!ref) return;
+		if (ref.needsInput === undefined && needsInput === undefined) return;
+		ref.needsInput = needsInput;
+		ref.lastActivity = Date.now();
+		this.#emit({ type: "status_changed", ref });
 	}
 
 	attachSession(

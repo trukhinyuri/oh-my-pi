@@ -9,8 +9,10 @@ import {
 } from "../electron/multitask-interaction.mjs";
 
 describe("Desktop multitask interaction", () => {
-	it("routes default Send/Enter to background only for a running multitask turn", () => {
-		expect(resolvePromptDispatch("send", true, "default", ["multitask"])).toBe("background");
+	// T16: Enter during a running turn reaches the same session; the earlier fork-on-Enter is an opt-in preference.
+	it("routes default Send/Enter to the same session and to background only under the opt-in preference", () => {
+		expect(resolvePromptDispatch("send", true, "default", ["multitask"])).toBe("steer");
+		expect(resolvePromptDispatch("send", true, "default", ["multitask"], "background")).toBe("background");
 		expect(resolvePromptDispatch("send", false, "default", ["multitask"])).toBe("send");
 		expect(resolvePromptDispatch("send", true, "default", [])).toBe("steer");
 		expect(resolvePromptDispatch("send", false, "default", [])).toBe("send");

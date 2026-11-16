@@ -1,6 +1,55 @@
 # Multitask
 
-Enable with `/multitask on` or the Multitask keyboard toggle. The status line shows the active overlay; `/multitask status` explains the current Enter behavior and `/multitask help` lists the controls.
+Multitask turns the session into a coordinator: it splits substantial work across background subagents, keeps answering you while they run, and reports each result as it arrives. It is on by default in every new session (`multitask.defaultOnStartup`). Toggle it with `/multitask on|off` or the Multitask key (Alt+Shift+M); the status line shows it together with any other mode. `/multitask status` says what Enter does right now, lists the running background requests with their states, the limit and the keys; `/multitask help` lists the controls.
+
+## One conversation
+
+Everything you type into the main composer goes to the session you are talking to — also while it is working. A correction, "continue", an answer, an approval, a skill command, an image or a keyword-only message never starts a separate session on its own.
+
+- **Enter while a turn runs** queues the message for this session. It is read at the next action boundary. Nothing that is running or queued is cancelled or skipped; a turn that is only waiting (`wait`) reads it at once.
+- **A long foreground command steps aside.** When your message arrives while a plain shell command or an eval cell runs in the foreground, that call moves to the background: it keeps running as a named job, the call returns at once, your message is read, and the command's result is delivered later, exactly once (`async.backgroundOnUserMessage`, on by default). Not moved: pty commands, commands running in the client's terminal, a synchronous task fan-out, MCP and browser tools — for these the message waits for the call to end, and nothing is killed. With `interruptMode: "wait"` nothing is moved either.
+- **Queue for later** with the follow-up key (Ctrl+Q / Ctrl+Enter), `/queue <message>` or the `=>` shorthand: the message is delivered after the turn yields.
+- **Take a message back.** A queued message the model has not read yet returns to the editor with the dequeue key (Alt+Up or Shift+Up); the key is shown next to the queued messages. After the model has read it, send a follow-up — it reaches the same session.
+- **Answer a question by typing.** While an `ask` dialog is open, a message submitted from the composer is the answer to that dialog. Tool-approval dialogs keep their explicit keys; text typed during one is a message to the main session.
+- `/multitask <prompt>` behaves like Enter. `/multitask steer <message>` always sends to this session.
+
+## Background requests
+
+A background request is separate work that runs beside the conversation: a separate agent starts from a copy of the conversation and handles only that request. Starting one is always an explicit act:
+
+| How | Notes |
+|---|---|
+| Alt+Enter (`app.multitask.background`, rebindable) | Starts the draft as a background request. Where no request can start (Multitask off, Plan, an empty draft, a focused subagent's composer) the key inserts a new line as before. |
+| `/bg <work>` | `/tan <work>` is the earlier spelling and still works. |
+| `/multitask fork <work>` | Without `<work>` it asks what the request should do and starts nothing if you give no answer. |
+
+What you see:
+
+- **One name.** The request is named by its first line (at most 60 characters; for a skill, the command as you typed it). The same name is used in the dispatch line, the status line, the Agent Hub, `/jobs` and the result.
+- **Acknowledged at dispatch.** A dispatch line is added to the transcript when the request starts: immediately when the session is idle, and at the running turn's next step boundary otherwise (the status bar confirms at once in both cases). It no longer waits for your next prompt.
+- **An honest result.** When the request ends, a result message says how: completed, failed (with the error) or cancelled. A request stopped from the Agent Hub is cancelled, not completed. The main session is told the same and reports it to you in one line.
+- **A limit.** At most `multitask.maxBackgroundRequests` (default 8) run at once in a session. A request over the limit, or one identical to a request that is still running, is refused with a message and your draft is restored. To run a second copy on purpose: `/bg --force <work>` or `/multitask fork --force <work>`.
+- **Safe endings.** `/new`, `/clear`, switching or forking the session in place, and quitting while background requests run ask for confirmation and name them. Choosing No keeps the session and the requests.
+
+Agent Hub opens each request's transcript and can steer or stop it. Skills are loaded from the submitting session and travel with the request; images travel too, including image-only input. A failed or refused dispatch returns the text and attachments to the composer; text or images added while the dispatch was pending are kept next to it.
+
+### The earlier Enter behaviour
+
+Set `multitask.enterWhileBusy` to `"background"` to make plain Enter during a running turn start a background request, as it did before (a turn that is only waiting still receives the message). `/multitask steer`, `/queue` and the follow-up key then remain the ways to reach the running session. The default is `"steer"`.
+
+## What does not change
+
+Turning Multitask off leaves Enter as it is: it reaches the running session. Idle Enter starts a normal turn. Built-in commands, side questions, shell and Python input and extension commands keep their local meaning. A focused subagent's composer talks to that subagent. Input queued during compaction keeps its destination.
+
+## Plan and suspended modes
+
+Plan (including paused Plan) never starts a background request: Enter stays in planning, and the explicit background key and commands are refused. Keep planning, then approve **Build in Parallel** to execute. Vibe suspends Multitask; a suspended overlay starts no background requests. Enabling the overlay does not replace the existing mode composition or tool/approval gates.
+
+A restored paused Plan is labelled `Plan (paused)`, not advertised as active read-only planning. Its normal tools remain available; explicitly selecting Plan resumes the write gate. Background requests remain unavailable while that saved Plan owns the conversation.
+
+## Desktop client
+
+The desktop client follows the same rule; its keys and buttons are described in [multitask-desktop.md](multitask-desktop.md). Reading stored tool-output captures over ACP is described in [artifact-read.md](artifact-read.md).
 
 ## ACP negotiation
 
@@ -9,30 +58,6 @@ Clients must negotiate the top-level `initialize._meta.omp` object instead of in
 Prepared queue claims are connection-local: source and child must be loaded in the same ACP process. A client that uses a separate process per independent task may fork, close the still-idle child on the originating connection, then load its durable journal on the child connection. Do not load the same writable child in two processes.
 
 An existing frontend store may own **unprepared** inputs and attachments before engine admission. It must not also dispatch a copy after the engine has acknowledged ownership. Treat ambiguous admission or interrupted execution as unknown, not as permission to replay. Live queues, approvals and active turns are not restored merely by loading a journal.
-
-
-## Send another request while working
-
-In the main TUI, normal Enter while a turn is running starts a separate background request when Multitask is active. It uses the existing `/tan` session-fork lifecycle: the parent keeps running, the child inherits its conversation context and existing tools/approval policies, and the composer remains available. The new request is not added to the parent's steering queue.
-
-A parent that is only waiting is not busy: when every unfinished call of its current tool batch is an interruptible wait (for example `wait`), Enter steers the parent instead. The wait returns `interrupted: true` and the parent reads the message at once rather than a child answering in its place. A batch that still has other work — a running or not-yet-started call that steering cannot cut short — keeps forking.
-
-- `/multitask steer <message>` explicitly amends the parent turn.
-- `/queue <message>`, queue shorthand (`=>` / `->`), and the configured follow-up key queue work for a later yield instead of creating a child.
-- `/multitask fork <work>` forks explicitly.
-- Agent Hub opens each task's transcript and supports direct steering or stopping that task. Existing cards and the pinned agent list continue to show real task activity.
-
-Built-in commands, side questions, shell/Python input and extension commands keep their local meaning. Skills are loaded using the submitting session's skill registry and their contents travel with the independent request. Images travel with the request, including image-only input. A failed or refused dispatch returns the text and attachments to the composer; text or images added while dispatch was pending are retained alongside it.
-
-Image-only Enter expands the editor's attachment chip into its wire marker (for example, `[Image #1]`) without requiring prose. Deleting that last chip and pressing Enter does not revive stale bytes retained in the editor's pending-image buffer.
-
-Turning Multitask off keeps ordinary Enter steering unchanged. Idle Enter still starts a normal parent turn. A focused subagent's composer still talks to that subagent. Approval replies and input queued during compaction keep their existing destinations.
-
-## Plan and suspended modes
-
-Plan (including paused Plan) never turns Enter into a mutating background request. Keep planning, then approve **Build in Parallel** to execute. Vibe suspends Multitask; suspended overlays do not change Enter routing. Enabling the overlay does not replace the existing mode composition or tool/approval gates.
-
-A restored paused Plan is labelled `Plan (paused)`, not advertised as active read-only planning. Its normal tools remain available; explicitly selecting Plan resumes the write gate. Independent Multitask forks remain unavailable while that saved Plan owns the conversation.
 
 ## Start Multitasking from the desktop queue
 
@@ -45,27 +70,3 @@ A request already claimed by parent preparation is busy and cannot transfer: alr
 Dispatch acknowledges only the child's real admission, then `_omp/queue/completed` reports its final `stopReason` or error under the child's session ID. Fatal provider errors are explicit: ordinary prompt responses carry `_meta.ompError` and `_meta.ompStopReason: "error"`; transferred completion notifications carry `error` and `fatal: true`. An ACP `end_turn` alone is not proof of success.
 
 The parent turn is never restarted or cancelled. Independent desktop forks use `session/fork` with `_meta.ompIndependent: true`, including when the source is idle. Their repaired snapshots pair pending parent tool calls with explicit unknown-outcome results and remove the parent's Goal slot durably, so reopening cannot restore its autonomous Goal. Live permission and Loop controllers are fresh runtime state, not copied from the parent. Ordinary explicit idle session forks retain their existing semantics. ACP Default/Plan and the Multitask/Psi overlays are written to that same session mode set, including its composed-tool baseline, before the client is acknowledged, and a reopened session restores them before it reports config or accepts a prompt. An explicit off stays off. A saved Plan whose feature is now disabled stays read-only and is not rewritten to Default; a persisted Goal is not executed. Either blocks a prompt until the operator explicitly chooses Default or Plan, which is the only path that clears an incompatible Goal slot. Vibe is not restored as the default mode.
-
-## Artifact read
-
-`_omp/artifacts/read` pages stored bytes for one explicitly loaded session. Require `initialize._meta.omp.artifactRead === true`. Parameters are `sessionId`, numeric `artifactId`, optional `offset`, `maxBytes` (default 32768, maximum 1048576), `ifVersion` and `ifOwnerSessionId`. Paths, URLs, omitted owners, symlinks and non-regular files are refused. The file is resolved only through that session's canonical `SessionManager.getArtifactPath`; it never scans other sessions. Ownership is resolved separately from the allocator (`getArtifactOwnerSessionId`) and is never filled in with the loaded session.
-
-The response is `{sessionId, ownerSessionId, artifactId, encoding:"base64", data, offset, nextOffset, totalBytes, eof, version}`. `ownerSessionId` is the canonical allocator owner of that capture, or `null` when it cannot be attributed. Decode and assemble the byte pages before interpreting UTF-8, or use a streaming `TextDecoder`, so BOM, CRLF, ANSI and split multibyte sequences remain intact. Carry the returned `version` as `ifVersion` on subsequent pages; a changed file or session fails instead of returning a mixed capture. `eof` means the end of the current stored file, not that a streaming job or its source is complete. No private path is returned.
-
-The bytes are the stored capture, not a promise of exhaustive source coverage. Keep `sourceCoverage`, `artifactElidedBytes` and capture failures visible; reading a sampled file to EOF does not turn it into a full source. Only enable open/copy when the originating session and managed artifact ID are known.
-
-For exact text copies that retain an initial UTF-8 BOM, construct the streaming decoder with `{ignoreBOM:true}`. The transport itself never decodes or removes stored bytes.
-
-Protocol handles can survive a durable conversation switch, so a handle is never an owner. For a tool card, pin `ifOwnerSessionId` to the `ownerSessionId` of the card's `artifactRef` (below). The reader compares it with the allocator's owner of that id in the loaded namespace: a different owner fails with `Artifact owner session conflict.`, an unknown owner with `Artifact ownership cannot be established for this session.`, both before any capture byte is read. An unpinned read inspects whatever the loaded session stores under that id; its `ownerSessionId` (possibly `null`) is not evidence that an old card belongs to it.
-
-This changes the earlier contract of the same `artifactRead` flag: `ownerSessionId` used to echo the loaded session and is now the allocator's owner or `null`. Clients must accept `null`, must not pin the loaded session id or the protocol handle, and must expect a pin that once matched the loaded session to fail for legacy, fork-copied or merged captures.
-
-### Capture owner
-
-The owner is the session whose artifact namespace issued the id. A subagent that adopted its parent's artifact manager allocates under the parent's id, not its own journal id. Before its first id, the allocator writes `<artifacts dir>/.artifact-owner.json` (`{version:1, ownerSessionId, ownedFrom}`) and never issues an id below `ownedFrom`; ids at or above it keep that owner after a restart. Everything already in the directory stays unattributed (`null`): captures a fork copied from its source, a seance source's reserved ids, and captures written before this record existed. A session that moves into a bucket keeps its record unchanged only when every id there arrived with it; otherwise (a stale writer's capture, a legacy file, an id left behind, or the bucket's own record) the record is rebased past the highest id on either side, so those ids stay unattributed and are never reissued. The record attributes a namespace, not a tool call.
-
-### Capture references
-
-When `initialize._meta.omp.artifactRef === true`, a live terminal `tool_call_update` names its stored capture in `update._meta.omp.artifactRef = {artifactId, ownerSessionId}`. It is present only when the result's metadata reports that id (`truncation.artifactId`, else the column-recovery artifact, with no `artifactError`) and the allocator issued it during that same tool invocation with a known owner. Invocations are told apart by identity, not by `toolCallId`: a call id reused across turns or by a concurrent call, a result that only names another invocation's capture, a copied or reused result object, and owner fields supplied by the model or an MCP server never yield a reference to another invocation's capture. One numeric id issued in one invocation by two allocators (for example a subagent's adopted manager and its parent's relocated successor) is ambiguous and yields none. `notification._meta` is unchanged.
-
-References are live-only. Progress updates and replayed history (`session/load`) carry none, because persisted results have no allocator record. A client may persist a reference it observed live and pin later reads with it; it must not infer the owner of a replayed card from the current conversation or protocol handle.

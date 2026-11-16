@@ -159,6 +159,7 @@ import planModeApprovedPrompt from "../prompts/system/plan-mode-approved.md" wit
 import planModeCompactInstructionsPrompt from "../prompts/system/plan-mode-compact-instructions.md" with { type: "text" };
 import type { AgentHubRegistry } from "@oh-my-pi/pi-tui/overlays/agent-hub-types";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import type { AsyncJob } from "../async/job-manager";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { AgentCostSnapshot } from "@oh-my-pi/pi-tui/overlays/agent-hub-projection";
 import { sumSubagentTreeCost } from "./agent-hub-runtime";
@@ -401,7 +402,13 @@ import {
 	getInspectableSubagentCount,
 	getRunningSubagentBadgeAgentIds,
 	getRunningSubagentBadgeRegistry,
+	pinnedHudExpandedByDefault,
 } from "@oh-my-pi/pi-tui/overlays/running-subagent-badge";
+import {
+	type BackgroundRequestView,
+	backgroundRequestOfAgent,
+	collectBackgroundRequests,
+} from "@oh-my-pi/pi-tui/chat/background-request";
 import { type ObservableSession, SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import { createSessionTeardown, type SessionTeardown } from "./session-teardown";
 import { sanitizeStatusText } from "@oh-my-pi/pi-tui/chrome/shared";
@@ -515,7 +522,18 @@ import { cfgGoalContinuationModes, cfgGoalEnabled } from "../goals/settings";
 import { goalContinuationActivity } from "../goals/state";
 import { composeOverlayTools, overlayAdmission, type BaseModeId, type OverlayModeId } from "./mode-composition";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
-import { cfgMultitaskAutoIsolate, cfgMultitaskDefaultOnStartup, cfgMultitaskEnabled } from "../multitask-mode/settings";
+import {
+	type BackgroundRequestOptions,
+	parseBackgroundRequestArgs,
+	titleOfBackgroundRequest,
+} from "../multitask-mode/background-request";
+import {
+	cfgMultitaskAutoIsolate,
+	cfgMultitaskDefaultOnStartup,
+	cfgMultitaskEnabled,
+	cfgMultitaskEnterWhileBusy,
+	cfgMultitaskMaxBackgroundRequests,
+} from "../multitask-mode/settings";
 import { cfgStreamRedactPatterns } from "../stream/settings";
 import { cfgSttEnabled } from "../stt/settings";
 import { combine, type SettingValueOf } from "../config/registry";
@@ -4134,6 +4152,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.isKnownSlashCommand(text)) {
 			return () => {};
 		}
+		this.#acknowledgeFailedBackgroundRequests();
 		const signature = `${text}\u0000${imageCount}`;
 		this.locallySubmittedUserSignatures.add(signature);
 		let disposed = false;
@@ -4147,6 +4166,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	async withLocalSubmission<T>(text: string, fn: () => Promise<T>, options?: { imageCount?: number }): Promise<T> {
 		const dispose = this.recordLocalSubmission(text, options?.imageCount ?? 0);
 		try {
+			// Notes of background requests dispatched during this turn travel with the user's message.
+			await this.#tanCommandController.flushDispatchNotes("user-message");
 			return await fn();
 		} catch (err) {
 			dispose();
@@ -5199,9 +5220,55 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 		}
 		const costChanged = this.statusLine.setSubagentTreeCost(treeCost);
-		const changed = agentsChanged || costChanged || inspectableChanged;
+		// Background requests by state, for the status line: read-only, from the
+		// same registry plus this session's own job rows (a guest mirrors neither).
+		const backgroundRequests = this.collabGuest ? [] : this.#backgroundRequestsForStatusLine();
+		const requestsChanged = this.statusLine.setBackgroundRequests(backgroundRequests);
+		// The badge sync can run while the mode is still being constructed, before its controllers exist.
+		this.#eventController?.noteBackgroundRequests(backgroundRequests);
+		const changed = agentsChanged || costChanged || inspectableChanged || requestsChanged;
 		if (changed && options.requestRender !== false) this.ui.requestRender();
 		return changed;
+	}
+
+	/** Agents of failed background requests the user has since written past; see {@link #backgroundRequestsForStatusLine}. */
+	#acknowledgedFailedRequests = new Set<string>();
+	/** Jobs whose result had not reached the conversation at the last sync: their card is not shown yet. */
+	#unreadBackgroundJobIds = new Set<string>();
+
+	/**
+	 * The background requests the status line summarizes. Beyond the live and undelivered ones,
+	 * a FAILED request stays in the summary after its result card was shown, until the user
+	 * submits their next message: a failure must not vanish the moment it is delivered.
+	 * (A request that needs input stays for as long as it is in that state.)
+	 */
+	#backgroundRequestsForStatusLine(): BackgroundRequestView[] {
+		const refs = AgentRegistry.global().list();
+		const views = collectBackgroundRequests({
+			agents: refs,
+			jobs: this.session.getAsyncJobSnapshot({ recentLimit: 50 }),
+		});
+		this.#unreadBackgroundJobIds = new Set(views.filter(view => view.unread).map(view => view.jobId));
+		for (const ref of refs) {
+			if (ref.backgroundRequest?.status !== "failed" || this.#acknowledgedFailedRequests.has(ref.id)) continue;
+			if (views.some(view => view.agentId === ref.id)) continue;
+			const view = backgroundRequestOfAgent(ref);
+			if (view?.status === "failed") views.push(view);
+		}
+		return views;
+	}
+
+	/** The user submitted a message: failed requests whose card they have seen leave the summary. */
+	#acknowledgeFailedBackgroundRequests(): void {
+		let changed = false;
+		for (const ref of AgentRegistry.global().list()) {
+			const request = ref.backgroundRequest;
+			if (request?.status !== "failed" || this.#acknowledgedFailedRequests.has(ref.id)) continue;
+			if (request.jobId && this.#unreadBackgroundJobIds.has(request.jobId)) continue;
+			this.#acknowledgedFailedRequests.add(ref.id);
+			changed = true;
+		}
+		if (changed) this.syncRunningSubagentBadge();
 	}
 
 	/**
@@ -5407,6 +5474,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		// signature is cleared by `EventController`, so this replay is a no-op
 		// post-streaming and cannot duplicate.
 		this.#replayOptimisticUserMessage();
+		// A background request's card whose note the model has not received yet is not in the
+		// replayed messages either.
+		this.#tanCommandController.repaintHeldDispatchCards();
 	}
 
 	#replayOptimisticUserMessage(): void {
@@ -5977,7 +6047,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (mode === "off") return undefined;
 		const sessions = this.#observerRegistry.getSessions();
 		const running = sessions.filter(isHudSubagent);
-		const expanded = this.#pinnedHudOverride ?? (mode === "full" || this.multitaskModeEnabled);
+		// Multitask expands the HUD only while it is in effect: armed but suspended (under Vibe) it must not.
+		const expanded =
+			this.#pinnedHudOverride ??
+			pinnedHudExpandedByDefault(mode, this.multitaskModeEnabled, this.multitaskModeSuspended);
 		const livePreview = cfgDisplaySubagentLivePreview.get(settings);
 		const hubKey = appKey(this.keybindings, "app.agents.hub") || undefined;
 		const lines = renderSubagentHudLines(sessions, this.ui?.terminal?.columns ?? 120, expanded, livePreview, hubKey);
@@ -7910,7 +7983,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.showStatus(
 					this.planModeEnabled || this.planModePaused
 						? "Multitask enabled with Plan. Enter stays in planning; approve Build in Parallel to execute."
-						: `Multitask enabled. While running, Enter starts a separate background request (a turn that is only waiting receives it as a steer); /multitask steer amends this turn, ${appKey(this.keybindings, "app.message.followUp")} or /queue queues it. Open Agent Hub to view or control each task.`,
+						: `Multitask enabled. ${this.#multitaskEnterDescription()}. ${appKey(this.keybindings, "app.multitask.background")} or /bg <work> starts a separate background request; ${appKey(this.keybindings, "app.message.followUp")} or /queue queues a message for after this turn. Open Agent Hub to view or control each task.`,
 				);
 			}
 		})();
@@ -7949,6 +8022,37 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
+	/** What plain Enter does right now, in the user's words (status, help and the enable notice share it). */
+	#multitaskEnterDescription(): string {
+		if (this.planModeEnabled || this.planModePaused) return "Enter stays in planning (no background dispatch)";
+		const overlayActive = this.multitaskModeEnabled && !this.multitaskModeSuspended;
+		if (overlayActive && cfgMultitaskEnterWhileBusy.get(this.session.settings) === "background") {
+			return "Enter while a turn runs starts a separate background request (multitask.enterWhileBusy: background); a turn that is only waiting receives it";
+		}
+		return "Enter while a turn runs sends the message to this session: it is read at the next action boundary and nothing running is cancelled";
+	}
+
+	/** This session's background requests still known to the job manager, running first. */
+	#backgroundRequests(): Array<{ jobId: string; title: string; status: AsyncJob["status"] }> {
+		const manager = this.session.asyncJobManager;
+		if (!manager) return [];
+		const ownerId = this.session.getAgentId() ?? MAIN_AGENT_ID;
+		return manager
+			.getAllJobs({ ownerId })
+			.filter(job => job.request !== undefined)
+			.sort((a, b) => Number(b.status === "running") - Number(a.status === "running") || a.startTime - b.startTime)
+			.map(job => ({
+				jobId: job.id,
+				title: job.label || titleOfBackgroundRequest(job.request ?? ""),
+				status: job.status,
+			}));
+	}
+
+	/** Running background requests, for the confirmations that would cancel them. */
+	runningBackgroundRequests(): Array<{ jobId: string; title: string }> {
+		return this.#backgroundRequests().filter(request => request.status === "running");
+	}
+
 	async handleMultitaskModeCommand(
 		initialPrompt?: string,
 		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
@@ -7957,7 +8061,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const lower = raw.toLowerCase();
 		if (lower === "help") {
 			this.showStatus(
-				"Multitask: Enter starts an independent background request while a turn runs; a turn that is only waiting (e.g. `wait`) receives it as a steer. /multitask steer <message> amends the parent; /queue <message> queues after it yields. /multitask fork <work> forks explicitly. Plan keeps Enter read-only; approve Build in Parallel to execute. /multitask on|off|status; Agent Hub previews, steers and stops individual tasks.",
+				`Multitask: one conversation. ${this.#multitaskEnterDescription()}. A separate background request is an explicit act: ${appKey(this.keybindings, "app.multitask.background")}, /bg <work> or /multitask fork <work> (add --force to repeat one that is still running; at most ${cfgMultitaskMaxBackgroundRequests.get(this.session.settings)} run at once). /multitask steer <message> always sends to this session; /queue <message> or ${appKey(this.keybindings, "app.message.followUp")} queues for after the turn; ${appKey(this.keybindings, "app.message.dequeue")} takes a queued message back into the editor. Plan keeps Enter read-only; approve Build in Parallel to execute. /multitask on|off|status; the setting multitask.enterWhileBusy (steer|background) chooses what Enter does. Agent Hub previews, steers and stops individual tasks.`,
 			);
 			return false;
 		}
@@ -7967,8 +8071,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (lower === "status") {
 			const autoIsolate =
 				cfgMultitaskAutoIsolate.get(this.session.settings) && cfgTaskIsolationEnabled.get(this.session.settings);
+			const requests = this.#backgroundRequests();
+			const cap = cfgMultitaskMaxBackgroundRequests.get(this.session.settings);
+			const requestList =
+				requests.length === 0
+					? "none"
+					: requests.map(request => `"${request.title}" (${request.jobId}): ${request.status}`).join("; ");
 			this.showStatus(
-				`Multitask: ${this.multitaskModeSuspended ? "suspended by vibe" : this.multitaskModeEnabled ? "on" : "off"} · Enter: ${this.planModeEnabled || this.planModePaused ? "planning (no background dispatch)" : this.multitaskModeEnabled && !this.multitaskModeSuspended ? "background request while running, steer while waiting" : "steer while running"} · /multitask steer · /queue · /multitask help · running subagents: ${this.#runningSubagentCount} · maxConcurrency: ${cfgTaskMaxConcurrency.get(this.session.settings)} · autoIsolate: ${autoIsolate ? "on" : "off"}`,
+				`Multitask: ${this.multitaskModeSuspended ? "suspended by vibe" : this.multitaskModeEnabled ? "on" : "off"} · ${this.#multitaskEnterDescription()} · background requests (${requests.filter(request => request.status === "running").length} of ${cap} running): ${requestList} · keys: background ${appKey(this.keybindings, "app.multitask.background")} (/bg), queue ${appKey(this.keybindings, "app.message.followUp")} (/queue), take back ${appKey(this.keybindings, "app.message.dequeue")}, toggle ${appKey(this.keybindings, "app.multitask.toggle")} · /multitask steer · /multitask help · running subagents: ${this.#runningSubagentCount} · maxConcurrency: ${cfgTaskMaxConcurrency.get(this.session.settings)} · autoIsolate: ${autoIsolate ? "on" : "off"}`,
 			);
 			return false;
 		}
@@ -8013,7 +8123,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			return false;
 		}
 		if (lower === "fork" || lower.startsWith("fork ")) {
-			const work = raw.slice(4).trim() || "Continue executing the current task in the background.";
+			const forkArgs = parseBackgroundRequestArgs(raw.slice(4));
+			let work = forkArgs.work;
+			// The mode gates answer first and at once: a request Plan or Vibe refuses is never asked about.
 			if (this.planModeEnabled || this.planModePaused) {
 				this.#warnPlanModeBlocks();
 				return false;
@@ -8022,11 +8134,26 @@ export class InteractiveMode implements InteractiveModeContext {
 				this.showWarning("Exit vibe mode first.");
 				return false;
 			}
+			if (!work && !input?.images?.length) {
+				// Never invent the work: ask for it, and start nothing when no answer is given.
+				work =
+					(await this.showHookInput("Background request: what should it do?", "Describe the work"))?.trim() ?? "";
+				if (!work) {
+					this.showStatus("No background request started. Usage: /multitask fork <work> (or /bg <work>).");
+					return false;
+				}
+			}
 			if (!this.multitaskModeEnabled) {
 				await this.#enterMultitaskMode();
 				if (!this.multitaskModeEnabled) return false;
 			}
-			return await this.handleTanCommand(work, input?.images);
+			if (!work) {
+				return await this.handleTanCommand("User submitted the attached images without text.", input?.images, {
+					title: "Attached images",
+					force: forkArgs.force,
+				});
+			}
+			return await this.handleTanCommand(work, input?.images, ...(forkArgs.force ? [{ force: true }] : []));
 		}
 		if (lower === "build" || lower.startsWith("build ")) {
 			if (overlayAdmission(this.#baseMode(), "multitask") === "suspend") {
@@ -8113,6 +8240,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		const fileCommand = this.session.slashCommands?.find(cmd => cmd.name === "multitask" || cmd.name === "mt");
 		if (fileCommand) {
 			promptText = renderFileSlashCommand(fileCommand, raw);
+		}
+		// `/multitask <prompt>` behaves like Enter: with `multitask.enterWhileBusy: "background"` a
+		// prompt sent during a running turn starts a background request; otherwise it reaches this session.
+		if (this.#inputController.enterStartsBackgroundRequest()) {
+			await this.#inputController.submitBackgroundRequest(promptText, input?.images, input?.imageLinks);
+			return true;
 		}
 		if (isKnownSkillCommand(this, promptText)) {
 			await invokeSkillCommandFromText(this, promptText, "steer", {
@@ -9646,6 +9779,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		const signal = this.#beginClose();
 		// Reversible decisions first: nothing has been stopped yet, so a refusal
 		// leaves the session exactly as it was.
+		if (options?.cancellable !== false && !(await this.confirmEndingBackgroundRequests("Quit", signal))) {
+			this.#abandonClose();
+			if (this.shutdownRequested) void this.checkShutdownRequested();
+			return;
+		}
 		if (options?.cancellable !== false && !(await this.session.confirmClose(signal))) {
 			this.#abandonClose();
 			this.showStatus("Session close cancelled");
@@ -10665,7 +10803,25 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * session like {@link handleClearCommand}, then honors `plan.defaultOnStartup`
 	 * as launch does. Internal resets keep calling handleClearCommand directly.
 	 */
+	/**
+	 * Leaving the conversation cancels its running background requests. Never silently: name
+	 * them and ask. Resolves `false` when the user keeps the session (nothing was stopped).
+	 */
+	async confirmEndingBackgroundRequests(action: string, signal?: AbortSignal): Promise<boolean> {
+		const running = this.runningBackgroundRequests();
+		if (running.length === 0) return true;
+		const names = running.map(request => `"${request.title}" (${request.jobId})`).join(", ");
+		const confirmed = await this.showHookConfirm(
+			`${action}: ${running.length} background request${running.length === 1 ? " is" : "s are"} still running`,
+			`${names}. ${action} cancels ${running.length === 1 ? "it" : "them"}; choose No to stay in this session and let ${running.length === 1 ? "it" : "them"} finish.`,
+			signal ? { signal } : undefined,
+		);
+		if (!confirmed) this.showStatus(`${action} cancelled: background requests keep running.`);
+		return confirmed;
+	}
+
 	async handleNewCommand(): Promise<void> {
+		if (!(await this.confirmEndingBackgroundRequests("New session"))) return;
 		const previousSessionId = this.sessionManager.getSessionId();
 		await this.handleClearCommand();
 		if (this.sessionManager.getSessionId() === previousSessionId) return;
@@ -10676,7 +10832,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#commandController.handleFreshCommand();
 	}
 
-	handleResetContextCommand(): Promise<void> {
+	async handleResetContextCommand(): Promise<void> {
+		if (!(await this.confirmEndingBackgroundRequests("Clear context"))) return;
 		return this.#commandController.handleResetContextCommand();
 	}
 
@@ -10688,6 +10845,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async handleForkCommand(placement?: "pane" | "window"): Promise<void> {
 		if (this.#vibeSessionTransitionBlocked()) return;
+		// An in-place fork moves this view to the new session; a pane or window leaves it running.
+		if (!placement && !(await this.confirmEndingBackgroundRequests("Fork session"))) return;
 		if (!placement) {
 			await this.#btwController.dispose();
 			this.#omfgController.dispose();
@@ -11102,8 +11261,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#btwController.start(question, images, title);
 	}
 
-	handleTanCommand(work: string, images?: ImageContent[]): Promise<boolean> {
-		return this.#tanCommandController.start(work, images);
+	handleTanCommand(work: string, images?: ImageContent[], options?: BackgroundRequestOptions): Promise<boolean> {
+		return this.#tanCommandController.start(work, images, options);
 	}
 
 	hasActiveBtw(): boolean {
@@ -11158,6 +11317,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		sessionId: string,
 		images?: ImageContent[],
 	): Promise<void> {
+		// The branch becomes the session: its running background requests would be cancelled.
+		if (!(await this.confirmEndingBackgroundRequests("Branch session"))) return;
 		try {
 			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images);
 			if (result.cancelled) {

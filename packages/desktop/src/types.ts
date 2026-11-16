@@ -250,7 +250,33 @@ export interface PsiScenarioTimelineItem {
 	timestamp: number;
 }
 
+/**
+ * A background request as its parent thread shows it: created the moment it is dispatched and updated
+ * until the child session's turn ends. `unknown` means the hand-over could not be confirmed.
+ */
+export interface BackgroundRequestTimelineItem {
+	kind: "background_request";
+	id: string;
+	/** First line of the request; the same name the child session carries. */
+	title: string;
+	status: "starting" | "running" | "completed" | "failed" | "cancelled" | "unknown";
+	/** The child session, once it exists. */
+	childSessionId?: string;
+	error?: string;
+	/** Set when starting this request turned an overlay on for the parent session. */
+	enabledOverlay?: OmpOverlayMode;
+	timestamp: number;
+	completedAt?: number;
+}
+
+/** Extensions the connected agent advertised in `initialize._meta.omp`. */
+export interface OmpAgentCapabilities {
+	independentFork: boolean;
+	preparedQueueTransfer: boolean;
+}
+
 export type OmpTimelineItem =
+	| BackgroundRequestTimelineItem
 	| UserTimelineItem
 	| AssistantTimelineItem
 	| ToolCallTimelineItem
@@ -597,6 +623,10 @@ export interface OmpBootstrapState {
 	currentThinkingId: OmpThinkingLevel;
 	approvalMode: OmpApprovalMode;
 	serviceTier: OmpServiceTier;
+	/** Desktop preference: what plain Enter does while a turn runs with Multitask on. Default "steer". */
+	multitaskEnterWhileBusy?: "steer" | "background";
+	/** Absent or all-false until an agent that advertises the extensions is connected. */
+	capabilities?: OmpAgentCapabilities;
 	models: OmpModelOption[];
 	thinkingOptions: OmpThinkingOption[];
 	availableCommands: OmpAvailableCommand[];
@@ -650,7 +680,18 @@ export interface OmpDesktopBridge {
 	createSession: (cwd: string, projectId?: string) => Promise<{ sessionId: string; bootstrap: OmpBootstrapState }>;
 	loadSession: (sessionId: string, cwd: string) => Promise<{ sessionId: string; timeline: OmpTimelineItem[] }>;
 	forkSession: (sessionId: string, cwd: string) => Promise<{ sessionId: string }>;
-	deleteSession: (sessionId: string) => Promise<{ success: boolean }>;
+	/**
+	 * Deleting a session that still has running background requests returns `needsConfirmation` and
+	 * deletes nothing until the caller repeats the call with an explicit `backgroundRequests` decision.
+	 */
+	deleteSession: (
+		sessionId: string,
+		options?: { backgroundRequests?: "cancel" | "keep" },
+	) => Promise<{
+		success: boolean;
+		needsConfirmation?: boolean;
+		runningBackgroundRequests?: Array<{ sessionId: string; title: string }>;
+	}>;
 	renameSession: (sessionId: string, title: string) => Promise<{ success: boolean }>;
 	pinSession: (sessionId: string, pinned: boolean) => Promise<{ pinnedSessionIds: string[] }>;
 	searchSessions: (
@@ -674,7 +715,16 @@ export interface OmpDesktopBridge {
 		attachments?: UserAttachment[];
 		mode?: "send" | "steer" | "queue" | "background";
 		queuedText?: string;
-	}) => Promise<{ stopReason?: string; outcome?: string; error?: string; sessionId?: string }>;
+	}) => Promise<{
+		stopReason?: string;
+		outcome?: string;
+		error?: string;
+		sessionId?: string;
+		/** Parent-thread item of a started background request. */
+		requestItemId?: string;
+		/** Overlay that had to be turned on for the parent to start the background request. */
+		enabledOverlay?: OmpOverlayMode;
+	}>;
 	cancelTurn: (sessionId: string) => Promise<void>;
 	setConfigOption: (params: {
 		sessionId: string;

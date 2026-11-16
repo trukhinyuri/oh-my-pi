@@ -3,6 +3,8 @@ import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { type Component, Loader, TERMINAL } from "@oh-my-pi/pi-tui";
+import { asyncResultJobs, asyncResultOutcome } from "@oh-my-pi/pi-tui/chat/async-result-outcome";
+import { type BackgroundRequestView, backgroundRequestStateName } from "@oh-my-pi/pi-tui/chat/background-request";
 import { formatDuration, isRecord, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { extractTextContent } from "../../commit/utils";
@@ -143,11 +145,15 @@ function nativeTaskJobToast(message: { role: string; customType?: string; detail
 	const details = message.details as AsyncResultJob & { jobs?: AsyncResultJob[] };
 	const jobs = details.jobs && details.jobs.length > 0 ? details.jobs : [details];
 	if (!jobs.every(job => job.type === "task")) return;
-	if (jobs.length > 1) return `${jobs.length} background tasks completed`;
+	if (jobs.length > 1) return `${jobs.length} background tasks finished`;
 	const job = jobs[0]!;
 	const name = sanitizeText(job.label ?? job.jobId ?? "task").trim() || "task";
 	const took = typeof job.durationMs === "number" ? ` · ${formatDuration(job.durationMs)}` : "";
-	return `Background task ${name} completed${took}`;
+	// The real outcome, and a background request by its title rather than its job label.
+	const outcome = asyncResultOutcome(asyncResultJobs(message)[0] ?? {});
+	if (outcome.title) return `${outcome.heading} — ${sanitizeText(outcome.title)}${took}`;
+	const state = outcome.status === "failed" || outcome.status === "cancelled" ? outcome.status : "completed";
+	return `Background task ${name} ${state}${took}`;
 }
 
 function exposesRawPartialJson(toolName: string, rawInput: boolean, tool: unknown): boolean {
@@ -1355,6 +1361,9 @@ export class EventController {
 				return;
 			}
 			this.#renderedCustomMessages.add(signature);
+			if (event.message.role === "custom" && event.message.customType === "async-result") {
+				this.#announceBackgroundResults(event.message);
+			}
 			this.#resetReadGroup();
 			// A directly-invoked `/skill:` or writable-collab custom prompt is the
 			// run's initiating message (user attribution): seed the prompt→yield
@@ -3118,6 +3127,67 @@ export class EventController {
 	}
 	async #handleTodoAutoClear(_event: Extract<AgentSessionEvent, { type: "todo_auto_clear" }>): Promise<void> {
 		await this.ctx.reloadTodos();
+	}
+
+	/**
+	 * A delivered `async-result`: refresh the status line's background-request
+	 * counts (a delivered result is no longer unread), and notify for each
+	 * background request in it when no parent turn carries the news. A delivery
+	 * that starts or continues a parent turn is announced by that turn's own
+	 * end, so the user is told once, not twice.
+	 */
+	#announceBackgroundResults(message: { details?: unknown }): void {
+		// Partial hosts (replay, embedding) may not carry the status-line sync.
+		this.ctx.syncRunningSubagentBadge?.();
+		if (this.ctx.session.isStreaming) return;
+		for (const job of asyncResultJobs(message)) {
+			const outcome = asyncResultOutcome(job);
+			if (outcome.title === undefined) continue;
+			this.sendBackgroundRequestNotification({ title: outcome.title, status: outcome.status, error: outcome.error });
+		}
+	}
+
+	/** Job ids already announced as waiting for input, so a repeated registry sync does not repeat the toast. */
+	#announcedNeedsInput = new Set<string>();
+
+	/**
+	 * The session's current background requests, as the status-line sync
+	 * collected them: a request that has just started waiting for input is
+	 * announced once (again only after it left that state and re-entered it).
+	 */
+	noteBackgroundRequests(requests: readonly BackgroundRequestView[]): void {
+		const waiting = new Set<string>();
+		for (const request of requests) {
+			if (request.status !== "needs_input") continue;
+			waiting.add(request.jobId);
+			if (this.#announcedNeedsInput.has(request.jobId)) continue;
+			this.sendBackgroundRequestNotification(request);
+		}
+		this.#announcedNeedsInput = waiting;
+	}
+
+	/**
+	 * The terminal/desktop notification a finished turn sends, for a background
+	 * request: titled by the request, the outcome as its body. Every outcome,
+	 * failure included, follows `completion.notify`; `PI_NOTIFICATIONS=off`
+	 * is honoured by the terminal layer.
+	 */
+	sendBackgroundRequestNotification(request: Pick<BackgroundRequestView, "title" | "status" | "error">): void {
+		// Warp's structured protocol drives its own completion UX (see below).
+		if (isWarpCliAgentProtocolActive()) return;
+		const failed = request.status === "failed";
+		// Every outcome of a background request, a failure included, follows `completion.notify`:
+		// the user is not watching background work, so silence on failure is the reported pain.
+		// `error.notify` keeps governing failed foreground turns.
+		if (cfgCompletionNotify.get(settings) === "off") return;
+		const state = backgroundRequestStateName(request.status);
+		const outcome = `${state.charAt(0).toUpperCase()}${state.slice(1)}`;
+		TERMINAL.sendNotification({
+			title: sanitizeText(request.title).trim() || "Background request",
+			body: failed && request.error ? `${outcome}: ${sanitizeText(request.error)}` : outcome,
+			type: failed ? "error" : "completion",
+			actions: "focus",
+		});
 	}
 
 	sendErrorNotification(event: Extract<AgentSessionEvent, { type: "agent_end" }>): void {

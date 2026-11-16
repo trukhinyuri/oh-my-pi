@@ -1617,6 +1617,8 @@ export class SelectorController {
 
 	/** Fork from here: the session moves onto a new file holding the conversation up to `entryId`. */
 	async #forkAt(entryId: string): Promise<void> {
+		// The session moves to the fork: its running background requests would be cancelled.
+		if ((await this.ctx.confirmEndingBackgroundRequests?.("Fork session")) === false) return;
 		// An entry fork requires an idle session; stop the running turn first.
 		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
 		const previous = this.ctx.sessionManager.isSessionOnDisk() ? this.ctx.sessionManager.getSessionId() : undefined;
@@ -2163,6 +2165,8 @@ export class SelectorController {
 			return true;
 		}
 
+		// Deleting the open session starts a new one, which cancels its running background requests.
+		if ((await this.ctx.confirmEndingBackgroundRequests?.("Delete session")) === false) return false;
 		await this.ctx.prepareSessionSwitch();
 		const detached = await this.ctx.session.newSession();
 		if (!detached) {
@@ -2186,6 +2190,8 @@ export class SelectorController {
 		sessionPath: string,
 		options?: ResumeSessionOptions & { settingsFlushed?: boolean },
 	): Promise<boolean> {
+		// Every way into another session comes through here (picker, /resume, continuation).
+		if ((await this.ctx.confirmEndingBackgroundRequests?.("Switch session")) === false) return false;
 		const previousCwd = this.ctx.sessionManager.getCwd();
 		// Flush pending settings writes before switching sessions so a save
 		// failure leaves the session, process project dir, and Settings in the

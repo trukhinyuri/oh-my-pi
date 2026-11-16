@@ -30,6 +30,7 @@ import type {
 } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { MCPManager } from "../mcp";
+import type { BackgroundRequestOptions } from "../multitask-mode/background-request";
 import type { PlanApprovalDetails } from "../plan-mode/approved-plan";
 import type { AgentSession } from "../session/agent-session";
 import type { BlockedKind } from "../utils/run-status";
@@ -232,6 +233,16 @@ export interface InteractiveModeContext {
 	readonly focusedAgentId: string | undefined;
 	/** Set while a tool-approval dialog owns the composer: its drafts steer the main session awaiting that approval, even from a focused agent's view. */
 	approvalOwnsComposer?: boolean;
+	/**
+	 * Background-request dispatch cards painted at dispatch, by job id, whose note has not been
+	 * rendered from the transcript yet: the transcript renderer shows such a note once.
+	 */
+	liveDispatchCards?: Map<string, Component>;
+	/**
+	 * Set while an `ask` form dialog is open: answers it with text typed into the composer.
+	 * Returns false when the dialog has already settled.
+	 */
+	answerOpenAskDialog?: (text: string) => boolean;
 	/** Focus the main view on an agent's live session (delegates to SessionFocusController.focusAgent). */
 	focusAgentSession(id: string): Promise<void>;
 	/** Focus the focused agent's parent session, falling back to main (delegates to focusParent). */
@@ -586,6 +597,11 @@ export interface InteractiveModeContext {
 	syncRunningSubagentBadge(): void;
 	updateEditorBorderColor(): void;
 	rebuildChatFromMessages(options?: { reuseSettledComponents?: boolean }): void;
+	/**
+	 * Before leaving the conversation (new session, switch, fork, branch, delete, quit): when
+	 * background requests are running, name them and ask. `false` means stay; nothing was stopped.
+	 */
+	confirmEndingBackgroundRequests?(action: string, signal?: AbortSignal): Promise<boolean>;
 	setTodos(todos: TodoItem[] | TodoPhase[]): void;
 	reloadTodos(source?: AgentViewSession): Promise<void>;
 	toggleTodoExpansion(): void;
@@ -708,7 +724,7 @@ export interface InteractiveModeContext {
 	/** `title` heads the side question instead of its text, e.g. a side file command's `/sitrep the migration`. */
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean>;
 	/** True only after the background fork was registered; false leaves draft recovery to the caller. */
-	handleTanCommand(work: string, images?: ImageContent[]): Promise<boolean>;
+	handleTanCommand(work: string, images?: ImageContent[], options?: BackgroundRequestOptions): Promise<boolean>;
 	hasActiveBtw(): boolean;
 	handleBtwEscape(): boolean;
 	handleBtwBranchKey(): Promise<boolean>;

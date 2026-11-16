@@ -40,7 +40,7 @@ import { type OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, TempDir } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection, SessionNotification } from "@oh-my-pi/pi-utils/acp";
 function observeAsyncResultEnqueue(session: AgentSession): Promise<void> {
 	const queued = Promise.withResolvers<void>();
@@ -890,6 +890,32 @@ describe("AgentSession owner-routed async delivery", () => {
 		await manager.dispose();
 	});
 
+	it("reports a failed background request as failed, with its title and error, in the text and in details", async () => {
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const id = manager.register(
+			"task",
+			"Audit the uploader",
+			async () => {
+				throw new Error("model quota exhausted");
+			},
+			{ agentId: "Tan-9", request: "Audit the uploader and list every unbounded loop." },
+		);
+		const job = manager.getJob(id)!;
+		await job.promise;
+		const message = buildAsyncResultBatchMessage([
+			{ jobId: id, result: "model quota exhausted", job, durationMs: 10, epoch: 0 },
+		]);
+		expect(message?.details?.jobs).toMatchObject([
+			{ jobId: id, title: "Audit the uploader", status: "failed", error: "model quota exhausted" },
+		]);
+		expect(message?.content).toContain(`Background job ${id} has FAILED.`);
+		expect(message?.content).toContain('Background request "Audit the uploader"');
+		expect(message?.content).toContain("Outcome: failed.");
+		expect(message?.content).toContain("Error:\nmodel quota exhausted");
+		expect(message?.content).not.toContain("has completed");
+		await manager.dispose();
+	});
+
 	it("names only the agent's history:// handle for a woken agent's failed turn job", async () => {
 		// A follow-up turn that fails without yielding leaves `Quick.md` holding
 		// the previous turn's output, so `agent://Quick` would answer with it.
@@ -984,7 +1010,7 @@ describe("AgentSession owner-routed async delivery", () => {
 		});
 	});
 
-	it("keeps lifecycle metadata machine-readable without changing rendering or old consumers", () => {
+	it("states a job's true outcome in the notice header and keeps the rest of the rendering and old consumers unchanged", () => {
 		const makeMessage = (status: AsyncJob["status"]) =>
 			buildAsyncResultBatchMessage([
 				{
@@ -1007,12 +1033,20 @@ describe("AgentSession owner-routed async delivery", () => {
 		const completed = makeMessage("completed");
 		const failed = makeMessage("failed");
 		const cancelled = makeMessage("cancelled");
-		// Status drives one line only: the delivery offers `agent://` for a
-		// completed job that did not report writing no output, and `history://`
-		// alone otherwise. The rest of the rendering stays status-independent.
+		// T7: the header states the outcome, so a failed or cancelled job never reads as
+		// completed. Status also drives the handle line: the delivery offers `agent://` for a
+		// completed job that did not report writing no output, and `history://` alone
+		// otherwise. The rest of the rendering stays status-independent.
+		expect(completed?.content).toContain("Background job render-job has completed.");
+		expect(failed?.content).toContain("Background job render-job has FAILED.");
+		expect(cancelled?.content).toContain("Background job render-job was CANCELLED.");
 		const withoutHandles = (message: typeof completed) => {
 			const content = message?.content;
-			return typeof content === "string" ? content.replace(/\nAgent: [^\n]*\n/, "\n") : content;
+			return typeof content === "string"
+				? content
+						.replace(/\nAgent: [^\n]*\n/, "\n")
+						.replace(/render-job (has FAILED|was CANCELLED)\./, "render-job has completed.")
+				: content;
 		};
 
 		expect(withoutHandles(failed)).toBe(withoutHandles(completed));
@@ -1544,6 +1578,69 @@ describe("AgentSession owner-routed async delivery", () => {
 			.getEntries()
 			.some(entry => JSON.stringify(entry).includes("RESUMED SESSION RESULT"));
 		expect(delivered).toBe(true);
+	});
+
+	it("records a finished job's queued result in the transcript when the session is disposed, for the resumed session to read once", async () => {
+		await using temp = await TempDir.create("@async-result-at-dispose-");
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		// The turn stays in flight until the process exit aborts it, so the result
+		// can only wait on the yield queue, as it did when the defect was seen.
+		const mock = createMockModel({ handler: () => ({ content: ["Working"], delayMs: 60_000 }) });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const manager = new AsyncJobManager({});
+		AsyncJobManager.setInstance(manager);
+		const sessionManager = SessionManager.create(temp.path(), path.join(temp.path(), "sessions"));
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated(),
+			modelRegistry: new ModelRegistry(authStorage),
+			agentId: "Main",
+			asyncJobManager: manager,
+		});
+		const warn = vi.spyOn(logger, "warn");
+
+		const turn = session.prompt("start the long job").catch(() => {});
+		while (mock.calls.length === 0) await Bun.sleep(5);
+		const resultQueued = observeAsyncResultEnqueue(session);
+		const gate = Promise.withResolvers<string>();
+		manager.register("bash", "gated job", () => gate.promise, { id: "bg_108", ownerId: "Main" });
+		gate.resolve("job finished: RESULT AT EXIT");
+		await manager.waitForOwnerJobs("Main");
+		await resultQueued;
+		expect(session.yieldQueue.hasDeliverable("async-result")).toBe(true);
+
+		await session.dispose({ reason: postmortem.Reason.EXIT });
+		await turn;
+
+		const failures = warn.mock.calls.filter(([message]) => message === "Async job completion delivery failed");
+		warn.mockRestore();
+		expect(failures).toEqual([]);
+
+		// What a resumed session is built from: the session file, read afresh.
+		const sessionFile = sessionManager.getSessionFile();
+		if (!sessionFile) throw new Error("the session has no file");
+		const resumed = await SessionManager.open(sessionFile, path.join(temp.path(), "sessions"));
+		const messages = resumed.buildSessionContext().messages;
+		const results = messages.filter(
+			(message): message is CustomMessage<AsyncResultDetails> =>
+				message.role === "custom" && message.customType === "async-result",
+		);
+		expect(results).toHaveLength(1);
+		expect(JSON.stringify(results[0].content)).toContain("RESULT AT EXIT");
+		expect(results[0].details?.jobs.map(job => job.jobId)).toEqual(["bg_108"]);
+		// It trails the turn the exit cut off, where the next turn sends it to the model.
+		expect(messages.at(-1)).toBe(results[0]);
+		const sent = JSON.stringify(convertToLlm(messages));
+		expect(sent.split("RESULT AT EXIT")).toHaveLength(2);
 	});
 
 	it("keeps delivery pending until the queued follow-up is injected", async () => {

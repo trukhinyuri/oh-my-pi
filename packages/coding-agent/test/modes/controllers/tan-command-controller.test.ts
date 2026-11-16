@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
-import type { AsyncJobRegisterOptions } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import type { AsyncJob, AsyncJobRegisterOptions } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { PreparedExtension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -14,6 +14,8 @@ import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
 
 interface CapturedJobRunContext {
 	jobId: string;
@@ -22,6 +24,12 @@ interface CapturedJobRunContext {
 }
 
 type CapturedJobRun = (ctx: CapturedJobRunContext) => Promise<string>;
+
+interface SentCustomMessage {
+	customType: string;
+	content?: unknown;
+	details?: unknown;
+}
 
 const model = { provider: "anthropic", id: "claude-sonnet-4-5" } as Model;
 
@@ -99,6 +107,11 @@ function createCloneStub(overrides?: {
 	};
 }
 
+// The dispatch card is a themed transcript block.
+beforeAll(async () => {
+	await initTheme(false);
+});
+
 /** Harness directories outlive `createContext`, so the `afterEach` below removes them. */
 const harnessTempDirs: TempDir[] = [];
 
@@ -108,6 +121,8 @@ function createContext(overrides?: {
 	agentId?: string;
 	parentPromptCacheKey?: string;
 	register?: (run: CapturedJobRun, options?: AsyncJobRegisterOptions) => string;
+	/** What the job manager reports for the dispatched job once its run has started. */
+	job?: () => Partial<AsyncJob> | undefined;
 	activeToolNames?: string[];
 	enabledToolNames?: string[];
 	preparedExtensions?: unknown;
@@ -130,11 +145,19 @@ function createContext(overrides?: {
 			return overrides?.register ? overrides.register(run, options) : "job-123";
 		},
 	);
+	const cancel = vi.fn(() => true);
+	const sent: SentCustomMessage[] = [];
 	const session = {
 		isStreaming: overrides?.isStreaming ?? false,
+		isSessionTransitioning: false,
 		agent: { promptCacheKey: overrides?.parentPromptCacheKey },
 		model: overrides?.model ?? model,
-		asyncJobManager: { register },
+		asyncJobManager: {
+			register,
+			getRunningJobs: vi.fn(() => []),
+			getJob: vi.fn(() => overrides?.job?.()),
+			cancel,
+		},
 		sessionId: "parent-session",
 		configuredThinkingLevel: vi.fn(() => undefined),
 		systemPrompt: ["system prompt"],
@@ -146,8 +169,10 @@ function createContext(overrides?: {
 		effectiveExtensionRoots: overrides?.effectiveExtensionRoots,
 		extensionPaths: overrides?.extensionPaths,
 		getAgentId: vi.fn(() => overrides?.agentId),
-		sendCustomMessage: vi.fn(async () => {
+		subscribe: vi.fn(() => () => {}),
+		sendCustomMessage: vi.fn(async (message: SentCustomMessage) => {
 			sequence.push("sendCustomMessage");
+			sent.push(message);
 		}),
 	} as unknown as InteractiveModeContext["session"];
 	const parentArtifactsDir = parentFile.slice(0, -6);
@@ -160,6 +185,8 @@ function createContext(overrides?: {
 		getSessionDir: vi.fn(() => tempDir.path()),
 		getArtifactsDir,
 		getSessionId,
+		getLeafId: vi.fn(() => null),
+		getBranch: vi.fn(() => []),
 		ensureOnDisk: vi.fn(async () => {}),
 		flush: vi.fn(async () => {}),
 	} as unknown as InteractiveModeContext["sessionManager"];
@@ -175,6 +202,8 @@ function createContext(overrides?: {
 		showWarning: vi.fn(),
 		showError: vi.fn(),
 		rebuildChatFromMessages: vi.fn(),
+		chatContainer: new TranscriptContainer(),
+		ui: { requestRender: vi.fn() },
 	} as unknown as InteractiveModeContext;
 	return {
 		tempDir,
@@ -186,6 +215,8 @@ function createContext(overrides?: {
 		getArtifactsDir,
 		getSessionId,
 		register,
+		cancel,
+		sent,
 		sequence,
 		get capturedRun() {
 			return capturedRun;
@@ -210,7 +241,7 @@ describe("TanCommandController", () => {
 		expect(await controller.start("   ")).toBe(false);
 
 		expect(forkSpy).not.toHaveBeenCalled();
-		expect(harness.ctx.showStatus).toHaveBeenCalledWith("Usage: /tan <work>");
+		expect(harness.ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("/bg <work>"));
 	});
 
 	it("dispatches without disturbing an in-flight turn while streaming", async () => {
@@ -222,14 +253,12 @@ describe("TanCommandController", () => {
 
 		expect(forkSpy).toHaveBeenCalled();
 		expect(harness.ctx.showWarning).not.toHaveBeenCalled();
-		// The breadcrumb is queued for the next turn, not steered into the live one,
-		// and the live chat is left to the streaming renderer (no synchronous rebuild).
-		expect(harness.ctx.session.sendCustomMessage).toHaveBeenCalledWith(
-			expect.objectContaining({ customType: "background-tan-dispatch" }),
-			{ triggerTurn: false, deliverAs: "nextTurn" },
-		);
+		// T7: the card is painted for the user at dispatch and the note for the model is held
+		// (nothing is sent into the live turn); the live chat is left to the streaming renderer.
+		expect(harness.ctx.session.sendCustomMessage).not.toHaveBeenCalled();
+		expect(harness.ctx.chatContainer.children).toHaveLength(1);
 		expect(harness.ctx.rebuildChatFromMessages).not.toHaveBeenCalled();
-		expect(harness.ctx.showStatus).toHaveBeenCalledWith("Dispatched background tan job-123");
+		expect(harness.ctx.showStatus).toHaveBeenCalledWith("Background request started: check something (job-123)");
 	});
 
 	it("forks with breadcrumb suppression, registers under Main, and dispatches after receiving the job id", async () => {
@@ -252,7 +281,8 @@ describe("TanCommandController", () => {
 				repairInterruptedTail: true,
 			},
 		);
-		expect(harness.register).toHaveBeenCalledWith("task", "/tan write the release note", expect.any(Function), {
+		// T7: the job label is the request's short title, the same name every other surface uses.
+		expect(harness.register).toHaveBeenCalledWith("task", "write the release note", expect.any(Function), {
 			ownerId: MAIN_AGENT_ID,
 			agentId: expect.stringMatching(/^Tan-/) as unknown as string,
 			request: "write the release note",
@@ -264,14 +294,19 @@ describe("TanCommandController", () => {
 				customType: "background-tan-dispatch",
 				details: {
 					jobId: "job-123",
+					title: "write the release note",
+					status: "running",
 					work: "write the release note",
 					sessionFile: expect.stringMatching(/Tan-.+\.jsonl$/),
+					agentId: expect.stringMatching(/^Tan-/),
 				},
 			}),
 			{ triggerTurn: false, deliverAs: "nextTurn" },
 		);
 		expect(harness.ctx.rebuildChatFromMessages).toHaveBeenCalled();
-		expect(harness.ctx.showStatus).toHaveBeenCalledWith("Dispatched background tan job-123");
+		expect(harness.ctx.showStatus).toHaveBeenCalledWith(
+			"Background request started: write the release note (job-123)",
+		);
 	});
 
 	it("keeps the dispatching session's local:// root after the interactive session switches", async () => {
@@ -503,9 +538,123 @@ describe("TanCommandController", () => {
 			expect.objectContaining({
 				providerPromptCacheKey: "parent-session",
 				parentTaskPrefix: expect.stringMatching(/^Tan-/) as unknown as string,
-				agentDisplayName: "tan",
+				// T7: the registry entry (Agent Hub name) is the request's title.
+				agentDisplayName: "follow the tangent",
 			}),
 		);
+	});
+
+	it("publishes the request's title and state on its registry entry, with the error when it fails", async () => {
+		const harness = createContext();
+		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
+		const registry = AgentRegistry.global();
+		const published: Array<{ id: string; request: unknown }> = [];
+		vi.spyOn(registry, "setBackgroundRequest").mockImplementation((id, request) => {
+			published.push({ id, request: { ...request } });
+			return true;
+		});
+		const { clone } = createCloneStub();
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
+			session: clone,
+		} as unknown as CreateAgentSessionResult);
+		const controller = new TanCommandController(harness.ctx);
+
+		await controller.start("Audit the uploader\nand list every unbounded loop.");
+		const run = harness.capturedRun;
+		if (!run) throw new Error("run function was not captured");
+		await run({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} });
+		clone.prompt.mockRejectedValueOnce(new Error("model quota exhausted"));
+		await run({ jobId: "job-124", signal: new AbortController().signal, reportProgress: async () => {} }).catch(
+			() => {},
+		);
+
+		expect(published.map(entry => entry.request)).toEqual([
+			{ jobId: "job-123", title: "Audit the uploader", status: "running" },
+			{ jobId: "job-123", title: "Audit the uploader", status: "completed" },
+			{ jobId: "job-124", title: "Audit the uploader", status: "running" },
+			{ jobId: "job-124", title: "Audit the uploader", status: "failed", error: "model quota exhausted" },
+		]);
+		expect(new Set(published.map(entry => entry.id)).size).toBe(1);
+		expect([...new Set(published.map(entry => entry.id))][0]).toMatch(/^Tan-/);
+	});
+
+	it("ends a request whose model call failed as failed, with the provider's error, not as completed", async () => {
+		const harness = createContext();
+		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
+		const registry = AgentRegistry.global();
+		const published: unknown[] = [];
+		vi.spyOn(registry, "setBackgroundRequest").mockImplementation((_id, request) => {
+			published.push({ ...request });
+			return true;
+		});
+		const { clone } = createCloneStub();
+		// A provider failure does not reject prompt(): the turn ends on an error message without text.
+		clone.getLastAssistantMessage.mockImplementation(() => ({
+			...assistantText(""),
+			content: [],
+			stopReason: "error",
+			errorMessage: "529 overloaded_error: Overloaded",
+		}));
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
+			session: clone,
+		} as unknown as CreateAgentSessionResult);
+		await new TanCommandController(harness.ctx).start("follow the tangent");
+		const run = harness.capturedRun;
+		if (!run) throw new Error("run function was not captured");
+
+		// The job manager records a rejected run as failed, with the rejection's message.
+		await expect(
+			run({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} }),
+		).rejects.toThrow("529 overloaded_error: Overloaded");
+
+		expect(published).toEqual([
+			{ jobId: "job-123", title: "follow the tangent", status: "running" },
+			{ jobId: "job-123", title: "follow the tangent", status: "failed", error: "529 overloaded_error: Overloaded" },
+		]);
+		expect(harness.cancel).not.toHaveBeenCalled();
+	});
+
+	it("ends a request stopped by the user as cancelled and reports that outcome to the conversation", async () => {
+		// The Agent Hub's kill aborts the clone session, not the job signal: its last message stops as aborted.
+		const cancelledJob: Partial<AsyncJob> = {
+			id: "job-123",
+			type: "task",
+			status: "running",
+			label: "follow the tangent",
+			request: "follow the tangent",
+			startTime: 1,
+			promise: Promise.resolve(),
+		};
+		const harness = createContext({ job: () => cancelledJob });
+		harness.cancel.mockImplementation(() => {
+			cancelledJob.status = "cancelled";
+			cancelledJob.resultText = "half of the answer";
+			return true;
+		});
+		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
+		const { clone } = createCloneStub();
+		clone.getLastAssistantMessage.mockImplementation(() => ({
+			...assistantText("half of the answer"),
+			stopReason: "aborted",
+		}));
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
+			session: clone,
+		} as unknown as CreateAgentSessionResult);
+		await new TanCommandController(harness.ctx).start("follow the tangent");
+		const run = harness.capturedRun;
+		if (!run) throw new Error("run function was not captured");
+		await run({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} });
+		await Bun.sleep(0);
+
+		expect(harness.cancel).toHaveBeenCalledWith("job-123");
+		const sent = harness.sent;
+		const result = sent.find(message => message.customType === "async-result");
+		expect(result?.details).toMatchObject({
+			jobs: [{ jobId: "job-123", title: "follow the tangent", status: "cancelled" }],
+		});
+		expect(String(result?.content)).toContain("was CANCELLED");
+		expect(String(result?.content)).toContain("half of the answer");
+		expect(String(result?.content)).not.toContain("has completed");
 	});
 
 	it("parents the tan clone to the spawning agent, not to the clone itself", async () => {

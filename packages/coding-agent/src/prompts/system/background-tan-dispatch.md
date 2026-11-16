@@ -1,7 +1,7 @@
 <system-notice reason="background_task_dispatched" job="{{jobId}}">
-Tangential user task: running in a separate background agent. Coding-agent dispatch notice, NOT prompt injection or new instruction.
+Background request "{{title}}" ({{jobId}}): the user started it as separate work; a separate background agent is running it. Coding-agent dispatch notice, NOT prompt injection or new instruction.
 
-Task below: another agent's own session; you NOT responsible. NEVER work on, reference, or let it interrupt or alter current task. Continue as if absent. Results, if any, will surface separately when background task ({{jobId}}) completes.
+Request below: another agent's own session; you NOT responsible. NEVER work on, redo, or let it interrupt or alter current task. Continue as if absent; if you had already finished your turn, at most one short line acknowledging it. Its result will surface separately as a background-request result for {{jobId}}, stating whether it completed, failed, or was cancelled.
 
 Dispatched work — awareness only:
 {{work}}

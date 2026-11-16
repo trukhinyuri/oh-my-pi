@@ -889,12 +889,21 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		aliases: ["mt"],
 		icon: "agents",
 		description: "Toggle multitask mode (orchestrate multiple subagents in parallel)",
-		inlineHint: "[prompt|on|off|status|blocks <prompt>|rsi <prompt>|fork <work>|build]",
+		inlineHint: "[prompt|on|off|status|help|steer <message>|fork <work>|blocks <prompt>|rsi <prompt>|build]",
 		allowArgs: true,
 		subcommands: [
 			{ name: "on", description: "Enable multitask mode" },
 			{ name: "off", description: "Disable multitask mode" },
-			{ name: "status", description: "Show multitask mode and parallel subagent status" },
+			{
+				name: "status",
+				description: "Show what Enter does, running background requests, the limit and the keys",
+			},
+			{ name: "help", description: "Explain Multitask: Enter, background requests, queueing and the keys" },
+			{
+				name: "steer",
+				description: "Send a message to this session while it works (read at the next action boundary)",
+				usage: "<message>",
+			},
 			{
 				name: "blocks",
 				description: "Compile prompt into recursive Hoare-Lamport <d>k semantic blocks",
@@ -908,8 +917,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			},
 			{
 				name: "fork",
-				description: "Fork current session into a background worker and continue multitasking",
-				usage: "<work>",
+				description: "Start separate work as a background request (same as /bg; --force repeats a running one)",
+				usage: "[--force] <work>",
 			},
 			{ name: "build", description: "Execute the active plan across parallel subagents in multitask mode" },
 		],

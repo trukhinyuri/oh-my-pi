@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
@@ -15,6 +15,7 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import type { BeforeAgentStartEvent, Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
 import { handleOmpGuiExtMethod, type AcpGuiExtContext } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-gui-extensions";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
@@ -29,6 +30,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { Goal } from "@oh-my-pi/pi-tui/tools/goal";
 import type { AgentSideConnection, RequestPermissionRequest, SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
@@ -38,9 +40,17 @@ const image: ImageContent = {
 	mimeType: "image/png",
 	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jh7cAAAAASUVORK5CYII=",
 };
+// The dispatch card is a themed transcript block.
+beforeAll(async () => {
+	await initTheme(false);
+});
+
 const cleanups: Array<() => Promise<void>> = [];
+/** `multitask.enterWhileBusy` of the next fixture; "steer" is the product default (T1). */
+let enterWhileBusy: "steer" | "background" = "steer";
 afterEach(async () => {
 	vi.restoreAllMocks();
+	enterWhileBusy = "steer";
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
@@ -52,6 +62,7 @@ interface SessionFixtureOptions {
 	customCommands?: LoadedCustomCommand[];
 	beforeStart?: (event: BeforeAgentStartEvent) => Promise<void> | void;
 	extensionCommands?: Array<{ name: string; handler: (args: string) => Promise<void> | void }>;
+	settings?: Record<string, unknown>;
 }
 
 function preparationExtension(options: {
@@ -104,7 +115,13 @@ async function fixture(options?: SessionFixtureOptions) {
 		provider: model.provider,
 		responses: options?.responses ?? [{ content: ["Completed separate request."] }],
 	});
-	const settings = Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "todo.enabled": false });
+	const settings = Settings.isolated({
+		"compaction.enabled": false,
+		"retry.enabled": false,
+		"todo.enabled": false,
+		"multitask.enterWhileBusy": enterWhileBusy,
+		...options?.settings,
+	});
 	const jobs = new AsyncJobManager({ onJobComplete: async () => {} });
 	const register = vi.spyOn(jobs, "register").mockReturnValue("background-request");
 	const manager =
@@ -169,6 +186,9 @@ function inputHarness(f: { session: AgentSession; settings: Settings; manager: S
 		setText: (text: string) => {
 			draft = text;
 		},
+		insertText: (text: string) => {
+			draft += text;
+		},
 		setCollapsedText: (text: string) => {
 			draft = text;
 		},
@@ -203,7 +223,7 @@ function inputHarness(f: { session: AgentSession; settings: Settings; manager: S
 	ctx.editor = editor as unknown as InteractiveModeContext["editor"];
 	const controller = new InputController(ctx);
 	const tan = new TanCommandController(ctx);
-	ctx.handleTanCommand = (work, images) => tan.start(work, images);
+	ctx.handleTanCommand = (work, images, options) => tan.start(work, images, options);
 	ctx.handleQueueCommand = (text, detached) => controller.handleQueueCommand(text, detached);
 	controller.setupEditorSubmitHandler();
 	const submit = async (text: string, images: ImageContent[] = []) => {
@@ -213,7 +233,7 @@ function inputHarness(f: { session: AgentSession; settings: Settings; manager: S
 		editor.setText("");
 		await editor.onSubmit!(text);
 	};
-	return { ctx, controller, editor, history, submit };
+	return { ctx, controller, tan, editor, history, submit };
 }
 
 function user(text: string, attribution: "user" | "agent" = "user"): Extract<AgentMessage, { role: "user" }> {
@@ -354,7 +374,348 @@ async function waitingParent(companions: AgentTool[], awaited: readonly ToolEven
 	return { f, h, waitJobs, job, next, run };
 }
 
-describe("Multitask Enter requests", () => {
+/**
+ * A real running parent turn whose tool batch is `tools`, in order. Resolves once every `awaited`
+ * tool event fired; the turn's next model request resolves `next`.
+ */
+async function workingParent(tools: AgentTool[], awaited: readonly ToolEvent[]) {
+	const next = Promise.withResolvers<Context>();
+	const f = await fixture({
+		tools,
+		responses: [
+			{
+				content: tools.map(tool => ({
+					type: "toolCall" as const,
+					id: `${tool.name}-1`,
+					name: tool.name,
+					arguments: {},
+				})),
+			},
+			context => {
+				next.resolve(context);
+				return { content: ["Answered."] };
+			},
+		],
+	});
+	const h = inputHarness(f);
+	const batchReady = Promise.withResolvers<void>();
+	const outstanding = new Set(awaited.map(([type, toolName]) => `${type}:${toolName}`));
+	f.session.subscribe(event => {
+		if (event.type !== "tool_execution_start" && event.type !== "tool_execution_end") return;
+		outstanding.delete(`${event.type}:${event.toolName}`);
+		if (outstanding.size === 0) batchReady.resolve();
+	});
+	const run = f.session.prompt("Run the build, then deploy.");
+	await batchReady.promise;
+	return { f, h, next, run };
+}
+
+function toolResultText(session: AgentSession, toolCallId: string): string {
+	const result = session.messages.find(message => message.role === "toolResult" && message.toolCallId === toolCallId);
+	return JSON.stringify(result);
+}
+
+describe("Multitask Enter reaches the same session (T1, T2, T5)", () => {
+	it("queues the message for the running session and neither aborts nor skips a running or a not-yet-started tool call", async () => {
+		const release = Promise.withResolvers<void>();
+		// `build` is running; `deploy` is exclusive, so it has not started while `build` runs.
+		const p = await workingParent(
+			[
+				workTool("build", { concurrency: "shared", until: release.promise }),
+				workTool("deploy", { concurrency: "exclusive" }),
+			],
+			[["tool_execution_start", "build"]],
+		);
+		cleanups.push(async () => release.resolve());
+		await p.h.submit("Use the staging cluster instead.");
+		expect(p.f.register).not.toHaveBeenCalled();
+		expect(p.f.session.getQueuedMessages().steering).toEqual(["Use the staging cluster instead."]);
+		release.resolve();
+		const context = await p.next.promise;
+		await p.run;
+		// Both calls ran to their own result: nothing was aborted and nothing was skipped.
+		expect(toolResultText(p.f.session, "build-1")).toContain("build finished");
+		expect(toolResultText(p.f.session, "deploy-1")).toContain("deploy finished");
+		expect(toolResultText(p.f.session, "deploy-1")).not.toContain("Skipped");
+		// The message was read at the batch boundary by the same session.
+		const roles = context.messages.map(message => message.role);
+		const delivered = context.messages.findLastIndex(
+			message => message.role === "user" && JSON.stringify(message.content).includes("staging cluster"),
+		);
+		expect(delivered).toBeGreaterThan(roles.lastIndexOf("toolResult"));
+		expect(p.f.abort).not.toHaveBeenCalled();
+	});
+
+	const sameSessionInputs: Array<{ kind: string; text: string; images?: ImageContent[]; skill?: boolean }> = [
+		{ kind: "a correction", text: "Count In Review as done here." },
+		{ kind: "a bare continue nudge", text: "продолжи" },
+		{ kind: "a keyword-only message", text: "multitask" },
+		{ kind: "an image-only message", text: "[Image #1]", images: [image] },
+		{ kind: "a skill command", text: "/skill:inspect check this", skill: true },
+	];
+	for (const input of sameSessionInputs) {
+		it(`sends ${input.kind} to the running session instead of starting a separate one`, async () => {
+			const f = await fixture();
+			const h = inputHarness(f);
+			if (input.skill) {
+				const filePath = path.join(f.dir.path(), "skill.md");
+				await Bun.write(filePath, "---\nname: inspect\ndescription: test\n---\nInspect the actual subsystem.\n");
+				h.ctx.skillCommands.set("skill:inspect", {
+					name: "inspect",
+					description: "test",
+					filePath,
+					baseDir: f.dir.path(),
+					source: "test",
+				});
+			}
+			f.agent.state.isStreaming = true;
+			await h.submit(input.text, input.images);
+			expect(f.register).not.toHaveBeenCalled();
+			const queued = f.agent.peekSteeringQueue();
+			expect(queued).toHaveLength(1);
+			if (input.skill) expect(JSON.stringify(queued[0])).toContain("Inspect the actual subsystem.");
+			else if (input.images) expect(JSON.stringify(queued[0])).toContain('"type":"image"');
+			else expect(JSON.stringify(queued[0])).toContain(input.text);
+			expect(f.abort).not.toHaveBeenCalled();
+		});
+	}
+
+	for (const mode of ["steer", "background"] as const) {
+		it(`steers a message injected by an extension or host into the running session and never forks it (enterWhileBusy: ${mode})`, async () => {
+			// What `pi.sendUserMessage` and a protocol host use: the session API, not the composer.
+			enterWhileBusy = mode;
+			const f = await fixture();
+			inputHarness(f);
+			f.session.setMultitaskModeState({ enabled: true });
+			f.agent.state.isStreaming = true;
+			await f.session.sendUserMessage("Stop waves 1-3.", { deliverAs: "steer" });
+			expect(f.register).not.toHaveBeenCalled();
+			expect(f.session.getQueuedMessages().steering).toEqual(["Stop waves 1-3."]);
+			expect(f.abort).not.toHaveBeenCalled();
+		});
+	}
+
+	it("takes a queued, not-yet-read message back into the editor with the dequeue action (T11)", async () => {
+		const f = await fixture();
+		const h = inputHarness(f);
+		f.agent.state.isStreaming = true;
+		await h.submit("Sent to the wrong session.");
+		expect(f.session.getQueuedMessages().steering).toEqual(["Sent to the wrong session."]);
+		h.controller.handleDequeue();
+		expect(f.session.getQueuedMessages().steering).toEqual([]);
+		expect(f.agent.peekSteeringQueue()).toEqual([]);
+		expect(h.editor.getText()).toBe("Sent to the wrong session.");
+	});
+
+	it("gives text typed while an ask dialog is open to that dialog as its answer, not to a new request (T10)", async () => {
+		const f = await fixture();
+		const h = inputHarness(f);
+		f.agent.state.isStreaming = true;
+		const answers: string[] = [];
+		h.ctx.answerOpenAskDialog = text => {
+			answers.push(text);
+			return true;
+		};
+		await h.submit("да, я просто нажать не успел");
+		expect(answers).toEqual(["да, я просто нажать не успел"]);
+		expect(f.register).not.toHaveBeenCalled();
+		expect(f.agent.peekSteeringQueue()).toEqual([]);
+		// A dialog that already settled declines: the text is an ordinary message again.
+		h.ctx.answerOpenAskDialog = () => false;
+		await h.submit("Next message.");
+		expect(f.session.getQueuedMessages().steering).toEqual(["Next message."]);
+	});
+});
+
+describe("Explicit background requests (T5, T7, T12)", () => {
+	it("the background key starts the draft as a background request named by one short title and acknowledges it at once", async () => {
+		const f = await fixture();
+		const h = inputHarness(f);
+		const sent = vi.spyOn(f.session, "sendCustomMessage");
+		h.editor.setText("Audit the retry policy of the uploader\nand list every unbounded loop you find in it.");
+		await h.controller.handleBackgroundRequestKey();
+		expect(f.register).toHaveBeenCalledTimes(1);
+		const [, label, , options] = f.register.mock.calls[0]!;
+		expect(label).toBe("Audit the retry policy of the uploader");
+		expect(options).toMatchObject({ request: expect.stringContaining("unbounded loop") });
+		// Idle: the acknowledgement is in the transcript before anything else is typed.
+		const dispatch = f.session.messages.find(
+			message => message.role === "custom" && message.customType === "background-tan-dispatch",
+		);
+		expect(dispatch).toMatchObject({
+			details: { jobId: "background-request", title: "Audit the retry policy of the uploader", status: "running" },
+		});
+		expect(JSON.stringify(dispatch)).toContain('Background request \\"Audit the retry policy of the uploader\\"');
+		expect(sent.mock.calls[0]![1]).toMatchObject({ deliverAs: "nextTurn" });
+		expect(h.editor.getText()).toBe("");
+		expect(f.agent.peekSteeringQueue()).toEqual([]);
+	});
+
+	it("paints the dispatch card at once during a running turn, costs no model request, leaves `wait` alone, and gives the note to the model once with the next message", async () => {
+		const waitJobs = new AsyncJobManager({ onJobComplete: async () => {} });
+		const job = Promise.withResolvers<string>();
+		const wait = new WaitTool({
+			cwd: process.cwd(),
+			settings: Settings.isolated({ "launch.enabled": false }),
+			asyncJobManager: waitJobs,
+			getAgentId: () => "Main",
+		} as unknown as ToolSession);
+		// Every model request after the first (which asks for the wait) records what it was given.
+		const contexts: Context[] = [];
+		const answer = (text: string) => (context: Context) => {
+			contexts.push(context);
+			return { content: [text] };
+		};
+		const f = await fixture({
+			tools: [wait as unknown as AgentTool],
+			responses: [
+				{ content: [{ type: "toolCall", id: "wait-1", name: "wait", arguments: {} }] },
+				answer("Waited."),
+				answer("Read it."),
+			],
+		});
+		cleanups.push(async () => {
+			job.resolve("job output");
+			await waitJobs.dispose();
+		});
+		const h = inputHarness(f);
+		const waiting = Promise.withResolvers<void>();
+		f.session.subscribe(event => {
+			if (event.type === "tool_execution_start" && event.toolName === "wait") waiting.resolve();
+		});
+		waitJobs.register("bash", "sleep until the rate limit resets", () => job.promise, { ownerId: "Main" });
+		const run = f.session.prompt("Wait for the background job.");
+		await waiting.promise;
+		const cardsBefore = h.ctx.chatContainer.children.length;
+		const noteCount = (messages: readonly unknown[]) =>
+			messages.filter(message => JSON.stringify(message).includes("Check the flaky test.")).length;
+
+		h.editor.setText("Check the flaky test.");
+		await h.controller.handleBackgroundRequestKey();
+
+		// The user sees the card now; the model has been given nothing and nothing is queued for it.
+		expect(f.register).toHaveBeenCalledTimes(1);
+		expect(h.ctx.chatContainer.children.length).toBe(cardsBefore + 1);
+		expect(noteCount(f.session.messages)).toBe(0);
+		expect(f.agent.peekSteeringQueue()).toEqual([]);
+		// Longer than the loop's steering poll: a queued note would have ended the wait by now.
+		await Bun.sleep(600);
+		expect(f.session.messages.some(message => message.role === "toolResult")).toBe(false);
+
+		job.resolve("job output");
+		await run;
+		expect(
+			f.session.messages.find(message => message.role === "toolResult" && message.toolCallId === "wait-1"),
+		).not.toMatchObject({ details: { interrupted: true } });
+		// The turn's own next request did not carry the note; the turn's end put it in the transcript.
+		expect(noteCount(contexts[0]!.messages)).toBe(0);
+		await Bun.sleep(0);
+		expect(noteCount(f.session.messages)).toBe(1);
+
+		await f.session.prompt("What is running?");
+		expect(noteCount(contexts[1]!.messages)).toBe(1);
+		// Two user prompts made three model requests; the dispatch made none.
+		expect(contexts).toHaveLength(2);
+		expect(h.ctx.chatContainer.children.length).toBe(cardsBefore + 1);
+	});
+
+	it("queues the held note ahead of a message the user sends while the turn still runs, and shows its card once", async () => {
+		const f = await fixture();
+		const h = inputHarness(f);
+		f.agent.state.isStreaming = true;
+		h.editor.setText("Check the flaky test.");
+		await h.controller.handleBackgroundRequestKey();
+		expect(f.agent.peekSteeringQueue()).toEqual([]);
+		const card = h.ctx.liveDispatchCards?.get("background-request");
+		expect(card && h.ctx.chatContainer.children.includes(card)).toBe(true);
+
+		await h.tan.flushDispatchNotes("user-message");
+		const queued = f.agent.peekSteeringQueue();
+		expect(queued).toHaveLength(1);
+		expect(queued[0]).toMatchObject({
+			customType: "background-tan-dispatch",
+			details: { title: "Check the flaky test." },
+		});
+
+		// The transcript renderer meets the delivered note: the card painted at dispatch is that card.
+		const helpers = new UiHelpers(h.ctx);
+		const shown = h.ctx.chatContainer.children.length;
+		helpers.addMessageToChat(queued[0]!);
+		expect(h.ctx.chatContainer.children.length).toBe(shown);
+		// A later replay of the transcript has no painted card to reuse and draws it.
+		helpers.addMessageToChat(queued[0]!);
+		expect(h.ctx.chatContainer.children.length).toBe(shown + 1);
+	});
+
+	it("names a skill request by the command as typed, not by its expanded body", async () => {
+		const f = await fixture();
+		const h = inputHarness(f);
+		const filePath = path.join(f.dir.path(), "skill.md");
+		await Bun.write(filePath, "---\nname: inspect\ndescription: test\n---\nInspect the actual subsystem.\n");
+		h.ctx.skillCommands.set("skill:inspect", {
+			name: "inspect",
+			description: "test",
+			filePath,
+			baseDir: f.dir.path(),
+			source: "test",
+		});
+		h.editor.setText("/skill:inspect uploader");
+		await h.controller.handleBackgroundRequestKey();
+		const [, label, , options] = f.register.mock.calls[0]!;
+		expect(label).toBe("/skill:inspect uploader");
+		expect(options?.request).toContain("Inspect the actual subsystem.");
+	});
+
+	it("keeps the key's new-line meaning where no background request can start", async () => {
+		const f = await fixture();
+		const h = inputHarness(f);
+		h.ctx.multitaskModeEnabled = false;
+		h.editor.setText("first line");
+		await h.controller.handleBackgroundRequestKey();
+		expect(h.editor.getText()).toBe("first line\n");
+		expect(f.register).not.toHaveBeenCalled();
+	});
+
+	it("refuses an identical request that is still running, restores the draft, and starts it when forced", async () => {
+		const f = await fixture();
+		const h = inputHarness(f);
+		vi.spyOn(f.jobs, "getRunningJobs").mockReturnValue([
+			{ id: "bg_1", label: "Check the flaky test.", request: "Check the flaky test.", status: "running" },
+		] as never);
+		h.editor.setText("Check the flaky test.");
+		await h.controller.handleBackgroundRequestKey();
+		expect(f.register).not.toHaveBeenCalled();
+		expect(h.editor.getText()).toBe("Check the flaky test.");
+		expect(h.ctx.showError).toHaveBeenCalledWith(expect.stringContaining("still running"));
+		expect(h.ctx.showError).toHaveBeenCalledWith(expect.stringContaining("--force"));
+		expect(await h.ctx.handleTanCommand("Check the flaky test.", undefined, { force: true })).toBe(true);
+		expect(f.register).toHaveBeenCalledTimes(1);
+	});
+
+	it("refuses a request over multitask.maxBackgroundRequests with a message naming the running ones and restores the draft", async () => {
+		const f = await fixture({ settings: { "multitask.maxBackgroundRequests": 2 } });
+		const h = inputHarness(f);
+		vi.spyOn(f.jobs, "getRunningJobs").mockReturnValue([
+			{ id: "bg_1", label: "First", request: "First", status: "running" },
+			{ id: "bg_2", label: "Second", request: "Second", status: "running" },
+			// Not a background request: other background jobs never count against the limit.
+			{ id: "bash_1", label: "sleep 100", status: "running" },
+		] as never);
+		h.editor.setText("Third request.");
+		await h.controller.handleBackgroundRequestKey();
+		expect(f.register).not.toHaveBeenCalled();
+		expect(h.editor.getText()).toBe("Third request.");
+		expect(h.ctx.showError).toHaveBeenCalledWith(expect.stringContaining("2 of 2"));
+		expect(h.ctx.showError).toHaveBeenCalledWith(expect.stringContaining('"First"'));
+		expect(h.ctx.showError).toHaveBeenCalledWith(expect.stringContaining("multitask.maxBackgroundRequests"));
+	});
+});
+
+describe('Multitask Enter with multitask.enterWhileBusy: "background" (the earlier default, T5/A3)', () => {
+	beforeEach(() => {
+		enterWhileBusy = "background";
+	});
+
 	it("forks a real journal without steering, aborting or replacing the running parent", async () => {
 		const f = await fixture();
 		const h = inputHarness(f);
@@ -554,9 +915,11 @@ describe("Multitask Enter requests", () => {
 		f.agent.state.isStreaming = true;
 		vi.spyOn(f.session, "sendCustomMessage").mockRejectedValueOnce(new Error("breadcrumb persistence failed"));
 		await h.submit("Exactly one independent request.");
+		// T7: during a running turn the note is held and saved later; that save failing is
+		// logged, and still must not hand the request back as a draft.
+		await h.tan.flushDispatchNotes("turn-end");
 		expect(f.register).toHaveBeenCalledTimes(1);
 		expect(h.editor.getText()).toBe("");
-		expect(h.ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining("background-request started"));
 		expect(h.ctx.showError).not.toHaveBeenCalled();
 		const childRequests: AgentMessage[] = [];
 		vi.spyOn(sdk, "createAgentSession").mockImplementationOnce(async options => {

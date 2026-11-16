@@ -13,6 +13,7 @@ import { SessionMaintenance, type SessionMaintenanceHost } from "@oh-my-pi/pi-co
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
 import { hindsightBackend } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
+import { logger } from "@oh-my-pi/pi-utils";
 import * as snapcompactModule from "@oh-my-pi/snapcompact";
 
 import {
@@ -824,6 +825,40 @@ describe("async speculative compaction", () => {
 		const entry = sessionManager.getEntries().findLast(item => item.type === "compaction");
 		expect(entry?.type === "compaction" ? entry.summary : undefined).toBe("grace summary");
 		expect(compactSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("reports a speculation superseded by a real pass as cancelled, not failed, and leaves nothing behind", async () => {
+		// The summarizer ends the way a transport does when its request is aborted.
+		const compactSpy = vi
+			.spyOn(compactionModule, "compact")
+			.mockImplementation((_preparation, _model, _apiKey, _instructions, signal) => {
+				const { promise, reject } = Promise.withResolvers<never>();
+				signal?.addEventListener("abort", () => reject(new Error("transport error: request was aborted")), {
+					once: true,
+				});
+				return promise;
+			});
+		const debug = vi.spyOn(logger, "debug");
+		const entriesBefore = sessionManager.getEntries().length;
+
+		expect(maintenance.deferThresholdCompactionToSpeculation(THRESHOLD + 1_000, CONTEXT_WINDOW)).toBe(true);
+		const run = maintenance.speculationCompletion;
+		for (let turn = 0; turn < 100 && compactSpy.mock.calls.length === 0; turn++) await Promise.resolve();
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		maintenance.cancelSpeculation();
+		await run;
+
+		const logged = debug.mock.calls.map(([message]) => message);
+		expect(logged).not.toContain("Speculative compaction failed");
+		expect(logged).toContain("Speculative compaction cancelled");
+		expect(maintenance.speculationState).toBe("idle");
+		expect(sessionManager.getEntries()).toHaveLength(entriesBefore);
+		// The cancellation is not held against the method: the next boundary speculates again.
+		expect(maintenance.deferThresholdCompactionToSpeculation(THRESHOLD + 1_500, CONTEXT_WINDOW)).toBe(true);
+		for (let turn = 0; turn < 100 && compactSpy.mock.calls.length === 1; turn++) await Promise.resolve();
+		expect(compactSpy).toHaveBeenCalledTimes(2);
+		maintenance.cancelSpeculation();
+		await maintenance.speculationCompletion;
 	});
 
 	it("stops deferring at the grace cap so the blocking pass reclaims context", () => {

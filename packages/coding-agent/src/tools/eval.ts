@@ -73,7 +73,7 @@ import {
 import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "../task/model-approval";
 import { shapeToolResult } from "../spotlight";
-import { cfgToolsMaxTimeout, cfgToolsSpeculativeExecutionEnabled } from "./settings";
+import { cfgAsyncBackgroundOnUserMessage, cfgToolsMaxTimeout, cfgToolsSpeculativeExecutionEnabled } from "./settings";
 
 /** Language tokens the eval tool accepts, in stable display order. */
 export type EvalLanguageToken = "py" | "js";
@@ -765,7 +765,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			completion.promise,
 			autoBackgroundWaitMs,
 			signal,
-			ctx?.toolCall?.steeringSignal,
+			// `async.backgroundOnUserMessage` off: a queued message waits for the cell.
+			cfgAsyncBackgroundOnUserMessage.get(session.settings) ? ctx?.toolCall?.steeringSignal : undefined,
 		);
 		if (waitResult.kind === "completed") {
 			autoBgManager.releaseForegroundJob(jobId);

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 
@@ -35,6 +36,8 @@ function createContext(options?: {
 				([] as (string | undefined)[]),
 		},
 		ui: { requestRender },
+		// Every submit reads `multitask.enterWhileBusy`; the default sends Enter to the session.
+		settings: Settings.isolated({}),
 		session: {
 			isStreaming: true,
 			isCompacting: false,
@@ -121,9 +124,10 @@ describe("empty submit with queued messages", () => {
 		expect(prompt).toHaveBeenCalledWith("[Image #1]", { streamingBehavior: "steer", images: [image] });
 	});
 
-	it("drops a pending image whose marker was deleted and aborts as an empty submit", async () => {
+	it("drops a pending image whose marker was deleted and leaves the running turn alone", async () => {
 		// Deleting the chip token removes the attachment: an empty submit with a
-		// token-less pending image behaves like a plain empty submit (abort path).
+		// token-less pending image is a plain empty submit, which cancels nothing
+		// even with messages queued.
 		const image: ImageContent = { type: "image", mimeType: "image/png", data: "aW1hZ2U=" };
 		const { ctx, abort, prompt } = createContext({ hasInterruptibleInput: true, pendingImages: [image] });
 		const controller = new InputController(ctx);
@@ -132,7 +136,7 @@ describe("empty submit with queued messages", () => {
 		await ctx.editor.onSubmit?.("");
 
 		expect(prompt).not.toHaveBeenCalled();
-		expect(abort).toHaveBeenCalled();
+		expect(abort).not.toHaveBeenCalled();
 		expect(ctx.editor.pendingImages).toEqual([]);
 	});
 });

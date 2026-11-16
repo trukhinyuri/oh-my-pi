@@ -23,16 +23,47 @@ export function resolveAutoBackgroundWaitMs(thresholdMs: number, timeoutMs: numb
 /** Non-settled outcomes of {@link raceJobSettlement}. */
 export type JobWaitInterrupt = { kind: "running" } | { kind: "steer" } | { kind: "aborted" };
 
+/** What decides whether a foreground call runs as a job that may leave the foreground. */
+export interface ForegroundMovePolicy {
+	/** Timed auto-background is enabled for the tool. */
+	timedEnabled: boolean;
+	/** `async.backgroundOnUserMessage`: a queued message moves a movable foreground call. */
+	moveOnMessage: boolean;
+	/** The session is in Multitask mode, where a message must never wait behind a movable call. */
+	multitask: boolean;
+}
+
+/** How a foreground call may leave the foreground, or `undefined` when it must run inline. */
+export interface ForegroundMovePlan {
+	/** Timed threshold applies; otherwise only a queued message moves the call. */
+	timed: boolean;
+	/** A queued message (the turn's steering signal) moves the call. */
+	onMessage: boolean;
+}
+
+/**
+ * Decide how a tool's foreground call may be moved to the background. Timed
+ * auto-background keeps its own switch; a queued message moves the call when
+ * `moveOnMessage` is on, and in Multitask that holds even with the timed
+ * switch off, so the user's message is read at once instead of waiting.
+ */
+export function planForegroundMove(policy: ForegroundMovePolicy): ForegroundMovePlan | undefined {
+	const onMessage = policy.moveOnMessage && (policy.timedEnabled || policy.multitask);
+	if (!policy.timedEnabled && !onMessage) return undefined;
+	return { timed: policy.timedEnabled, onMessage };
+}
+
 /**
  * Race a managed job's settlement against the auto-background threshold, the
  * caller's abort signal, and the turn's steering signal. Returns the job's own
  * completion when it settles first; otherwise reports why the wait ended:
  * "running" = threshold elapsed (background it), "steer" = a queued message
- * arrived mid-wait, "aborted" = the caller cancelled.
+ * arrived mid-wait, "aborted" = the caller cancelled. An `undefined` threshold
+ * never elapses; an absent steering signal never reports "steer".
  */
 export async function raceJobSettlement<C>(
 	completion: Promise<C>,
-	thresholdMs: number,
+	thresholdMs: number | undefined,
 	signal?: AbortSignal,
 	steeringSignal?: AbortSignal,
 ): Promise<C | JobWaitInterrupt> {
@@ -49,7 +80,9 @@ export async function raceJobSettlement<C>(
 	// under fast completion rates. Settle a withResolvers promise from
 	// setTimeout so the finally can clear it regardless of which waiter wins.
 	const { promise: thresholdPromise, resolve: resolveThreshold } = Promise.withResolvers<{ kind: "running" }>();
-	const thresholdTimer = setTimeout(() => resolveThreshold({ kind: "running" }), thresholdMs);
+	// No threshold: the wait ends only with the job, an abort, or a queued message.
+	const thresholdTimer =
+		thresholdMs === undefined ? undefined : setTimeout(() => resolveThreshold({ kind: "running" }), thresholdMs);
 	const waiters: Array<Promise<C | JobWaitInterrupt>> = [completion, thresholdPromise];
 
 	const { promise: abortedPromise, resolve: resolveAborted } = Promise.withResolvers<{ kind: "aborted" }>();

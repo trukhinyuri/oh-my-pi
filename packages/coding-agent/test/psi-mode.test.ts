@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -71,6 +72,8 @@ describe("Psi (Ψ) Foresight Mode", () => {
 			settings: Settings.isolated({
 				"plan.enabled": true,
 				"multitask.enabled": true,
+				// T14 made Multitask start on by default; these tests arm each overlay explicitly.
+				"multitask.defaultOnStartup": false,
 				"psi.enabled": true,
 				"psi.rollouts": 10000,
 				"psi.autoGatherEvsi": true,
@@ -194,8 +197,10 @@ describe("Psi (Ψ) Foresight Mode", () => {
 			psiMode: { enabled: true },
 			multitaskMode: { enabled: true },
 		} as unknown as SegmentContext;
-		const psiMultitaskRendered = renderSegment("mode", psiMultitaskCtx).content;
-		expect(psiMultitaskRendered).toContain("Ψ Psi ·");
+		// T6: the name, the separator and the Multitask indicator are separately coloured runs now,
+		// so the text is compared without styling.
+		const psiMultitaskRendered = stripVTControlCharacters(renderSegment("mode", psiMultitaskCtx).content);
+		expect(psiMultitaskRendered).toContain("Ψ Psi · ");
 		expect(psiMultitaskRendered).toContain("Multitask");
 
 		// 4. Plan · Ψ Psi · ◎ Multitask
@@ -204,7 +209,7 @@ describe("Psi (Ψ) Foresight Mode", () => {
 			psiMode: { enabled: true },
 			multitaskMode: { enabled: true },
 		} as unknown as SegmentContext;
-		const triadRendered = renderSegment("mode", triadCtx).content;
+		const triadRendered = stripVTControlCharacters(renderSegment("mode", triadCtx).content);
 		expect(triadRendered).toContain("Plan");
 		expect(triadRendered).toContain("· Ψ Psi ·");
 		expect(triadRendered).toContain("Multitask");

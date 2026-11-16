@@ -1093,6 +1093,27 @@ export const cfgAsyncEnabled = register({
 	},
 });
 
+/**
+ * A message sent to a session that sits inside a foreground tool call moves that
+ * call to the background when the call can be moved (a shell command, an eval
+ * cell): the work keeps running as a named job, the call returns at once, the
+ * model reads the message, and the job's result is delivered when it finishes.
+ * Off: the message waits for the call. Calls that cannot be moved always wait.
+ */
+export const cfgAsyncBackgroundOnUserMessage = register({
+	id: "async.backgroundOnUserMessage",
+	protocolDefault: ["rpc"],
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tools",
+		group: "Execution",
+		label: "Background Running Work on a New Message",
+		description:
+			"When you send a message while a shell command or eval cell runs in the foreground, move that work to the background (it keeps running and its result arrives when it finishes) so the message is read at once. In Multitask this also covers commands when timed auto-background is off. Off: the message waits until the running call ends",
+	},
+});
+
 export const cfgAsyncMaxJobs = register({
 	id: "async.maxJobs",
 	protocolDefault: ["rpc"],

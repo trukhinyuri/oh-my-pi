@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -11,6 +12,8 @@ import {
 	cfgMultitaskAutoIsolate,
 	cfgMultitaskDefaultOnStartup,
 	cfgMultitaskEnabled,
+	cfgMultitaskEnterWhileBusy,
+	cfgMultitaskMaxBackgroundRequests,
 } from "@oh-my-pi/pi-coding-agent/multitask-mode/settings";
 import multitaskModeActivePrompt from "../src/prompts/system/multitask-mode-active.md" with { type: "text" };
 import systemPromptTemplate from "../src/prompts/system/system-prompt.md" with { type: "text" };
@@ -83,7 +86,8 @@ describe("Multitask Mode", () => {
 
 	afterAll(() => registry.authStorage.close());
 
-	async function createTuiHarness(settings: Record<string, unknown> = {}) {
+	/** A session with no interactive UI around it: what print mode, RPC and ACP run. */
+	async function createSessionHarness(settings: Record<string, unknown> = {}) {
 		const dir = TempDir.createSync("@omp-multitask-mode-");
 		cleanups.push(() => dir.removeSync());
 		await Settings.init({ inMemory: true, cwd: dir.path() });
@@ -96,6 +100,8 @@ describe("Multitask Mode", () => {
 			settings: Settings.isolated({
 				"plan.enabled": true,
 				"multitask.enabled": true,
+				// T14 made Multitask start on by default; these tests drive each transition explicitly.
+				"multitask.defaultOnStartup": false,
 				"goal.enabled": true,
 				"goal.continuationModes": [],
 				"compaction.enabled": false,
@@ -116,6 +122,11 @@ describe("Multitask Mode", () => {
 		cleanups.push(() => session.dispose());
 		const provider = createMockModel({ handler: () => ({ content: ["done"] }) });
 		session.agent.streamFn = provider.stream;
+		return { session, provider, dir };
+	}
+
+	async function createTuiHarness(settings: Record<string, unknown> = {}) {
+		const { session, provider, dir } = await createSessionHarness(settings);
 		const mode = new InteractiveMode(session, "test");
 		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
 		cleanups.push(() => mode.stop());
@@ -449,7 +460,11 @@ describe("Multitask Mode", () => {
 	it("registers default values for cfgMultitaskEnabled, cfgMultitaskDefaultOnStartup, and cfgMultitaskAutoIsolate", () => {
 		const defaults = Settings.isolated();
 		expect(cfgMultitaskEnabled.get(defaults)).toBe(true);
-		expect(cfgMultitaskDefaultOnStartup.get(defaults)).toBe(false);
+		// T14: Multitask is on by default at the start of a new session.
+		expect(cfgMultitaskDefaultOnStartup.get(defaults)).toBe(true);
+		// T1/T5: Enter reaches the session the user is talking to unless they opt into the earlier behaviour.
+		expect(cfgMultitaskEnterWhileBusy.get(defaults)).toBe("steer");
+		expect(cfgMultitaskMaxBackgroundRequests.get(defaults)).toBe(8);
 		expect(cfgMultitaskAutoIsolate.get(defaults)).toBe(true);
 		expect(cfgTaskRecursivePromptCompiler.get(defaults)).toBe(true);
 		expect(cfgTaskRecursiveStepGate.get(defaults)).toBe(true);
@@ -1029,6 +1044,113 @@ describe("Multitask Mode", () => {
 
 		await mode.sessionModes.set({ mode: "plan", action: "exit" });
 		expect(session.getEnabledToolNames()).toEqual(expect.arrayContaining(["read", "bash", "task"]));
+	});
+
+	it("does not arm Multitask or send its contract in a session without the interactive UI, whatever the startup default (print, RPC, ACP)", async () => {
+		const { session, provider } = await createSessionHarness({ "multitask.defaultOnStartup": true });
+		await session.prompt("Summarize the README.");
+		expect(session.getMultitaskModeState()?.enabled).not.toBe(true);
+		const sent = JSON.stringify(provider.calls.at(-1)?.context.messages ?? []);
+		expect(sent).toContain("Summarize the README.");
+		expect(sent).not.toContain("<multitask-mode>");
+		expect(sent).not.toContain("COORDINATOR");
+		expect(
+			session.messages.some(message => message.role === "custom" && message.customType === "multitask-mode-context"),
+		).toBe(false);
+	});
+
+	it("starts a new session in Multitask by default and reports the real Enter behaviour, limit and keys in /multitask status (T14, T15)", async () => {
+		const { mode, session } = await createTuiHarness({ "multitask.defaultOnStartup": true });
+		expect(mode.multitaskModeEnabled).toBe(true);
+		const statusSpy = vi.spyOn(mode, "showStatus");
+		await mode.handleMultitaskModeCommand("status");
+		const steerStatus = String(statusSpy.mock.calls.at(-1)?.[0]);
+		expect(steerStatus).toContain("sends the message to this session");
+		expect(steerStatus).toContain("0 of 8 running");
+		expect(steerStatus).toContain("(/bg)");
+		expect(steerStatus).toContain("take back");
+		cfgMultitaskEnterWhileBusy.override(session.settings, "background");
+		await mode.handleMultitaskModeCommand("status");
+		expect(String(statusSpy.mock.calls.at(-1)?.[0])).toContain("starts a separate background request");
+	});
+
+	it("keeps a failed background request in the status-line summary after its result was delivered, until the user's next message", async () => {
+		const { mode } = await createTuiHarness();
+		const registry = AgentRegistry.global();
+		registry.register({
+			id: "Tan-7",
+			displayName: "Audit the uploader",
+			kind: "sub",
+			session: null,
+			status: "parked",
+		});
+		registry.setBackgroundRequest?.("Tan-7", {
+			jobId: "bg_7",
+			title: "Audit the uploader",
+			status: "failed",
+			error: "model quota exhausted",
+		});
+		const shown = vi.spyOn(mode.statusLine, "setBackgroundRequests");
+		const failedShown = () =>
+			(shown.mock.calls.at(-1)?.[0] ?? []).filter(view => view.status === "failed").map(view => view.title);
+
+		// The job row is gone (its result was delivered), yet the failure is still summarized.
+		mode.syncRunningSubagentBadge();
+		expect(failedShown()).toEqual(["Audit the uploader"]);
+		mode.syncRunningSubagentBadge();
+		expect(failedShown()).toEqual(["Audit the uploader"]);
+
+		mode.recordLocalSubmission("I saw it, carry on.");
+		expect(failedShown()).toEqual([]);
+		mode.syncRunningSubagentBadge();
+		expect(failedShown()).toEqual([]);
+	});
+
+	it("asks before /new or a session switch cancels a running background request, naming it, and keeps the session on No (T13)", async () => {
+		const { mode, session, dir } = await createTuiHarness();
+		const manager = session.asyncJobManager!;
+		const release = Promise.withResolvers<string>();
+		const jobId = manager.register("task", "Audit the uploader", () => release.promise, {
+			ownerId: session.getAgentId() ?? "Main",
+			request: "Audit the uploader and list every unbounded loop.",
+		});
+		const confirm = vi.spyOn(mode, "showHookConfirm").mockResolvedValue(false);
+		const sessionId = session.sessionManager.getSessionId();
+
+		await mode.handleNewCommand();
+		expect(confirm.mock.calls[0]?.[0]).toContain("1 background request is still running");
+		expect(confirm.mock.calls[0]?.[1]).toContain(`"Audit the uploader" (${jobId})`);
+		// Refused: same session, and the request was not cancelled.
+		expect(session.sessionManager.getSessionId()).toBe(sessionId);
+		expect(manager.getJob(jobId)?.status).toBe("running");
+
+		// Switching to another session asks the same question before anything is touched.
+		await mode.handleResumeSession(path.join(dir.path(), "another-session.jsonl"));
+		expect(confirm.mock.calls[1]?.[0]).toContain("Switch session: 1 background request is still running");
+		expect(session.sessionManager.getSessionId()).toBe(sessionId);
+		expect(manager.getJob(jobId)?.status).toBe("running");
+		confirm.mockResolvedValue(true);
+
+		await mode.handleNewCommand();
+		expect(session.sessionManager.getSessionId()).not.toBe(sessionId);
+		expect(manager.getJob(jobId)?.status ?? "cancelled").toBe("cancelled");
+		release.resolve("late");
+	});
+
+	it("asks for the work when /multitask fork has none and starts nothing without an answer (T15)", async () => {
+		const { mode } = await createTuiHarness();
+		const fork = vi.spyOn(mode, "handleTanCommand").mockResolvedValue(true);
+		const ask = vi
+			.spyOn(mode, "showHookInput")
+			.mockResolvedValueOnce(undefined)
+			.mockResolvedValueOnce("Audit the uploader");
+		expect(await mode.handleMultitaskModeCommand("fork")).toBe(false);
+		expect(fork).not.toHaveBeenCalled();
+		await mode.handleMultitaskModeCommand("fork");
+		expect(ask).toHaveBeenCalledTimes(2);
+		expect(fork).toHaveBeenCalledWith("Audit the uploader", undefined);
+		await mode.handleMultitaskModeCommand("fork --force Audit the uploader");
+		expect(fork).toHaveBeenLastCalledWith("Audit the uploader", undefined, { force: true });
 	});
 
 	it("blocks /multitask fork under plan even when multitask is already on, and allows it under goal", async () => {

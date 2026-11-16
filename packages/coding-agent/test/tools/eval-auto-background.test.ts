@@ -224,4 +224,39 @@ describe("EvalTool auto-background", () => {
 		expect(asyncJobManager.getJob(jobId)?.status).toBe("completed");
 		await asyncJobManager.dispose();
 	});
+
+	it("keeps a running cell in the foreground on a steering signal when async.backgroundOnUserMessage is off", async () => {
+		const asyncJobManager = new AsyncJobManager({});
+		const cell = mockGatedCell("waited\n");
+
+		const tool = new EvalTool(
+			makeSession(
+				Settings.isolated({
+					"eval.autoBackground.enabled": true,
+					"eval.autoBackground.thresholdMs": 60_000,
+					"async.backgroundOnUserMessage": false,
+				}),
+				asyncJobManager,
+			),
+		);
+		const steering = new AbortController();
+		steering.abort();
+		const call = tool.execute(
+			"call-steer-off",
+			{ language: "js", code: "await work()" },
+			undefined,
+			undefined,
+			steeringContext(steering.signal),
+		);
+		const early = await Promise.race([call.then(() => "returned"), Bun.sleep(150).then(() => "waiting")]);
+		expect(early).toBe("waiting");
+
+		// The call waits for the cell and returns its own output; no job is left behind.
+		cell.release();
+		const result = await call;
+		expect(result.details?.async).toBeUndefined();
+		expect(result.content.map(c => (c.type === "text" ? c.text : "")).join("\n")).toContain("waited");
+		expect(asyncJobManager.getAllJobs()).toHaveLength(0);
+		await asyncJobManager.dispose();
+	});
 });

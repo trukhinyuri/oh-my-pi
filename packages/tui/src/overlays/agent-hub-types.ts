@@ -1,5 +1,6 @@
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
+import type { BackgroundRequestContract } from "../chat/background-request";
 
 /** Identity of the ambient main session in the agent roster. */
 export const MAIN_AGENT_ID = "Main";
@@ -63,6 +64,12 @@ export interface AgentRecordLike {
 		nestedPatchPaths?: string[];
 	};
 	lifecycle?: { responseAt?: number; acceptedAt?: number; terminalAt?: number };
+	/**
+	 * Set on the entry of an agent that runs a background request: the request's
+	 * title, state and error, as its producer reports them. Absent on ordinary
+	 * agents and on entries written before the contract existed.
+	 */
+	backgroundRequest?: BackgroundRequestContract;
 }
 /** Registry operations needed to display a live roster. */
 export interface AgentHubRegistry<TRecord extends AgentRecordLike = AgentRecordLike> {

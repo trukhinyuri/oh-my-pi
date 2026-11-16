@@ -206,6 +206,11 @@ export interface ExtensionFormDialogResult {
 	navigation?: ExtensionFormDialogNavigation;
 	/** The operator's active decision time on this form (ms); reported when the caller passed timer options. */
 	operatorElapsedMs?: number;
+	/**
+	 * The user answered by typing a message in the composer while the form was open, instead of
+	 * filling it in. `data` then holds the form's values as they stood; the typed text is the answer.
+	 */
+	typedAnswer?: string;
 }
 
 /** How a form was left without submitting: see {@link ExtensionFormDialogResult.navigation}. */
