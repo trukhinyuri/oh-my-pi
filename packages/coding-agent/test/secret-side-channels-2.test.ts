@@ -359,6 +359,48 @@ describe("other side requests", () => {
 		expect(label).toBe("Rotate key [redacted]");
 	});
 
+	it("labels a subagent through a boundary that answers asynchronously, as it does on a worker thread", async () => {
+		const secrets = obfuscator();
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+		const auth = createInMemoryAuthStorage();
+		auth.keys.setRuntime("anthropic", "test-key");
+		const settings = Settings.isolated({ modelRoles: { tiny: `${model.provider}/${model.id}` } });
+		const requests: string[] = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
+			const sent = requestText(context);
+			requests.push(sent);
+			return createAssistantMessage(`Rotate key ${PLACEHOLDER.exec(sent)?.[0] ?? "MISSING"}`);
+		});
+		const { redactForModel, redactForStorage } = boundary(secrets);
+
+		// The thread bridge hands a worker remote functions: each call resolves on a later tick.
+		const label = await generateTaskLabel(
+			`Rotate the deploy key ${PLAIN} on staging and report what changed.`,
+			new ModelRegistry(auth),
+			settings,
+			"0-Worker",
+			undefined,
+			undefined,
+			undefined,
+			{
+				redactForModel: async text => {
+					await Bun.sleep(1);
+					return redactForModel(text);
+				},
+				redactForStorage: async text => {
+					await Bun.sleep(1);
+					return redactForStorage(text);
+				},
+			},
+		);
+		auth.close();
+
+		expect(requests.length).toBeGreaterThan(0);
+		for (const sent of requests) expect(hasRaw(sent)).toBe(false);
+		expect(label).toBe("Rotate key [redacted]");
+	});
+
 	it("redacts the diff an isolated task's commit-message model reads, and names the value in the message", async () => {
 		const secrets = obfuscator();
 		const requests: string[] = [];
@@ -485,6 +527,69 @@ describe("restoring a helper model's reply", () => {
 		expect(plain.restore('key = "$$DEPLOYKEY_AB12CD34EF56:L$$"')).toBeUndefined();
 		// Other `$$` text passes through.
 		expect(plain.restore("echo $$ and $$VERSION$$")).toBe("echo $$ and $$VERSION$$");
+	});
+});
+
+describe("restoring a helper model's reply: what must never be written back", () => {
+	it("refuses a placeholder the model mangled out of its shape", () => {
+		const secrets = obfuscator();
+		const redact = (text: string): string => secrets.obfuscate(text);
+		const restore = (token: string): string => secrets.deobfuscate(token);
+		const live = secrets.obfuscate(PLAIN);
+		const trip = redactForRoundTrip(`key = "${PLAIN}"`, redact, restore);
+		const mangled = [
+			live.slice(1), // one leading `$` lost
+			live.slice(2, -2), // both delimiters lost
+			live.toLowerCase(),
+			live.replace("_", "_ "), // a space after the name
+			live.replace(/[A-Z0-9](:[ULCM])?\$\$$/, "$1$$$$"), // the tag one character short
+			live.replace(/:[ULCM]\$\$$/, "$$$$"), // the case hint dropped
+		];
+		for (const token of mangled) {
+			expect(token).not.toBe(live);
+			expect(trip.restore(`key = "${token}"`)).toBeUndefined();
+		}
+		// The intact token still comes back as the value, and a reply without it passes.
+		expect(trip.restore(`key = "${live}"`)).toBe(`key = "${PLAIN}"`);
+		expect(trip.restore("key = readKey()")).toBe("key = readKey()");
+	});
+
+	it("returns the reply untouched when the redaction changed nothing", () => {
+		const secrets = obfuscator();
+		const redact = (text: string): string => secrets.obfuscate(text);
+		const restore = (token: string): string => secrets.deobfuscate(token);
+		const trip = redactForRoundTrip("const port = 8080;", redact, restore);
+		expect(trip.outbound).toBe("const port = 8080;");
+		// Exactly what a session without secrets does: even a token-shaped invention is the model's own text.
+		const invented = 'const sample = "$$DEPLOYKEY_AB12CD34EF56:L$$";';
+		expect(trip.restore(invented)).toBe(invented);
+	});
+
+	it("refuses every reply when a value was replaced one-way: the replacement would be written in its place", () => {
+		const oneWay = "one-way-secret-value-77";
+		const secrets = new SecretObfuscator(
+			[
+				{ type: "plain", content: oneWay, mode: "replace" },
+				{ type: "plain", content: PLAIN, friendlyName: "DeployKey" },
+			],
+			"k".repeat(64),
+		);
+		const redact = (text: string): string => secrets.obfuscate(text);
+		const restore = (token: string): string => secrets.deobfuscate(token);
+		const source = `password = "${oneWay}"; key = "${PLAIN}"`;
+		const trip = redactForRoundTrip(source, redact, restore);
+		expect(trip.outbound).not.toContain(oneWay);
+		expect(trip.outbound).not.toContain(PLAIN);
+		// A faithful echo of what the model was shown would put the replacement where the password was.
+		expect(trip.writable).toBe(false);
+		expect(trip.restore(trip.outbound)).toBeUndefined();
+		expect(trip.restore("unrelated")).toBeUndefined();
+		// Prose a model rewrites (a memory file) may keep the replacement: the restorable value still comes back.
+		const prose = redactForRoundTrip(source, redact, restore, { oneWay: "write" });
+		expect(prose.writable).toBe(true);
+		const written = prose.restore(prose.outbound);
+		expect(written).toContain(PLAIN);
+		expect(written).not.toContain(oneWay);
 	});
 });
 

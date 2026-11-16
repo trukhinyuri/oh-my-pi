@@ -249,7 +249,9 @@ async function consolidateLocked(
 		// exactly those values restored (see `redactForRoundTrip`).
 		const trip =
 			options.redactForModel && options.restoreFromModel
-				? redactForRoundTrip(rendered, options.redactForModel, options.restoreFromModel)
+				? // Memory files are prose the model rewrites: a value the user has replaced one-way stays out of
+					// them, and the pass keeps working for a project whose docs name such a value.
+					redactForRoundTrip(rendered, options.redactForModel, options.restoreFromModel, { oneWay: "write" })
 				: undefined;
 		const input = trip?.outbound ?? rendered;
 		const system = prompt.render(consolidateSystemTemplate, {

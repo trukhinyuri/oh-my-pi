@@ -404,6 +404,8 @@ export async function attemptEditAutoRepair(options: {
 	}
 	const complete = async (builtPrompt: string): Promise<string | undefined> => {
 		const trip = redact && restore ? redactForRoundTrip(builtPrompt, redact, restore) : undefined;
+		// No reply could be written into the file (a value replaced one-way): do not ask for one.
+		if (trip && !trip.writable) return undefined;
 		const outbound = trip?.outbound ?? builtPrompt;
 		const response = await retryTransientCompletion(
 			async () => {

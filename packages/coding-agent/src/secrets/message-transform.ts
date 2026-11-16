@@ -117,6 +117,22 @@ export interface RedactedRoundTrip {
 	 * the reply cannot be trusted — see {@link redactForRoundTrip}.
 	 */
 	restore(reply: string): string | undefined;
+	/** False when no reply can be written back (see `oneWay`): the request is not worth sending. */
+	readonly writable: boolean;
+}
+
+/** Consecutive tag characters that still identify a placeholder after a model mangled the rest of it. */
+const TAG_FRAGMENT_LEN = 8;
+
+/** Every {@link TAG_FRAGMENT_LEN}-character run of `token`'s tag, lower-cased; none for a tag too short to be told from text. */
+function placeholderTagFragments(token: string): string[] {
+	const body = token.slice(2, -2).replace(/:[ULCM]$/, "");
+	const tag = body.slice(body.lastIndexOf("_") + 1).toLowerCase();
+	const fragments: string[] = [];
+	for (let start = 0; start + TAG_FRAGMENT_LEN <= tag.length; start++) {
+		fragments.push(tag.slice(start, start + TAG_FRAGMENT_LEN));
+	}
+	return fragments;
 }
 
 function placeholderCounts(text: string): Map<string, number> {
@@ -126,6 +142,16 @@ function placeholderCounts(text: string): Map<string, number> {
 		counts.set(match[0], (counts.get(match[0]) ?? 0) + 1);
 	}
 	return counts;
+}
+
+export interface RoundTripOptions {
+	/**
+	 * What to do when the redaction replaced a value one-way (mode `replace`), which no reply can undo.
+	 * `refuse` (default): nothing is written back — for source files, where the replacement would stand in the
+	 * value's place. `write`: the reply is written with the replacement — for prose a model rewrites anyway
+	 * (memory files), where such a value is meant to stay out.
+	 */
+	oneWay?: "refuse" | "write";
 }
 
 /**
@@ -140,15 +166,23 @@ function placeholderCounts(text: string): Map<string, number> {
  * - it holds a token that `text` had as a literal and the redaction also
  *   added, so its occurrences cannot be told apart;
  * - after restoring, it still holds a token of the generated shape that
- *   `text` did not have: a placeholder the model altered, which would
- *   otherwise be written out as junk.
+ *   `text` did not have, or a run of an added token's tag outside a token:
+ *   a placeholder the model altered, which would otherwise be written out
+ *   as junk;
+ * - the redaction also changed `text` in a way its tokens do not undo (a
+ *   value replaced one-way): every reply is refused, unless the caller
+ *   chose `oneWay: "write"`.
+ * When the redaction changed nothing, the reply is returned untouched.
  */
 export function redactForRoundTrip(
 	text: string,
 	redact: (text: string) => string,
 	restoreToken: (token: string) => string,
+	options: RoundTripOptions = {},
 ): RedactedRoundTrip {
 	const outbound = redact(text);
+	// Nothing was redacted: the reply is the caller's to use exactly as it would without a boundary.
+	if (outbound === text) return { outbound, writable: true, restore: reply => reply };
 	const literal = placeholderCounts(text);
 	const added = new Set<string>();
 	const ambiguous = new Set<string>();
@@ -157,23 +191,46 @@ export function redactForRoundTrip(
 		if (before === 0) added.add(token);
 		else if (count > before) ambiguous.add(token);
 	}
+	// Tokens are the only part of a redaction that can be put back. A value replaced one-way (mode `replace`)
+	// would come back in the reply as its replacement and be written out in the value's place, so a redaction
+	// that restoring its own tokens does not undo is never written back.
+	const invertible =
+		options.oneWay === "write" ||
+		ambiguous.size > 0 ||
+		outbound.replace(new RegExp(PLACEHOLDER_RE.source, "g"), token =>
+			added.has(token) ? restoreToken(token) : token,
+		) === text;
+	const tagFragments = [...added].flatMap(placeholderTagFragments);
 	return {
 		outbound,
+		writable: invertible,
 		restore(reply) {
-			if (!reply.includes("$$")) return reply;
-			const tokens = new RegExp(PLACEHOLDER_RE.source, "g");
-			let unsafe = false;
-			const restored = reply.replace(tokens, token => {
-				if (ambiguous.has(token)) unsafe = true;
-				if (!added.has(token)) return token;
-				const value = restoreToken(token);
-				if (value === token) unsafe = true;
-				return value;
-			});
-			if (unsafe) return undefined;
-			for (const token of placeholderCounts(restored).keys()) {
-				const generated = generatedPlaceholderPrefix(token) !== undefined || isGeneratedUnnamedPlaceholder(token);
-				if (generated && !literal.has(token)) return undefined;
+			if (!invertible) return undefined;
+			let restored = reply;
+			if (reply.includes("$$")) {
+				const tokens = new RegExp(PLACEHOLDER_RE.source, "g");
+				let unsafe = false;
+				restored = reply.replace(tokens, token => {
+					if (ambiguous.has(token)) unsafe = true;
+					if (!added.has(token)) return token;
+					const value = restoreToken(token);
+					if (value === token) unsafe = true;
+					return value;
+				});
+				if (unsafe) return undefined;
+				for (const token of placeholderCounts(restored).keys()) {
+					const generated =
+						generatedPlaceholderPrefix(token) !== undefined || isGeneratedUnnamedPlaceholder(token);
+					if (generated && !literal.has(token)) return undefined;
+				}
+			}
+			// A placeholder the model mangled out of its shape — a lost delimiter, another case, a cut tag —
+			// still carries a run of its tag, and would be written out as junk in the value's place.
+			if (tagFragments.length > 0) {
+				const lower = restored.toLowerCase();
+				for (const fragment of tagFragments) {
+					if (lower.includes(fragment)) return undefined;
+				}
 			}
 			return restored;
 		},

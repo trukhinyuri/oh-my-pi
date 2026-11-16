@@ -28,9 +28,9 @@ export function labelEchoesHandle(handle: string | undefined, label: string): bo
  */
 export interface TaskSecretBoundary {
 	/** `AgentSession.redactForModel`: the form the parent's requests carry. */
-	redactForModel?: (text: string) => string;
+	redactForModel?: (text: string) => string | Promise<string>;
 	/** `AgentSession.redactForStorage`: a redacted value is named `[redacted]`. */
-	redactForStorage?: (text: string) => string;
+	redactForStorage?: (text: string) => string | Promise<string>;
 }
 
 /** Compresses a delegated assignment into a one-sentence UI label via the tiny title model — fired by the executor spawn path because the task wire schema no longer carries a `description`; null on empty input or failure. */
@@ -47,9 +47,11 @@ export async function generateTaskLabel(
 	// The assignment is a tool argument of the parent, restored before the task
 	// tool ran. The title model reads it as the parent's own model wrote it.
 	const whole = assignment.trim();
-	const text = boundary?.redactForModel?.(whole) ?? whole;
-	if (!text) return null;
+	if (!whole) return null;
 	try {
+		// Awaited: on a worker thread the parent's boundary arrives as remote functions that answer asynchronously.
+		const text = (await boundary?.redactForModel?.(whole)) ?? whole;
+		if (!text) return null;
 		const resolvedModel =
 			cfgOffline.get(settings) && parentActiveModelPattern
 				? resolveModelOverride([parentActiveModelPattern], registry, settings, { exactOnly: true }).model
@@ -70,7 +72,7 @@ export async function generateTaskLabel(
 		);
 		if (!label || labelEchoesHandle(sessionId, label)) return null;
 		// A label is stored and shown like a session title: a redacted value is named.
-		return boundary?.redactForStorage?.(label) ?? label;
+		return (await boundary?.redactForStorage?.(label)) ?? label;
 	} catch (err) {
 		logger.debug("task-label: generation failed", {
 			titleSessionId: sessionId,
