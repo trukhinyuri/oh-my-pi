@@ -37,6 +37,7 @@ import {
 import { formatKeyHint, formatKeyHints, type KeyId } from "../app-keybindings";
 import type { MessageRenderer } from "../chat/extension-types";
 import type { AgentLifecycleLike, IrcBusLike } from "./agent-hub-types";
+import { backgroundRequestOfAgent, backgroundRequestStateName } from "../chat/background-request";
 import { type AgentRecordLike, type AgentHubRegistry, type AgentStatus, MAIN_AGENT_ID } from "./agent-hub-types";
 import { USER_INTERRUPT_LABEL } from "../chat/messages";
 import { shortenPath, truncateToWidth } from "../render/render-utils";
@@ -198,8 +199,8 @@ function agentHints(nextView: string): readonly NativeHint[] {
 		{ keys: ["enter"], label: "open" },
 		{ keys: ["t"], label: nextView },
 		{ keys: ["/"], label: "filter" },
-		{ keys: ["r"], label: "revive" },
-		{ keys: ["x"], label: "kill" },
+		{ keys: ["r"], label: "reopen" },
+		{ keys: ["x"], label: "stop" },
 		{ keys: ["escape"], label: "close" },
 	];
 }
@@ -242,6 +243,24 @@ function compareFrozenRanks(a: FrozenRank, b: FrozenRank): number {
 		a.id.localeCompare(b.id)
 	);
 }
+
+/** Name a roster entry goes by: a background request's title, else the agent's display name or id. */
+function hubName(ref: AgentRecordLike): string {
+	return sanitizeDisplaySingleLine(backgroundRequestOfAgent(ref)?.title ?? (ref.displayName || ref.id));
+}
+
+/**
+ * State word a roster entry shows: a background request uses the names the
+ * status line and the chat cards use (working, needs input, done, failed,
+ * cancelled — a killed one is cancelled); other agents keep their registry status.
+ */
+function hubState(ref: AgentRecordLike): string {
+	const request = backgroundRequestOfAgent(ref);
+	return request ? backgroundRequestStateName(request.status) : ref.status;
+}
+
+/** What the reopen key does to an entry, said before it is pressed. */
+const REOPEN_REQUEST_NOTICE = "Reopened as a new run; its result is not sent to the main conversation automatically.";
 
 function activityGlyph(row: AgentActivityRow): string {
 	if (row.status === "error") return theme.fg("error", theme.status.error);
@@ -951,15 +970,15 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			},
 			{
 				id: "revive",
-				label: "Revive",
+				label: "Reopen",
 				keys: ["r"],
 				disabled:
 					readOnly ??
 					(selected?.status === "parked" || selected?.status === "aborted"
 						? undefined
-						: "Only parked or killed agents can be revived"),
+						: "Only a finished or stopped agent can be reopened"),
 			},
-			{ id: "kill", label: "Kill", keys: ["x"], danger: true, disabled: readOnly ?? (selected ? undefined : true) },
+			{ id: "kill", label: "Stop", keys: ["x"], danger: true, disabled: readOnly ?? (selected ? undefined : true) },
 			{ id: "view", label: "By parent", keys: ["t"], on: this.#viewMode === "tree" },
 			{ id: "filter", label: "Filter", keys: ["/"] },
 			CLOSE_ACTION,
@@ -1088,11 +1107,11 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 				"row",
 				{ role: "omp.hub.title", gap: "sm", align: "center" },
 				[
-					text(sanitizeDisplaySingleLine(ref.displayName || ref.id), {
+					text(hubName(ref), {
 						role: "omp.picker.title",
 						truncate: "end",
 					}),
-					node("badge", { text: ref.status, tone: statusDot(ref.status) }),
+					node("badge", { text: hubState(ref), tone: statusDot(ref.status) }),
 				],
 				"title",
 			),
@@ -1414,19 +1433,13 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		const observed = this.#observableFor(ref.id);
 		const metrics = this.#metricsFor(ref, observed);
 
-		const out: NativeChild[] = [
-			text([
-				statusGlyphSpan(ref.status),
-				span(" "),
-				span(sanitizeDisplaySingleLine(ref.displayName || ref.id), "strong"),
-			]),
-		];
-		if (ref.displayName && ref.displayName !== ref.id)
+		const out: NativeChild[] = [text([statusGlyphSpan(ref.status), span(" "), span(hubName(ref), "strong")])];
+		if (hubName(ref) !== sanitizeDisplaySingleLine(ref.id))
 			out.push(text([span(sanitizeDisplaySingleLine(ref.id), "dim")]));
 		const state: NativeChild[] = [
 			ref.status === "running"
-				? node("spinner", { label: [span("running", "accent")] })
-				: text([span(ref.status, statusTone(ref.status))]),
+				? node("spinner", { label: [span(hubState(ref), "accent")] })
+				: text([span(hubState(ref), statusTone(ref.status))]),
 		];
 		const duration = metrics ? formatMetricDuration(metrics) : undefined;
 		if (duration) state.push(text([span(duration, "dim")]));
@@ -1950,7 +1963,7 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		}
 		return theme.fg(
 			"dim",
-			`${filter}1:agents  2:activity  ${formatKeyHints(["j", "k"])}/wheel:select  ${formatKeyHints(["pageUp", "pageDown"])}:details  ${formatKeyHint("enter")}/click:open  ${formatKeyHint("t")}:${nextView}  ${formatKeyHint("r")}:revive  ${formatKeyHint("x")}:kill  ${formatKeyHint("escape")}:close`,
+			`${filter}1:agents  2:activity  ${formatKeyHints(["j", "k"])}/wheel:select  ${formatKeyHints(["pageUp", "pageDown"])}:details  ${formatKeyHint("enter")}/click:open  ${formatKeyHint("t")}:${nextView}  ${formatKeyHint("r")}:reopen  ${formatKeyHint("x")}:stop  ${formatKeyHint("escape")}:close`,
 		);
 	}
 
@@ -2169,14 +2182,14 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			add(theme.bold(theme.fg("accent", label)));
 		};
 
-		add(`${statusGlyph(ref.status)} ${theme.bold(sanitizeDisplaySingleLine(ref.displayName || ref.id))}`);
-		if (ref.displayName && ref.displayName !== ref.id) add(theme.fg("dim", sanitizeDisplaySingleLine(ref.id)));
+		add(`${statusGlyph(ref.status)} ${theme.bold(hubName(ref))}`);
+		if (hubName(ref) !== sanitizeDisplaySingleLine(ref.id)) add(theme.fg("dim", sanitizeDisplaySingleLine(ref.id)));
 		const lifecycleDetails = [
 			metrics ? formatMetricDuration(metrics) : undefined,
 			`active ${formatAge(Math.max(1, Math.round((Date.now() - ref.lastActivity) / 1000)))}`,
 		].filter(Boolean);
 		add(
-			`${statusText(ref.status, ref.status)}${theme.fg("dim", `${theme.sep.dot}${lifecycleDetails.join(theme.sep.dot)}`)}`,
+			`${statusText(ref.status, hubState(ref))}${theme.fg("dim", `${theme.sep.dot}${lifecycleDetails.join(theme.sep.dot)}`)}`,
 		);
 		const modelDetails: string[] = [];
 		const modelRole = progress?.modelRole ?? ref.history?.modelRole;
@@ -2276,6 +2289,10 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 		const id = sanitizeDisplaySingleLine(ref.id);
 		const styledId = selected ? theme.bold(theme.fg("accent", id)) : theme.bold(id);
 		const fields: string[] = [`${cursor} ${branch}${statusGlyph(ref.status)} ${styledId}`];
+		// A background request is known by its title and state, the same words the status line uses.
+		const request = backgroundRequestOfAgent(ref);
+		if (request)
+			fields.push(`${request.title} ${theme.fg("dim", `(${backgroundRequestStateName(request.status)})`)}`);
 		if (this.#viewMode === "roster" && ref.parentId && ref.parentId !== MAIN_AGENT_ID) {
 			fields.push(theme.fg("dim", `↳ ${sanitizeDisplaySingleLine(ref.parentId)}`));
 		}
@@ -2641,11 +2658,13 @@ export class AgentHubOverlayComponent<TRecord extends AgentRecordLike = AgentRec
 			return;
 		}
 		if (ref.status !== "parked" && ref.status !== "aborted") {
-			this.#notice = `Agent "${ref.id}" is ${ref.status} — only parked or killed agents can be revived.`;
+			this.#notice = `"${hubName(ref)}" is ${hubState(ref)} — only a finished or stopped one can be reopened.`;
 			this.#requestRender();
 			return;
 		}
-		this.#notice = undefined;
+		// A reopened background request is a new run of its own: say so, since
+		// nothing routes its answer back to the main conversation.
+		this.#notice = backgroundRequestOfAgent(ref) ? REOPEN_REQUEST_NOTICE : undefined;
 		if (this.#remote) {
 			this.#remote.revive(ref.id);
 			this.#requestRender();
