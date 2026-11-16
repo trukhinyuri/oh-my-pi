@@ -121,6 +121,31 @@ describe("AskTool form dialog", () => {
 			],
 		});
 	});
+	it("returns a message the user typed while the form was open as the answer to its questions", async () => {
+		const formDialog = vi.fn<FormDialog>(async () => ({ data: {}, typedAnswer: "  Вариант А, и не трогай кэш  " }));
+		const abort = vi.fn();
+		const result = await new AskTool(createSession()).execute(
+			"call-1",
+			{ html: DB_FORM },
+			undefined,
+			undefined,
+			createContext({ formDialog, abort }),
+		);
+
+		// The typed words reach the model as the answer, named as such; the turn is not cancelled.
+		expect(text(result)).toContain("User's typed answer:\nВариант А, и не трогай кэш");
+		expect(text(result)).toContain("- Session store");
+		expect(text(result)).not.toContain("User answers:");
+		expect(result.details).toMatchObject({
+			typedAnswer: "Вариант А, и не трогай кэш",
+			answers: [
+				{ name: "store", question: "Session store", answer: "Вариант А, и не трогай кэш" },
+				{ name: "ttl", question: "Lifetime (days)", answer: "Вариант А, и не трогай кэш" },
+			],
+		});
+		expect(abort).not.toHaveBeenCalled();
+	});
+
 	it("passes selected option notes separately from form data", async () => {
 		const notes = [
 			{ name: "store", question: "Session store", option: "Redis", value: "redis", text: "  shared\ncache " },

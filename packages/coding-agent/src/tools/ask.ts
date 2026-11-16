@@ -49,6 +49,7 @@ import { askTimeoutMs, cfgAskNotify } from "../modes/settings";
 import askDescription from "../prompts/tools/ask.md" with { type: "text" };
 import askHeadlessForkMessage from "../prompts/tools/ask-headless-fork.md" with { type: "text" };
 import askResultTemplate from "../prompts/tools/ask-result.md" with { type: "text" };
+import askTypedAnswerTemplate from "../prompts/tools/ask-typed-answer.md" with { type: "text" };
 import { cfgSpeechEnabled } from "../tts/settings";
 import { vocalizer } from "../tts/vocalizer";
 import type { ToolSession } from ".";
@@ -357,6 +358,8 @@ async function askFieldByField(
 const MAX_ASK_HISTORY_STACK = 32;
 
 export interface AskNavigationDetails extends AskToolDetails {
+	/** The user answered by typing a message in the composer instead of filling in the form. */
+	typedAnswer?: string;
 	navigation?: "back" | "defer";
 	previousQuestion?: string;
 	deferredRemaining?: number;
@@ -369,7 +372,7 @@ export interface AskNavigationDetails extends AskToolDetails {
  * (`Отложить`) of some or all of the form's fields, and the operator's active decision time on this
  * dialog. Optional throughout: a surface that reports none of it submits as before.
  */
-type AskFormNavigation = Pick<ExtensionFormDialogResult, "navigation" | "operatorElapsedMs">;
+type AskFormNavigation = Pick<ExtensionFormDialogResult, "navigation" | "operatorElapsedMs" | "typedAnswer">;
 
 /** Asks the user to fill in one HTML form and returns the submitted form data. */
 export class AskTool implements AgentTool<typeof askSchema, AskNavigationDetails> {
@@ -539,6 +542,29 @@ export class AskTool implements AgentTool<typeof askSchema, AskNavigationDetails
 		if (!answered) return cancelAsk();
 		if (typeof answered.operatorElapsedMs === "number") {
 			this.#accumulatedOperatorMs += Math.max(0, answered.operatorElapsedMs);
+		}
+
+		// A message typed into the composer while the form was open is its answer: the
+		// model reads the user's words as the reply to the questions it asked.
+		const typedAnswer = answered.typedAnswer?.trim();
+		if (typedAnswer) {
+			const asked = named.map(field => questions.get(field) ?? field.name!);
+			return {
+				content: [
+					{
+						type: "text",
+						text: prompt.render(askTypedAnswerTemplate, { answer: typedAnswer, questions: asked }),
+					},
+				],
+				details: {
+					answers: named.map(field => ({
+						name: field.name!,
+						question: questions.get(field) ?? field.name!,
+						answer: typedAnswer,
+					})),
+					typedAnswer,
+				},
+			};
 		}
 
 		const answers = formAnswers(form, answered.data);
