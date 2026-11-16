@@ -1064,14 +1064,15 @@ function repeatReadNotice(
 
 /**
  * Whether `path` takes a trailing `:A-B` line selector: filesystem paths, web
- * URLs and `lines` schemes do; selector-free devices (`xd://`), opaque MCP
- * resources and unregistered schemes would read the tail as part of the URL.
+ * URLs, `lines` schemes and schemes that take one on reads (`xd://`) do; opaque
+ * MCP resources and unregistered schemes would read the tail as part of the URL.
  */
 function acceptsLineSelector(path: string): boolean {
 	const router = InternalUrlRouter.instance();
 	if (!router.canResolve(path)) return true;
 	const scheme = extractUriScheme(router.normalize(path));
-	return scheme !== undefined && router.spec(scheme)?.selectors === "lines";
+	const spec = scheme === undefined ? undefined : router.spec(scheme);
+	return spec?.selectors === "lines" || spec?.readSelectors === "lines";
 }
 
 const LOCAL_READ_SPECULATION_INELIGIBLE: ToolSpeculationAssessment = {
@@ -2113,7 +2114,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		const normalizedPath = internalRouter.normalize(readPath);
 		if (internalRouter.canResolve(normalizedPath)) {
 			// Reject a malformed peeled selector before any handler resolves the URL.
-			const peeled = internalRouter.split(normalizedPath);
+			const peeled = internalRouter.splitRead(normalizedPath);
 			const parsed = parseSel(peeled.sel);
 			if (peeled.sel !== undefined && parsed.kind === "none") {
 				throw new ToolError(

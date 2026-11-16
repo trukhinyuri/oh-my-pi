@@ -269,6 +269,17 @@ export class InternalUrlRouter {
 	}
 
 	/**
+	 * {@link split} for the target of a `read`: a scheme that takes line selectors on reads only
+	 * (`readSelectors`) peels them here, and nowhere else.
+	 */
+	splitRead(input: string): { path: string; sel?: string } {
+		return splitInternalUrlSel(this.normalize(input), scheme => {
+			const spec = this.spec(scheme);
+			return spec?.readSelectors === "lines" ? { ...spec, selectors: "lines" } : spec;
+		});
+	}
+
+	/**
 	 * A mutating tool's URL target ({@link normalize}d) with a whole-file display selector
 	 * (`:raw`/`:conflicts`) peeled, so it names the file `read` does. Any other selector — a line
 	 * range, `raw:1-20`, a malformed `:-10` — throws ToolError: the tool addresses a whole file, and
@@ -283,9 +294,9 @@ export class InternalUrlRouter {
 		);
 	}
 
-	/** Route a read/search target. null when input is not a router URL (after MCP fallback). */
+	/** Route a read target. null when input is not a router URL (after MCP fallback). */
 	async target(input: string, context?: ResolveContext): Promise<UrlTarget | null> {
-		const { path: bare, sel } = this.split(input);
+		const { path: bare, sel } = this.splitRead(input);
 		const scheme = extractUriScheme(bare);
 		if (!scheme) return null;
 		// Registered handlers only accept the hierarchical `scheme://` form.
