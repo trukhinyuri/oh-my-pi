@@ -330,8 +330,13 @@ describe("AgentSession handoff", () => {
 				: (trailing?.content ?? []).map(block => (block.type === "text" ? block.text : "")).join("");
 		expect(trailingText).toContain(`preserve ${placeholder}`);
 		expect(trailingText).not.toContain(HANDOFF_SECRET);
-		expect(result?.document).toContain(HANDOFF_SECRET);
-		expect(result?.document).not.toContain(placeholder);
+		// The document is stored (a compaction summary, a file on disk), so it stays
+		// as the model wrote it. A fresh process could not redact a restored value.
+		expect(result?.document).toContain(placeholder);
+		expect(result?.document).not.toContain(HANDOFF_SECRET);
+		for (const entry of session.sessionManager.getEntries()) {
+			if (entry.type === "compaction") expect(JSON.stringify(entry)).not.toContain(HANDOFF_SECRET);
+		}
 	});
 
 	it("obfuscates the previous compaction summary but preserves opaque replay data", async () => {

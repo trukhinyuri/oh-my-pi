@@ -291,6 +291,8 @@ type RequestBodyReadTimeoutRecovery = "not-applicable" | "handled-retry" | "hand
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface TurnRecoveryHost {
+	/** The session's secret boundary for text sent to a model other than through its own requests. */
+	redactForModel?(text: string): string;
 	agent: Agent;
 	sessionManager: SessionManager;
 	settings: Settings;
@@ -1391,6 +1393,8 @@ export class TurnRecovery {
 					onUsage: journalJudgmentUsage(this.#host.sessionManager),
 					telemetry: this.#host.agent.telemetry,
 					signal: controller.signal,
+					// The judge reads the operator's request as typed and the reply.
+					redact: text => this.#host.redactForModel?.(text) ?? text,
 				});
 			} finally {
 				clearTimeout(timeout);

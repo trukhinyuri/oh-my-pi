@@ -184,6 +184,37 @@ export function deobfuscateToolArguments(
 	return mapJsonStrings(args as JsonValue, s => obfuscator.deobfuscate(s)) as Record<string, unknown>;
 }
 
+/**
+ * Placeholders left in restored tool arguments that this obfuscator generated
+ * by shape and name but cannot resolve; see `SecretObfuscator.unresolvedPlaceholders`.
+ */
+export function unresolvedToolArgumentPlaceholders(
+	obfuscator: SecretObfuscator,
+	args: Record<string, unknown>,
+): string[] {
+	const found: string[] = [];
+	mapJsonStrings(args as JsonValue, text => {
+		for (const token of obfuscator.unresolvedPlaceholders(text)) if (!found.includes(token)) found.push(token);
+		return text;
+	});
+	return found;
+}
+
+/**
+ * What the model is told when a tool call is refused for an unresolved
+ * placeholder. Run as written, the tool would act on the token's literal text
+ * (a shell expands `$$` to its process id).
+ */
+export function unresolvedPlaceholderToolError(tokens: readonly string[]): string {
+	const list = tokens.map(token => `\`${token}\``).join(", ");
+	return [
+		`Tool call not run: its arguments hold ${tokens.length === 1 ? "a redaction placeholder" : "redaction placeholders"} this session cannot resolve to a value: ${list}.`,
+		"The value behind a placeholder is known only after this session has read it, and it has not (for example after a restart).",
+		"Read the source of that value again — the file or command output it came from — so the session sees it, then repeat the call with the same placeholder. If you cannot find the source, ask the user for the value.",
+		"If the token is meant as literal text (an example in a file, a quote from another transcript), write the call so it does not contain the whole token, for example split in two parts or described in words.",
+	].join(" ");
+}
+
 /** Redact secrets inside a tool call's arguments (same JSON-walk exception as {@link deobfuscateToolArguments}). */
 export function obfuscateToolArguments(
 	obfuscator: SecretObfuscator,

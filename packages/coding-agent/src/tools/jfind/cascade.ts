@@ -85,6 +85,8 @@ const SPOTLIGHT_TIMEOUT_MS = 6_000;
 export interface CascadeSpotlight {
 	client: Pick<SpotlightClient, "rank">;
 	thinking: SpotlightThinking;
+	/** Redacts the query and file paths the ranker model reads, as the session's own model would see them. */
+	redact?: (text: string) => string;
 }
 
 /** How the filename shortlist was ranked, for the experiment journal. */
@@ -530,10 +532,12 @@ class Cascade {
 		onProgress?.(`spotlight ranking ${order.length} files`);
 		const started = performance.now();
 		try {
+			// Scores come back by position, so redacting what the ranker reads changes nothing else.
+			const shown = spotlight.redact ?? ((text: string) => text);
 			const reply = await spotlight.client.rank(
 				spotlightNames(
-					query,
-					order.map(node => entries[node]!.rel),
+					shown(query),
+					order.map(node => shown(entries[node]!.rel)),
 					spotlight.thinking,
 				),
 				signal,

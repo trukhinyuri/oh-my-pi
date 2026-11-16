@@ -799,6 +799,33 @@ describe("jfind cascade", () => {
 
 	const fillerNumber = (rel: string) => Number(/filler(\d+)\.ts/.exec(rel)![1]);
 
+	it("hands the Spotlight ranker the query and paths through the session's redaction", async () => {
+		const dir = await fillerTree("jfind-spotlight-redact-");
+		try {
+			const { spotlight, requests } = fakeSpotlight(request => request.items.map(() => 0.5));
+			const redact = (text: string): string => text.replaceAll("token", "[R]").replaceAll("filler7", "[R7]");
+			await runCascade({
+				root: { path: dir, type: "directory" },
+				filesystem: urlFs(dir),
+				query: "token parsing",
+				extraKeywords: [],
+				judge: new FakeJudge(() => 0.1),
+				spotlight: { ...spotlight, redact },
+				includeHidden: false,
+			});
+
+			expect(requests).toHaveLength(1);
+			const sent = JSON.stringify(requests[0]);
+			expect(sent).not.toContain("token");
+			expect(sent).not.toContain("filler7.ts");
+			expect(sent).toContain("[R] parsing");
+			expect(requests[0]!.items).toContain("[R7].ts");
+			expect(requests[0]!.items).toHaveLength(30);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("reads the files Spotlight scores highest after the two lexical picks, without judge name batches", async () => {
 		const dir = await fillerTree("jfind-spotlight-");
 		try {

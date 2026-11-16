@@ -29,13 +29,17 @@ function textOf(content: unknown): string {
 export function sessionTranscript(
 	messages: ReadonlyArray<{ role?: string; content?: unknown; timestamp?: number }>,
 	limit: number,
+	redact?: (text: string) => string,
 ): BridgeTranscriptEntry[] {
 	const out: BridgeTranscriptEntry[] = [];
 	for (const m of messages) {
 		const role =
 			m.role === "user" ? "user" : m.role === "assistant" ? "assistant" : m.role === "toolResult" ? "tool" : null;
 		if (!role) continue;
-		const text = textOf(m.content).trim();
+		// The transcript leaves the session for another party: it passes the
+		// session's secret boundary whole, before it is cut to length.
+		const whole = textOf(m.content).trim();
+		const text = whole && redact ? redact(whole) : whole;
 		if (!text) continue;
 		out.push({ at: new Date(m.timestamp ?? Date.now()).toISOString(), role, text: text.slice(0, 8_000) });
 	}
@@ -56,6 +60,7 @@ export function startCouncilSessionBridge(session: AgentSession): SessionBridgeS
 					sessionTranscript(
 						session.messages as Array<{ role?: string; content?: unknown; timestamp?: number }>,
 						limit,
+						text => session.redactForModel?.(text) ?? text,
 					),
 				post: async (text, from) => {
 					const labelled = `[council · ${from}] ${text}`;

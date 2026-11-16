@@ -2415,6 +2415,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						sessionModel: this.model,
 						sessionId: this.sessionId,
 						signal,
+						redact: text => this.redactForModel(text),
 						onUsage: journalJudgmentUsage(this.sessionManager),
 						telemetry: this.agent.telemetry,
 					},
@@ -2473,6 +2474,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					sessionModel: this.model,
 					sessionId: this.sessionId,
 					signal,
+					redact: text => this.redactForModel(text),
 					onUsage: journalJudgmentUsage(this.sessionManager),
 					telemetry: this.agent.telemetry,
 				}),
@@ -2486,6 +2488,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#ownedAsyncJobManager = config.ownedAsyncJobManager;
 		this.#asyncJobManager = config.asyncJobManager ?? config.ownedAsyncJobManager;
 		const modelControlsHost: ModelControlsHost = {
+			redactForModel: text => this.redactForModel(text),
 			agent: this.agent,
 			settings: this.settings,
 			modelRegistry: this.#modelRegistry,
@@ -2536,6 +2539,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#setMcpServerInstructionsSource = config.setMcpServerInstructionsSource;
 		this.#customCommands = config.customCommands ?? [];
 		const recoveryHost: TurnRecoveryHost = {
+			redactForModel: text => this.redactForModel(text),
 			agent: this.agent,
 			sessionManager: this.sessionManager,
 			settings: this.settings,
@@ -3345,7 +3349,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (timestamp === undefined) this.#skippedPostTurnSpeculationCompletion = undefined;
 			},
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
-			deobfuscateFromProvider: text => this.#deobfuscateFromProvider(text),
 			convertMessagesToLlm: (messages, signal, model) => this.convertMessagesToLlm(messages, signal, model),
 			prepareSimpleStreamOptions: (options, provider) => this.prepareSimpleStreamOptions(options, provider),
 			effectiveServiceTier: model => this.#models.effectiveServiceTier(model),
@@ -3850,6 +3853,34 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * `text` in the form another model may read: this session's secret
+	 * obfuscation applied, with the same placeholders its own requests carry.
+	 * Every one-off model call that takes session text — a judge, a classifier,
+	 * an extraction model, another party's transcript — passes its input through
+	 * here, before truncating it. Idempotent on text already in that form.
+	 */
+	redactForModel(text: string): string {
+		return this.#obfuscateTextForProvider(text) ?? text;
+	}
+
+	/**
+	 * `text` in the form that may outlive this process: a value the session
+	 * redacts is named `[redacted]`. For text that is persisted and later read
+	 * by a process that cannot resolve a placeholder, or sent to a model again —
+	 * a session title, an extracted preference. It holds neither the value nor
+	 * a token.
+	 */
+	redactForStorage(text: string): string {
+		const obfuscator = this.#obfuscator;
+		if (!obfuscator?.hasSecrets()) return text;
+		const redacted = this.#obfuscateTextForProvider(text) ?? text;
+		if (!redacted.includes("$$")) return redacted;
+		return redacted.replace(PLACEHOLDER_RE, token =>
+			obfuscator.deobfuscate(token) === token ? token : "[redacted]",
+		);
+	}
+
+	/**
 	 * `text` as the user should read it: redaction placeholders replaced by their
 	 * values. For user-facing edges only — a terminal, the clipboard, a host UI.
 	 * The result is never stored, sent to a provider, summarised, retained in
@@ -4243,6 +4274,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionId: this.sessionId,
 			metadataResolver: provider => this.agent.metadataForProvider(provider),
 			purpose: "ttsr",
+			redact: text => this.redactForModel(text),
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),
@@ -4262,6 +4294,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionId: this.sessionId,
 			metadataResolver: provider => this.agent.metadataForProvider(provider),
 			purpose: "auto-graph",
+			redact: text => this.redactForModel(text),
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),
@@ -12863,7 +12896,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#buildReplanTitleContext(): string {
-		return buildReplanTitleContext(this.agent.state.messages);
+		return buildReplanTitleContext(this.agent.state.messages, text => this.redactForModel(text));
 	}
 
 	/**
@@ -13232,20 +13265,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return !titleSignal.aborted && this.sessionId === parentSessionId ? title : null;
 	}
 
-	/**
-	 * Model-written title text in the form that may be stored and replayed. A
-	 * value the session redacts is named `[redacted]`: a title is persisted,
-	 * listed by processes that cannot resolve a placeholder, and sent back to the
-	 * title model and the drift judge, so it holds neither the value nor a token.
-	 */
+	/** Model-written title text in the form that may be stored and replayed; see {@link redactForStorage}. */
 	#storableTitleText(text: string): string {
-		const obfuscator = this.#obfuscator;
-		if (!obfuscator?.hasSecrets()) return text;
-		const redacted = this.#obfuscateTextForProvider(text) ?? text;
-		if (!redacted.includes("$$")) return redacted;
-		return redacted.replace(PLACEHOLDER_RE, token =>
-			obfuscator.deobfuscate(token) === token ? token : "[redacted]",
-		);
+		return this.redactForStorage(text);
 	}
 
 	/**
@@ -13368,6 +13390,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			sessionId: this.sessionId,
 			metadataResolver: provider => this.agent.metadataForProvider(provider),
 			purpose: "title-drift",
+			redact: text => this.redactForModel(text),
 			onUsage: journalJudgmentUsage(this.sessionManager),
 			telemetry: this.agent.telemetry,
 			cache: sharedJudgmentCache(),

@@ -3,6 +3,7 @@ import {
 	buildKeyedReplacementRun,
 	buildPlaceholder,
 	defaultPlaceholderKey,
+	generatedPlaceholderPrefix,
 	inferCaseHint,
 	labelCollidesWithAnySecret,
 	lookupFriendlyPlaceholderAlias,
@@ -268,6 +269,9 @@ export class SecretObfuscator {
 	 */
 	readonly #mintedLiterals = new LiteralIndex();
 
+	/** Placeholder prefixes this instance can generate: the sanitized friendly names of its entries. */
+	readonly #friendlyPrefixes = new Set<string>();
+
 	/** Whether the running {@link #obfuscateDirtyText} pass minted a value, for its closing literal sweep. */
 	#mintedThisPass = false;
 
@@ -340,6 +344,10 @@ export class SecretObfuscator {
 			this.#keyProvider = key;
 		} else {
 			this.#setPlaceholderKey(key);
+		}
+		for (const entry of entries) {
+			const prefix = entry.friendlyName === undefined ? undefined : sanitizeSecretFriendlyName(entry.friendlyName);
+			if (prefix !== undefined) this.#friendlyPrefixes.add(prefix);
 		}
 		const regexEntries: CompiledRegexEntry[] = [];
 		// Collect every configured plain-secret literal AND compile every regex
@@ -1053,6 +1061,38 @@ export class SecretObfuscator {
 			if (next === result || !shouldContinue || !next.includes("$$")) return next;
 			result = next;
 		}
+	}
+
+	/**
+	 * Placeholders in `text` that are this obfuscator's own by shape and name
+	 * but resolve to nothing here: the value was never seen by this instance
+	 * (a new process after a restart, with the value's source out of context).
+	 * Only tokens with the exact generated shape and a friendly name one of the
+	 * configured entries produces count; `$$` in shell text, display math and
+	 * any other `$$TEXT$$` do not.
+	 */
+	unresolvedPlaceholders(text: string): string[] {
+		if (!this.#hasAny || this.#friendlyPrefixes.size === 0 || !text.includes("$$")) return [];
+		const found: string[] = [];
+		PLACEHOLDER_RE.lastIndex = 0;
+		for (;;) {
+			const match = PLACEHOLDER_RE.exec(text);
+			if (match === null) break;
+			const token = match[0];
+			const prefix = generatedPlaceholderPrefix(token);
+			if (
+				prefix === undefined ||
+				!this.#friendlyPrefixes.has(prefix) ||
+				this.#lookupLiveAlias(token) !== undefined
+			) {
+				// The closing delimiter of a token that is not ours can open the next one.
+				resumePlaceholderScanAfterRejectedCandidate(match);
+				continue;
+			}
+			if (!found.includes(token)) found.push(token);
+		}
+		PLACEHOLDER_RE.lastIndex = 0;
+		return found;
 	}
 
 	/** Deep-walk an object, deobfuscating string values for LIVE paths (keyed placeholders only). */

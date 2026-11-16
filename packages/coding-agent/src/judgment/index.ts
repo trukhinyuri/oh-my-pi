@@ -123,6 +123,148 @@ export interface JudgeDeps {
 	 * with role-value syntax; a selector matching nothing is logged once and ignored.
 	 */
 	leadModel?: string;
+	/**
+	 * The caller's secret boundary, applied to all free text of a request — its
+	 * state, question instructions, criteria and choice labels —
+	 * before any candidate reads it. A judge is another model, often on another
+	 * provider than the session's: session text reaches it only in the form the
+	 * session's own requests carry. Idempotent on text already in that form.
+	 */
+	redact?: (text: string) => string;
+}
+
+/** `judge` behind `redact`: every request passes it before the backend reads it. */
+function redactingJudge(judge: Judge, redact: (text: string) => string): Judge {
+	return {
+		supportsImages: judge.supportsImages,
+		label: judge.label,
+		async judge<Q extends Questions>(
+			request: JudgmentRequest<Q>,
+			options?: JudgeOptions,
+		): Promise<JudgmentResult<Q>> {
+			const redacted = redactJudgmentRequest(request, redact);
+			return redacted.restore(await judge.judge(redacted.request, options));
+		},
+	};
+}
+
+/** A request in the form a judge may read, and the way back for its answers. */
+export interface RedactedJudgmentRequest<Q extends Questions> {
+	request: JudgmentRequest<Q>;
+	/** Answers keyed by the caller's own choice labels again. */
+	restore(result: JudgmentResult<Q>): JudgmentResult<Q>;
+}
+
+/**
+ * `request` with `redact` applied to all of its free text: the state, each
+ * question's instructions and criteria, and choice labels. Callers render
+ * session text into questions as well as state (a search query, a file name,
+ * a column header), so the state alone is not the boundary.
+ *
+ * A choice label is also the key its answer comes back under: a label that
+ * changes is mapped back in {@link RedactedJudgmentRequest.restore}, so the
+ * caller reads the labels it asked with. The same objects are returned when
+ * nothing changes.
+ */
+export function redactJudgmentRequest<Q extends Questions>(
+	request: JudgmentRequest<Q>,
+	redact: (text: string) => string,
+): RedactedJudgmentRequest<Q> {
+	const state = redactJudgmentState(request.state, redact);
+	let questions: Record<string, Question> | undefined;
+	/** Question id → redacted choice label → the caller's label. */
+	let labels: Map<string, Map<string, string>> | undefined;
+	for (const [id, question] of Object.entries(request.questions)) {
+		let next: Question = question;
+		const instructions = redact(question.instructions);
+		if (instructions !== question.instructions) next = { ...next, instructions };
+		if (question.type === "choice") {
+			const criteria: Record<string, string | null> = {};
+			let changed = false;
+			for (const [label, criterion] of Object.entries(question.criteria)) {
+				const shown = redact(label);
+				// Two labels may not merge, and a redacted label never goes out raw: one that would collide gets a
+				// numbered redacted form, which maps back to the caller's label like any other.
+				let key = label;
+				if (shown !== label) {
+					key = shown;
+					for (let n = 2; key in criteria || key in question.criteria; n++) key = `${shown} (${n})`;
+				}
+				const text = typeof criterion === "string" ? redact(criterion) : criterion;
+				if (key !== label) {
+					labels ??= new Map();
+					let renamed = labels.get(id);
+					if (!renamed) labels.set(id, (renamed = new Map()));
+					renamed.set(key, label);
+				}
+				if (key !== label || text !== criterion) changed = true;
+				criteria[key] = text;
+			}
+			if (changed) next = { ...next, criteria } as Question;
+		} else if (question.type === "noul" && question.criteria) {
+			const yes = question.criteria.true === undefined ? undefined : redact(question.criteria.true);
+			const no = question.criteria.false === undefined ? undefined : redact(question.criteria.false);
+			if (yes !== question.criteria.true || no !== question.criteria.false) {
+				next = {
+					...next,
+					criteria: { ...(yes === undefined ? {} : { true: yes }), ...(no === undefined ? {} : { false: no }) },
+				} as Question;
+			}
+		} else if (question.type === "score") {
+			const criteria = question.criteria.map(redact);
+			if (criteria.some((text, at) => text !== question.criteria[at])) next = { ...next, criteria } as Question;
+		}
+		if (next !== question) {
+			questions ??= { ...request.questions };
+			questions[id] = next;
+		}
+	}
+	if (state === request.state && !questions) return { request, restore: result => result };
+	const renamed = labels;
+	return {
+		request: { ...request, state, ...(questions ? { questions: questions as Q } : {}) },
+		restore: result => {
+			if (!renamed) return result;
+			const answers: Record<string, unknown> = { ...result.answers };
+			for (const [id, back] of renamed) {
+				const answer = answers[id] as { type?: string; choice?: string; probabilities?: Record<string, number> };
+				if (answer?.type !== "choice") continue;
+				const probabilities: Record<string, number> = {};
+				for (const [label, value] of Object.entries(answer.probabilities ?? {})) {
+					probabilities[back.get(label) ?? label] = value;
+				}
+				const choice = answer.choice === undefined ? answer.choice : (back.get(answer.choice) ?? answer.choice);
+				answers[id] = { ...answer, choice, probabilities };
+			}
+			return { ...result, answers: answers as JudgmentResult<Q>["answers"] };
+		},
+	};
+}
+
+/** `state` with `redact` applied to every string in it; the same object when nothing changes. */
+function redactJudgmentState<T>(state: T, redact: (text: string) => string): T {
+	if (typeof state === "string") return redact(state) as T;
+	if (Array.isArray(state)) {
+		let out: unknown[] | undefined;
+		for (let index = 0; index < state.length; index++) {
+			const next = redactJudgmentState(state[index], redact);
+			if (next === state[index]) continue;
+			out ??= state.slice();
+			out[index] = next;
+		}
+		return (out ?? state) as T;
+	}
+	if (state !== null && typeof state === "object") {
+		let out: Record<string, unknown> | undefined;
+		for (const [key, value] of Object.entries(state)) {
+			const next = redactJudgmentState(value, redact);
+			if (next === value) continue;
+			out ??= { ...(state as Record<string, unknown>) };
+			out[key] = next;
+		}
+		return (out ?? state) as T;
+	}
+	return state;
 }
 
 /**
@@ -436,6 +578,8 @@ export function resolveJudge(deps: JudgeDeps): ChainJudge {
 
 /** What a per-turn classifier needs to judge on its session's behalf through {@link judgeNatively}. */
 export interface NativeJudgmentDeps {
+	/** The caller's secret boundary, applied to the judged state; see {@link JudgeDeps.redact}. */
+	redact?: (text: string) => string;
 	settings: Settings;
 	registry: ModelRegistry;
 	sessionModel?: Model;
@@ -464,6 +608,7 @@ export async function judgeNatively<Q extends Questions>(
 		sessionModel: deps.sessionModel,
 		sessionId: deps.sessionId,
 		purpose,
+		redact: deps.redact,
 		onUsage: deps.onUsage,
 		telemetry: deps.telemetry,
 		cache: sharedJudgmentCache(),
@@ -504,8 +649,18 @@ export class ChainJudge implements Judge {
 	}
 
 	async judge<Q extends Questions>(
-		request: JudgmentRequest<Q>,
+		incoming: JudgmentRequest<Q>,
 		options: JudgeOptions = {},
+	): Promise<JudgmentResult<Q>> {
+		const redacted = this.#deps.redact ? redactJudgmentRequest(incoming, this.#deps.redact) : undefined;
+		const request = redacted?.request ?? incoming;
+		const result = await this.#judgeRequest(request, options);
+		return redacted ? redacted.restore(result) : result;
+	}
+
+	async #judgeRequest<Q extends Questions>(
+		request: JudgmentRequest<Q>,
+		options: JudgeOptions,
 	): Promise<JudgmentResult<Q>> {
 		const requestImages = request.images ?? [];
 		// Malformed input is the caller's error, not a candidate failure: reject it before trying any candidate.
@@ -548,7 +703,10 @@ export class ChainJudge implements Judge {
 	}
 
 	async withCandidate<T>(run: (judge: Judge, kind: JudgeKind) => Promise<T>, options: JudgeOptions = {}): Promise<T> {
-		return this.#withCandidate((judge, kind) => run(judge, kind), options);
+		// A caller that drives a candidate itself goes past `judge()` above: the
+		// candidate it is handed applies the same boundary.
+		const redact = this.#deps.redact;
+		return this.#withCandidate((judge, kind) => run(redact ? redactingJudge(judge, redact) : judge, kind), options);
 	}
 
 	/** Run `run` against each candidate able to answer `request` (any candidate when omitted) until one succeeds. */

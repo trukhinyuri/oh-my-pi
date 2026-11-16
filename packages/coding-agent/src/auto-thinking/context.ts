@@ -39,7 +39,11 @@ function humanRequestText(message: AgentMessage): string | undefined {
 export function buildAutoThinkingContext(
 	history: readonly AgentMessage[],
 	previousLevel: Effort | undefined,
+	redact?: (text: string) => string,
 ): AutoThinkingContext {
+	// `redact` is the session's secret boundary; it runs on whole texts, before
+	// the tail is cut, so a value is never cut in half and left unrecognized.
+	const boundary = (text: string | undefined): string | undefined => (text && redact ? redact(text) : text);
 	let previousUser: string | undefined;
 	let previousAssistantTail: string | undefined;
 	let toolActivity = false;
@@ -48,11 +52,11 @@ export function buildAutoThinkingContext(
 		const message = history[index]!;
 		if (index >= windowStart && message.role === "toolResult") toolActivity = true;
 		if (previousAssistantTail === undefined) {
-			const reply = assistantText(message);
+			const reply = boundary(assistantText(message));
 			// Clean before tailing: a tail cut from raw text can start inside a code fence and swallow the real end.
 			if (reply) previousAssistantTail = cleanTinyMessage(reply).slice(-PREVIOUS_ASSISTANT_TAIL_CHARS);
 		}
-		if (previousUser === undefined) previousUser = humanRequestText(message);
+		if (previousUser === undefined) previousUser = boundary(humanRequestText(message));
 		if (index < windowStart && previousUser !== undefined && previousAssistantTail !== undefined) break;
 	}
 	return { previousUser, previousAssistantTail, previousLevel, toolActivity };

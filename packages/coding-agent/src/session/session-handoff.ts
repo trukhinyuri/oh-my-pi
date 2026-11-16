@@ -51,7 +51,6 @@ export interface SessionHandoffHost {
 	baseSystemPrompt(): string[];
 	setSkipPostTurnMaintenance(timestamp: number | undefined): void;
 	obfuscateTextForProvider(text: string | undefined): string | undefined;
-	deobfuscateFromProvider(text: string): string;
 	convertMessagesToLlm(messages: AgentMessage[], signal: AbortSignal | undefined, model: Model): Promise<Message[]>;
 	prepareSimpleStreamOptions(options: SimpleStreamOptions, provider?: string): SimpleStreamOptions;
 	effectiveServiceTier(model: Model | undefined): ServiceTier | undefined;
@@ -188,7 +187,10 @@ export class SessionHandoff {
 					thinkingLevel: this.#host.thinkingLevel(),
 				},
 			);
-			const handoffText = this.#host.deobfuscateFromProvider(rawHandoffText);
+			// The document becomes a compaction summary and, when configured, a file
+			// on disk. Both are stored, so it stays as the model wrote it, redaction
+			// placeholders included; a display rebuild restores it like any summary.
+			const handoffText = rawHandoffText;
 
 			throwIfHandoffAborted(handoffSignal);
 			const failure = !handoffText?.trim()

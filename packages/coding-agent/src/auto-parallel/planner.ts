@@ -168,7 +168,10 @@ export function planFromAnswers(items: string[], answers: Readonly<Record<string
  * @throws when the judge cannot answer within {@link AUTO_PARALLEL_TIMEOUT_MS} or answers malformed.
  */
 export async function planParallel(request: string, deps: NativeJudgmentDeps): Promise<ParallelPlan | undefined> {
-	const items = segmentRequest(request).map(item => truncate(cleanTinyMessage(item), MAX_ITEM_CHARS));
+	// Redact the whole request before it is segmented and cut: a value split by
+	// the cut is no longer recognizable, and its half would reach the judge raw.
+	const source = deps.redact ? deps.redact(request) : request;
+	const items = segmentRequest(source).map(item => truncate(cleanTinyMessage(item), MAX_ITEM_CHARS));
 	if (items.length < 2 || items.length > MAX_ITEMS || !hasNativeJudge(deps.settings, deps.registry, deps.sessionModel))
 		return undefined;
 	const { answers } = await judgeNatively(

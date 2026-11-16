@@ -197,6 +197,8 @@ function launchSessionStatsDashboard(
 		sessionModel: owner.session.model,
 		sessionId: owner.session.sessionId,
 		purpose: "stats_frustration",
+		// The page judges stored user prompts; they pass this session's secret boundary.
+		redact: text => owner.session.redactForModel?.(text) ?? text,
 		onUsage: journalJudgmentUsage(owner.sessionManager),
 		telemetry: owner.session.agent.telemetry,
 		cache: sharedJudgmentCache(),
