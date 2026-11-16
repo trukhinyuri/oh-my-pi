@@ -31,6 +31,8 @@ const waitSchema = type({
 	),
 });
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
+/** Latest instant a `Date` can represent; a hold target past it could not be reported. */
+const MAX_DATE_MS = 8.64e15;
 /**
  * Windows (ms) a blocking wait gives its first wake before it returns with
  * nothing new. Each back-to-back idle wait climbs one rung, so the agent gets
@@ -43,6 +45,18 @@ const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
  */
 const WAIT_LADDER_MS = [5_000, 10_000, 30_000, 60_000, 240_000] as const;
 const WAIT_TOP_RUNG = WAIT_LADDER_MS.length - 1;
+/**
+ * Longest stretch one timed `wait` call holds the turn on a host that cannot
+ * wake the session after the turn ends (a subagent, plan mode, a single-shot
+ * run). A longer delay is held one slice per call: the result reports the time
+ * held and the time left, and the caller waits again. The slice equals the top
+ * rung of {@link WAIT_LADDER_MS} for the same reason: it stays inside a
+ * 5-minute prompt-cache lifetime. A hold returns into a model request that
+ * re-reads the whole prompt, and these hosts run without the cache warmer, so
+ * one long hold would end in a full-price cache miss while slices keep the
+ * cache warm at one cheap request each.
+ */
+const HOLD_SLICE_MS = WAIT_LADDER_MS[WAIT_TOP_RUNG];
 /** A gap this long since the last idle wait returned means the agent worked in between: the ladder restarts at the floor. */
 const WAIT_LADDER_RESET_MS = 60_000;
 /** First rung whose elapsed window appends the progress reminder: one idle wait is patience, a second back-to-back is a loop. */
@@ -96,14 +110,13 @@ async function timedWait(
 	}
 	const deliver = session.queueWaitTimerWake;
 	if (session.canWakeAfterTurn?.() !== true || !deliver || !session.registerDisposeCallback) {
-		const maxDelayMs = cfgRetryMaxDelayMs.get(session.settings);
-		const boundedDelayMs = Math.max(0, Math.ceil(delayMs));
-		if (!Number.isFinite(maxDelayMs) || maxDelayMs < 0 || (maxDelayMs > 0 && boundedDelayMs > maxDelayMs)) {
-			throw new ToolError(
-				`This session cannot wake after the turn ends and the delay exceeds retry.maxDelayMs (${maxDelayMs} ms). Defer this step or report the blocker; no wake was scheduled.`,
-			);
-		}
-		return holdUntil(now + boundedDelayMs, signal);
+		// No wake can follow the turn, so the delay is held inside it. A long
+		// delay is never refused: a job this session waits on may take longer than
+		// any cap, and refusing left the agent polling with short sleeps instead.
+		const targetAt = Math.min(MAX_DATE_MS, now + Math.max(0, Math.ceil(delayMs)));
+		// `retry.maxDelayMs: 0` is the user's "no delay ceiling": one call holds it all.
+		const sliceMs = cfgRetryMaxDelayMs.get(session.settings) === 0 ? Number.POSITIVE_INFINITY : HOLD_SLICE_MS;
+		return holdUntil(Math.min(targetAt, now + sliceMs), targetAt, now, signal);
 	}
 	throwIfAborted(signal);
 	let state = waitTimers.get(session);
@@ -112,12 +125,7 @@ async function timedWait(
 			timers: new ManagedTimers((event, error) => logger.warn("Wait timer wake failed", { event, error })),
 			disposed: false,
 		};
-		const clear = () => {
-			created.timers.clearAll();
-			created.wakeAt = undefined;
-			created.settle?.();
-			created.settle = undefined;
-		};
+		const clear = () => retireWake(created);
 		session.registerDisposeCallback(() => {
 			created.disposed = true;
 			clear();
@@ -128,9 +136,13 @@ async function timedWait(
 		state = created;
 	}
 	if (state.disposed) throw new ToolError("Cannot schedule a wake on a disposed session.");
-	if (state.wakeAt !== undefined) {
-		throw new ToolError(`A wake is already scheduled for ${new Date(state.wakeAt).toISOString()}. End the turn.`);
-	}
+	// One wake per session, and the newest explicit request wins: an agent that
+	// worked on after scheduling a wake knows better when it wants the next one.
+	// Retiring the pending wake clears its timer and settles its drain; a wake
+	// already in delivery preflight is retracted at its admission gate, so the
+	// replaced wake can neither fire nor start a second turn.
+	const replacedWakeAt = state.wakeAt;
+	if (replacedWakeAt !== undefined) retireWake(state);
 	const clampedDelayMs = Math.min(MAX_TIMER_DELAY_MS, Math.max(0, Math.ceil(delayMs)));
 	const wakeAt = now + clampedDelayMs;
 	const sessionId = session.getSessionId?.();
@@ -164,23 +176,56 @@ async function timedWait(
 			finish();
 		}
 	}, clampedDelayMs);
+	// A replaced wake that was already due had come due without starting its turn
+	// (its delivery was still in preflight): say so, so the agent does not read
+	// the old time as a wake that is still coming.
+	const replaced =
+		replacedWakeAt === undefined
+			? ""
+			: replacedWakeAt <= now
+				? ` (replaces the wake set for ${new Date(replacedWakeAt).toISOString()}, which was already due and had not started its turn)`
+				: ` (replaces the wake pending for ${new Date(replacedWakeAt).toISOString()}: one wake per session, the newest request wins)`;
 	return {
 		content: [
 			{
 				type: "text",
-				text: `Wake scheduled for ${new Date(wakeAt).toISOString()}${delayMs > MAX_TIMER_DELAY_MS ? " (delay clamped to the timer limit)" : ""}. End the turn if nothing else is actionable. The wake lasts only while this session remains open.`,
+				text: `Wake scheduled for ${new Date(wakeAt).toISOString()}${delayMs > MAX_TIMER_DELAY_MS ? " (delay clamped to the timer limit)" : ""}${replaced}. End the turn if nothing else is actionable. The wake lasts only while this session remains open.`,
 			},
 		],
 		details: {
 			op: "wait",
 			jobs: [],
-			timer: { state: "scheduled", wakeAt, ...(delayMs > MAX_TIMER_DELAY_MS ? { clamped: true } : {}) },
+			timer: {
+				state: "scheduled",
+				wakeAt,
+				...(delayMs > MAX_TIMER_DELAY_MS ? { clamped: true } : {}),
+				...(replacedWakeAt !== undefined ? { replacedWakeAt } : {}),
+			},
 		},
 	};
 }
 
-/** A single-shot host must keep a short cooldown inside the current turn, not lose it at exit. */
-async function holdUntil(wakeAt: number, signal?: AbortSignal): Promise<AgentToolResult<CoordinationDetails>> {
+/** Drop the session's pending wake: clear its timer, free the slot and settle its drain. */
+function retireWake(state: WaitTimerState): void {
+	state.timers.clearAll();
+	state.wakeAt = undefined;
+	state.settle?.();
+	state.settle = undefined;
+}
+
+/**
+ * Hold the turn until `wakeAt`: a host that cannot wake after the turn must keep
+ * the delay inside it, not lose it at exit. `wakeAt` is this call's slice of the
+ * delay that ends at `targetAt` (see {@link HOLD_SLICE_MS}); a slice that stops
+ * short of the target reports the time left so the caller waits again. A tool
+ * interrupt (a finished background job, a message, steering) ends the hold early.
+ */
+async function holdUntil(
+	wakeAt: number,
+	targetAt: number,
+	startedAt: number,
+	signal?: AbortSignal,
+): Promise<AgentToolResult<CoordinationDetails>> {
 	let timer: NodeJS.Timeout | undefined;
 	const elapsed = Promise.withResolvers<void>();
 	const interrupted = () => elapsed.resolve();
@@ -203,13 +248,25 @@ async function holdUntil(wakeAt: number, signal?: AbortSignal): Promise<AgentToo
 				content: [
 					{
 						type: "text",
-						text: `Wait interrupted by message. Do not retry before ${new Date(wakeAt).toISOString()}; no wake was scheduled.`,
+						text: `Wait interrupted by message. Do not retry before ${new Date(targetAt).toISOString()}; no wake was scheduled.`,
 					},
 				],
 				details: { op: "wait", jobs: [], interrupted: true },
 			};
 		}
 		throwIfAborted(signal);
+	}
+	if (wakeAt < targetAt) {
+		const target = new Date(targetAt).toISOString();
+		return {
+			content: [
+				{
+					type: "text",
+					text: `Held ${formatDuration(wakeAt - startedAt)} of the requested ${formatDuration(targetAt - startedAt)} in-session; ${formatDuration(targetAt - wakeAt)} remain until ${target}. One call holds at most ${formatDuration(HOLD_SLICE_MS)} so the prompt cache stays warm, and this session cannot wake after the turn ends. Nothing else to do? Call \`wait\` again with until "${target}" and no other tool call; a finished background job or a message still ends the hold early.`,
+				},
+			],
+			details: { op: "wait", jobs: [], timer: { state: "elapsed", wakeAt, targetAt } },
+		};
 	}
 	return {
 		content: [

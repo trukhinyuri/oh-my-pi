@@ -118,6 +118,7 @@ async function captureOpenAICompletionsPayload(
 		apiKey?: string;
 		reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 		temperature?: number;
+		topP?: number;
 		sessionId?: string;
 		cacheRetention?: "none" | "short" | "long";
 	},
@@ -2845,6 +2846,52 @@ describe("mistral prompt_cache_key regression (#15079)", () => {
 		});
 		const payloadObject = toObject(payload);
 		expect(payloadObject === null || !("prompt_cache_key" in payloadObject)).toBe(true);
+	});
+});
+
+describe("Mistral greedy sampling needs top_p 1", () => {
+	// Mistral answers `temperature: 0` without `top_p` with 400 "top_p must be 1
+	// when using greedy sampling" (type=invalid_request_greedy_sampling): it fills
+	// the omitted `top_p` from the model's defaults. The failing request was a
+	// session title: mistral-large-4-0, temperature 0, reasoning_effort low.
+	const mistralLarge4 = getBundledModel<"openai-completions">("mistral", "mistral-large-4-0");
+
+	it("sends top_p 1 with temperature 0, also over a caller's own top_p", async () => {
+		const greedy = toObject(
+			await captureOpenAICompletionsPayload(mistralLarge4, undefined, { temperature: 0, reasoning: "low" }),
+		);
+		expect(greedy?.temperature).toBe(0);
+		expect(greedy?.reasoning_effort).toBe("low");
+		expect(greedy?.top_p).toBe(1);
+		const nucleus = toObject(
+			await captureOpenAICompletionsPayload(mistralLarge4, undefined, { temperature: 0, topP: 0.9 }),
+		);
+		expect(nucleus?.top_p).toBe(1);
+	});
+
+	it("leaves non-greedy sampling as the caller sent it", async () => {
+		const sampled = toObject(await captureOpenAICompletionsPayload(mistralLarge4, undefined, { temperature: 0.3 }));
+		expect(sampled?.temperature).toBe(0.3);
+		expect(sampled !== null && "top_p" in sampled).toBe(false);
+		const nucleus = toObject(
+			await captureOpenAICompletionsPayload(mistralLarge4, undefined, { temperature: 0.3, topP: 0.9 }),
+		);
+		expect(nucleus?.top_p).toBe(0.9);
+		const unset = toObject(await captureOpenAICompletionsPayload(mistralLarge4));
+		expect(unset !== null && ("temperature" in unset || "top_p" in unset)).toBe(false);
+	});
+
+	it("adds no top_p on a host without the rule", async () => {
+		const other = buildModel({
+			...gpt4oMiniSpec,
+			api: "openai-completions",
+			provider: "custom",
+			baseUrl: "https://api.example.com/v1",
+			id: "remote-model",
+		} as ModelSpec<"openai-completions">);
+		const payload = toObject(await captureOpenAICompletionsPayload(other, undefined, { temperature: 0 }));
+		expect(payload?.temperature).toBe(0);
+		expect(payload !== null && "top_p" in payload).toBe(false);
 	});
 });
 

@@ -176,6 +176,10 @@ export interface WaitTimerDetails {
 	wakeAt: number;
 	/** The requested delay exceeded the timer limit and was shortened to it. */
 	clamped?: boolean;
+	/** `scheduled` only: wake time of the pending wake this one replaced (one wake per session, the newest request wins). */
+	replacedWakeAt?: number;
+	/** `elapsed` only: when the requested delay ends, if this call held one slice of it and time is left. */
+	targetAt?: number;
 }
 
 // =============================================================================
@@ -883,15 +887,19 @@ const waitResultMemo = new OwnerMemo<NativeToolView | undefined>();
 
 /** A timed wait's wake on the local wall clock (the date joins it when the wake is not today), and what it means. */
 function describeTimer(timer: WaitTimerDetails): string {
-	const at = new Date(timer.wakeAt);
 	const pad = (n: number): string => String(n).padStart(2, "0");
-	const time = `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`;
-	const when =
-		at.toDateString() === new Date().toDateString()
+	const clock = (ms: number): string => {
+		const at = new Date(ms);
+		const time = `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`;
+		return at.toDateString() === new Date().toDateString()
 			? time
 			: `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${time}`;
-	if (timer.state === "elapsed") return `waited until ${when}`;
-	return `wake scheduled for ${when}${timer.clamped ? " (timer limit)" : ""}`;
+	};
+	const when = clock(timer.wakeAt);
+	if (timer.state === "elapsed") {
+		return timer.targetAt === undefined ? `waited until ${when}` : `waited until ${when} of ${clock(timer.targetAt)}`;
+	}
+	return `wake ${timer.replacedWakeAt === undefined ? "scheduled" : "rescheduled"} for ${when}${timer.clamped ? " (timer limit)" : ""}`;
 }
 
 /** Wake texts of timed waits saved before `timer` existed; resumed sessions still hold them. */
