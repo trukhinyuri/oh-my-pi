@@ -26,16 +26,21 @@ import {
 	type DeferredEntry,
 	type DeferredRememberOptions,
 	type DeferredRetain,
+	clearRetry,
 	deferredEntryName,
+	deferredFileExists,
 	forgetAppliedEntry,
 	hasRetainJournal,
 	isDeferredEntry,
 	isEntryApplied,
+	isPermanentStorageError,
 	isTransientStorageError,
 	listDeferredEntries,
 	markEntryApplied,
+	noteRetry,
 	readDeferredEntries,
 	removeDeferredEntry,
+	retriedEntries,
 	setAsideDeferredEntry,
 	sweepRetainJournal,
 	writeDeferredEntries,
@@ -600,8 +605,9 @@ export class Mnemopi {
 					batch.push(entry);
 					retains.push({ pending, memoryId: entry.options.memoryId });
 				}
-				for (const [memoryId, content] of this.beam.pendingFactExtractions) {
-					batch.push({ kind: "extract", sessionId: this.sessionId, memoryId, content });
+				// Under the session that asked for it: an extraction this owner inherited is not its own.
+				for (const [memoryId, { content, sessionId }] of this.beam.pendingFactExtractions) {
+					batch.push({ kind: "extract", sessionId, memoryId, content });
 				}
 				// One file for the whole queue: the cost of leaving does not grow with its length.
 				if (batch.length > 0 && this.#writeDeferred(batch)) {
@@ -847,22 +853,30 @@ export class Mnemopi {
 
 	/** Apply the entries of one journal file; false when the rest has to wait for a later try. */
 	async #replayDeferredFile(file: string): Promise<boolean> {
-		for (let index = 0; ; index++) {
+		// A published file is never rewritten, only removed: read and parse it once, not per entry.
+		const entries = readDeferredEntries(file);
+		if (entries === null) return true;
+		const retried = retriedEntries(file);
+		let postponed = false;
+		for (let index = 0; index <= entries.length; index++) {
 			if (this.#closed || this.#closeSignal.signal.aborted) return false;
 			let finished = false;
 			try {
 				// One operation per entry: the lease is free for other owners between entries.
 				await this.#operation("mnemopi.retain", async () => {
-					// Read under the lease every time: another owner may have finished the file.
-					const entries = readDeferredEntries(file);
-					if (entries === null) {
+					// Under the lease the only thing that can have happened to the file is another
+					// owner finishing it; its record of applied entries went with it.
+					if (!deferredFileExists(file)) {
 						finished = true;
 						return;
 					}
-					if (index >= entries.length) {
-						removeDeferredEntry(file);
-						for (let applied = 0; applied < entries.length; applied++) {
-							forgetAppliedEntry(this.db, deferredEntryName(file, applied));
+					if (index === entries.length) {
+						// An entry waiting for its second try keeps the file for the next open.
+						if (!postponed) {
+							removeDeferredEntry(file);
+							for (let applied = 0; applied < entries.length; applied++) {
+								forgetAppliedEntry(this.db, deferredEntryName(file, applied));
+							}
 						}
 						finished = true;
 						return;
@@ -870,19 +884,40 @@ export class Mnemopi {
 					const name = deferredEntryName(file, index);
 					if (isEntryApplied(this.db, name)) return;
 					const entry = entries[index];
-					try {
-						if (!isDeferredEntry(entry)) throw new Error("not a deferred retain or extraction");
-						await this.#applyDeferredEntry(entry, name);
-					} catch (error) {
-						if (this.#retryLater(error)) throw error;
-						const aside = setAsideDeferredEntry(file, index, entry, String(error));
-						markEntryApplied(this.db, name);
-						logger.warn("mnemopi: a deferred entry cannot be applied; set aside", {
-							bank: this.bank,
-							file: aside,
-							error: String(error),
-						});
+					let failure: string;
+					if (isDeferredEntry(entry)) {
+						try {
+							await this.#applyDeferredEntry(entry, name);
+							if (retried.has(index)) clearRetry(file, index);
+							return;
+						} catch (error) {
+							if (this.#retryLater(error)) throw error;
+							failure = String(error);
+							// Only a row the database itself rejects is known to fail every time. Any
+							// other failure may have been passing: one more try at the next open.
+							if (!isPermanentStorageError(error) && !retried.has(index)) {
+								noteRetry(file, index, failure);
+								postponed = true;
+								logger.warn("mnemopi: a deferred entry failed; the next open tries it once more", {
+									bank: this.bank,
+									file,
+									index,
+									error: failure,
+								});
+								return;
+							}
+						}
+					} else {
+						failure = "not a deferred retain or extraction";
 					}
+					const aside = setAsideDeferredEntry(file, index, entry, failure);
+					markEntryApplied(this.db, name);
+					if (retried.has(index)) clearRetry(file, index);
+					logger.warn("mnemopi: a deferred entry cannot be applied; set aside", {
+						bank: this.bank,
+						file: aside,
+						error: failure,
+					});
 				});
 			} catch (error) {
 				if (this.#closed || this.#closeSignal.signal.aborted) return false;
@@ -896,6 +931,7 @@ export class Mnemopi {
 			}
 			if (finished) return true;
 		}
+		return true;
 	}
 
 	/** Apply one entry and record it as applied, in one transaction when it writes a row. */
@@ -922,15 +958,16 @@ export class Mnemopi {
 	}
 
 	/**
-	 * Every write trims working-memory rows older than the bank's working-memory lifetime that
-	 * were never consolidated — which is exactly what a row replayed days after it was deferred
-	 * would be: stored and removed by the same write. Such a row is stored as of now, with the
-	 * time it was said kept in its metadata, and ages into consolidation like any fresh row.
+	 * Every write trims working-memory rows older than the bank's working-memory lifetime (24 h by
+	 * default) that were never consolidated, so a row replayed that late would be stored and
+	 * removed by the same write. An entry older than half that lifetime (12 h by default) is
+	 * therefore stored as of the replay, with the time it was said kept in its metadata
+	 * (`deferred_at`), and ages into consolidation like any fresh row. Half, not the whole
+	 * lifetime: a row just under the limit would be trimmed by the next write instead.
 	 */
 	#replayOptions(options: DeferredRememberOptions): DeferredRememberOptions {
 		const lifetimeMs = this.beam.config.workingMemoryTtlHours * 3_600_000;
 		const ageMs = Date.now() - Date.parse(options.timestamp);
-		// Half the lifetime: younger rows still reach the consolidation that runs at session start.
 		if (!(lifetimeMs > 0) || !(ageMs >= lifetimeMs / 2)) return options;
 		return {
 			...options,

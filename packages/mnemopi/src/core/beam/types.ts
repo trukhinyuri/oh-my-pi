@@ -111,10 +111,17 @@ export interface BeamMemoryState {
 	/** Tracks in-flight background fact-extraction tasks scheduled by `remember(..., { extract: true })`. */
 	pendingExtractions?: Set<Promise<void>>;
 	/**
-	 * Memory id → text of every fact extraction that has not produced its facts yet. An owner
-	 * that is cancelled hands these to the next owner instead of dropping them.
+	 * Memory id → text and session of every fact extraction that has not produced its facts
+	 * yet. An owner that is cancelled hands these to the next owner instead of dropping them,
+	 * under the session that asked for them.
 	 */
-	pendingFactExtractions?: Map<string, string>;
+	pendingFactExtractions?: Map<string, PendingFactExtraction>;
+}
+
+/** A fact extraction waiting on its model. */
+export interface PendingFactExtraction {
+	readonly content: string;
+	readonly sessionId: string;
 }
 
 export interface AnnotationWriteOptions {
