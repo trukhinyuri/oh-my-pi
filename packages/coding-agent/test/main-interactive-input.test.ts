@@ -125,6 +125,22 @@ describe("readPipedInput with a prompt in the arguments", () => {
 		).toBeUndefined();
 	});
 
+	it("leaves the descriptor unread when the allowance is zero, even with input already waiting", async () => {
+		const originalIsTTY = process.stdin.isTTY;
+		const stream = vi.spyOn(Bun.stdin, "stream");
+		const readText = vi.spyOn(Bun.stdin, "text");
+		Object.defineProperty(process.stdin, "isTTY", { value: undefined, configurable: true });
+		try {
+			expect(await readPipedInput({ optional: true, idleProne: true, graceMs: 0 })).toBeUndefined();
+			expect(stream).not.toHaveBeenCalled();
+			expect(readText).not.toHaveBeenCalled();
+		} finally {
+			stream.mockRestore();
+			readText.mockRestore();
+			Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
+		}
+	});
+
 	it("still reads a shell pipeline to EOF with no allowance: its writer always closes it", async () => {
 		const originalIsTTY = process.stdin.isTTY;
 		const readText = vi.spyOn(Bun.stdin, "text").mockResolvedValue("slow producer output\n");
