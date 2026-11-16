@@ -21,7 +21,9 @@ import { resolveMCPTimeoutMs } from "../mcp/timeout";
 import { type AgentSession, type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../session/agent-session";
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
+import { restoreTextForUser } from "../secrets/message-transform";
 import { isSilentAbort } from "../session/messages";
+import { UserFacingEvents } from "../session/user-facing-events";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
@@ -127,6 +129,16 @@ export function printableEvent(event: AgentSessionEvent): unknown {
 		default:
 			return event;
 	}
+}
+
+/**
+ * Whether print-mode output restores secret values behind redaction placeholders. A terminal is a person reading the
+ * answer; a pipe is a log, a wrapper script or another program, where a restored value would be stored or relayed.
+ * `OMP_PRINT_RESTORE_SECRETS=1` opts a piped run in; `OMP_RPC_KEEP_PLACEHOLDERS=1` keeps placeholders everywhere.
+ */
+export function shouldRestorePrintOutput(isTerminal: boolean = process.stdout.isTTY === true): boolean {
+	if ($flag("OMP_RPC_KEEP_PLACEHOLDERS")) return false;
+	return isTerminal || $flag("OMP_PRINT_RESTORE_SECRETS");
 }
 
 /**
@@ -402,11 +414,20 @@ async function runPrintModeCore(
 		writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`);
 	});
 
+	// Print output carries real values only when a person reads it: stdout is a terminal, or the caller asked for it
+	// (`OMP_PRINT_RESTORE_SECRETS=1`). Piped output (unattended jobs appending to logs, wrappers, other programs) keeps
+	// redaction placeholders, as do the session's own events; `OMP_RPC_KEEP_PLACEHOLDERS` forces placeholders.
+	const restoreForReader = shouldRestorePrintOutput();
+	const userEvents = new UserFacingEvents(session);
 	// Always subscribe to enable session persistence via _handleAgentEvent
 	session.subscribe(event => {
 		// In JSON mode, output all events
 		if (mode === "json") {
-			stdout.writeLine(`${JSON.stringify(printableEvent(event))}\n`);
+			if (restoreForReader) {
+				userEvents.deliver(event, shown => stdout.writeLine(`${JSON.stringify(printableEvent(shown))}\n`));
+			} else {
+				stdout.writeLine(`${JSON.stringify(printableEvent(event))}\n`);
+			}
 		} else if (
 			event.type === "notice" &&
 			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||
@@ -665,11 +686,13 @@ async function runPrintModeCore(
 				}
 			}
 			// Output text content; narration the provider returned as thinking is part of the reply.
+			// The session's message keeps redaction placeholders; stdout is where the
+			// user reads the answer, so the values go back in here and nowhere else.
 			for (const content of presentNarrationAsAnswer(proseMsg).content) {
 				if (content.type === "text") {
 					const cleaned = stripPartialScopeDirectives(content.text);
 					if (cleaned !== content.text && cleaned.trim().length === 0) continue;
-					stdout.writeLine(`${sanitizeText(cleaned)}\n`);
+					stdout.writeLine(`${sanitizeText(restoreForReader ? restoreTextForUser(session, cleaned) : cleaned)}\n`);
 				} else if (printThoughts && content.type === "thinking") {
 					const cleaned = stripPartialScopeDirectives(content.thinking);
 					if (cleaned.trim().length > 0) {

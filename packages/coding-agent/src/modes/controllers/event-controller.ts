@@ -43,6 +43,7 @@ import { getSymbolTheme, theme } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "../../modes/types";
 import type { TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
 import type { AgentSessionEvent } from "../../session/agent-session";
+import { UserFacingEvents } from "../../session/user-facing-events";
 import {
 	isSilentAbort,
 	isUserInvokedSkillPrompt,
@@ -911,7 +912,16 @@ export class EventController {
 		// the listener's first await, preserving the timing the coalescing
 		// tests assert on. `message_update` enqueue is itself synchronous and
 		// needs no serialization.
-		this.ctx.unsubscribe = this.ctx.session.subscribe(event => this.dispatchSessionEvent(event));
+		// The terminal is where the user reads the session: render copies with
+		// redaction placeholders restored, streamed text included.
+		const userEvents = new UserFacingEvents(this.ctx.session);
+		this.ctx.unsubscribe = this.ctx.session.subscribe(event => {
+			let handled: Promise<void> | undefined;
+			userEvents.deliver(event, shown => {
+				handled = this.dispatchSessionEvent(shown);
+			});
+			return handled;
+		});
 	}
 
 	/**

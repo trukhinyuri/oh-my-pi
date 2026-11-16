@@ -32,6 +32,7 @@ import {
 	trailingOutsidePreservedPlaceholderChunk,
 	transformOutsidePlaceholdersTracked,
 } from "./placeholder-scan";
+import { LiteralIndex } from "./literal-index";
 import { advanceRegexAfterEmptyMatch, compileSecretRegex, requiredLiteral } from "./regex";
 import { RegistryRevision, TrackedMap, TrackedSet } from "./registry-revision";
 import {
@@ -124,8 +125,10 @@ interface TextScan {
 	initialValues: readonly string[];
 	/** Literal-mapping version `literalFree` was computed under. */
 	literalVersion: number;
-	/** No configured literal and no `$$` occurs (depends on the literal mappings). */
+	/** No configured literal, no minted value and no `$$` occurs (depends on the literal mappings). */
 	literalFree: boolean;
+	/** How many minted values `literalFree` has been checked against. */
+	mintedSeen: number;
 	/** Registry revision `collectedValues` was computed under. */
 	collectedRevision: number;
 	/** Standalone collection result, i.e. after replace simulation; filled on first use. */
@@ -256,6 +259,17 @@ export class SecretObfuscator {
 
 	/** First obfuscate index minted for each secret value (`#findObfuscateIndex` without a scan). */
 	#obfuscateIndexBySecret = new TrackedMap<string, number>(this.#revision);
+
+	/**
+	 * Regex-minted values, redacted by value wherever they occur. Kept apart
+	 * from the configured literals: these arrive by the thousand over a session,
+	 * so they are found in one scan of the text instead of one pass per value,
+	 * and adding one rebuilds nothing.
+	 */
+	readonly #mintedLiterals = new LiteralIndex();
+
+	/** Whether the running {@link #obfuscateDirtyText} pass minted a value, for its closing literal sweep. */
+	#mintedThisPass = false;
 
 	/** Regex values seen in the current obfuscate input, used to keep friendly labels from exposing normalized matches that are discovered later in the same pass. */
 	#currentRegexSecretValues = new SecretValueSet();
@@ -443,6 +457,19 @@ export class SecretObfuscator {
 		this.#generatedPlaceholders.add(placeholder);
 		this.#mintedSecretValues.add(secret);
 		if (!this.#obfuscateIndexBySecret.has(secret)) this.#obfuscateIndexBySecret.set(secret, index);
+		// A regex finds its value only in the context it was written for (a
+		// lookbehind, a word boundary, an introducer such as `Bearer `). Once
+		// minted, the value is a secret wherever it occurs: restored display
+		// text, a tool that printed its restored argument, an answer that names
+		// it bare. Index it so every later pass redacts it by value. Chunks
+		// under the index's minimum length stay regex-only, like short plain
+		// secrets: they would redact ordinary words.
+		if (!this.#plainMappings.has(secret) && this.#mintedLiterals.add(secret)) this.#mintedThisPass = true;
+	}
+
+	/** Changes whenever a secret, placeholder or replacement is registered. */
+	get registryRevision(): number {
+		return this.#revision.value;
 	}
 
 	/** Drop literal-derived caches built for older literal mappings. */
@@ -490,7 +517,7 @@ export class SecretObfuscator {
 	#isLiteralFree(text: string): boolean {
 		this.#syncLiteralCaches();
 		this.#literalDetector ??= buildLiteralDetector(["$$", ...this.#configuredLiterals])!;
-		return !this.#literalDetector.test(text);
+		return !this.#literalDetector.test(text) && !this.#mintedLiterals.occursIn(text);
 	}
 
 	/**
@@ -502,7 +529,7 @@ export class SecretObfuscator {
 	#mayNeedRedaction(text: string): boolean {
 		this.#syncLiteralCaches();
 		this.#cleanDetector ??= buildLiteralDetector(["$$", ...this.#configuredLiterals, ...this.#rawProbes])!;
-		return this.#cleanDetector.test(text);
+		return this.#cleanDetector.test(text) || this.#mintedLiterals.occursIn(text);
 	}
 
 	/** Whether this pass will mint a keyed placeholder from a regex match. */
@@ -562,6 +589,7 @@ export class SecretObfuscator {
 		};
 		this.#syncLiteralCaches();
 		for (const literal of this.#configuredLiterals) addOccurrences(literal);
+		for (const match of this.#mintedLiterals.matches(text)) spans.push([match.start, match.end]);
 		for (const value of sharedRegexSecretValues ?? EMPTY_SECRET_VALUES) addOccurrences(value);
 		const matchKey = (matches: readonly RegexMatchSpan[], before: number): string =>
 			matches
@@ -701,6 +729,7 @@ export class SecretObfuscator {
 		// `null`: no configured literals at all.
 		this.#configuredLiteralDetector ??= buildLiteralDetector(this.#configuredLiterals) ?? null;
 		if (this.#configuredLiteralDetector?.test(text)) return false;
+		if (this.#mintedLiterals.occursIn(text)) return false;
 
 		PLACEHOLDER_RE.lastIndex = 0;
 		for (;;) {
@@ -825,6 +854,10 @@ export class SecretObfuscator {
 				"F",
 			));
 		}
+
+		// 2b. Values earlier passes minted from regex matches, redacted by value.
+		({ text: result, origin } = this.#replaceMintedLiteralsTracked(result, origin));
+		this.#mintedThisPass = false;
 
 		// 3. Process regex entries — discover new matches
 		for (const entry of this.#regexEntries) {
@@ -967,6 +1000,11 @@ export class SecretObfuscator {
 					this.#currentRegexSecretValues.add(secretValue);
 				}
 			}
+		}
+		// 4. A value minted above was not indexed when phase 2b ran, so its
+		// occurrences outside the regex's context are still raw in this text.
+		if (this.#mintedThisPass) {
+			({ text: result, origin } = this.#replaceMintedLiteralsTracked(result, origin));
 		}
 		({ text: result, origin } = this.#stabilizeReplaceRegexPlaceholderSpillover(result, origin));
 
@@ -1397,10 +1435,22 @@ export class SecretObfuscator {
 		const cached = this.#inBatch ? this.#scans.get(text) : undefined;
 		if (cached !== undefined) {
 			cached.batch = this.#batchCount;
+			const minted = this.#mintedLiterals;
 			if (cached.literalVersion !== literalVersion) {
 				cached.literalVersion = literalVersion;
 				cached.literalFree = this.#isLiteralFree(text);
+			} else if (cached.literalFree && cached.mintedSeen !== minted.size) {
+				// Minted values only accumulate: a literal-free text stays so unless
+				// it holds one of the values added since it was last checked.
+				const added = minted.added;
+				for (let at = cached.mintedSeen; at < added.length; at++) {
+					if (text.includes(added[at]!)) {
+						cached.literalFree = false;
+						break;
+					}
+				}
 			}
+			cached.mintedSeen = minted.size;
 			return cached;
 		}
 		// Clean text (the common case) is ruled out in one combined pass.
@@ -1411,6 +1461,7 @@ export class SecretObfuscator {
 			initialValues: rawValues.size === 0 ? NO_VALUES : [...rawValues],
 			literalVersion,
 			literalFree: !mayNeedRedaction || this.#isLiteralFree(text),
+			mintedSeen: this.#mintedLiterals.size,
 			collectedRevision: -1,
 			collectedValues: undefined,
 			outputRevision: -1,
@@ -1667,6 +1718,36 @@ export class SecretObfuscator {
 		}
 		emitChunk(pending, text.length);
 		return { text: outText, origin: outOrigin };
+	}
+
+	/**
+	 * Replace every minted value in `text` with its placeholder, outside known
+	 * generated placeholders, in one scan for all values (leftmost first, the
+	 * longest at each start). Maintains `origin` like
+	 * {@link #replaceOutsidePlaceholdersTracked}; inserted bytes are tagged "F".
+	 */
+	#replaceMintedLiteralsTracked(text: string, origin: string): { text: string; origin: string } {
+		const matches = this.#mintedLiterals.matches(text);
+		if (matches.length === 0) return { text, origin };
+		const placeholders = text.includes("$$") ? this.#knownPlaceholderRanges(text) : [];
+		let outText = "";
+		let outOrigin = "";
+		let pending = 0;
+		let range = 0;
+		for (const match of matches) {
+			// A value that only occurs inside a placeholder's own token is not text.
+			while (range < placeholders.length && placeholders[range]!.end <= match.start) range++;
+			if (range < placeholders.length && placeholders[range]!.start < match.end) continue;
+			const index = this.#findObfuscateIndex(match.literal);
+			const mapping = index === undefined ? undefined : this.#obfuscateMappings.get(index);
+			if (mapping === undefined) continue;
+			const placeholder = this.#placeholderForCurrentInput(mapping.placeholder);
+			outText += text.slice(pending, match.start) + placeholder;
+			outOrigin += origin.slice(pending, match.start) + "F".repeat(placeholder.length);
+			pending = match.end;
+		}
+		if (pending === 0) return { text, origin };
+		return { text: outText + text.slice(pending), origin: outOrigin + origin.slice(pending) };
 	}
 
 	#placeholderForRegexChunk(secret: string, friendlyName: string | undefined): string {

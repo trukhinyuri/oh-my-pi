@@ -52,7 +52,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import type { Rule } from "../capability/rule";
 import type { OverlayLayers, Settings } from "../config/settings";
 import type { Skill } from "../extensibility/skills";
-import { deobfuscateAssistantContent } from "../secrets/message-transform";
+import { deobfuscateSessionEntry } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
@@ -168,30 +168,10 @@ function settingsSource(settings: Settings): SessionSettingsSource {
 	return { base: current ?? null, layers };
 }
 
-/** `entry` as the transcript shows it: model-authored text with secret placeholders restored. */
-function displayEntry(entry: SessionEntry, obfuscator: SecretObfuscator): SessionEntry {
-	if (entry.type === "message" && entry.message.role === "assistant") {
-		const content = deobfuscateAssistantContent(obfuscator, entry.message.content);
-		return content === entry.message.content ? entry : { ...entry, message: { ...entry.message, content } };
-	}
-	if (entry.type === "compaction") {
-		const summary = obfuscator.deobfuscate(entry.summary);
-		const shortSummary = entry.shortSummary === undefined ? undefined : obfuscator.deobfuscate(entry.shortSummary);
-		return summary === entry.summary && shortSummary === entry.shortSummary
-			? entry
-			: { ...entry, summary, shortSummary };
-	}
-	if (entry.type === "branch_summary") {
-		const summary = obfuscator.deobfuscate(entry.summary);
-		return summary === entry.summary ? entry : { ...entry, summary };
-	}
-	return entry;
-}
-
 /** Wire copies of `entries` in display form. */
 function displayEntries(entries: SessionEntry[], obfuscator: SecretObfuscator | undefined): SessionEntry[] {
 	if (!obfuscator?.hasSecrets()) return toWireData(entries);
-	return toWireData(entries.map(entry => displayEntry(entry, obfuscator)));
+	return toWireData(entries.map(entry => deobfuscateSessionEntry(obfuscator, entry)));
 }
 
 /** Publishes one worker-homed session to main; see the module doc. */

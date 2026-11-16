@@ -104,6 +104,7 @@ import { sanitizeDisplayWarnings, shortenPath } from "@oh-my-pi/pi-tui/render/re
 import { sanitizeErrorLine } from "@oh-my-pi/pi-tui/chrome/error-block";
 import { ToolAbortError } from "../../tools/tool-errors";
 import { captureBrowserSession } from "../../utils/browser-session";
+import { restoreEntriesForUser } from "../../secrets/message-transform";
 import { copyToClipboard } from "../../utils/clipboard";
 import { openPath } from "../../utils/open";
 import { setSessionTerminalTitle } from "../../utils/title-generator";
@@ -1637,7 +1638,11 @@ export class SelectorController {
 	}
 
 	showCopySelector(): void {
-		const entries = this.ctx.sessionManager.getBranch().filter(isTranscriptEntry);
+		// The clipboard is where the user takes text from: show and copy real values.
+		const entries = restoreEntriesForUser(
+			this.ctx.session,
+			this.ctx.sessionManager.getBranch().filter(isTranscriptEntry),
+		);
 		if (entries.length === 0) {
 			this.ctx.showStatus("Nothing to copy yet.");
 			return;

@@ -252,10 +252,15 @@ import psiModeActivePrompt from "../prompts/system/psi-mode-active.md" with { ty
 import {
 	deobfuscateAssistantContent,
 	deobfuscateSessionContext,
+	restoreEntriesForUser,
+	restoreMessagesForUser,
+	restoreTextForUser,
 	deobfuscateToolArguments,
 	obfuscateProviderContext,
 } from "../secrets/message-transform";
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import { PLACEHOLDER_RE } from "../secrets/placeholder";
+import { PlaceholderStreamRestorer } from "../secrets/placeholder-stream";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
 import { cfgSecretsEnabled } from "../secrets/settings";
@@ -484,7 +489,7 @@ import {
 import {
 	type BashExecutionMessage,
 	buildReplanTitleContext,
-	buildTitleDriftTurns,
+	buildTitleDriftJudgeInput,
 	CHECKPOINT_ACTIVE_REMINDER_TYPE,
 	type CustomMessage,
 	type CustomMessagePayload,
@@ -3844,6 +3849,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#obfuscator;
 	}
 
+	/**
+	 * `text` as the user should read it: redaction placeholders replaced by their
+	 * values. For user-facing edges only — a terminal, the clipboard, a host UI.
+	 * The result is never stored, sent to a provider, summarised, retained in
+	 * memory or handed to another model: those keep the placeholder form.
+	 */
+	restoreForUser(text: string): string {
+		return restoreTextForUser(this, text);
+	}
+
+	/** Copies of `messages` as the user should read them; see {@link restoreForUser}. */
+	restoreMessagesForUser(messages: AgentMessage[]): AgentMessage[] {
+		return restoreMessagesForUser(this, messages);
+	}
+
+	/** Copies of session `entries` as the user should read them; see {@link restoreForUser}. */
+	restoreEntriesForUser<T extends SessionEntry>(entries: T[]): T[] {
+		return restoreEntriesForUser(this, entries);
+	}
+
 	/** Install the obfuscator built after a live `secrets.enabled` switch-on. */
 	setObfuscator(obfuscator: SecretObfuscator | undefined): void {
 		this.#obfuscator = obfuscator;
@@ -5260,7 +5285,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// obfuscated placeholders, but listeners (TUI, extensions, exporters) must see real
 		// values. The original event.message stays obfuscated so the persistence path below
 		// writes `$$HASH$$` tokens to the session file; convertToLlm re-obfuscates outbound
-		// traffic on the next turn. Walks text, thinking, and toolCall arguments/intent.
+		// traffic on the next turn. Walks text and toolCall arguments/intent.
+		//
+		// Only `message_end` gets this copy. Every other event stays in the
+		// provider-authored form on this bus: its listeners include extensions, the
+		// task executor and the live controller, which store the text or hand it to
+		// another model. A consumer that shows events to a user restores its own
+		// copies (see `UserFacingEvents`).
 		let displayEvent: AgentEvent = event;
 		const obfuscator = this.#obfuscator;
 		if (obfuscator && event.type === "message_end" && event.message.role === "assistant") {
@@ -8680,10 +8711,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#deobfuscateFromProvider(text: string): string {
 		return this.#providerBoundary.deobfuscateText(text);
-	}
-
-	#deobfuscatedProviderTextReadyForDelta(text: string): string {
-		return this.#providerBoundary.deobfuscateDelta(text);
 	}
 
 	#convertToLlmForSideRequest(messages: AgentMessage[]): Message[] {
@@ -12991,7 +13018,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			signal: AbortSignal.any([signal, AbortSignal.timeout(TITLE_FORK_TIMEOUT_MS)]),
 		})
 			.then(
-				async ({ replyText, assistantMessage }) => {
+				async ({ replyText: restoredReply, assistantMessage }) => {
+					// The side turn hands back display text; a title is stored and replayed.
+					const replyText = this.#storableTitleText(restoredReply);
 					const title = parseCardTitleReply(replyText, icons, input.text);
 					logger.debug("title-generator: fork reply", {
 						sessionId,
@@ -13177,11 +13206,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			: this.#titleGenerationAbortController.signal;
 		// A capped session sends no further model requests, titles included.
 		if (titleSignal.aborted || costGate.check()) return null;
-		// The title request carries user text, so it follows this session's own credential
-		// redaction policy like its conversation requests (see `settingsAwareStreamFn`).
-		const title = await withCredentialRedaction(cfgSecretsEnabled.get(this.settings), () =>
+		// The title request carries user and assistant text to another model, so it passes
+		// the same secret boundary as conversation requests: the session's own obfuscator,
+		// then the provider-layer credential redaction (see `settingsAwareStreamFn`).
+		const outbound = this.#obfuscateTextForProvider(firstMessage) ?? firstMessage;
+		const generated = await withCredentialRedaction(cfgSecretsEnabled.get(this.settings), () =>
 			generateSessionTitle(
-				firstMessage,
+				outbound,
 				this.#modelRegistry,
 				this.settings,
 				sessionId,
@@ -13197,7 +13228,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			),
 		);
 		if (await this.#sessionGenerationChanged(sessionGeneration)) return null;
+		const title = generated ? this.#storableTitleText(generated) : generated;
 		return !titleSignal.aborted && this.sessionId === parentSessionId ? title : null;
+	}
+
+	/**
+	 * Model-written title text in the form that may be stored and replayed. A
+	 * value the session redacts is named `[redacted]`: a title is persisted,
+	 * listed by processes that cannot resolve a placeholder, and sent back to the
+	 * title model and the drift judge, so it holds neither the value nor a token.
+	 */
+	#storableTitleText(text: string): string {
+		const obfuscator = this.#obfuscator;
+		if (!obfuscator?.hasSecrets()) return text;
+		const redacted = this.#obfuscateTextForProvider(text) ?? text;
+		if (!redacted.includes("$$")) return redacted;
+		return redacted.replace(PLACEHOLDER_RE, token =>
+			obfuscator.deobfuscate(token) === token ? token : "[redacted]",
+		);
 	}
 
 	/**
@@ -13325,14 +13373,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			cache: sharedJudgmentCache(),
 			costGate: this.#costGate,
 		});
-		const recent = buildTitleDriftTurns(this.agent.state.messages);
+		const { title: judgedTitle, recent } = buildTitleDriftJudgeInput(
+			title,
+			this.agent.state.messages,
+			text => this.#obfuscateTextForProvider(text) ?? text,
+		);
 		const signal = AbortSignal.any([
 			this.#titleGenerationAbortController.signal,
 			AbortSignal.timeout(TITLE_DRIFT_JUDGE_TIMEOUT_MS),
 		]);
 		// The judgment carries user text, so it follows this session's credential redaction policy like its title requests.
 		return withCredentialRedaction(cfgSecretsEnabled.get(this.settings), () =>
-			classifyTitleDrift(judge, title, recent, signal),
+			classifyTitleDrift(judge, judgedTitle, recent, signal),
 		);
 	}
 
@@ -15341,6 +15393,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		let providerReplyText = "";
 		let emittedReplyText = "";
+		// One restorer for the whole reply: the final text below is restored as one string.
+		const sideObfuscator = this.#obfuscator;
+		const replyRestorer = sideObfuscator?.hasSecrets()
+			? new PlaceholderStreamRestorer(token => sideObfuscator.deobfuscate(token))
+			: undefined;
 		let assistantMessage: AssistantMessage | undefined;
 		// Reported where the provider settles the request, before any later step can throw it away.
 		const reportUsage = (message: AssistantMessage) => {
@@ -15359,10 +15416,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				if (event.type === "text_delta") {
 					providerReplyText += event.delta;
 					if (args.onTextDelta) {
-						const readyText = this.#deobfuscatedProviderTextReadyForDelta(providerReplyText);
-						if (readyText.length > emittedReplyText.length) {
-							const delta = readyText.slice(emittedReplyText.length);
-							emittedReplyText = readyText;
+						const delta = replyRestorer ? replyRestorer.push(event.delta) : event.delta;
+						if (delta.length > 0) {
+							emittedReplyText += delta;
 							await args.onTextDelta(delta);
 						}
 					}

@@ -145,6 +145,9 @@ export class RpcRunBackend implements RunBackend {
 				OMP_COUNCIL_PERSONA: req.persona.id,
 				OMP_COUNCIL_RUN_ID: req.runId,
 				OMP_COUNCIL_RUN_KIND: req.kind,
+				// The reply is relayed to other personas and to chat: it stays in the
+				// stored form, redaction placeholders included.
+				OMP_RPC_KEEP_PLACEHOLDERS: "1",
 			},
 		});
 		const deadline = AbortSignal.any([signal, AbortSignal.timeout(req.deadlineMs)]);

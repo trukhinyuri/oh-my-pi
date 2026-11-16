@@ -258,7 +258,17 @@ function redactShareHeader(
 }
 
 function redactSessionDataForShare(o: SecretObfuscator, data: SessionData): SessionData {
-	return o.batch(() => redactSessionDataBatch(o, data));
+	return o.batch(() => {
+		// An entry that mints a value makes it a known literal only from then on;
+		// an earlier entry naming the same value bare needs the pass again.
+		let redacted = data;
+		for (let pass = 0; pass < 3; pass++) {
+			const revision = o.registryRevision;
+			redacted = redactSessionDataBatch(o, data);
+			if (o.registryRevision === revision) break;
+		}
+		return redacted;
+	});
 }
 
 function redactSessionDataBatch(o: SecretObfuscator, data: SessionData): SessionData {

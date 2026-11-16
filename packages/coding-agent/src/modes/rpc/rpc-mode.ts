@@ -13,7 +13,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -21,6 +21,12 @@ import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, Snowflake, toError } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
+import { UserFacingEvents } from "../../session/user-facing-events";
+import {
+	deobfuscateCompactionSummary,
+	restoreMessagesForUser,
+	restoreTextForUser,
+} from "../../secrets/message-transform";
 import {
 	type ExtensionAskDialogQuestion,
 	type ExtensionAskDialogResult,
@@ -1038,6 +1044,20 @@ function parseValueDialogResponse(
 	return undefined;
 }
 
+/**
+ * Whether read commands and event frames keep the stored form of the
+ * transcript, redaction placeholders included. A client that relays replies to other models or posts
+ * them onward (a council persona run) sets `OMP_RPC_KEEP_PLACEHOLDERS`; every
+ * other client is a host UI showing the transcript to its user, and gets the
+ * values restored in the copies it is sent.
+ */
+function shouldKeepRpcPlaceholders(): boolean {
+	const raw = $env.OMP_RPC_KEEP_PLACEHOLDERS;
+	if (!raw) return false;
+	const normalized = raw.trim().toLowerCase();
+	return normalized === "1" || normalized === "true" || normalized === "yes" || normalized === "on";
+}
+
 function shouldEmitRpcTitles(): boolean {
 	const raw = $env.PI_RPC_EMIT_TITLE;
 	if (!raw) return false;
@@ -1442,6 +1462,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			frameEncoder.setProtocolVersion(2);
 	};
 	const emitRpcTitles = shouldEmitRpcTitles();
+	const keepPlaceholders = shouldKeepRpcPlaceholders();
+	const messagesForClient = (): AgentMessage[] =>
+		keepPlaceholders ? session.messages : restoreMessagesForUser(session, session.messages);
 
 	const success = <T extends RpcCommand["type"]>(
 		id: string | undefined,
@@ -1808,8 +1831,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	});
 
 	// Output all agent events as JSON; prompt results follow the frame that settled them.
+	// Frames go to a host UI, so they carry real values unless the client keeps
+	// placeholders; the observers below read the session's own events.
+	const userEvents = new UserFacingEvents(session);
 	session.subscribe(event => {
-		sessionEvents.forward(event);
+		if (keepPlaceholders) sessionEvents.forward(event);
+		else userEvents.deliver(event, shown => sessionEvents.forward(shown));
 		// Before the prompt-result and settle reports: a goal continuation decided at this
 		// agent_end is scheduled (and reported as pending) before either reads settlement.
 		goalController.observe(event);
@@ -2606,7 +2633,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "compact": {
 				const result = await session.compact(command.customInstructions);
-				return success(id, "compact", result);
+				return success(
+					id,
+					"compact",
+					keepPlaceholders ? result : deobfuscateCompactionSummary(session.obfuscator, result),
+				);
 			}
 
 			case "set_auto_compaction": {
@@ -2689,7 +2720,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 			case "get_last_assistant_text": {
 				const text = session.getLastAssistantText();
-				return success(id, "get_last_assistant_text", { text });
+				return success(id, "get_last_assistant_text", {
+					text: text === undefined || keepPlaceholders ? text : restoreTextForUser(session, text),
+				});
 			}
 
 			case "set_session_name": {
@@ -2720,13 +2753,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "get_messages": {
-				return success(id, "get_messages", { messages: session.messages });
+				return success(id, "get_messages", { messages: messagesForClient() });
 			}
 
 			case "get_messages_page": {
 				if (session.isStreaming || session.isCompacting)
 					return error(id, "get_messages_page", RPC_MESSAGES_PAGE_BUSY_ERROR, "session_busy");
-				const messages = session.messages;
+				const messages = messagesForClient();
 				try {
 					return success(
 						id,
