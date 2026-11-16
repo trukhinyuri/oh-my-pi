@@ -323,9 +323,97 @@ function exitWithoutTerminal(): never {
 	process.exit(2);
 }
 
+/** How long an idle-prone stdin that is only extra context may stay silent before the run starts without it. */
+const OPTIONAL_STDIN_GRACE_MS = 3_000;
+
+export interface PipedInputOptions {
+	/**
+	 * The prompt came as an argument, so stdin is extra context rather than the prompt itself. A host program that
+	 * hands the process an open descriptor and never writes to it must not hold such a run forever.
+	 */
+	optional?: boolean;
+	/**
+	 * Whether stdin is the kind of descriptor a host leaves open without writing (a socket: what Node, Bun and
+	 * sshd give a child). A shell pipeline is a FIFO, whose writer always closes it, so it is read to EOF however
+	 * slow it is. Defaults to an `fstat` of descriptor 0.
+	 */
+	idleProne?: boolean;
+	/** Silence allowance in ms for an optional, idle-prone stdin; `Infinity` waits for EOF. */
+	graceMs?: number;
+}
+
+function stdinIsSocket(): boolean {
+	try {
+		return fsSync.fstatSync(0).isSocket();
+	} catch {
+		return false;
+	}
+}
+
+/** `OMP_STDIN_GRACE_MS`: milliseconds, or `inf` to wait for EOF as a shell pipeline does. */
+function optionalStdinGraceMs(): number {
+	const raw = $env.OMP_STDIN_GRACE_MS?.trim().toLowerCase();
+	if (!raw) return OPTIONAL_STDIN_GRACE_MS;
+	if (raw === "inf" || raw === "infinity") return Number.POSITIVE_INFINITY;
+	const parsed = Number(raw);
+	return Number.isFinite(parsed) && parsed >= 0 ? parsed : OPTIONAL_STDIN_GRACE_MS;
+}
+
+/**
+ * Reads an optional stdin that may never speak: waits `graceMs` for its first chunk (or EOF) and, once anything
+ * arrived, reads to EOF with no further limit, so input that started is never cut. Returns `null` when the
+ * descriptor stayed silent.
+ */
+async function readOptionalStdin(graceMs: number): Promise<string | null> {
+	const reader = Bun.stdin.stream().getReader();
+	const { promise: silence, resolve: giveUp } = Promise.withResolvers<"silent">();
+	const timer = setTimeout(() => giveUp("silent"), graceMs);
+	let step: Awaited<ReturnType<typeof reader.read>> | "silent";
+	try {
+		step = await Promise.race([reader.read(), silence]);
+	} finally {
+		clearTimeout(timer);
+	}
+	if (step === "silent") {
+		// Nothing was read, so nothing is lost; release the descriptor without waiting on its owner.
+		void reader.cancel().catch(() => {});
+		return null;
+	}
+	const decoder = new TextDecoder();
+	let text = "";
+	while (!step.done) {
+		text += decoder.decode(step.value, { stream: true });
+		step = await reader.read();
+	}
+	return text + decoder.decode();
+}
+
 /** Reads a non-TTY stdin stream as prompt text. */
-export async function readPipedInput(): Promise<string | undefined> {
+export async function readPipedInput(options: PipedInputOptions = {}): Promise<string | undefined> {
 	if (process.stdin.isTTY === true) return undefined;
+	if (options.optional && (options.idleProne ?? stdinIsSocket())) {
+		const graceMs = options.graceMs ?? optionalStdinGraceMs();
+		if (Number.isFinite(graceMs)) {
+			let text: string | null;
+			try {
+				text = await readOptionalStdin(graceMs);
+			} catch {
+				return undefined;
+			}
+			if (text === null) {
+				if (!isBunTestRuntime()) {
+					process.stderr.write(
+						`${chalk.dim(
+							`No input arrived on stdin within ${Math.round(graceMs / 100) / 10}s; continuing with the prompt from the arguments. ` +
+								`Set OMP_STDIN_GRACE_MS (ms, or "inf") to wait longer, or redirect stdin (< /dev/null) to skip the wait.`,
+						)}\n`,
+					);
+				}
+				return undefined;
+			}
+			return text.trim().length === 0 ? undefined : text;
+		}
+	}
 	// stdin is a pipe: a producer that never writes nor closes would block
 	// startup forever with zero output. Say what we're blocked on after 1s.
 	const notice = isBunTestRuntime()
@@ -1956,7 +2044,13 @@ export async function runRootCommand(
 		// See getDbBusyTimeoutMs().
 		const isProtocolMode = mode === "rpc" || mode === "rpc-ui" || mode === "acp";
 		// Protocol modes own stdin; treating it as prompt text would consume JSON-RPC frames before their transports start.
-		const pipedInput = isProtocolMode ? undefined : await logger.time("readPipedInput", readPipedInput);
+		// With a prompt in the arguments stdin is only extra context: an open descriptor that never speaks (what a
+		// host program often hands its children) must not hold the run. A flag value an extension has yet to claim
+		// can pass for a prompt here; the argv recheck after extensions load still reports a run left without one.
+		const promptInArgs = parsedArgs.messages.length > 0 || parsedArgs.fileArgs.length > 0;
+		const pipedInput = isProtocolMode
+			? undefined
+			: await logger.time("readPipedInput", () => readPipedInput({ optional: promptInArgs }));
 		// Without a terminal on stdin the TUI cannot run, so such a launch is always
 		// headless: a piped or argv prompt runs like `-p`, and one with no prompt
 		// fails with a usage error instead of booting the interactive stack and

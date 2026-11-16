@@ -59,6 +59,11 @@ Argument handling:
   text; do not add a `-` marker. Piped input or a non-TTY stdin selects print mode
   when `--mode` is omitted. Without stdin text, an argv prompt or attachment is
   required.
+- With a prompt in the arguments, stdin is only extra context. If it is a socket that
+  stays silent (what a host program often hands a child process), the run starts
+  without it after 3 s; set `OMP_STDIN_GRACE_MS` (milliseconds, or `inf`) to change
+  that, or redirect stdin (`< /dev/null`) to skip the wait. Input that began arriving
+  is always read to EOF, and a shell pipeline is read to EOF however slow it is.
 - Stdin text, text attachments, and the first positional message are combined
   into the initial prompt; remaining positional messages are sent as later turns.
 - `--` ends flag parsing; everything after it is literal message text, even if it
