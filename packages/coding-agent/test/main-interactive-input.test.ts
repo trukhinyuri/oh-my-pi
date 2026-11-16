@@ -60,6 +60,104 @@ describe("readPipedInput", () => {
 	});
 });
 
+describe("readPipedInput with a prompt in the arguments", () => {
+	function withStdin<T>(source: ReadableStream<Uint8Array>, run: () => Promise<T>): Promise<T> {
+		const originalIsTTY = process.stdin.isTTY;
+		const stream = vi.spyOn(Bun.stdin, "stream").mockReturnValue(source as never);
+		Object.defineProperty(process.stdin, "isTTY", { value: undefined, configurable: true });
+		return run().finally(() => {
+			stream.mockRestore();
+			Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
+		});
+	}
+	const bytes = (text: string): Uint8Array => new TextEncoder().encode(text);
+
+	it("starts without an open descriptor that never writes instead of waiting for its EOF", async () => {
+		let cancelled = false;
+		const silent = new ReadableStream<Uint8Array>({
+			cancel() {
+				cancelled = true;
+			},
+		});
+		const started = performance.now();
+		const result = await withStdin(silent, () => readPipedInput({ optional: true, idleProne: true, graceMs: 40 }));
+		expect(result).toBeUndefined();
+		expect(performance.now() - started).toBeLessThan(2_000);
+		expect(cancelled).toBe(true);
+	});
+
+	it("reads input that started within the allowance to its end, however long the rest takes", async () => {
+		const slow = new ReadableStream<Uint8Array>({
+			async start(controller) {
+				await Bun.sleep(10);
+				controller.enqueue(bytes("first part, "));
+				// The rest arrives well after the silence allowance: nothing that started may be cut.
+				await Bun.sleep(150);
+				controller.enqueue(bytes("second part"));
+				controller.close();
+			},
+		});
+		const result = await withStdin(slow, () => readPipedInput({ optional: true, idleProne: true, graceMs: 40 }));
+		expect(result).toBe("first part, second part");
+	});
+
+	it("keeps multi-byte text whole across chunk borders", async () => {
+		const whole = bytes("цена — 5 €");
+		const split = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.enqueue(whole.slice(0, 3));
+				controller.enqueue(whole.slice(3));
+				controller.close();
+			},
+		});
+		const result = await withStdin(split, () => readPipedInput({ optional: true, idleProne: true, graceMs: 40 }));
+		expect(result).toBe("цена — 5 €");
+	});
+
+	it("treats an immediately closed descriptor as no input", async () => {
+		const closed = new ReadableStream<Uint8Array>({
+			start(controller) {
+				controller.close();
+			},
+		});
+		expect(
+			await withStdin(closed, () => readPipedInput({ optional: true, idleProne: true, graceMs: 40 })),
+		).toBeUndefined();
+	});
+
+	it("still reads a shell pipeline to EOF with no allowance: its writer always closes it", async () => {
+		const originalIsTTY = process.stdin.isTTY;
+		const readText = vi.spyOn(Bun.stdin, "text").mockResolvedValue("slow producer output\n");
+		const stream = vi.spyOn(Bun.stdin, "stream");
+		Object.defineProperty(process.stdin, "isTTY", { value: undefined, configurable: true });
+		try {
+			expect(await readPipedInput({ optional: true, idleProne: false, graceMs: 1 })).toBe("slow producer output\n");
+			expect(readText).toHaveBeenCalledTimes(1);
+			expect(stream).not.toHaveBeenCalled();
+		} finally {
+			readText.mockRestore();
+			stream.mockRestore();
+			Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
+		}
+	});
+
+	it("waits for EOF on an idle-prone descriptor too when the allowance is infinite or the prompt is stdin itself", async () => {
+		const originalIsTTY = process.stdin.isTTY;
+		const readText = vi.spyOn(Bun.stdin, "text").mockResolvedValue("the prompt\n");
+		Object.defineProperty(process.stdin, "isTTY", { value: undefined, configurable: true });
+		try {
+			expect(await readPipedInput({ optional: true, idleProne: true, graceMs: Number.POSITIVE_INFINITY })).toBe(
+				"the prompt\n",
+			);
+			expect(await readPipedInput({ optional: false, idleProne: true, graceMs: 1 })).toBe("the prompt\n");
+			expect(readText).toHaveBeenCalledTimes(2);
+		} finally {
+			readText.mockRestore();
+			Object.defineProperty(process.stdin, "isTTY", { value: originalIsTTY, configurable: true });
+		}
+	});
+});
+
 describe("system prompt template CLI resolution", () => {
 	async function buildPromptOptions(cwd: string, args: string[]): Promise<CreateAgentSessionOptions> {
 		const authStorage = await AuthStorage.create(":memory:");
