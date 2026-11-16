@@ -4,6 +4,7 @@
 
 ### Added
 
+- `async.backgroundOnUserMessage` (on by default): a message sent while a shell command runs in the foreground moves the command to the background instead of waiting behind it; in Multitask this holds even with `bash.autoBackground.enabled` off. Off: the message waits for the running call
 - Print mode (`omp -p`) shows the real value behind a secret placeholder only when stdout is a terminal or `OMP_PRINT_RESTORE_SECRETS=1` is set; piped output (logs of unattended jobs, wrapper scripts) keeps placeholders, and `OMP_RPC_KEEP_PLACEHOLDERS=1` keeps them everywhere
 - `glob` takes `offset`: a limit notice names the offset of the next page, so matches past the result cap are reachable
 - Parallel sessions and subagents spread across a provider's accounts (`auth.loadBalance`, on by default): each starts on the healthy account serving the fewest active sessions in any local `omp` process and keeps it; subagents no longer inherit the parent's automatic account. Subagent fan-out is capped per model provider at what its pool can serve (`task.perAccountConcurrency`: off by default since the request gate queues; `0` automatic from healthy accounts and learned limits; explicit value authoritative); provider requests adapt to 429s (halve, honour Retry-After, regrow, queue instead of failing). The auth gateway follows `auth.loadBalance` too.
