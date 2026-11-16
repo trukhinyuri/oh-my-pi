@@ -71,8 +71,11 @@ export interface DiagnosticMeta {
  */
 export interface LimitsMeta {
 	matchLimit?: { reached: number; suggestion: number };
-	/** `suggestion` is omitted when the tool is already at its hard cap, so no larger usable limit exists to advise. */
-	resultLimit?: { reached: number; suggestion?: number };
+	/**
+	 * `suggestion` is omitted when the tool is already at its hard cap, so no larger usable limit exists to advise.
+	 * `nextOffset` names the `offset` argument that returns the page after this one, so results past a hard cap stay reachable.
+	 */
+	resultLimit?: { reached: number; suggestion?: number; nextOffset?: number };
 	headLimit?: { reached: number; suggestion: number };
 	/**
 	 * `unit` may be absent in sessions persisted before it was recorded. `lines` is
@@ -407,10 +410,15 @@ export function formatOutputNotice(meta: OutputMeta | undefined): string {
 		// At the tool's hard cap there is no larger usable limit, so the
 		// "Use limit=" advice would name a value that gets clamped right
 		// back — emit the bare reached notice instead (#13263).
+		// `nextOffset` is the lossless continuation: it pages past any cap, so it
+		// is named even when no larger limit exists.
+		const hints: string[] = [];
+		if (l.suggestion !== undefined) hints.push(`limit=${l.suggestion} for more`);
+		if (l.nextOffset !== undefined) hints.push(`offset=${l.nextOffset} for the next page`);
 		parts.push(
-			l.suggestion === undefined
+			hints.length === 0
 				? `${l.reached} results limit reached`
-				: `${l.reached} results limit reached. Use limit=${l.suggestion} for more`,
+				: `${l.reached} results limit reached. Use ${hints.join(", or ")}`,
 		);
 	}
 	if (meta.limits?.headLimit) {

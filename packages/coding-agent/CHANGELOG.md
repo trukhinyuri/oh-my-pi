@@ -4,6 +4,7 @@
 
 ### Added
 
+- `glob` takes `offset`: a limit notice names the offset of the next page, so matches past the result cap are reachable
 - Parallel sessions and subagents spread across a provider's accounts (`auth.loadBalance`, on by default): each starts on the healthy account serving the fewest active sessions in any local `omp` process and keeps it; subagents no longer inherit the parent's automatic account. Subagent fan-out is capped per model provider at what its pool can serve (`task.perAccountConcurrency`: off by default since the request gate queues; `0` automatic from healthy accounts and learned limits; explicit value authoritative); provider requests adapt to 429s (halve, honour Retry-After, regrow, queue instead of failing). The auth gateway follows `auth.loadBalance` too.
 - Added `omp remote doctor [host]` to check SSH remote-worker hosts (ssh, omp-ng version, git, repo mirror) without changing them
 - `omp council doctor` checks the key store (every wrapped key opens under the keyring KEK, read-only), the eval decision dataset, and each council stage's model chain with a one-word live probe (`--no-probe` to skip).
@@ -14,6 +15,8 @@
 
 ### Fixed
 
+- Directory listings name the read that lists a capped subdirectory in full, and say when the scan hit its entry cap
+- Archive listings, feed digests and LSP diagnostics state exactly what they cut; archive listings continue with `:N` and feeds with `:raw`
 - A running session (and any subagent it spawns) keeps its model after keys are added to or removed from its provider, or a login is replaced: the next turn rediscovers that provider and continues instead of failing with "The captured model authority is obsolete" until a manual `/models` refresh. A model the rediscovered catalog no longer lists is still refused.
 - A model of a provider with no credential at all now reports a missing key, so a session or subagent takes its authenticated fallback model instead of failing with "The captured model authority is obsolete".
 - Council stages no longer die with their configured provider: a stage tries its explicit model, then the active preset's role chain, skips a route that just failed, and reports the fallback in `degraded`.

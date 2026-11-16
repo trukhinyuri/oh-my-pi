@@ -13,7 +13,6 @@ import { isScoutSpawnable } from "../task/spawn-policy";
 import type { ToolSession } from ".";
 import { resolveToolTier } from "./approval";
 import { isFindEnabled } from "./jfind";
-import { applyListLimit } from "@oh-my-pi/pi-tui/tools/list-limit";
 import {
 	expandDelimitedPathEntries,
 	formatPathRelativeToCwd,
@@ -39,6 +38,7 @@ const findSchema = type({
 	"hidden?": "boolean",
 	"gitignore?": "boolean",
 	"limit?": "number",
+	"offset?": "number",
 });
 
 export type GlobToolInput = typeof findSchema.infer;
@@ -66,7 +66,7 @@ export interface GlobOperations {
 export interface GlobOperationsOptions {
 	/** Globs the tool always excludes. */
 	ignore: string[];
-	/** Effective result cap for this call, already clamped to the tool maximum. */
+	/** Results the tool needs from this call: the caller's `offset` plus the page size, already clamped to the tool maximum. */
 	limit: number;
 	/** Include dotfiles. Resolved from the caller's `hidden`, defaulting to true. */
 	hidden: boolean;
@@ -194,7 +194,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<GlobToolDetails>,
 		_context?: AgentToolContext,
 	): Promise<AgentToolResult<GlobToolDetails>> {
-		const { path: pathInput, limit, hidden, gitignore } = params;
+		const { path: pathInput, limit, offset, hidden, gitignore } = params;
 
 		throwIfAborted(signal);
 		// Preparation still rejects immediately on caller abort. Once every
@@ -291,6 +291,13 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				throw new ToolError("Limit must be a positive number");
 			}
 			const effectiveLimit = Math.min(maxLimit, Math.max(1, Math.floor(requestedLimit)));
+			// `offset` pages through the same newest-first ranking, so matches past
+			// the hard cap stay reachable instead of being cut for good.
+			const requestedOffset = offset ?? 0;
+			if (!Number.isFinite(requestedOffset) || requestedOffset < 0) {
+				throw new ToolError("Offset must be a non-negative number");
+			}
+			const pageOffset = Math.floor(requestedOffset);
 			// A request above the hard cap is silently reduced today; say so up
 			// front so `limit=1000` no longer reads as "200 is all there is" (#13263).
 			const clampNotice =
@@ -312,12 +319,32 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 			const missingPathsNote =
 				missingPaths.length > 0 ? `Skipped missing paths: ${missingPaths.join(", ")}` : undefined;
 
+			// `files` is the ranked list from the first match on. `exactTotal` says
+			// the backend was asked for one match past the page, so "more exist" is
+			// known; without it a full page only means more may exist.
 			const buildResult = async (
 				files: string[],
-				opts?: { notice?: string; forceTruncated?: boolean; timedOut?: boolean },
+				opts?: { notice?: string; forceTruncated?: boolean; timedOut?: boolean; exactTotal?: boolean },
 			): Promise<AgentToolResult<GlobToolDetails>> => {
 				const notice = opts?.notice;
 				const forceTruncated = opts?.forceTruncated ?? false;
+				if (files.length > 0 && pageOffset >= files.length) {
+					const details: GlobToolDetails = {
+						scopePath,
+						fileCount: 0,
+						files: [],
+						truncated: forceTruncated,
+						timedOut: opts?.timedOut || undefined,
+						cwd: this.session.cwd,
+						missingPaths: missingPaths.length > 0 ? missingPaths : undefined,
+					};
+					const parts = [
+						`No more results: offset=${pageOffset} is past the last match (${files.length} ${opts?.timedOut ? "found before the timeout" : "total"})`,
+					];
+					if (notice) parts.push(notice);
+					if (missingPathsNote) parts.push(missingPathsNote);
+					return toolResult(details).text(parts.join("\n")).done();
+				}
 				if (files.length === 0) {
 					const details: GlobToolDetails = {
 						scopePath,
@@ -339,9 +366,9 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					return toolResult(details).text(parts.join("\n")).useless().done();
 				}
 
-				const listLimit = applyListLimit(files, { limit: effectiveLimit });
-				const limited = listLimit.items;
-				const limitMeta = listLimit.meta;
+				const pageEnd = pageOffset + effectiveLimit;
+				const limited = files.slice(pageOffset, pageEnd);
+				const moreResults = opts?.exactTotal ? files.length > pageEnd : files.length >= pageEnd;
 				const baseOutput = formatGroupedPaths(limited);
 				const trailingNotes: string[] = [];
 				if (notice) trailingNotes.push(notice);
@@ -353,9 +380,9 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					scopePath,
 					fileCount: limited.length,
 					files: limited,
-					truncated: Boolean(forceTruncated || limitMeta.resultLimit),
+					truncated: Boolean(forceTruncated || moreResults),
 					timedOut: opts?.timedOut || undefined,
-					resultLimitReached: limitMeta.resultLimit?.reached,
+					resultLimitReached: moreResults ? effectiveLimit : undefined,
 					cwd: this.session.cwd,
 					missingPaths: missingPaths.length > 0 ? missingPaths : undefined,
 				};
@@ -363,15 +390,16 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				// Cap the doubled suggestion at MAX_LIMIT; once the reached count
 				// is already the cap there is no larger usable limit, so suppress
 				// the advice rather than recommend a value that clamps back (#13263).
-				const reachedLimit = limitMeta.resultLimit;
-				const cappedSuggestion =
-					reachedLimit === undefined ? undefined : Math.min(reachedLimit.reached * 2, maxLimit);
-				const resultLimitInput =
-					reachedLimit === undefined
-						? undefined
-						: cappedSuggestion !== undefined && cappedSuggestion > reachedLimit.reached
-							? { reached: reachedLimit.reached, suggestion: cappedSuggestion }
-							: { reached: reachedLimit.reached, suggestion: null };
+				// `offset` is the continuation that always works: it names the next
+				// page, so a result set larger than the hard cap is still fully reachable.
+				const cappedSuggestion = Math.min(effectiveLimit * 2, maxLimit);
+				const resultLimitInput = moreResults
+					? {
+							reached: effectiveLimit,
+							suggestion: cappedSuggestion > effectiveLimit ? cappedSuggestion : null,
+							nextOffset: pageEnd,
+						}
+					: undefined;
 				const resultBuilder = toolResult(details).limits({ resultLimit: resultLimitInput });
 				const truncation = await resultBuilder.boundedText(rawOutput, {
 					maxBytes: DEFAULT_MAX_BYTES,
@@ -448,7 +476,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 							Promise.resolve(
 								customOps.glob(target.globPattern, target.searchPath, {
 									ignore: ["**/node_modules/**", "**/.git/**"],
-									limit: effectiveLimit,
+									limit: pageOffset + effectiveLimit,
 									hidden: includeHidden,
 									gitignore: useGitignore,
 									fileType,
@@ -585,7 +613,9 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 							path: target.searchPath,
 							fileType: target.directoryOnly ? natives.FileType.Dir : undefined,
 							hidden: includeHidden,
-							maxResults: effectiveLimit,
+							// One past the page: proves whether more matches exist, so the
+							// limit notice is never a false alarm on an exact fit.
+							maxResults: pageOffset + effectiveLimit + 1,
 							sortByMtime: true,
 							gitignore: useGitignore,
 							// parseFindPattern explicitly prepends "**/" when the user's
@@ -644,6 +674,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					notice: globTimeoutNotice(sortedPaths.length, timeoutMs),
 					forceTruncated: true,
 					timedOut: true,
+					exactTotal: true,
 				});
 			}
 
@@ -660,7 +691,10 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				}
 			}
 			merged.sort((a, b) => b.mtime - a.mtime);
-			return buildResult(merged.map(entry => entry.path));
+			return buildResult(
+				merged.map(entry => entry.path),
+				{ exactTotal: true },
+			);
 		});
 		return execution.finally(() => {
 			signal?.removeEventListener("abort", abortPreparation);

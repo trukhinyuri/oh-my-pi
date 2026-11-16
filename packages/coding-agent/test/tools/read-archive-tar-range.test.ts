@@ -122,3 +122,29 @@ for (const change of ["rewrite", "replace"] as const) {
 		expect(open).toHaveBeenCalledTimes(2);
 	});
 }
+
+it("pages a long archive listing by the :N selector its footer names", async () => {
+	// The listing caps at 500 entries. Its notice used to read "Use limit=1000
+	// for more", but `read` takes no `limit`: entries 501+ had no working route.
+	await using temp = await TempDir.create("@read-tar-pages-");
+	const archivePath = temp.join("many.tar");
+	const names = Array.from({ length: 520 }, (_, i) => `entry-${String(i).padStart(4, "0")}.txt`);
+	await ar.writeArchive(
+		archivePath,
+		"tar",
+		names.map((name): [string, string] => [name, "x"]),
+	);
+	const tool = new ReadTool(makeSession(temp.path()));
+	const textOf = (result: { content: Array<{ type: string; text?: string }> }): string =>
+		result.content.map(block => block.text ?? "").join("\n");
+
+	const first = textOf(await tool.execute("list-page-1", { path: archivePath }));
+	expect(first).toContain("[20 more entries in listing. Use :501 to continue]");
+	expect(first).not.toContain("limit=");
+
+	const second = textOf(await tool.execute("list-page-2", { path: `${archivePath}:501` }));
+	expect(second).not.toContain("more entries");
+	const listed = names.filter(name => first.includes(name) || second.includes(name));
+	expect(listed).toHaveLength(520);
+	expect(names.filter(name => first.includes(name) && second.includes(name))).toEqual([]);
+});

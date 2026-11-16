@@ -12,7 +12,6 @@ import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { ToolSession } from "../sdk";
 import { convertBufferWithMarkit } from "../utils/markit";
 import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import { applyListLimit } from "@oh-my-pi/pi-tui/tools/list-limit";
 import { resolveReadPath } from "./path-utils";
 import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
 import {
@@ -171,16 +170,21 @@ async function readArchiveDirectory(
 	const effectiveLimit = limit ?? DEFAULT_LIMIT;
 	const entries = offset !== undefined && offset > 1 ? allEntries.slice(offset - 1) : allEntries;
 
-	const listLimit = applyListLimit(entries, { limit: effectiveLimit });
-	const limitedEntries = listLimit.items;
-	const limitMeta = listLimit.meta;
+	const limitedEntries = entries.slice(0, effectiveLimit);
+	// Entries are addressed by line selector, so the continuation is the next
+	// entry's `:N` on the same path. `read` has no `limit` argument: a
+	// "Use limit=N" notice here named a call that does not exist.
+	const remaining = entries.length - limitedEntries.length;
+	const nextEntry = (offset !== undefined && offset > 1 ? offset : 1) + limitedEntries.length;
 
 	for (let index = 0; index < limitedEntries.length; index++) {
 		throwIfAborted(signal);
 	}
 	const results = formatArchiveEntryLines(limitedEntries);
 
-	const output = results.length > 0 ? results.join("\n") : "(empty archive directory)";
+	const listing = results.length > 0 ? results.join("\n") : "(empty archive directory)";
+	const output =
+		remaining > 0 ? `${listing}\n\n[${remaining} more entries in listing. Use :${nextEntry} to continue]` : listing;
 	const text = prependSuffixResolutionNotice(output, details.suffixResolution);
 	const directoryDetails: ReadToolDetails = { ...details, isDirectory: true };
 	const resultBuilder = toolResult<ReadToolDetails>(directoryDetails);
@@ -189,7 +193,7 @@ async function readArchiveDirectory(
 		toolName: "read",
 		allocateArtifact: session.allocateOutputArtifact,
 	});
-	resultBuilder.sourcePath(archivePath).limits({ resultLimit: limitMeta.resultLimit?.reached });
+	resultBuilder.sourcePath(archivePath);
 	if (truncation.truncated) {
 		directoryDetails.truncation = toReadTruncationStats(truncation);
 	}

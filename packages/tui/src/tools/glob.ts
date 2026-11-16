@@ -60,6 +60,7 @@ interface GlobRenderArgs {
 	/** Legacy pre-`path` argument name; kept so historical transcripts still render a scope. */
 	paths?: string | string[];
 	limit?: number;
+	offset?: number;
 }
 
 function formatGlobRenderPaths(args: GlobRenderArgs | undefined): string | undefined {
@@ -133,6 +134,7 @@ function describeGlobFiles(
 function globNativeHead(args: GlobRenderArgs | undefined, meta: readonly string[] = []): NativeToolHead {
 	const parts = [...meta];
 	if (meta.length === 0 && args?.limit !== undefined) parts.push(`limit:${args.limit}`);
+	if (meta.length === 0 && args?.offset) parts.push(`offset:${args.offset}`);
 	return { title: "Glob", target: formatGlobRenderPaths(args) || "*", targetKind: "pattern", meta: parts };
 }
 
@@ -142,6 +144,7 @@ export const globToolRenderer = {
 	renderCall(args: GlobRenderArgs, _options: RenderResultOptions, uiTheme: Theme): Component {
 		const meta: string[] = [];
 		if (args.limit !== undefined) meta.push(`limit:${args.limit}`);
+		if (args.offset) meta.push(`offset:${args.offset}`);
 
 		const text = renderStatusLine(
 			{
