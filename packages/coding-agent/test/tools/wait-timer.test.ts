@@ -26,6 +26,12 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 });
 
+/** Advance the fake clock, then let the promise chains the fired timers resolved run. */
+async function advance(ms: number): Promise<void> {
+	vi.advanceTimersByTime(ms);
+	for (let i = 0; i < 5; i++) await Promise.resolve();
+}
+
 function timerSession() {
 	const disposers: Array<() => void> = [];
 	const changes: Array<() => void> = [];
@@ -103,18 +109,84 @@ describe("non-holding wait timer", () => {
 		},
 	);
 
-	test("a second tool instance cannot replace or duplicate a pending wake", async () => {
+	test("a second timed wait replaces the pending wake: one wake, at the newest time", async () => {
 		vi.useFakeTimers();
+		const now = Date.now();
 		const { session, delivered } = timerSession();
 		await new WaitTool(session).execute("first", { delayMs: 100 });
-		await expect(new WaitTool(session).execute("second", { delayMs: 1 })).rejects.toThrow("already scheduled");
-		vi.advanceTimersByTime(99);
-		expect(delivered).toHaveLength(0);
+		// Through another tool instance, later than the pending wake: the agent
+		// worked on and asked for more time, as in a turn that outlives its timer.
+		const second = await new WaitTool(session).execute("second", { delayMs: 300 });
+		expect(second.content).toEqual([
+			{ type: "text", text: expect.stringContaining(`Wake scheduled for ${new Date(now + 300).toISOString()}`) },
+		]);
+		expect(second.content).toEqual([
+			{
+				type: "text",
+				text: expect.stringContaining(`replaces the wake pending for ${new Date(now + 100).toISOString()}`),
+			},
+		]);
+		expect(second.details?.timer).toEqual({ state: "scheduled", wakeAt: now + 300, replacedWakeAt: now + 100 });
+		expect(vi.getTimerCount()).toBe(1);
+		vi.advanceTimersByTime(299);
+		expect(delivered).toEqual([]);
 		vi.advanceTimersByTime(1);
-		expect(delivered).toHaveLength(1);
-		await new WaitTool(session).execute("next", { delayMs: 1 });
-		vi.advanceTimersByTime(1);
-		expect(delivered).toHaveLength(2);
+		expect(delivered).toEqual([now + 300]);
+		// An earlier time wins the same way, and the slot frees after delivery.
+		await new WaitTool(session).execute("third", { delayMs: 500 });
+		await new WaitTool(session).execute("fourth", { delayMs: 1 });
+		vi.advanceTimersByTime(500);
+		expect(delivered).toEqual([now + 300, now + 301]);
+	});
+
+	test("replacing a wake settles the replaced wake's drain and keeps one pending marker", async () => {
+		vi.useFakeTimers();
+		const { session } = timerSession();
+		const tracked: Array<{ settled: boolean; pending: boolean }> = [];
+		session.trackWaitTimerWake = wake => {
+			const entry = { settled: false, pending: true };
+			tracked.push(entry);
+			void wake.then(() => {
+				entry.settled = true;
+			});
+			return () => {
+				entry.pending = false;
+			};
+		};
+		await new WaitTool(session).execute("first", { delayMs: 100 });
+		await new WaitTool(session).execute("second", { delayMs: 300 });
+		await Promise.resolve();
+		// A drain that awaited the first wake must not hang on a timer that will never fire.
+		expect(tracked).toEqual([
+			{ settled: true, pending: false },
+			{ settled: false, pending: true },
+		]);
+	});
+
+	test("a wake that came due without starting its turn is replaced, retracted and reported as overdue", async () => {
+		vi.useFakeTimers();
+		const now = Date.now();
+		const { session, delivered } = timerSession();
+		// Delivery preflight that outlasts the due time: the wake is overdue while
+		// the turn that should take it is still running.
+		const preflight = Promise.withResolvers<void>();
+		session.queueWaitTimerWake = async (wakeAt, admitTurn) => {
+			await preflight.promise;
+			if (!admitTurn()) return;
+			delivered.push(wakeAt);
+		};
+		await new WaitTool(session).execute("first", { delayMs: 100 });
+		vi.advanceTimersByTime(700);
+		const result = await new WaitTool(session).execute("second", { delayMs: 600_000 });
+		const text = result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+		expect(text).toContain(`Wake scheduled for ${new Date(now + 700 + 600_000).toISOString()}`);
+		expect(text).toContain(`replaces the wake set for ${new Date(now + 100).toISOString()}, which was already due`);
+		// The overdue delivery finishes its preflight later: it must not start a turn.
+		preflight.resolve();
+		await advance(0);
+		expect(delivered).toEqual([]);
+		await advance(600_000);
+		expect(delivered).toEqual([now + 700 + 600_000]);
 	});
 
 	test("arming returns before delivery and plain wait does not hold on the timer", async () => {
@@ -220,20 +292,87 @@ describe("non-holding wait timer", () => {
 		},
 	);
 
-	test("an undeclared host refuses long holds, including until, and honours an uncapped zero", async () => {
+	test.each(["delayMs", "until"] as const)(
+		"a host that cannot wake holds a long %s in slices instead of refusing it",
+		async field => {
+			vi.useFakeTimers();
+			const start = Date.now();
+			const { session, delivered } = timerSession();
+			session.canWakeAfterTurn = undefined;
+			// The live case: retry.maxDelayMs 90 s, a subagent waiting 10 minutes on a build.
+			session.settings = Settings.isolated({ "retry.maxDelayMs": 90_000 });
+			const tool = new WaitTool(session);
+			const target = new Date(start + 600_000).toISOString();
+			let completed = false;
+			const first = tool
+				.execute("slice-1", field === "delayMs" ? { delayMs: 600_000 } : { until: target })
+				.then(result => {
+					completed = true;
+					return result;
+				});
+			await advance(239_999);
+			expect(completed).toBe(false);
+			await advance(1);
+			const held = await first;
+			const text = held.content.map(block => (block.type === "text" ? block.text : "")).join("");
+			expect(text).toContain("Held 4m of the requested 10m");
+			expect(text).toContain(`6m remain until ${target}`);
+			expect(held.details?.timer).toEqual({ state: "elapsed", wakeAt: start + 240_000, targetAt: start + 600_000 });
+			// The agent follows the result: the same `until` holds the next slice, then the rest.
+			const second = tool.execute("slice-2", { until: target });
+			await advance(240_000);
+			expect((await second).details?.timer).toEqual({
+				state: "elapsed",
+				wakeAt: start + 480_000,
+				targetAt: start + 600_000,
+			});
+			const last = tool.execute("slice-3", { until: target });
+			await advance(120_000);
+			const done = await last;
+			expect(done.content).toEqual([{ type: "text", text: expect.stringContaining("Delay elapsed") }]);
+			expect(done.details?.timer).toEqual({ state: "elapsed", wakeAt: start + 600_000 });
+			expect(delivered).toEqual([]);
+			expect(vi.getTimerCount()).toBe(0);
+		},
+	);
+
+	test("a finished background job's interrupt ends a sliced hold early and names the target", async () => {
 		vi.useFakeTimers();
+		const start = Date.now();
+		const { session } = timerSession();
+		session.canWakeAfterTurn = () => false;
+		const controller = new AbortController();
+		const held = new WaitTool(session).execute("hold", { delayMs: 900_000 }, controller.signal);
+		await advance(30_000);
+		controller.abort(TOOL_INTERRUPT_ABORT_REASON);
+		const result = await held;
+		expect(result.details?.interrupted).toBe(true);
+		expect(result.content).toEqual([
+			{ type: "text", text: expect.stringContaining(new Date(start + 900_000).toISOString()) },
+		]);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	test("a delay too long for a date still holds one slice and reports a readable target", async () => {
+		vi.useFakeTimers();
+		const { session } = timerSession();
+		session.canWakeAfterTurn = () => false;
+		const held = new WaitTool(session).execute("huge", { delayMs: Number.MAX_VALUE });
+		await advance(240_000);
+		const result = await held;
+		expect(result.content).toEqual([{ type: "text", text: expect.stringContaining("+275760-09-13T00:00:00.000Z") }]);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	test("retry.maxDelayMs 0 lifts the per-call limit: one call holds the whole delay", async () => {
+		vi.useFakeTimers();
+		const start = Date.now();
 		const { session, delivered } = timerSession();
 		session.canWakeAfterTurn = undefined;
-		session.settings = Settings.isolated({ "retry.maxDelayMs": 10 });
-		const tool = new WaitTool(session);
-		for (const params of [{ delayMs: 11 }, { until: new Date(Date.now() + 11).toISOString() }]) {
-			await expect(tool.execute("long", params)).rejects.toThrow("Defer this step or report the blocker");
-		}
-		expect(vi.getTimerCount()).toBe(0);
 		session.settings = Settings.isolated({ "retry.maxDelayMs": 0 });
-		const held = tool.execute("uncapped", { delayMs: 100 });
-		vi.advanceTimersByTime(100);
-		await held;
+		const held = new WaitTool(session).execute("uncapped", { delayMs: 600_000 });
+		await advance(600_000);
+		expect((await held).details?.timer).toEqual({ state: "elapsed", wakeAt: start + 600_000 });
 		expect(delivered).toEqual([]);
 	});
 
@@ -317,6 +456,21 @@ describe("timed wait card", () => {
 		const text = card(result);
 		expect(text).not.toContain(warningGlyph);
 		expect(text).toContain(clock(wakeAt));
+		expect(nativeTone(result)).toBe("success");
+	});
+
+	test("a sliced hold shows the time it held to and the time the delay ends", async () => {
+		vi.useFakeTimers();
+		const { session } = timerSession();
+		session.canWakeAfterTurn = () => false;
+		const start = Date.now();
+		const held = new WaitTool(session).execute("hold", { delayMs: 600_000 });
+		await advance(240_000);
+		const result = await held;
+		const text = card(result);
+		expect(text).not.toContain(warningGlyph);
+		expect(text).toContain(clock(start + 240_000));
+		expect(text).toContain(clock(start + 600_000));
 		expect(nativeTone(result)).toBe("success");
 	});
 

@@ -142,6 +142,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"empty-length-finish-is-context-error": wire("emptyLengthFinishIsContextError", OAI),
 	"extra-body": { ...wire("extraBody", ["openai"], "object"), verbatimKeys: true },
 	"filter-reasoning-history": wire("filterReasoningHistory", OAI),
+	"greedy-sampling-requires-unit-top-p": wire("greedySamplingRequiresUnitTopP", ["openai"]),
 	"include-encrypted-reasoning": wire("includeEncryptedReasoning", OAI),
 	"kimi-api-format": wire("kimiApiFormat", ["openai"], "scalar", ["openai", "anthropic"]),
 	"max-tokens-field": wire("maxTokensField", ["openai"], "scalar", ["max_completion_tokens", "max_tokens"]),

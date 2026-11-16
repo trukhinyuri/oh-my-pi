@@ -2146,6 +2146,11 @@ function buildParams(
 		if (options?.topP !== undefined) {
 			params.top_p = options.topP;
 		}
+		// Greedy decoding ignores the nucleus, so 1 loses nothing; the host
+		// rejects any other value, including the one it fills in when omitted.
+		if (initialCompat.greedySamplingRequiresUnitTopP && params.temperature === 0) {
+			params.top_p = 1;
+		}
 		if (options?.topK !== undefined) {
 			params.top_k = options.topK;
 		}

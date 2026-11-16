@@ -15,6 +15,7 @@
 
 ### Fixed
 
+- Provider `mistral` declares `greedy-sampling-requires-unit-top-p`, so chat-completions requests send `top_p: 1` with `temperature: 0` instead of failing with 400 "top_p must be 1 when using greedy sampling".
 - A discovered row that moves to a typed non-chat runner API (for example a stale Mistral chat row now reported as an embedding, transcription or speech model) no longer inherits the old chat row's context window and output cap; discovery's unknown limit stays unknown.
 - Discovered first-party Anthropic rows keep the bundled base URL (`https://api.anthropic.com`) when the registry passes no base or an earlier row's `/v1` form. A discovered row under `/v1` republished a model a session had captured from its bundled row under another endpoint, so every request failed with "The captured model authority is obsolete" and the session fell back to another model (Fable 5.2 to Opus 5.5). Cached rows materialized under the `/v1` base are ignored once (materialization v2). Discovery still requests `/v1/models`.
 - Corrected first-party Fable/Mythos 5.2, Opus 5.5 and Sonnet token/cache pricing without overwriting gateway rate cards.

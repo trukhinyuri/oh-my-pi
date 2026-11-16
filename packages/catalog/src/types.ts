@@ -372,6 +372,12 @@ export interface OpenAICompat {
 	reasoningContentField?: "reasoning_content" | "reasoning" | "reasoning_text";
 	/** Decode Mistral thinking parts in streamed content and replay them as typed assistant content. */
 	mistralReasoningContentParts?: boolean;
+	/**
+	 * The host rejects greedy decoding (`temperature: 0`) unless `top_p` is exactly 1,
+	 * and fills an omitted `top_p` with a model default that may differ from 1. The
+	 * request then carries `top_p: 1` whenever it carries `temperature: 0`. Default: unset.
+	 */
+	greedySamplingRequiresUnitTopP?: boolean;
 	/** Whether assistant tool-call messages must include reasoning content. Default: false. */
 	requiresReasoningContentForToolCalls?: boolean;
 	/** Whether all assistant messages must include reasoning content. Default: false. */
@@ -991,6 +997,8 @@ export interface ResolvedOpenAISharedCompat {
 	supportsNamedToolChoice: boolean;
 	reasoningContentField?: OpenAICompat["reasoningContentField"];
 	mistralReasoningContentParts?: boolean;
+	/** See {@link OpenAICompat.greedySamplingRequiresUnitTopP}. */
+	greedySamplingRequiresUnitTopP?: boolean;
 	requiresReasoningContentForToolCalls: boolean;
 	requiresReasoningContentForAllAssistantTurns: boolean;
 	allowsSyntheticReasoningContentForToolCalls: boolean;
@@ -1075,6 +1083,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "supportsNamedToolChoice"
 			| "reasoningContentField"
 			| "mistralReasoningContentParts"
+			| "greedySamplingRequiresUnitTopP"
 			| "requiresReasoningContentForToolCalls"
 			| "requiresReasoningContentForAllAssistantTurns"
 			| "allowsSyntheticReasoningContentForToolCalls"

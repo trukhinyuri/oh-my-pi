@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Mistral requests with `temperature: 0` (session titles, memory extraction) no longer fail with 400 "top_p must be 1 when using greedy sampling": the request carries `top_p: 1` whenever it carries `temperature: 0`.
 - Native Mistral discovery preserves published context limits, aliases and explicit capabilities; hosted reasoning and tool replay follow Mistral's wire format. Distinct tool-call ids that truncate to the same nine-character Mistral id (DeepSeek/GLM `chatcmpl-tool-…`) now replay as distinct wire ids, each result paired with its own call. A failed Vibe key exchange reports only its status, numeric `error_code` and `Retry-After`, never arbitrary response text or key material, and is never retried automatically.
 - Anthropic model-entitlement failures rotate only eligible siblings; quota healing preserves independent exhausted windows and credential scope.
 - Codex stale encrypted-reasoning recovery and Gemini malformed-output retries retain bounded replay and refusal boundaries.
