@@ -1,5 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { dispatchAccepted, resolvePromptDispatch } from "../multitask-interaction";
+import { promptRequestForKey } from "../../electron/prompt-routing.mjs";
+import {
+	dispatchAccepted,
+	type EnterWhileBusy,
+	resolvePromptDispatch,
+	runningTurnHint,
+} from "../multitask-interaction";
 import {
 	createFileAutocompleteController,
 	FILE_AUTOCOMPLETE_DEBOUNCE_MS,
@@ -152,6 +158,10 @@ export interface ComposerProps {
 	sessionPriorityTier?: "realtime" | "high" | "normal" | "low" | "background";
 	onToggleRealtimePriority?: () => void;
 	draftStore?: ComposerDraftStore;
+	/** Desktop preference for plain Enter while a turn runs with Multitask on (default: same session). */
+	enterWhileBusy?: EnterWhileBusy;
+	/** False when the connected agent did not negotiate independent forks; the hint then omits the chord. */
+	backgroundAvailable?: boolean;
 }
 
 export interface AutocompleteCandidate {
@@ -607,6 +617,8 @@ export const Composer: React.FC<ComposerProps> = ({
 	sessionPriorityTier = "realtime",
 	onToggleRealtimePriority,
 	draftStore = defaultComposerDraftStore,
+	enterWhileBusy,
+	backgroundAvailable = true,
 }) => {
 	const activeSessionIdRef = useRef(sessionId);
 	const [text, setTextState] = useState(() => draftStore.getDraft(sessionId));
@@ -961,7 +973,7 @@ export const Composer: React.FC<ComposerProps> = ({
 		dispatchingRef.current = true;
 		setDispatchError("");
 		try {
-			const mode = resolvePromptDispatch(requested, isRunning, currentModeId, activeOverlays);
+			const mode = resolvePromptDispatch(requested, isRunning, currentModeId, activeOverlays, enterWhileBusy);
 			await dispatchAccepted(
 				() => onSendPrompt(trimmed, attachments, mode),
 				() => {
@@ -1082,31 +1094,16 @@ export const Composer: React.FC<ComposerProps> = ({
 			}
 		}
 
-		// Alt+Enter -> Steer active turn (_session/steering)
-		if (e.key === "Enter" && e.altKey && !e.metaKey && !e.ctrlKey) {
+		// Enter and its chords, from the shared key table (electron/prompt-routing.mjs):
+		//   Enter                 -> this session: a new turn when idle, a message to the running turn otherwise
+		//   Alt+Enter             -> this session, always (differs from Enter only under the
+		//                            "Enter starts a background request" preference)
+		//   Ctrl/Cmd+Alt+Enter    -> a separate background request (the explicit act)
+		//   Ctrl/Cmd+Shift+Enter  -> queue for after the running turn; Shift+Enter alone is a newline
+		const requested = promptRequestForKey(e, isRunning);
+		if (requested) {
 			e.preventDefault();
-			submitComposer("steer");
-			return;
-		}
-
-		// Ctrl+Alt+Enter / Cmd+Alt+Enter -> Submit in background
-		if (e.key === "Enter" && e.altKey && (e.metaKey || e.ctrlKey)) {
-			e.preventDefault();
-			submitComposer("background");
-			return;
-		}
-
-		// Shift+Enter when running -> Queue prompt if Ctrl/Cmd held, else newline
-		if (e.key === "Enter" && e.shiftKey && isRunning && (e.ctrlKey || e.metaKey)) {
-			e.preventDefault();
-			submitComposer("queue");
-			return;
-		}
-
-		// Enter (without Shift) -> Send (or Queue if running)
-		if (e.key === "Enter" && !e.shiftKey) {
-			e.preventDefault();
-			void submitComposer();
+			void submitComposer(requested);
 		}
 	};
 
@@ -1211,7 +1208,14 @@ export const Composer: React.FC<ComposerProps> = ({
 						{isRunning && (
 							<>
 								<span className="codex-status-dot-running" />
-								<span>omp is working… (Esc to stop, Alt+Enter to steer)</span>
+								<span data-testid="composer-running-hint">
+									{runningTurnHint({
+										base: currentModeId,
+										overlays: activeOverlays,
+										enterWhileBusy,
+										backgroundAvailable,
+									})}
+								</span>
 							</>
 						)}
 						{!isRunning && currentModeId !== "default" && (
