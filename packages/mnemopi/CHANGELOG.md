@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Fixed `remember` rejecting, and dropping the memory, when another process kept the bank's operation lease for the whole wait (`operationLease` sets the wait): it is deferred and written exactly once, also after a crash or after its row was trimmed
 - Fixed a cancelled bank owner losing `remember` calls and fact extractions that had not finished: `deferPendingOperations()` writes them next to the bank and the next owner applies them once
 - Recall scoring yields between bounded CPU chunks without leaving a loop-phase label or SQLite transaction across an await.
 - Existing FTS triggers are upgraded atomically and only once: recall counters, metadata and vector updates no longer reindex unchanged text; content, row identity and effective embedding-text changes still update search.

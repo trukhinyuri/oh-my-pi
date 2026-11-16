@@ -1,16 +1,23 @@
+import type { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isEnoent, logger } from "@oh-my-pi/pi-utils";
 import type { RememberOptions } from "./beam/types";
 
 /**
- * Durable hand-off for work a bank owner could not finish before its shutdown budget ran out.
+ * Durable hand-off for work a bank owner could not finish: its shutdown budget ran out, or
+ * another process kept the bank's operation lease for the whole wait.
  *
- * An owner that is cancelled writes each not-yet-committed `remember` (and each fact extraction
- * still waiting on its model) as one file next to the bank database. The next owner that opens
- * the bank applies the files under the bank's operation lease and removes them. Files, not
- * SQLite rows, because the write happens at the moment the owner gave up waiting: it must not
- * wait on a database another process is writing to.
+ * The owner writes each not-yet-committed `remember` (and each fact extraction still waiting on
+ * its model) as one file next to the bank database. An owner that opens the bank applies the
+ * files under the bank's operation lease and removes them. Files, not SQLite rows, because the
+ * write happens at the moment the owner gave up waiting: it must not wait on a database another
+ * process is writing to.
+ *
+ * Applying an entry and removing its file are two steps, so the bank records each applied entry
+ * (see {@link markEntryApplied}) in the transaction that writes its row. An owner that stopped
+ * between the two steps leaves a file whose record says it is done: it is removed, never applied
+ * a second time — even after the row itself was trimmed or forgotten.
  */
 
 /** Options of a deferred `remember`, resolved so replay does not depend on the next owner's defaults. */
@@ -49,9 +56,21 @@ export function retainJournalDir(dbPath: string): string {
 	return `${dbPath}.retain-journal`;
 }
 
+/** Flush `target`'s data, or a directory's entries, to the device. */
+function syncPath(target: string): void {
+	const fd = fs.openSync(target, "r");
+	try {
+		fs.fsyncSync(fd);
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
 /**
- * Write one entry so that it is either fully present or absent. Synchronous on purpose: the
- * caller cancels the pending operation right after, and nothing may commit in between.
+ * Write one entry so that it is either fully present or absent, also after a crash or power
+ * loss: the bytes are flushed before the rename publishes them, and the rename itself is flushed
+ * (a few milliseconds per entry). Synchronous on purpose: the caller cancels the pending
+ * operation right after, and nothing may commit in between.
  */
 export function writeDeferredEntry(dbPath: string, entry: DeferredEntry): string {
 	const dir = retainJournalDir(dbPath);
@@ -60,8 +79,19 @@ export function writeDeferredEntry(dbPath: string, entry: DeferredEntry): string
 	const name = `${String(Date.now()).padStart(15, "0")}-${process.pid}-${String(sequence++).padStart(6, "0")}`;
 	const target = path.join(dir, `${name}${ENTRY_SUFFIX}`);
 	const staging = path.join(dir, `${name}.tmp`);
-	fs.writeFileSync(staging, JSON.stringify(entry));
+	const fd = fs.openSync(staging, "w");
+	try {
+		fs.writeSync(fd, JSON.stringify(entry));
+		fs.fsyncSync(fd);
+	} finally {
+		fs.closeSync(fd);
+	}
 	fs.renameSync(staging, target);
+	try {
+		syncPath(dir);
+	} catch {
+		// Not every platform can flush a directory; the entry itself is already complete.
+	}
 	return target;
 }
 
@@ -134,4 +164,37 @@ export function removeDeferredEntry(file: string): void {
 	} catch {
 		// Not empty (another entry, or one moved aside) or already gone.
 	}
+}
+
+/** Name under which the bank records that the entry in `file` was applied. */
+export function deferredEntryName(file: string): string {
+	return path.basename(file, ENTRY_SUFFIX);
+}
+
+/** Created on the first replay, so a bank that never had deferred work carries no extra table. */
+function ensureAppliedTable(db: Database): void {
+	db.run(`
+		CREATE TABLE IF NOT EXISTS deferred_operations_applied (
+			entry TEXT PRIMARY KEY,
+			applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+		)
+	`);
+}
+
+/** Whether the bank already applied the entry called `name`. */
+export function isEntryApplied(db: Database, name: string): boolean {
+	ensureAppliedTable(db);
+	using statement = db.prepare("SELECT 1 FROM deferred_operations_applied WHERE entry = ?");
+	return statement.get(name) !== null;
+}
+
+/** Record that the entry called `name` is applied; call it in the transaction that applies it. */
+export function markEntryApplied(db: Database, name: string): void {
+	ensureAppliedTable(db);
+	db.run("INSERT OR IGNORE INTO deferred_operations_applied (entry) VALUES (?)", [name]);
+}
+
+/** Drop the record of an entry whose file is gone: nothing can apply it again. */
+export function forgetAppliedEntry(db: Database, name: string): void {
+	db.run("DELETE FROM deferred_operations_applied WHERE entry = ?", [name]);
 }

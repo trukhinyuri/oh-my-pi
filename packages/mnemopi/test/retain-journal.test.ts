@@ -27,6 +27,8 @@ function open(llm: false | { complete: MnemopiLlmCompletion } = false): Mnemopi 
 		sessionId: "bank",
 		noEmbeddings: true,
 		llm: llm === false ? false : { enabled: true, complete: llm.complete },
+		// Give up on a held lease after ~20 ms instead of the default 5 s.
+		operationLease: { retries: 3, retryDelayMs: 10 },
 	});
 	owners.push(owner);
 	return owner;
@@ -134,5 +136,72 @@ describe("work deferred by a cancelled bank owner", () => {
 		await later.flushExtractions();
 		expect(calls).toBe(1);
 		never.resolve("");
+	});
+
+	it("does not write a trimmed row again when the owner that applied it could not remove the entry", async () => {
+		const leaving = open();
+		const release = await holdBankLease(leaving);
+		const pending = leaving.remember("the staging certificate rotates monthly", { source: "test" });
+		leaving.deferPendingOperations();
+		const id = await pending;
+		await release();
+		leaving.close();
+		const dir = retainJournalDir(dbPath);
+
+		// The row is written, but the entry cannot be removed: the owner stops right there.
+		fs.chmodSync(dir, 0o555);
+		const applied = open();
+		await applied.flushExtractions();
+		applied.close();
+		fs.chmodSync(dir, 0o755);
+		expect(storedRows()).toEqual([{ id, content: "the staging certificate rotates monthly" }]);
+		expect(fs.readdirSync(dir)).toHaveLength(1);
+		{
+			// What the working-memory TTL trim does to an old unconsolidated row.
+			using db = new Database(dbPath);
+			db.run("DELETE FROM working_memory WHERE id = ?", [id]);
+		}
+
+		const next = open();
+		await next.flushExtractions();
+		expect(storedRows()).toEqual([]);
+		expect(fs.existsSync(dir)).toBe(false);
+	});
+});
+
+describe("a remember that never got the bank's operation lease", () => {
+	it("is kept for the next owner instead of rejected, and written exactly once", async () => {
+		const waiting = open();
+		const release = await holdBankLease(waiting);
+
+		const id = await waiting.remember("the importer skips rows without a tenant", { source: "test" });
+		expect(storedRows()).toEqual([]);
+		await release();
+		waiting.close();
+
+		const next = open();
+		await next.flushExtractions();
+		expect(storedRows()).toEqual([{ id, content: "the importer skips rows without a tenant" }]);
+		next.close();
+
+		const later = open();
+		await later.flushExtractions();
+		expect(storedRows()).toHaveLength(1);
+		expect(fs.existsSync(retainJournalDir(dbPath))).toBe(false);
+	});
+
+	it("is written by the same owner once the lease is free again", async () => {
+		const owner = open();
+		const release = await holdBankLease(owner);
+		const kept = await owner.remember("the queue drains at midnight", { source: "test" });
+		await release();
+
+		const direct = await owner.remember("the worker pool has eight slots", { source: "test" });
+		await owner.flushExtractions();
+		expect(storedRows()).toEqual([
+			{ id: kept, content: "the queue drains at midnight" },
+			{ id: direct, content: "the worker pool has eight slots" },
+		]);
+		expect(fs.existsSync(retainJournalDir(dbPath))).toBe(false);
 	});
 });
