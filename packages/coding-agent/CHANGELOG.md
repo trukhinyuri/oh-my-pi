@@ -4,6 +4,8 @@
 
 ### Added
 
+- Approvals and `ask` questions of background requests and subagents are shown in the main session, named by the agent that asks, one at a time; the answer goes back to that agent, which is listed as needing input while it waits
+- A line range on an `xd://` read (`xd://eval/browser:1-130`) pages through a device listing, usage page or doc topic
 - Print mode (`omp -p`) shows the real value behind a secret placeholder only when stdout is a terminal or `OMP_PRINT_RESTORE_SECRETS=1` is set; piped output (logs of unattended jobs, wrapper scripts) keeps placeholders, and `OMP_RPC_KEEP_PLACEHOLDERS=1` keeps them everywhere
 - `glob` takes `offset`: a limit notice names the offset of the next page, so matches past the result cap are reachable
 - Parallel sessions and subagents spread across a provider's accounts (`auth.loadBalance`, on by default): each starts on the healthy account serving the fewest active sessions in any local `omp` process and keeps it; subagents no longer inherit the parent's automatic account. Subagent fan-out is capped per model provider at what its pool can serve (`task.perAccountConcurrency`: off by default since the request gate queues; `0` automatic from healthy accounts and learned limits; explicit value authoritative); provider requests adapt to 429s (halve, honour Retry-After, regrow, queue instead of failing). The auth gateway follows `auth.loadBalance` too.
@@ -16,6 +18,11 @@
 
 ### Fixed
 
+- A file-watcher event with no file name no longer ends the process: the LSP watched-files tree is rescanned instead
+- A background job that finished just before the session was closed keeps its result: it is written to the transcript and read by the resumed session
+- This fork no longer tells you to run `omp update`: the notice says the upstream version is available to merge, and `omp update` installs the stock release only with `--force`
+- A subagent refused for want of an approval is told which rule asked instead of being advised to change settings that cannot lift it
+- A speculative compaction replaced by the blocking pass is logged as cancelled, not as a failed provider request
 - `glob` with `offset` reads only the page it needs from the scan and pages the first 100000 matches; a timed-out scan names no next offset
 - A background result that cannot be saved as an artifact keeps the inline limit, counts what is not shown and names `proc://<id>`
 - `glob` pages by path when `offset` is given, so a file modified between two pages is neither repeated nor skipped; an out-of-range `offset` is rejected
