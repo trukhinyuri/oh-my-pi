@@ -154,6 +154,8 @@ export {
 	deobfuscateToolArguments,
 	obfuscateMessages,
 	obfuscateProviderContext,
+	unresolvedPlaceholderToolError,
+	unresolvedToolArgumentPlaceholders,
 } from "./message-transform";
 export { type SecretEntry, SecretObfuscator } from "./obfuscator";
 export * from "./patterns";

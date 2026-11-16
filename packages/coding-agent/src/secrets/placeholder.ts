@@ -384,6 +384,17 @@ export function buildPlaceholder(hint: PlaceholderCaseHint | undefined, base: st
 /** Regex matching `$$HASH$$`, `$$HASH:U$$`, and `$$FRIENDLY_HASH(:hint)$$` placeholders. */
 export const PLACEHOLDER_RE = /\$\$(?:[A-Z0-9]+_)?[A-Z0-9]{4,}(?::[ULCM])?\$\$/g;
 
+const GENERATED_FRIENDLY_PLACEHOLDER = new RegExp(`^\\$\\$([A-Z0-9]+)_[A-Z0-9]{${HASH_LEN}}(?::[ULCM])?\\$\\$$`);
+
+/**
+ * The friendly-name prefix of `token` when it has exactly the shape a named
+ * placeholder is generated with: `$$NAME_` then a {@link HASH_LEN}-character
+ * tag and an optional case hint. Undefined for any other `$$…$$` text.
+ */
+export function generatedPlaceholderPrefix(token: string): string | undefined {
+	return GENERATED_FRIENDLY_PLACEHOLDER.exec(token)?.[1];
+}
+
 export function resumePlaceholderScanAfterRejectedCandidate(match: RegExpExecArray): void {
 	// RegExp#exec does not find overlapping matches. Restart at the rejected
 	// candidate's closing delimiter, which can open an immediately adjacent placeholder.

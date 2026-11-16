@@ -212,6 +212,8 @@ import {
 	buildSecretObfuscator,
 	deobfuscateSessionContext,
 	deobfuscateToolArguments,
+	unresolvedPlaceholderToolError,
+	unresolvedToolArgumentPlaceholders,
 	obfuscateMessages,
 	obfuscateProviderContext,
 	type SecretObfuscator,
@@ -5503,6 +5505,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 			if (obfuscator?.hasSecrets()) {
 				result = deobfuscateToolArguments(obfuscator, result);
+				// A placeholder of ours that did not restore would reach the tool as
+				// literal text. The loop turns this into the call's error result.
+				const unresolved = unresolvedToolArgumentPlaceholders(obfuscator, result);
+				if (unresolved.length > 0) throw new Error(unresolvedPlaceholderToolError(unresolved));
 			}
 			return result;
 		};

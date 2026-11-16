@@ -3864,6 +3864,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * `text` in the form that may outlive this process: a value the session
+	 * redacts is named `[redacted]`. For text that is persisted and later read
+	 * by a process that cannot resolve a placeholder, or sent to a model again —
+	 * a session title, an extracted preference. It holds neither the value nor
+	 * a token.
+	 */
+	redactForStorage(text: string): string {
+		const obfuscator = this.#obfuscator;
+		if (!obfuscator?.hasSecrets()) return text;
+		const redacted = this.#obfuscateTextForProvider(text) ?? text;
+		if (!redacted.includes("$$")) return redacted;
+		return redacted.replace(PLACEHOLDER_RE, token =>
+			obfuscator.deobfuscate(token) === token ? token : "[redacted]",
+		);
+	}
+
+	/**
 	 * `text` as the user should read it: redaction placeholders replaced by their
 	 * values. For user-facing edges only — a terminal, the clipboard, a host UI.
 	 * The result is never stored, sent to a provider, summarised, retained in
@@ -13248,20 +13265,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return !titleSignal.aborted && this.sessionId === parentSessionId ? title : null;
 	}
 
-	/**
-	 * Model-written title text in the form that may be stored and replayed. A
-	 * value the session redacts is named `[redacted]`: a title is persisted,
-	 * listed by processes that cannot resolve a placeholder, and sent back to the
-	 * title model and the drift judge, so it holds neither the value nor a token.
-	 */
+	/** Model-written title text in the form that may be stored and replayed; see {@link redactForStorage}. */
 	#storableTitleText(text: string): string {
-		const obfuscator = this.#obfuscator;
-		if (!obfuscator?.hasSecrets()) return text;
-		const redacted = this.#obfuscateTextForProvider(text) ?? text;
-		if (!redacted.includes("$$")) return redacted;
-		return redacted.replace(PLACEHOLDER_RE, token =>
-			obfuscator.deobfuscate(token) === token ? token : "[redacted]",
-		);
+		return this.redactForStorage(text);
 	}
 
 	/**

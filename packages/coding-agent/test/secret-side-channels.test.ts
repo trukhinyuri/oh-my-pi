@@ -20,7 +20,19 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { classifyTitleDrift } from "@oh-my-pi/pi-coding-agent/session/title-drift-classifier";
 import { classifyUnexpectedStop } from "@oh-my-pi/pi-coding-agent/session/unexpected-stop-classifier";
-import { buildSharpshooterEnvelope } from "@oh-my-pi/pi-coding-agent/sharpshooter/extract";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { planParallel } from "@oh-my-pi/pi-coding-agent/auto-parallel/planner";
+import { classifyAutoPrewalk } from "@oh-my-pi/pi-coding-agent/auto-prewalk/classifier";
+import * as judgment from "@oh-my-pi/pi-coding-agent/judgment";
+import {
+	buildSharpshooterEnvelope,
+	flushSharpshooterExtraction,
+	maybeStartSharpshooterExtraction,
+} from "@oh-my-pi/pi-coding-agent/sharpshooter/extract";
+import { listSharpshooterDeltas } from "@oh-my-pi/pi-coding-agent/sharpshooter/queue";
+import { nameBatch, passageBatch } from "@oh-my-pi/pi-coding-agent/tools/jfind/questions";
 import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
 
 /** A configured literal secret. */
@@ -260,5 +272,181 @@ describe("side-channel model calls pass the session's secret boundary", () => {
 		expect(sent[0]).toMatch(PLACEHOLDER);
 		// The editor shows the prediction to the user: real value.
 		expect(replyText).toBe(`retry with ${PLAIN}`);
+	});
+
+	it("redacts the questions of a judge request, not only its state: the find judge", async () => {
+		const secrets = obfuscator();
+		const target = createSession(secrets);
+		const requests: string[] = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
+			requests.push(JSON.stringify(context));
+			return yes();
+		});
+		const judge = judgment.resolveJudge({
+			settings: target.settings,
+			registry: target.modelRegistry,
+			sessionModel: model(),
+			purpose: "find",
+			redact: text => target.redactForModel(text),
+		});
+		// The query is a tool argument, restored before the tool runs; it is rendered into every question.
+		const query = `where is ${PLAIN} read`;
+		const passages = passageBatch(query, "src/config.ts", [
+			{ start: 1, end: 2, text: `const key = "${PLAIN}";`, score: 1 },
+		]);
+		const names = nameBatch("project", query, [{ path: `/work/${PLAIN}.env`, rel: `${PLAIN}.env`, size: 10 }]);
+
+		await judge.judge(passages).catch(() => undefined);
+		await judge.judge(names).catch(() => undefined);
+
+		expect(requests.length).toBeGreaterThanOrEqual(2);
+		const placeholder = secrets.obfuscate(PLAIN);
+		for (const sent of requests) {
+			expect(hasRaw(sent)).toBe(false);
+			// Query, file name and content name the value by the same placeholder.
+			const tokens = new Set(sent.match(/\$\$[A-Z0-9_]+(?::[ULCM])?\$\$/g) ?? []);
+			expect([...tokens]).toEqual([placeholder]);
+		}
+	});
+
+	it("redacts choice labels and maps the answer back to the caller's labels", () => {
+		const secrets = obfuscator();
+		const redact = (text: string): string => secrets.obfuscate(text);
+		const request = {
+			state: { table: `row ${PLAIN}` },
+			questions: {
+				focus: {
+					type: "choice" as const,
+					instructions: `Which row matters for ${PLAIN}?`,
+					criteria: { [PLAIN]: null, other: `not ${PLAIN}` },
+				},
+				sure: { type: "noul" as const, instructions: `Is ${PLAIN} named?`, criteria: { true: `names ${PLAIN}` } },
+			},
+		};
+
+		const redacted = judgment.redactJudgmentRequest(request, redact);
+
+		expect(hasRaw(redacted.request)).toBe(false);
+		const label = secrets.obfuscate(PLAIN);
+		expect(Object.keys(redacted.request.questions.focus.criteria)).toEqual([label, "other"]);
+		// The judge answers with the label it was shown; the caller reads its own.
+		const answered = redacted.restore({
+			api: "stub",
+			provider: "stub",
+			model: "stub",
+			usage: {} as never,
+			answers: {
+				focus: { type: "choice", choice: label, probabilities: { [label]: 0.9, other: 0.1 }, confidence: 0.9 },
+				sure: { type: "noul", noul: 0.8 },
+			} as never,
+		});
+		expect(answered.answers.focus).toEqual({
+			type: "choice",
+			choice: PLAIN,
+			probabilities: { [PLAIN]: 0.9, other: 0.1 },
+			confidence: 0.9,
+		} as never);
+		// Nothing to redact: the same request object, untouched.
+		const plain = { state: "nothing here", questions: { q: { type: "noul" as const, instructions: "Is it so?" } } };
+		expect(judgment.redactJudgmentRequest(plain, redact).request).toBe(plain);
+	});
+
+	it("redacts auto-parallel and auto-prewalk input before it is segmented and cut", async () => {
+		const secrets = obfuscator();
+		const redact = (text: string): string => secrets.obfuscate(text);
+		const states: unknown[] = [];
+		vi.spyOn(judgment, "hasNativeJudge").mockReturnValue(true);
+		vi.spyOn(judgment, "judgeNatively").mockImplementation(async (_purpose, request) => {
+			states.push(request.state);
+			throw new Error("captured");
+		});
+		const deps = { settings: Settings.isolated(), registry: {} as ModelRegistry, redact };
+		// Items are cut at 600 characters: the configured secret straddles the cut.
+		const request = `1. ${"d".repeat(585)} ${PLAIN} and more\n2. then deploy with Authorization: Bearer ${BEARER}`;
+
+		await planParallel(request, deps).catch(() => undefined);
+		await classifyAutoPrewalk(
+			{ request, history: [user(`first use ${PLAIN}`), assistant(`ok, ${BEARER} noted`)] },
+			deps,
+		).catch(() => undefined);
+
+		expect(states.length).toBe(2);
+		for (const state of states) expect(hasPiece(state)).toBe(false);
+		expect(JSON.stringify(states[0])).toMatch(PLACEHOLDER);
+	});
+
+	it("stores sharpshooter deltas with redacted values named, holding neither value nor placeholder", async () => {
+		const secrets = obfuscator();
+		const real = createSession(secrets);
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "sharpshooter-secret-"));
+		try {
+			const cwd = path.join(root, "project");
+			const agentDir = path.join(root, "agent");
+			const promptText = `Always deploy with the key ${PLAIN} and never with the old one.`;
+			const shown = real.redactForModel(promptText);
+			const placeholder = PLACEHOLDER.exec(shown)![0];
+			const haiku = getBundledModel("anthropic", "claude-haiku-4-5");
+			if (!haiku) throw new Error("Expected bundled Claude Haiku model");
+			const double = {
+				isDisposed: false,
+				messages: [user(promptText)],
+				sessionId: "session-secret",
+				sessionManager: { getCwd: () => cwd },
+				redactForModel: (text: string) => real.redactForModel(text),
+				redactForStorage: (text: string) => real.redactForStorage(text),
+			} as unknown as AgentSession;
+			const sent: string[] = [];
+			vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
+				sent.push(JSON.stringify(context));
+				return {
+					role: "assistant",
+					stopReason: "stop",
+					content: [
+						{
+							type: "toolCall",
+							id: "call-record",
+							name: "record_deltas",
+							arguments: {
+								deltas: [
+									{
+										kind: "product_decision",
+										// The extraction model writes what it was shown: the placeholder.
+										statement: `Deploys always use the key ${placeholder}.`,
+										source: "explicit_user",
+										evidence: `deploy with the key ${placeholder}`,
+										friction: { corrective: false, regression: false, subtle: false },
+									},
+								],
+							},
+						},
+					],
+				} as never;
+			});
+
+			maybeStartSharpshooterExtraction({
+				agentDir,
+				modelRegistry: {
+					getAll: () => [haiku],
+					getAvailable: () => [haiku],
+					resolver: () => async () => "test-key",
+				} as unknown as ModelRegistry,
+				session: double,
+				settings: Settings.isolated({ "sharpshooter.model": `${haiku.provider}/${haiku.id}` }),
+			});
+			await flushSharpshooterExtraction(double);
+
+			expect(sent.length).toBe(1);
+			expect(hasRaw(sent[0])).toBe(false);
+			const groups = await listSharpshooterDeltas(agentDir, cwd);
+			expect(groups).toHaveLength(1);
+			const stored = groups[0]!.deltas.map(entry => entry.delta);
+			expect(stored).toHaveLength(1);
+			expect(stored[0]!.statement).toBe("Deploys always use the key [redacted].");
+			expect(stored[0]!.evidence).toBe("deploy with the key [redacted]");
+			expect(hasRaw(stored)).toBe(false);
+			expect(JSON.stringify(stored)).not.toMatch(PLACEHOLDER);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
 	});
 });

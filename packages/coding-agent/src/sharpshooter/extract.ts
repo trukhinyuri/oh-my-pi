@@ -297,8 +297,21 @@ async function runSharpshooterExtraction(
 			continue;
 		}
 		for (const candidate of args.deltas) {
-			const delta = admitDelta(candidate, envelope.prompt, session.sessionId);
-			if (!delta) continue;
+			const admitted = admitDelta(candidate, envelope.prompt, session.sessionId);
+			if (!admitted) continue;
+			// A delta outlives the process and is sent to a model again when deltas
+			// are consolidated: a redacted value is named, not kept as a token that
+			// nothing could resolve later.
+			const stored = (text: string): string => session.redactForStorage?.(text) ?? text;
+			const delta: SharpshooterDelta = {
+				...admitted,
+				statement: stored(admitted.statement),
+				evidence: stored(admitted.evidence),
+				...(admitted.rejectedAlternative === undefined
+					? {}
+					: { rejectedAlternative: stored(admitted.rejectedAlternative) }),
+				...(admitted.rationale === undefined ? {} : { rationale: stored(admitted.rationale) }),
+			};
 			if (session.isDisposed) return;
 			await appendSharpshooterDelta(agentDir, session.sessionManager.getCwd(), delta);
 		}

@@ -78,11 +78,13 @@ function recentContext(history: readonly AgentMessage[]): { request?: string; re
 }
 
 /** `request` leads and is authoritative; the earlier pair is included only when the transcript has one. */
-function buildState(input: AutoPrewalkInput): Record<string, string> {
-	const state: Record<string, string> = { request: preprocessTinyMessage(input.request) };
+function buildState(input: AutoPrewalkInput, redact?: (text: string) => string): Record<string, string> {
+	// The session's secret boundary runs on each whole text, before it is cut.
+	const tiny = (text: string): string => preprocessTinyMessage(redact ? redact(text) : text);
+	const state: Record<string, string> = { request: tiny(input.request) };
 	const { request, response } = recentContext(input.history);
-	if (request) state.previous_request = preprocessTinyMessage(request);
-	if (response) state.previous_response = preprocessTinyMessage(response);
+	if (request) state.previous_request = tiny(request);
+	if (response) state.previous_response = tiny(response);
 	return state;
 }
 
@@ -119,7 +121,7 @@ export async function classifyAutoPrewalk(
 		return undefined;
 	const { answers } = await judgeNatively(
 		"auto-prewalk",
-		{ state: buildState(input), questions: QUESTIONS },
+		{ state: buildState(input, deps.redact), questions: QUESTIONS },
 		deps,
 		AUTO_PREWALK_TIMEOUT_MS,
 	);
