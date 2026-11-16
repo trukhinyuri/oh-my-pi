@@ -107,6 +107,12 @@ export async function runSharpshooterConsolidation(options: {
 	sessionId: string;
 	getSessionProvider?: () => string | undefined;
 	force?: boolean;
+	/**
+	 * The session's storage form (`AgentSession.redactForStorage`): a redacted
+	 * value is named `[redacted]`. Applied to everything the consolidation model
+	 * reads and to the files it writes.
+	 */
+	redactForStorage?: (text: string) => string;
 }): Promise<SharpshooterConsolidationResult> {
 	const bankDir = sharpshooterBankDir(options.agentDir, options.cwd);
 	try {
@@ -184,9 +190,14 @@ async function consolidateLocked(
 		sessionId: string;
 		getSessionProvider?: () => string | undefined;
 		force?: boolean;
+		redactForStorage?: (text: string) => string;
 	},
 	bankDir: string,
 ): Promise<SharpshooterConsolidationResult> {
+	// Queued deltas, the memory files and the project docs may hold values the
+	// session's model only ever reads redacted — deltas stored by an earlier
+	// version raw, or as placeholders nothing resolves any more.
+	const storable = options.redactForStorage ?? ((text: string): string => text);
 	const state = await readSharpshooterState(options.agentDir, options.cwd);
 	try {
 		const intervalMinutes = cfgSharpshooterIntervalMinutes.get(options.settings);
@@ -215,13 +226,15 @@ async function consolidateLocked(
 		const currentFiles = await readCurrentMemoryFiles(options.agentDir, options.cwd);
 		const projectDocs = await readProjectDocs(options.cwd);
 		const sessions = renderSharpshooterSessions(groups);
-		const input = prompt.render(consolidateInputTemplate, {
-			architecture: currentFiles["architecture.md"],
-			product: currentFiles["product.md"],
-			style: currentFiles["style.md"],
-			projectDocs,
-			sessions,
-		});
+		const input = storable(
+			prompt.render(consolidateInputTemplate, {
+				architecture: currentFiles["architecture.md"],
+				product: currentFiles["product.md"],
+				style: currentFiles["style.md"],
+				projectDocs,
+				sessions,
+			}),
+		);
 		const system = prompt.render(consolidateSystemTemplate, {
 			maxFileLines: SHARPSHOOTER_MAX_FILE_LINES,
 		});
@@ -267,7 +280,10 @@ async function consolidateLocked(
 			);
 		}
 
-		const files = parseReplacementFiles(response.content, currentFiles);
+		const files = parseReplacementFiles(response.content, currentFiles).map(file => ({
+			...file,
+			content: storable(file.content),
+		}));
 		await applyReplacementFiles(bankDir, files);
 
 		const consumedFiles = groups.flatMap(group => group.deltas.map(item => item.file));

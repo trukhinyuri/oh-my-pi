@@ -5,6 +5,7 @@ import {
 	defaultPlaceholderKey,
 	generatedPlaceholderPrefix,
 	inferCaseHint,
+	isGeneratedUnnamedPlaceholder,
 	labelCollidesWithAnySecret,
 	lookupFriendlyPlaceholderAlias,
 	MIN_OBFUSCATE_SECRET_LEN,
@@ -1067,12 +1068,13 @@ export class SecretObfuscator {
 	 * Placeholders in `text` that are this obfuscator's own by shape and name
 	 * but resolve to nothing here: the value was never seen by this instance
 	 * (a new process after a restart, with the value's source out of context).
-	 * Only tokens with the exact generated shape and a friendly name one of the
-	 * configured entries produces count; `$$` in shell text, display math and
-	 * any other `$$TEXT$$` do not.
+	 * Only tokens with the exact generated shape count: a friendly name one of
+	 * the configured entries produces, or no name with a mixed tag and a case
+	 * hint (see `isGeneratedUnnamedPlaceholder`). `$$` in shell text, display
+	 * math and any other `$$TEXT$$` do not.
 	 */
 	unresolvedPlaceholders(text: string): string[] {
-		if (!this.#hasAny || this.#friendlyPrefixes.size === 0 || !text.includes("$$")) return [];
+		if (!this.#hasAny || !text.includes("$$")) return [];
 		const found: string[] = [];
 		PLACEHOLDER_RE.lastIndex = 0;
 		for (;;) {
@@ -1080,11 +1082,8 @@ export class SecretObfuscator {
 			if (match === null) break;
 			const token = match[0];
 			const prefix = generatedPlaceholderPrefix(token);
-			if (
-				prefix === undefined ||
-				!this.#friendlyPrefixes.has(prefix) ||
-				this.#lookupLiveAlias(token) !== undefined
-			) {
+			const ours = prefix === undefined ? isGeneratedUnnamedPlaceholder(token) : this.#friendlyPrefixes.has(prefix);
+			if (!ours || this.#lookupLiveAlias(token) !== undefined) {
 				// The closing delimiter of a token that is not ours can open the next one.
 				resumePlaceholderScanAfterRejectedCandidate(match);
 				continue;

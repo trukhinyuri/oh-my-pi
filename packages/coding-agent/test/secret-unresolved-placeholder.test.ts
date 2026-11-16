@@ -176,7 +176,7 @@ describe("unresolved placeholder detection", () => {
 			"$$UNKNOWNNAME_AB12CD34EF56$$",
 			// The right name, the wrong tag length.
 			"$$ENVSECRET_AB12$$ and $$ENVSECRET_AB12CD34EF5678$$",
-			// No name at all: indistinguishable from other text, so never refused.
+			// No name and no case hint: could be anyone's template id, so never refused.
 			"$$AB12CD34EF56$$",
 		]) {
 			expect(secrets.unresolvedPlaceholders(text)).toEqual([]);

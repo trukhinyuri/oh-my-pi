@@ -383,13 +383,26 @@ export async function attemptEditAutoRepair(options: {
 	// The edit tool result blocks on this, so no Jev decision may sit in front of it: under an auto policy the repair
 	// takes the lowest permitted effort instead.
 	const admitted = createPolicyCompletion({ registry, settings: session.settings, role: "smol", effort: "clamp" });
+	// The repair model is another model: it reads what the session's own model
+	// reads. Its reply is spliced into the file, so placeholders in it are
+	// restored exactly as tool-call arguments are; the splice and the parse
+	// check then run on the file's real bytes.
+	const redact = session.redactForModel;
+	const restore = session.restoreFromModel;
+	// The whole file and its pre-image first: a value the file names in context
+	// anywhere is then known wherever the repaired region names it bare.
+	if (redact) {
+		redact(current);
+		if (typeof snapshot.prev === "string") redact(snapshot.prev);
+	}
 	const complete = async (builtPrompt: string): Promise<string> => {
+		const outbound = redact ? redact(builtPrompt) : builtPrompt;
 		const response = await retryTransientCompletion(
 			async () => {
 				session.costGate?.admit();
 				const attempt = await admitted(
 					model,
-					{ messages: [{ role: "user", content: builtPrompt, timestamp: Date.now() }] },
+					{ messages: [{ role: "user", content: outbound, timestamp: Date.now() }] },
 					{
 						apiKey: registry.resolver(model, sessionId),
 						sessionId,
@@ -415,7 +428,8 @@ export async function attemptEditAutoRepair(options: {
 					: "auto-repair aborted",
 			);
 		}
-		return response.content.map(block => (block.type === "text" ? block.text : "")).join("");
+		const reply = response.content.map(block => (block.type === "text" ? block.text : "")).join("");
+		return restore ? restore(reply) : reply;
 	};
 
 	const repair = await repairParseRegression({ ...snapshot, next: current }, complete);

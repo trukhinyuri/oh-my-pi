@@ -3875,9 +3875,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!obfuscator?.hasSecrets()) return text;
 		const redacted = this.#obfuscateTextForProvider(text) ?? text;
 		if (!redacted.includes("$$")) return redacted;
-		return redacted.replace(PLACEHOLDER_RE, token =>
+		let stored = redacted.replace(PLACEHOLDER_RE, token =>
 			obfuscator.deobfuscate(token) === token ? token : "[redacted]",
 		);
+		// A placeholder of ours that no longer resolves (written by an earlier
+		// process) is as dead in a store as a live one.
+		for (const token of obfuscator.unresolvedPlaceholders(stored)) stored = stored.replaceAll(token, "[redacted]");
+		return stored;
+	}
+
+	/**
+	 * Text written by a model that read this session's redacted text, as a tool
+	 * must act on it: placeholders replaced by their values, exactly as
+	 * tool-call arguments are restored before a tool runs. The pair of
+	 * {@link redactForModel}; the result goes into a file or a command, never
+	 * back to a model or a store.
+	 */
+	restoreFromModel(text: string): string {
+		return this.#providerBoundary.deobfuscateText(text);
 	}
 
 	/**

@@ -92,10 +92,12 @@ export async function scoreLines(
 	});
 	chunks.push([from, index.length]);
 	const started = performance.now();
+	// Redact a line whole, then cut it: a value split by the cut is not recognized.
+	const shown = run.scorer.redact ?? ((line: string): string => line);
 	const answers = await Promise.all(
 		chunks.map(([a, b]) =>
 			run.scorer.score(
-				index.slice(a, b).map(i => lines[i].slice(0, ITEM_CHARS)),
+				index.slice(a, b).map(i => shown(lines[i]).slice(0, ITEM_CHARS)),
 				run.ctx,
 				run.signal,
 			),

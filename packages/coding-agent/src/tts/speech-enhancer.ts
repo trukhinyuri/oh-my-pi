@@ -45,6 +45,13 @@ export interface SpeechEnhancerDeps {
 	sessionId: string;
 	metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
 	getSessionProvider?: () => string | undefined;
+	/**
+	 * The session's secret boundary. The block is display text, values
+	 * restored, and the rewrite model is another model: it reads the redacted
+	 * form, and its reply is restored for the voice, which the user hears.
+	 */
+	redactForModel?: (text: string) => string;
+	restoreFromModel?: (text: string) => string;
 }
 
 function extractText(content: AssistantMessage["content"]): string {
@@ -102,7 +109,14 @@ export class SpeechEnhancer {
 						model,
 						{
 							systemPrompt: [SYSTEM_PROMPT],
-							messages: [{ role: "user", content: boundBlock(block), timestamp: Date.now() }],
+							// Redacted whole, then bounded: a value cut by the bound is not recognized.
+							messages: [
+								{
+									role: "user",
+									content: boundBlock(this.#deps.redactForModel?.(block) ?? block),
+									timestamp: Date.now(),
+								},
+							],
 						},
 						{
 							apiKey: registry.resolver(model, sessionId),
@@ -120,7 +134,8 @@ export class SpeechEnhancer {
 				logger.debug("speech-enhancer: rewrite errored", { error: response.errorMessage });
 				return null;
 			}
-			return extractText(response.content);
+			const spoken = extractText(response.content);
+			return this.#deps.restoreFromModel?.(spoken) ?? spoken;
 		} catch (error) {
 			if (!signal?.aborted) {
 				logger.debug("speech-enhancer: rewrite failed", {

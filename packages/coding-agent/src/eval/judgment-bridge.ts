@@ -250,6 +250,9 @@ export function sessionJudge(
 		sessionModel: session.getActiveModel?.(),
 		sessionId: session.getSessionId?.() ?? undefined,
 		purpose,
+		// Cell code calls the judge with whatever it holds, tool output included;
+		// the request passes the session's secret boundary and answers map back.
+		redact: session.redactForModel,
 		telemetry: session.getTelemetry?.(),
 		cache: sharedJudgmentCache(),
 		costGate: session.costGate,

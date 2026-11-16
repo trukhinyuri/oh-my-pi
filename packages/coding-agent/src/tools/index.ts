@@ -539,6 +539,17 @@ export interface ToolSession {
 	 * carry. Absent when the session has no secrets configured.
 	 */
 	redactForModel?: (text: string) => string;
+	/**
+	 * Text a model of the tool's own wrote, as the tool must act on it: redaction
+	 * placeholders replaced by their values, exactly as tool-call arguments are
+	 * restored. The pair of {@link redactForModel}.
+	 */
+	restoreFromModel?: (text: string) => string;
+	/**
+	 * Text in the form that may outlive the process (a commit message, a stored
+	 * note): a redacted value is named `[redacted]`.
+	 */
+	redactForStorage?: (text: string) => string;
 	/** Resolve a terminal yield's current or immediately preceding report, bound to its call ID. */
 	getYieldReportText?: (toolCallId: string) => string | undefined;
 	/** The `i` intent the model wrote on a tool call of the current turn, by call ID. */

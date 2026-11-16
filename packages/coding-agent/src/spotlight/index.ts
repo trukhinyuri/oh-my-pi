@@ -148,7 +148,7 @@ export async function shapeToolBlocks(
 	experiment.claimCall(toolCallId);
 	// Drawn before shaping, so held-out and score-free results are random shares of the results shaping would cut.
 	const coins = experiment.drawCoins();
-	const scorer = new RecordingScorer(experiment.client, experiment.thinking);
+	const scorer = new RecordingScorer(experiment.client, experiment.thinking, session.redactForModel);
 	const state = experiment.shapeState;
 	const started = performance.now();
 	const single = blocks.length === 1;

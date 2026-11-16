@@ -3013,6 +3013,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getWorkPoolYieldItems: () => session?.getWorkPoolYieldItems() ?? [],
 			getLastAssistantText: () => session?.getLastAssistantText(),
 			redactForModel: text => session?.redactForModel(text) ?? text,
+			restoreFromModel: text => session?.restoreFromModel(text) ?? text,
+			redactForStorage: text => session?.redactForStorage(text) ?? text,
 			getYieldReportText: toolCallId => resolveYieldReportText(session?.messages ?? [], toolCallId),
 			getToolCallIntent: toolCallId => resolveToolCallIntent(session?.messages ?? [], toolCallId),
 			getCallContext: (toolCallId, source) => {

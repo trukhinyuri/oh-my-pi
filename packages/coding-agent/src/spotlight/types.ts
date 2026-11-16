@@ -82,6 +82,11 @@ export interface Scorer {
 	 * timeout, HTTP error): callers then fall back to a rule that needs no scores. Never throws for those.
 	 */
 	score(items: readonly string[], ctx: CallContext, signal?: AbortSignal): Promise<number[] | null>;
+	/**
+	 * The session's secret boundary for text sent to Spotlight. Callers that cut
+	 * an item to length apply it to the whole item first.
+	 */
+	readonly redact?: (text: string) => string;
 }
 
 /** Saves the full text a shaped result hides, so markers can point at it. */

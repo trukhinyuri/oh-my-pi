@@ -204,8 +204,19 @@ export function makeIsolationCommitMessage(session: ToolSession): BuildCommitMes
 		const registry = session.modelRegistry;
 		const settings = session.settings;
 		const sessionId = session.getSessionId?.() ?? undefined;
-		return async (diff: string) =>
-			generateCommitMessage(diff, registry, settings, sessionId, session.getActiveModel?.()?.provider);
+		return async (diff: string) => {
+			// The diff holds what the subagent wrote to files, real values included;
+			// the smol model reads it as the session's model would, and the message
+			// goes into git history, so a redacted value in it is named, not kept.
+			const message = await generateCommitMessage(
+				session.redactForModel?.(diff) ?? diff,
+				registry,
+				settings,
+				sessionId,
+				session.getActiveModel?.()?.provider,
+			);
+			return message === null ? message : (session.redactForStorage?.(message) ?? message);
+		};
 	};
 }
 

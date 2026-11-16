@@ -395,6 +395,23 @@ export function generatedPlaceholderPrefix(token: string): string | undefined {
 	return GENERATED_FRIENDLY_PLACEHOLDER.exec(token)?.[1];
 }
 
+const GENERATED_UNNAMED_PLACEHOLDER = new RegExp(`^\\$\\$([A-Z0-9]{${HASH_LEN}}):[ULCM]\\$\\$$`);
+
+/**
+ * Whether `token` is, beyond reasonable doubt, a placeholder generated without
+ * a friendly name: exactly a {@link HASH_LEN}-character tag that mixes letters
+ * and digits, followed by a case hint. A generated tag is drawn from letters
+ * and digits alike, so nearly every one mixes them, and a value with any
+ * letter gets a hint. Text that only resembles one does not pass: a Makefile
+ * `$$VAR$$` and a template `$$DATABASEHOST$$` have no hint and no digits,
+ * display math has other characters. A token for a value without letters (no
+ * hint) is not recognized, by design.
+ */
+export function isGeneratedUnnamedPlaceholder(token: string): boolean {
+	const tag = GENERATED_UNNAMED_PLACEHOLDER.exec(token)?.[1];
+	return tag !== undefined && /[0-9]/.test(tag) && /[A-Z]/.test(tag);
+}
+
 export function resumePlaceholderScanAfterRejectedCandidate(match: RegExpExecArray): void {
 	// RegExp#exec does not find overlapping matches. Restart at the rejected
 	// candidate's closing delimiter, which can open an immediately adjacent placeholder.

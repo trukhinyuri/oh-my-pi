@@ -392,6 +392,8 @@ export class EventController {
 						sessionId: session.sessionId,
 						metadataResolver: provider => session.agent.metadataForProvider(provider),
 						getSessionProvider: () => session.model?.provider,
+						redactForModel: text => session.redactForModel?.(text) ?? text,
+						restoreFromModel: text => session.restoreFromModel?.(text) ?? text,
 					})
 				: null,
 		);

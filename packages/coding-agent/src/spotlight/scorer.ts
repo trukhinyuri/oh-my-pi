@@ -46,14 +46,34 @@ export class RecordingScorer implements Scorer {
 	params: SpotlightRequestParams | undefined;
 	readonly #client: SpotlightClient;
 	readonly #thinking: SpotlightThinking;
+	/**
+	 * The session's secret boundary. Spotlight reads tool output before the
+	 * session's model does, and the task and the agent's own words with it:
+	 * all of it goes out in the form that model reads. Scores come back by
+	 * position, so nothing needs restoring.
+	 */
+	readonly redact: ((text: string) => string) | undefined;
 
-	constructor(client: SpotlightClient, thinking: SpotlightThinking) {
+	constructor(client: SpotlightClient, thinking: SpotlightThinking, redact?: (text: string) => string) {
 		this.#client = client;
 		this.#thinking = thinking;
+		this.redact = redact;
 	}
 
 	async score(items: readonly string[], ctx: CallContext, signal?: AbortSignal): Promise<number[] | null> {
 		if (items.length === 0) return [];
+		const shown = this.redact;
+		if (shown) {
+			ctx = {
+				...ctx,
+				task: shown(ctx.task),
+				commands: ctx.commands.map(shown),
+				said: shown(ctx.said),
+				intent: shown(ctx.intent),
+				source: shown(ctx.source),
+			};
+			items = items.map(shown);
+		}
 		const state = { task: ctx.task, commands: ctx.commands, said: ctx.said, intent: ctx.intent };
 		this.params ??= {
 			...state,
