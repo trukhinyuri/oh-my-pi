@@ -19,7 +19,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { PipeStreams, shellBuiltins } from "@oh-my-pi/pi-natives";
 import { directoryIsMissing, isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
 import { isPosixShell } from "@oh-my-pi/pi-utils/procmgr";
-import { raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
+import { planForegroundMove, raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
 import { inspectToolBlocker } from "./blocker";
 import { applyDirenvPreflight, type BashResult, executeBash } from "../exec/bash-executor";
 import { InternalUrlRouter } from "../internal-urls";
@@ -73,6 +73,7 @@ import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import {
 	cfgAstEditEnabled,
 	cfgAstGrepEnabled,
+	cfgAsyncBackgroundOnUserMessage,
 	cfgAsyncEnabled,
 	cfgGlobEnabled,
 	cfgGrepEnabled,
@@ -1676,19 +1677,23 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		);
 
 		const autoBgManager = this.session.asyncJobManager;
+		// The command runs as a job that can leave the foreground: after the timed
+		// threshold, or when a message is queued for the session mid-run.
+		const movePlan = planForegroundMove({
+			timedEnabled: cfgBashAutoBackgroundEnabled.get(this.session.settings),
+			moveOnMessage: cfgAsyncBackgroundOnUserMessage.get(this.session.settings),
+			multitask: this.session.getMultitaskModeState?.()?.enabled === true,
+		});
 		// At the running-job cap, fall through to direct foreground execution
 		// instead of failing every bash call until a slot frees up.
-		if (
-			cfgBashAutoBackgroundEnabled.get(this.session.settings) &&
-			!pty &&
-			!bridgeTerminalAvailable &&
-			autoBgManager &&
-			!autoBgManager.atCapacity
-		) {
-			const autoBackgroundWaitMs = resolveAutoBackgroundWaitMs(
-				Math.floor(cfgBashAutoBackgroundThresholdMs.get(this.session.settings)),
-				timeoutMs,
-			);
+		if (movePlan && !pty && !bridgeTerminalAvailable && autoBgManager && !autoBgManager.atCapacity) {
+			// Without the timed threshold only a queued message moves the command.
+			const autoBackgroundWaitMs = movePlan.timed
+				? resolveAutoBackgroundWaitMs(
+						Math.floor(cfgBashAutoBackgroundThresholdMs.get(this.session.settings)),
+						timeoutMs,
+					)
+				: undefined;
 			const startBackgrounded = autoBackgroundWaitMs === 0;
 			const job = this.#startManagedBashJob({
 				command,
@@ -1719,7 +1724,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				job.completion,
 				autoBackgroundWaitMs,
 				signal,
-				ctx?.toolCall?.steeringSignal,
+				movePlan.onMessage ? ctx?.toolCall?.steeringSignal : undefined,
 			);
 			if (waitResult.kind === "completed") {
 				autoBgManager.releaseForegroundJob(job.jobId);
