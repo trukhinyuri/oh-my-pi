@@ -1,7 +1,7 @@
 import type {
 	OmpAutomationInfo,
 	OmpPluginInfo,
-	OmpOverlayMode,
+	OmpBaseMode,
 	OmpSkillInfo,
 	OmpTimelineItem,
 	PlanTimelineItem,
@@ -184,8 +184,9 @@ export interface PlanActionDispatchParams {
 	localChoice?: string;
 	sessionId?: string;
 	refineNote?: string;
-	onSelectSessionMode?: (mode: OmpOverlayMode) => void | Promise<unknown>;
-	setExtendedModeBridge?: (params: { sessionId: string; mode: OmpOverlayMode }) => unknown;
+	/** Base-mode callbacks. Plan decisions never call them: the agent changes mode when it accepts the answer. */
+	onSelectSessionMode?: (mode: OmpBaseMode) => void | Promise<unknown>;
+	setExtendedModeBridge?: (params: { sessionId: string; mode: OmpBaseMode }) => unknown;
 	onRespondElicitation?: ElicitationResponder;
 	respondElicitationBridge?: (params: {
 		requestId: string | number;
@@ -207,15 +208,37 @@ function invokeSingleElicitationResponse(
 	}
 }
 
+export type PlanDecision = "approve" | "approve_parallel" | "refine";
+
+const PLAN_DECISION_VALUES: Record<PlanDecision, string> = {
+	approve: "Approve and execute",
+	approve_parallel: "Approve and build in parallel (Multitask)",
+	refine: "Refine plan",
+};
+
+/**
+ * The answer a plan card sends to the agent's approval request — the one definition used by the
+ * PlanReviewCard and by the dispatch helpers below.
+ *
+ * The agent approves on the approve value OR the approve decision, so a refinement must carry neither.
+ * "Build in Parallel" needs nothing else from the client: on this answer the agent leaves Plan and arms
+ * Multitask itself. Multitask is an overlay, never a base mode to select.
+ */
+export function planDecisionContent(decision: PlanDecision, refineNote?: string): Record<string, unknown> {
+	return {
+		value: PLAN_DECISION_VALUES[decision],
+		decision,
+		...(decision === "approve_parallel" ? { multitask: true } : {}),
+		...(decision === "refine" ? { feedback: (refineNote ?? "").trim() } : {}),
+	};
+}
+
 export function dispatchPlanApprove(params: PlanActionDispatchParams): string | undefined {
 	if (!shouldShowPlanCtaButtons(params.item, params.localChoice)) {
 		return undefined;
 	}
 	const requestId = params.item.elicitationRequestId!;
-	invokeSingleElicitationResponse(params, requestId, "accept", {
-		value: "Approve and execute",
-		decision: "approve",
-	});
+	invokeSingleElicitationResponse(params, requestId, "accept", planDecisionContent("approve"));
 	return "approved";
 }
 
@@ -224,17 +247,8 @@ export function dispatchPlanBuildInParallel(params: PlanActionDispatchParams): s
 		return undefined;
 	}
 	const requestId = params.item.elicitationRequestId!;
-	if (params.onSelectSessionMode) {
-		void params.onSelectSessionMode("multitask");
-	} else if (params.setExtendedModeBridge && params.sessionId) {
-		void params.setExtendedModeBridge({ sessionId: params.sessionId, mode: "multitask" });
-	}
-	invokeSingleElicitationResponse(params, requestId, "accept", {
-		value: "Approve and build in parallel (Multitask)",
-		decision: "approve_parallel",
-		multitask: true,
-	});
-	return "Approve and build in parallel (Multitask)";
+	invokeSingleElicitationResponse(params, requestId, "accept", planDecisionContent("approve_parallel"));
+	return PLAN_DECISION_VALUES.approve_parallel;
 }
 
 export function dispatchPlanRefine(params: PlanActionDispatchParams): string | undefined {
@@ -246,10 +260,7 @@ export function dispatchPlanRefine(params: PlanActionDispatchParams): string | u
 		return undefined;
 	}
 	const requestId = params.item.elicitationRequestId!;
-	invokeSingleElicitationResponse(params, requestId, "accept", {
-		decision: "refine",
-		feedback: trimmed,
-	});
+	invokeSingleElicitationResponse(params, requestId, "accept", planDecisionContent("refine", trimmed));
 	return `Refined: ${trimmed}`;
 }
 

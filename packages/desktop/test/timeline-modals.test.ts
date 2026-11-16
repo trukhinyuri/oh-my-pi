@@ -13,6 +13,7 @@ import {
 	derivePsiCardMetrics,
 	dispatchPlanApprove,
 	dispatchPlanBuildInParallel,
+	planDecisionContent,
 	dispatchPlanRefine,
 	dispatchPsiCommit,
 	dispatchPsiNodeUpdate,
@@ -124,7 +125,9 @@ describe("D-06 & D-22: PlanReviewCard CTA eligibility and resolvedChoice synchro
 });
 
 describe("D-19: Card actions fire at most one RPC per user action", () => {
-	test("PlanReviewCard Build in Parallel fires setExtendedMode once and respondElicitation once", () => {
+	// T16: Build in Parallel is an approval answer. The agent leaves Plan and arms Multitask itself, so the
+	// client must not send the Multitask overlay through the base-mode call (it is not a base mode).
+	test("PlanReviewCard Build in Parallel answers the approval once and never sends an overlay as a base mode", () => {
 		const item: PlanTimelineItem = {
 			kind: "plan",
 			id: "plan-1",
@@ -132,22 +135,21 @@ describe("D-19: Card actions fire at most one RPC per user action", () => {
 			elicitationRequestId: "req-101",
 			timestamp: 1000,
 		};
-		let callbackModeCalls = 0;
-		let bridgeModeCalls = 0;
-		let callbackElicitCalls = 0;
+		const modeCalls: unknown[] = [];
+		const elicitCalls: Array<{ requestId: string | number; action: string; content?: Record<string, unknown> }> = [];
 		let bridgeElicitCalls = 0;
 
 		const choice = dispatchPlanBuildInParallel({
 			item,
 			sessionId: "sess-1",
-			onSelectSessionMode: () => {
-				callbackModeCalls++;
+			onSelectSessionMode: mode => {
+				modeCalls.push(mode);
 			},
-			setExtendedModeBridge: () => {
-				bridgeModeCalls++;
+			setExtendedModeBridge: params => {
+				modeCalls.push(params);
 			},
-			onRespondElicitation: () => {
-				callbackElicitCalls++;
+			onRespondElicitation: (requestId, action, content) => {
+				elicitCalls.push({ requestId, action, content });
 			},
 			respondElicitationBridge: () => {
 				bridgeElicitCalls++;
@@ -155,10 +157,23 @@ describe("D-19: Card actions fire at most one RPC per user action", () => {
 		});
 
 		expect(choice).toBe("Approve and build in parallel (Multitask)");
-		expect(callbackModeCalls).toBe(1);
-		expect(bridgeModeCalls).toBe(0);
-		expect(callbackElicitCalls).toBe(1);
+		expect(modeCalls).toEqual([]);
+		expect(elicitCalls).toEqual([
+			{ requestId: "req-101", action: "accept", content: planDecisionContent("approve_parallel") },
+		]);
 		expect(bridgeElicitCalls).toBe(0);
+	});
+
+	test("plan decisions carry the answer the agent acts on: only an approval approves", () => {
+		expect(planDecisionContent("approve")).toEqual({ value: "Approve and execute", decision: "approve" });
+		expect(planDecisionContent("approve_parallel")).toEqual({
+			value: "Approve and build in parallel (Multitask)",
+			decision: "approve_parallel",
+			multitask: true,
+		});
+		// The agent approves on either the approve value or the approve decision: a refinement carries neither.
+		const refine = planDecisionContent("refine", "  Split step 2 ");
+		expect(refine).toEqual({ value: "Refine plan", decision: "refine", feedback: "Split step 2" });
 	});
 
 	test("PsiScenarioCard node update and commit fire one RPC per action and roll back on unsupported", async () => {

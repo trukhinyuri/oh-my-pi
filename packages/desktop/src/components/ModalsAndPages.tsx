@@ -2469,6 +2469,8 @@ export interface SettingsModalProps {
 	onSelectThinking: (thinkingId: OmpThinkingLevel) => void;
 	onSelectApprovalMode: (mode: OmpApprovalMode) => void;
 	onSelectServiceTier: (tier: OmpServiceTier) => void;
+	/** Desktop preference: what plain Enter does while a turn runs with Multitask on. */
+	onSelectEnterWhileBusy?: (value: "steer" | "background") => void;
 	onWakeRelay: (emailOrPort: string) => Promise<{ ok: boolean; output: string }>;
 }
 
@@ -2491,8 +2493,14 @@ const KEYBOARD_SHORTCUTS_LIST: Array<{
 	{ command: "Cycle workspace layout (Split/Full/Chat)", shortcut: "Ctrl+\\", category: "Layout" },
 	{ command: "Toggle Git Changes diff review", shortcut: "Ctrl+Shift+C", category: "Center Stage" },
 	{ command: "Toggle integrated PTY terminal", shortcut: "Ctrl+`", category: "Center Stage" },
-	{ command: "Send prompt", shortcut: "Enter / Ctrl+Enter", category: "Composer" },
-	{ command: "Steer running turn (_session/steering)", shortcut: "Alt+Enter", category: "Composer" },
+	{
+		command: "Send prompt (to the running turn while omp is working)",
+		shortcut: "Enter / Ctrl+Enter",
+		category: "Composer",
+	},
+	{ command: "Send to this session's running turn (_session/steering)", shortcut: "Alt+Enter", category: "Composer" },
+	{ command: "Start a separate background request", shortcut: "Ctrl/Cmd+Alt+Enter", category: "Composer" },
+	{ command: "Queue for after the running turn", shortcut: "Ctrl/Cmd+Shift+Enter", category: "Composer" },
 	{ command: "Toggle Plan Mode", shortcut: "Ctrl+Shift+M", category: "Composer" },
 	{ command: "Cycle Speed Tier (Standard/Fast/Ultrafast)", shortcut: "Ctrl+Shift+F", category: "Composer" },
 	{ command: "Cancel active generation", shortcut: "Esc", category: "Composer" },
@@ -2513,6 +2521,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 	onSelectThinking,
 	onSelectApprovalMode,
 	onSelectServiceTier,
+	onSelectEnterWhileBusy,
 	onWakeRelay,
 }) => {
 	const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab);
@@ -2721,6 +2730,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 										Status: {bootstrap.connected ? "Connected" : "Reconnecting"} · ACP PID:{" "}
 										{bootstrap.acpPid ?? "local"} · Active CWD: {bootstrap.activeCwd}
 									</div>
+								</div>
+								<div
+									data-testid="settings-enter-while-busy"
+									style={{
+										padding: 16,
+										borderRadius: 12,
+										backgroundColor: "#242424",
+										border: "1px solid rgba(255,255,255,0.07)",
+									}}
+								>
+									<div style={{ fontSize: 14, fontWeight: 600 }}>
+										Enter while omp is working (Multitask on)
+									</div>
+									<div style={{ fontSize: 12.5, color: "#a8a8a8", marginTop: 4 }}>
+										A separate background request is always available with Ctrl/Cmd+Alt+Enter.
+									</div>
+									{(
+										[
+											["steer", "Send to this session (default)"],
+											["background", "Start a background request"],
+										] as const
+									).map(([value, label]) => (
+										<label
+											key={value}
+											style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 8, fontSize: 13 }}
+										>
+											<input
+												type="radio"
+												name="multitask-enter-while-busy"
+												checked={(bootstrap.multitaskEnterWhileBusy ?? "steer") === value}
+												onChange={() => onSelectEnterWhileBusy?.(value)}
+											/>
+											<span>{label}</span>
+										</label>
+									))}
 								</div>
 							</div>
 						)}

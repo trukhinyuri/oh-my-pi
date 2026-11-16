@@ -175,6 +175,11 @@ export const App: React.FC = () => {
 	// Conversation Timeline & Running State
 	const [timeline, setTimeline] = useState<OmpTimelineItem[]>([]);
 	const [isRunning, setIsRunning] = useState<boolean>(false);
+	/** A parent deletion waiting for the user's decision about its running background requests. */
+	const [pendingParentDeletion, setPendingParentDeletion] = useState<{
+		sessionId: string;
+		running: Array<{ sessionId: string; title: string }>;
+	} | null>(null);
 	const [psiError, setPsiError] = useState<string | null>(null);
 	const activeSessionIdRef = useRef<string>(INITIAL_BOOTSTRAP_FALLBACK.activeSessionId);
 	const activeCwdRef = useRef<string>(INITIAL_BOOTSTRAP_FALLBACK.activeCwd);
@@ -1012,6 +1017,23 @@ export const App: React.FC = () => {
 		],
 	);
 
+	// Deleting a session with running background requests asks first: cancel them, keep them, or back out.
+	const handleDeleteSession = useCallback(async (sessionId: string, backgroundRequests?: "cancel" | "keep") => {
+		const result = await window.ompDesktop?.deleteSession?.(
+			sessionId,
+			backgroundRequests ? { backgroundRequests } : undefined,
+		);
+		if (result?.needsConfirmation) {
+			setPendingParentDeletion({ sessionId, running: result.runningBackgroundRequests ?? [] });
+			return;
+		}
+		setPendingParentDeletion(null);
+		setBootstrap(prev => ({
+			...prev,
+			recentSessions: prev.recentSessions.filter(s => s.sessionId !== sessionId),
+		}));
+	}, []);
+
 	const handleCancelTurn = useCallback(async () => {
 		await window.ompDesktop?.cancelTurn?.(bootstrap.activeSessionId);
 	}, [bootstrap.activeSessionId]);
@@ -1563,13 +1585,7 @@ export const App: React.FC = () => {
 							}
 						});
 					}}
-					onDeleteSession={sessionId => {
-						setBootstrap(prev => ({
-							...prev,
-							recentSessions: prev.recentSessions.filter(s => s.sessionId !== sessionId),
-						}));
-						void window.ompDesktop?.deleteSession?.(sessionId);
-					}}
+					onDeleteSession={sessionId => void handleDeleteSession(sessionId)}
 					onOpenSearch={() => setSpotlightOpen(true)}
 					onOpenNotifications={() => handleOpenOrFocusTab("subagents", "omp://subagents", "Subagents & Jobs")}
 				/>
@@ -2230,6 +2246,9 @@ export const App: React.FC = () => {
 									onInspectSubagent={() =>
 										handleOpenOrFocusTab("subagents", "omp://subagents", "Subagents & Jobs")
 									}
+									onOpenSession={childSessionId =>
+										void handleSelectSession(childSessionId, bootstrap.activeCwd)
+									}
 								/>
 							</div>
 						)}
@@ -2285,6 +2304,8 @@ export const App: React.FC = () => {
 							activeDecisionTitle={activeCoordinatorCard?.title}
 							sessionPriorityTier={sessionPriorityTier}
 							onToggleRealtimePriority={handleToggleRealtimePriority}
+							enterWhileBusy={bootstrap.multitaskEnterWhileBusy}
+							backgroundAvailable={bootstrap.capabilities?.independentFork !== false}
 						/>
 					</div>
 				)}
@@ -2323,8 +2344,75 @@ export const App: React.FC = () => {
 				onSelectThinking={t => void handleSelectThinking(t)}
 				onSelectApprovalMode={a => void handleSelectApprovalMode(a)}
 				onSelectServiceTier={s => void handleSelectServiceTier(s)}
+				onSelectEnterWhileBusy={value => {
+					setBootstrap(prev => ({ ...prev, multitaskEnterWhileBusy: value }));
+					void window.ompDesktop?.saveUiState?.({ multitaskEnterWhileBusy: value });
+				}}
 				onWakeRelay={handleWakeRelay}
 			/>
+
+			{pendingParentDeletion && (
+				<div
+					role="dialog"
+					aria-modal="true"
+					aria-label="Delete session with running background requests"
+					data-testid="delete-parent-confirmation"
+					style={{
+						position: "fixed",
+						inset: 0,
+						zIndex: 1000,
+						display: "flex",
+						alignItems: "center",
+						justifyContent: "center",
+						backgroundColor: "rgba(0,0,0,0.55)",
+					}}
+				>
+					<div
+						style={{
+							width: 460,
+							maxWidth: "90vw",
+							padding: 20,
+							borderRadius: 12,
+							backgroundColor: "#1c1c1c",
+							border: "1px solid rgba(255,255,255,0.1)",
+							color: "#ededed",
+							fontSize: 13,
+						}}
+					>
+						<div style={{ fontSize: 14, fontWeight: 600 }}>
+							This session has {pendingParentDeletion.running.length} running background request
+							{pendingParentDeletion.running.length === 1 ? "" : "s"}
+						</div>
+						<ul style={{ margin: "10px 0", paddingLeft: 18, color: "#b4b4b4" }}>
+							{pendingParentDeletion.running.map(request => (
+								<li key={request.sessionId}>{request.title}</li>
+							))}
+						</ul>
+						<div style={{ color: "#a8a8a8" }}>
+							Cancel them, or keep them running as sessions of their own. Nothing is deleted until you choose.
+						</div>
+						<div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 16, flexWrap: "wrap" }}>
+							<button type="button" className="codex-tray-btn" onClick={() => setPendingParentDeletion(null)}>
+								Don't delete
+							</button>
+							<button
+								type="button"
+								className="codex-tray-btn"
+								onClick={() => void handleDeleteSession(pendingParentDeletion.sessionId, "keep")}
+							>
+								Keep them running and delete
+							</button>
+							<button
+								type="button"
+								className="codex-tray-btn"
+								onClick={() => void handleDeleteSession(pendingParentDeletion.sessionId, "cancel")}
+							>
+								Cancel them and delete
+							</button>
+						</div>
+					</div>
+				</div>
+			)}
 
 			<SpotlightPaletteModal
 				isOpen={spotlightOpen}

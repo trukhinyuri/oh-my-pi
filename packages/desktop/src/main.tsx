@@ -59,7 +59,7 @@ function ensureBrowserFallbackBridge(): void {
 		createSession: (cwd, projectId) => invokeHttp("createSession", { cwd, projectId }),
 		loadSession: (sessionId, cwd) => invokeHttp("loadSession", { sessionId, cwd }),
 		forkSession: (sessionId, cwd) => invokeHttp("forkSession", { sessionId, cwd }),
-		deleteSession: sessionId => invokeHttp("deleteSession", { sessionId }),
+		deleteSession: (sessionId, options) => invokeHttp("deleteSession", { sessionId, options }),
 		renameSession: (sessionId, title) => invokeHttp("renameSession", { sessionId, title }),
 		pinSession: (sessionId, pinned) => invokeHttp("pinSession", { sessionId, pinned }),
 		searchSessions: (query, cwd) => invokeHttp("searchSessions", { query, cwd }),

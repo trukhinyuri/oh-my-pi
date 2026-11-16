@@ -1,25 +1,28 @@
+import {
+	type EnterWhileBusy,
+	type PromptDispatchMode,
+	routePrompt,
+	runningTurnHint,
+} from "../electron/prompt-routing.mjs";
 import type { OmpBaseMode, OmpOverlayMode } from "./types";
 
-export type PromptDispatchMode = "send" | "steer" | "queue" | "background";
+export type { EnterWhileBusy, PromptDispatchMode };
+export { runningTurnHint };
 
+/**
+ * Renderer entry to the shared routing table (electron/prompt-routing.mjs — the main process uses the
+ * same function). Throws when the route must be refused, so the composer keeps the draft and shows why.
+ */
 export function resolvePromptDispatch(
 	requested: PromptDispatchMode,
 	running: boolean,
 	base: OmpBaseMode,
 	overlays: OmpOverlayMode[],
+	enterWhileBusy?: EnterWhileBusy,
 ): PromptDispatchMode {
-	const mode =
-		requested === "send" && running
-			? base !== "plan" && overlays.includes("multitask")
-				? "background"
-				: "steer"
-			: requested;
-	if (mode === "background" && base === "plan") {
-		throw new Error(
-			"Plan mode is read-only. Approve the plan with Build in Parallel before starting background work.",
-		);
-	}
-	return mode;
+	const route = routePrompt({ requested, running, base, overlays, enterWhileBusy });
+	if (route.error) throw new Error(route.error);
+	return route.mode;
 }
 
 export function requireAccepted(result: unknown): void {
