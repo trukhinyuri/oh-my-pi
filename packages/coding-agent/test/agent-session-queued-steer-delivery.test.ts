@@ -11,7 +11,7 @@
  *     post-prompt recovery, but the loop is already done) must be drained when
  *     the session settles.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -379,7 +379,7 @@ describe("AgentSession queued steer delivery", () => {
 		expect(session.getQueuedMessages().steering).toEqual([]);
 	});
 
-	// Interrupt-and-send (empty Enter with a queued steer): the abort's own drain
+	// Interrupt-and-send (an interrupt while a steer is queued): the abort's own drain
 	// resumes the run, so its settle must not read as a stop — otherwise the UI
 	// flips to idle (title, OSC 7501, loader) for one frame before the steer runs.
 	it("settles an interrupt non-terminally when a queued steer resumes the run", async () => {
@@ -433,57 +433,85 @@ describe("AgentSession queued steer delivery", () => {
 		await interrupt;
 	});
 
-	it("answers a message submitted and forced with Enter while a tool is running", async () => {
-		const { session, mock } = await createSession([
-			{ content: [{ type: "toolCall", id: "pause", name: "pause", arguments: {} }] },
-			{ content: ["answered steering"] },
-		]);
-		const toolStarted = Promise.withResolvers<void>();
-		const releaseTool = Promise.withResolvers<void>();
-		const schema = type({});
-		const tool: AgentTool<typeof schema> = {
-			name: "pause",
-			label: "Pause",
-			description: "Wait for interruption",
-			parameters: schema,
-			async execute(_id, _params, signal) {
-				signal?.addEventListener("abort", () => releaseTool.resolve(), { once: true });
-				toolStarted.resolve();
-				await releaseTool.promise;
-				return { content: [{ type: "text", text: "interrupted" }], details: {} };
-			},
-		};
-		session.agent.setTools([tool]);
-		const ctx = createInteractiveModeContext({
-			session,
-			sessionManager: session.sessionManager,
-			editor: {
-				pendingImages: [],
-				pendingImageLinks: [],
-				addToHistory: () => {},
-			},
-			withLocalSubmission: async (_text, submit) => submit(),
-			hasActiveBtw: () => false,
-			hasActiveOmfg: () => false,
-		});
-		const controller = new InputController(ctx);
-		controller.setupEditorSubmitHandler();
-		const run = session.prompt("start");
-		try {
-			await withTimeout(toolStarted.promise, 2_000, "tool did not start");
-			await ctx.editor.onSubmit?.("change direction");
-			await ctx.editor.onSubmit?.("");
-			await withTimeout(session.waitForIdle(), 2_000, "steer did not finish");
-			await run;
-			expect(mock.calls).toHaveLength(2);
-			expect(JSON.stringify(mock.calls[1].context.messages)).toContain("change direction");
-			expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
-		} finally {
-			releaseTool.resolve();
-		}
-	});
+	// Enter during a turn never cancels running work (docs/multitask-mode.md): a second
+	// Enter, or a continue shortcut, after a message submitted while a tool runs leaves the
+	// tool running, and the message is read once the tool has finished.
+	for (const [label, key] of [
+		["an empty Enter", ""],
+		["the . shortcut", "."],
+		["the c shortcut", "c"],
+	] as const) {
+		it(`keeps a running tool alive when ${label} follows a message submitted while it runs`, async () => {
+			const { session, mock } = await createSession([
+				{ content: [{ type: "toolCall", id: "pause", name: "pause", arguments: {} }] },
+				{ content: ["answered steering"] },
+			]);
+			const toolStarted = Promise.withResolvers<void>();
+			const releaseTool = Promise.withResolvers<void>();
+			let toolAborted = false;
+			const schema = type({});
+			const tool: AgentTool<typeof schema> = {
+				name: "pause",
+				label: "Pause",
+				description: "Run until released",
+				parameters: schema,
+				async execute(_id, _params, signal) {
+					signal?.addEventListener(
+						"abort",
+						() => {
+							toolAborted = true;
+							releaseTool.resolve();
+						},
+						{ once: true },
+					);
+					toolStarted.resolve();
+					await releaseTool.promise;
+					return { content: [{ type: "text", text: toolAborted ? "interrupted" : "finished" }], details: {} };
+				},
+			};
+			session.agent.setTools([tool]);
+			const abort = vi.spyOn(session, "abort");
+			const ctx = createInteractiveModeContext({
+				session,
+				sessionManager: session.sessionManager,
+				editor: {
+					pendingImages: [],
+					pendingImageLinks: [],
+					addToHistory: () => {},
+					clearDraft: () => {},
+				},
+				withLocalSubmission: async (_text, submit) => submit(),
+				hasActiveBtw: () => false,
+				hasActiveOmfg: () => false,
+				isGuidedGoalInterviewActive: () => false,
+			});
+			const controller = new InputController(ctx);
+			controller.setupEditorSubmitHandler();
+			const run = session.prompt("start");
+			try {
+				await withTimeout(toolStarted.promise, 2_000, "tool did not start");
+				await ctx.editor.onSubmit?.("change direction");
+				await ctx.editor.onSubmit?.(key);
+				expect(abort).not.toHaveBeenCalled();
+				expect(toolAborted).toBe(false);
+				expect(session.getQueuedMessages().steering).toEqual(["change direction"]);
 
-	it("answers a queued follow-up when an empty submit interrupts the running tool", async () => {
+				releaseTool.resolve();
+				await withTimeout(session.waitForIdle(), 2_000, "steer did not finish");
+				await run;
+				expect(toolAborted).toBe(false);
+				expect(mock.calls).toHaveLength(2);
+				const secondCall = JSON.stringify(mock.calls[1].context.messages);
+				expect(secondCall).toContain("finished");
+				expect(secondCall).toContain("change direction");
+				expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+			} finally {
+				releaseTool.resolve();
+			}
+		});
+	}
+
+	it("answers a queued follow-up when an interrupt forced to deliver it stops the running tool", async () => {
 		const { session, mock } = await createSession([
 			{ content: [{ type: "toolCall", id: "pause", name: "pause", arguments: {} }] },
 			{ content: ["answered follow-up"] },

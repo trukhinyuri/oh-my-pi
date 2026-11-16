@@ -1151,37 +1151,23 @@ export class InputController {
 				return;
 			}
 
-			// Empty submit while streaming with queued (or live-steered) messages:
-			// abort the active turn and let the post-unwind drain deliver the
-			// agent-core queue.
-			if (!text && !hasPendingImages && this.ctx.session.isStreaming) {
-				if (this.ctx.session.hasInterruptibleInput) {
-					const aborting = this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true });
-					await aborting;
-					this.ctx.updatePendingMessagesDisplay();
-					this.ctx.ui.requestRender();
-				}
-				return;
-			}
-
+			// Enter never cancels running work: input queued during a turn is read at the
+			// next action boundary, and only the interrupt key stops a turn early. An empty
+			// submit (a second Enter after a queued message) is no exception: it would kill
+			// a running tool call.
 			if (!text && !hasPendingImages) return;
 
-			// Continue shortcuts: "." or "c" resume the agent without a visible user
-			// message, interrupting a running turn (see AgentSession.resume). During a
-			// /guided-goal interview "c" is a plausible answer (e.g. option C), so it is
-			// sent as a normal reply there.
+			// Continue shortcuts: "." or "c" resume an idle agent without a visible user
+			// message. During a /guided-goal interview "c" is a plausible answer (e.g.
+			// option C), so it is sent as a normal reply there.
 			if (text === "." || (text === "c" && !this.ctx.isGuidedGoalInterviewActive())) {
+				// A running turn is already continuing, and resuming it would interrupt it
+				// (AgentSession.resume) together with its running tool: here the shortcut
+				// is an empty Enter.
+				if (this.ctx.session.isStreaming) return;
 				if (this.ctx.onInputCallback) {
 					this.ctx.editor.clearDraft();
 					this.ctx.onInputCallback({ text, cancelled: false, started: true, resume: true });
-				} else if (this.ctx.session.isStreaming) {
-					// The input loop is parked on the running turn's prompt; resume here.
-					this.ctx.editor.clearDraft();
-					try {
-						await this.ctx.session.resume();
-					} catch (error) {
-						this.ctx.showError(error instanceof Error ? error.message : String(error));
-					}
 				}
 				return;
 			}
@@ -1876,15 +1862,8 @@ export class InputController {
 		const images = this.ctx.editor.pendingImages.length > 0 ? [...this.ctx.editor.pendingImages] : undefined;
 		const imageLinks =
 			images && this.ctx.editor.pendingImageLinks.length > 0 ? [...this.ctx.editor.pendingImageLinks] : undefined;
-		if (!text && !images) {
-			if (target.isStreaming && target.hasInterruptibleInput) {
-				const aborting = target.abort({ reason: USER_INTERRUPT_LABEL, deliverQueuedMessages: true });
-				await aborting;
-				this.ctx.updatePendingMessagesDisplay();
-				this.ctx.ui.requestRender();
-			}
-			return;
-		}
+		// The main session's rule: Enter never cancels the agent's running work.
+		if (!text && !images) return;
 		if (text?.startsWith("/")) {
 			const parsed = parseSlashCommand(text);
 			const name = parsed && lookupBuiltinSlashCommand(parsed.name)?.name;
@@ -1929,6 +1908,9 @@ export class InputController {
 			return; // editor text not cleared: Editor does not auto-clear on submit
 		}
 		const isContinueShortcut = streamingBehavior === "steer" && !images && (text === "." || text === "c");
+		// Resuming a running agent would interrupt it together with its running tool:
+		// here the shortcut is an empty Enter.
+		if (isContinueShortcut && target.isStreaming) return;
 		this.ctx.editor.clearDraft(text);
 		try {
 			if (isContinueShortcut) {

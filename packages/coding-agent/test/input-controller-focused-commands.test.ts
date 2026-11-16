@@ -96,6 +96,20 @@ describe("focused subagent view slash commands", () => {
 		}
 	});
 
+	it("leaves a running focused session alone on an empty Enter or a continue shortcut", async () => {
+		for (const text of ["", ".", "c"]) {
+			const focused = createFocusedContext();
+			// Queued input is what made an empty Enter interrupt the agent and send it.
+			Object.assign(focused.raw.viewSession, { isStreaming: true, hasInterruptibleInput: true });
+			const controller = new InputController(focused.ctx);
+			controller.setupEditorSubmitHandler();
+			await focused.ctx.editor.onSubmit?.(text);
+			expect(focused.raw.viewSession.abort, `submit "${text}"`).not.toHaveBeenCalled();
+			expect(focused.resume, `submit "${text}"`).not.toHaveBeenCalled();
+			expect(focused.prompt, `submit "${text}"`).not.toHaveBeenCalled();
+		}
+	});
+
 	it("runs /usage from the focused view", async () => {
 		const { raw, prompt } = await submit("/usage");
 		expect(raw.handleUsageCommand).toHaveBeenCalledTimes(1);

@@ -812,6 +812,8 @@ describe("interactive native input ingress", () => {
 		expect(seen).toEqual([{ type: "input", source: "interactive", text: "original", images: undefined }]);
 		expect(h.prompt.mock.calls).toEqual([["transformed", { streamingBehavior: "steer", images: undefined }]]);
 
+		// The shortcut resumes only an idle session, through the input loop's callback.
+		h.session.isStreaming = false;
 		const callback = vi.fn();
 		h.ctx.onInputCallback = callback;
 		for (const text of [".", "c"]) {
