@@ -28,3 +28,17 @@ export function getInspectableSubagentCount(registry: AgentHubRegistry): number 
 	for (const ref of registry.list()) if (ref.id !== MAIN_AGENT_ID) count++;
 	return count;
 }
+
+/**
+ * Whether the pinned subagent HUD starts expanded (before the user toggles
+ * it): when `display.pinnedAgents` is `full`, or while Multitask is in effect.
+ * Multitask that is armed but suspended — another mode owns the session — does
+ * not expand it: nothing is being dispatched in parallel then.
+ */
+export function pinnedHudExpandedByDefault(
+	pinnedAgents: string,
+	multitaskEnabled: boolean,
+	multitaskSuspended: boolean,
+): boolean {
+	return pinnedAgents === "full" || (multitaskEnabled && !multitaskSuspended);
+}

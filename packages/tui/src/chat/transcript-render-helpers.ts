@@ -10,7 +10,6 @@ import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { type Component } from "../tui";
 import { formatBytes, formatCount, formatDuration } from "@oh-my-pi/pi-utils";
 import { span } from "../native/describe";
-import type { JobSnapshot } from "../tools/wait";
 import type { DaemonSnapshot } from "../tools/daemon";
 import {
 	type CustomMessage,
@@ -36,6 +35,7 @@ import type { MessageRenderer } from "./extension-types";
 import { type TranscriptBlock } from "../chrome/transcript-container";
 import { TranscriptStatusBlock, type TranscriptStatusRow } from "../chrome/transcript-status";
 import { theme } from "../theme";
+import { asyncResultJobs, asyncResultOutcome } from "./async-result-outcome";
 
 type CustomOrHookMessage = Extract<AgentMessage, { role: "custom" | "hookMessage" }>;
 type AssistantAgentMessage = Extract<AgentMessage, { role: "assistant" }>;
@@ -64,55 +64,54 @@ export function isTurnRecoveryDeveloperMessage(message: AgentMessage): boolean {
 }
 
 /**
- * Render an `async-result` custom message (a completed background bash/task job,
- * or a batch of them) as a transcript block of one "Background job completed"
- * row per job.
+ * Render an `async-result` custom message (a settled background bash/task job,
+ * a background request, or a batch of them) as a transcript block of one row
+ * per job that states its real outcome: done, failed (with the error line under
+ * it) or cancelled, each with its own symbol and colour. A background request
+ * is named by its title, the job id trailing as a detail.
  */
 export function buildAsyncResultBlock(message: CustomOrHookMessage): ToolActivityContainer {
-	const details = (
-		message as CustomMessage<{
-			jobId?: string;
-			type?: JobSnapshot["type"];
-			label?: string;
-			durationMs?: number;
-			jobs?: Array<{
-				jobId?: string;
-				type?: JobSnapshot["type"];
-				label?: string;
-				durationMs?: number;
-				meta?: OutputMeta;
-			}>;
-			meta?: OutputMeta;
-		}>
-	).details;
-	const jobs =
-		details?.jobs && details.jobs.length > 0
-			? details.jobs
-			: [
-					{
-						jobId: details?.jobId,
-						type: details?.type,
-						label: details?.label,
-						durationMs: details?.durationMs,
-					},
-				];
+	const details = (message as CustomMessage<{ meta?: OutputMeta }>).details;
 	const rows: TranscriptStatusRow[] = [];
-	for (const job of jobs) {
+	for (const job of asyncResultJobs(message)) {
 		const jobId = job.jobId ?? "unknown";
 		const type = job.type ?? "job";
 		const duration = typeof job.durationMs === "number" ? formatDuration(job.durationMs) : undefined;
+		const outcome = asyncResultOutcome(job);
+		const title = outcome.title;
 		rows.push({
-			parts: [
-				{ text: `${theme.status.success} Background job completed`, color: "success" },
-				{ text: `[${type}]`, color: "dim" },
-				{ text: jobId, color: "accent" },
-				duration ? { text: `(${duration})`, color: "dim" } : undefined,
-			],
+			parts: title
+				? [
+						{ text: `${outcome.glyph} ${outcome.heading}`, color: outcome.color },
+						{ text: `${theme.format.dash} ${title}`, color: "text" },
+						{ text: jobId, color: "dim" },
+						duration ? { text: `(${duration})`, color: "dim" } : undefined,
+					]
+				: [
+						{ text: `${outcome.glyph} ${outcome.heading}`, color: outcome.color },
+						{ text: `[${type}]`, color: "dim" },
+						{ text: jobId, color: "accent" },
+						duration ? { text: `(${duration})`, color: "dim" } : undefined,
+					],
 			native: {
-				tone: "success",
-				message: [span("Background job completed"), ...facts([type, jobId, duration])],
+				tone: outcome.tone,
+				message: title
+					? [
+							span(outcome.heading),
+							span(` ${theme.format.dash} `, "dim"),
+							span(title),
+							...facts([jobId, duration]),
+						]
+					: [span(outcome.heading), ...facts([type, jobId, duration])],
 			},
 		});
+		if (outcome.error) {
+			rows.push({
+				parts: [{ text: outcome.error, color: "error" }],
+				indent: 3,
+				native: { tone: "error", message: [span(outcome.error)] },
+			});
+		}
 		if (job.meta?.artifactError) rows.push(artifactErrorRow(job.meta.artifactError));
 		if (job.meta?.minimized) rows.push(minimizedRow(job.meta.minimized));
 	}
