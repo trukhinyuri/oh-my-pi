@@ -29,7 +29,8 @@ afterEach(async () => {
 	await root.remove();
 });
 
-function config(retainEveryNTurns: number): MnemopiBackendConfig {
+/** `impatient` gives up on the bank's operation lease after ~20 ms instead of the default 5 s. */
+function config(retainEveryNTurns: number, impatient: boolean): MnemopiBackendConfig {
 	return {
 		dbPath: path.join(root.path(), "mnemopi.db"),
 		bank: "shutdown-fixture",
@@ -44,13 +45,17 @@ function config(retainEveryNTurns: number): MnemopiBackendConfig {
 		recallMaxQueryChars: 800,
 		injectionTokenLimit: 1024,
 		debug: false,
-		providerOptions: { noEmbeddings: true, llm: false },
+		providerOptions: {
+			noEmbeddings: true,
+			llm: false,
+			...(impatient ? { operationLease: { retries: 3, retryDelayMs: 10 } } : {}),
+		} as MnemopiBackendConfig["providerOptions"],
 		llmMode: "none",
 	};
 }
 
 /** A session whose transcript is `turns`; the array may grow while the session is open. */
-function open(sessionId: string, turns: Turn[], retainEveryNTurns = 4): MnemopiSessionState {
+function open(sessionId: string, turns: Turn[], retainEveryNTurns = 4, impatient = false): MnemopiSessionState {
 	const session = {
 		sessionManager: {
 			getEntries: () =>
@@ -67,7 +72,7 @@ function open(sessionId: string, turns: Turn[], retainEveryNTurns = 4): MnemopiS
 		},
 		subscribe: () => () => {},
 	} as unknown as AgentSession;
-	const state = new MnemopiSessionState({ sessionId, config: config(retainEveryNTurns), session });
+	const state = new MnemopiSessionState({ sessionId, config: config(retainEveryNTurns, impatient), session });
 	states.push(state);
 	return state;
 }
@@ -178,6 +183,36 @@ describe("mnemopi dispose under a shutdown budget", () => {
 		await disposing;
 
 		expect(storedTranscripts(file).map(row => [row.session, row.throughTurn])).toEqual([["interactive", 1]]);
+		expect(fs.existsSync(`${file}.retain-journal`)).toBe(false);
+	});
+});
+
+describe("mnemopi dispose while another process keeps the bank's operation lease", () => {
+	it("keeps the final transcript for the next session of the bank, which stores it once", async () => {
+		const leaving = open(
+			"quit-run",
+			[{ user: "where is the audit log", assistant: "the audit log is in /var/log/app" }],
+			4,
+			true,
+		);
+		const file = bankFile(leaving);
+		const release = await holdBankLease(file);
+
+		// No shutdown budget: the wait for the lease runs out on its own.
+		await leaving.dispose();
+		expect(storedTranscripts(file)).toEqual([]);
+		await release();
+
+		const next = open("next-run", []);
+		await next.memory.flushExtractions();
+		const stored = storedTranscripts(file);
+		expect(stored.map(row => [row.session, row.throughTurn])).toEqual([["quit-run", 1]]);
+		expect(occurrences(stored, "where is the audit log")).toBe(1);
+		await next.dispose();
+
+		const later = open("later-run", []);
+		await later.memory.flushExtractions();
+		expect(storedTranscripts(file)).toHaveLength(1);
 		expect(fs.existsSync(`${file}.retain-journal`)).toBe(false);
 	});
 });
