@@ -597,6 +597,11 @@ export interface InteractiveModeContext {
 	syncRunningSubagentBadge(): void;
 	updateEditorBorderColor(): void;
 	rebuildChatFromMessages(options?: { reuseSettledComponents?: boolean }): void;
+	/**
+	 * Before leaving the conversation (new session, switch, fork, branch, delete, quit): when
+	 * background requests are running, name them and ask. `false` means stay; nothing was stopped.
+	 */
+	confirmEndingBackgroundRequests?(action: string, signal?: AbortSignal): Promise<boolean>;
 	setTodos(todos: TodoItem[] | TodoPhase[]): void;
 	reloadTodos(source?: AgentViewSession): Promise<void>;
 	toggleTodoExpansion(): void;

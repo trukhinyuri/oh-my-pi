@@ -9779,7 +9779,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const signal = this.#beginClose();
 		// Reversible decisions first: nothing has been stopped yet, so a refusal
 		// leaves the session exactly as it was.
-		if (options?.cancellable !== false && !(await this.#confirmEndingBackgroundRequests("Quit", signal))) {
+		if (options?.cancellable !== false && !(await this.confirmEndingBackgroundRequests("Quit", signal))) {
 			this.#abandonClose();
 			if (this.shutdownRequested) void this.checkShutdownRequested();
 			return;
@@ -10807,7 +10807,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * Leaving the conversation cancels its running background requests. Never silently: name
 	 * them and ask. Resolves `false` when the user keeps the session (nothing was stopped).
 	 */
-	async #confirmEndingBackgroundRequests(action: string, signal?: AbortSignal): Promise<boolean> {
+	async confirmEndingBackgroundRequests(action: string, signal?: AbortSignal): Promise<boolean> {
 		const running = this.runningBackgroundRequests();
 		if (running.length === 0) return true;
 		const names = running.map(request => `"${request.title}" (${request.jobId})`).join(", ");
@@ -10821,7 +10821,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async handleNewCommand(): Promise<void> {
-		if (!(await this.#confirmEndingBackgroundRequests("New session"))) return;
+		if (!(await this.confirmEndingBackgroundRequests("New session"))) return;
 		const previousSessionId = this.sessionManager.getSessionId();
 		await this.handleClearCommand();
 		if (this.sessionManager.getSessionId() === previousSessionId) return;
@@ -10833,7 +10833,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async handleResetContextCommand(): Promise<void> {
-		if (!(await this.#confirmEndingBackgroundRequests("Clear context"))) return;
+		if (!(await this.confirmEndingBackgroundRequests("Clear context"))) return;
 		return this.#commandController.handleResetContextCommand();
 	}
 
@@ -10846,7 +10846,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	async handleForkCommand(placement?: "pane" | "window"): Promise<void> {
 		if (this.#vibeSessionTransitionBlocked()) return;
 		// An in-place fork moves this view to the new session; a pane or window leaves it running.
-		if (!placement && !(await this.#confirmEndingBackgroundRequests("Fork session"))) return;
+		if (!placement && !(await this.confirmEndingBackgroundRequests("Fork session"))) return;
 		if (!placement) {
 			await this.#btwController.dispose();
 			this.#omfgController.dispose();
@@ -11167,7 +11167,6 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<void> {
-		if (!(await this.#confirmEndingBackgroundRequests("Switch session"))) return;
 		await this.#selectorController.handleResumeSession(sessionPath, options);
 	}
 
@@ -11318,6 +11317,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		sessionId: string,
 		images?: ImageContent[],
 	): Promise<void> {
+		// The branch becomes the session: its running background requests would be cancelled.
+		if (!(await this.confirmEndingBackgroundRequests("Branch session"))) return;
 		try {
 			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images);
 			if (result.cancelled) {

@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -1105,15 +1106,15 @@ describe("Multitask Mode", () => {
 		expect(failedShown()).toEqual([]);
 	});
 
-	it("asks before /new cancels a running background request, naming it, and keeps the session on No (T13)", async () => {
-		const { mode, session } = await createTuiHarness();
+	it("asks before /new or a session switch cancels a running background request, naming it, and keeps the session on No (T13)", async () => {
+		const { mode, session, dir } = await createTuiHarness();
 		const manager = session.asyncJobManager!;
 		const release = Promise.withResolvers<string>();
 		const jobId = manager.register("task", "Audit the uploader", () => release.promise, {
 			ownerId: session.getAgentId() ?? "Main",
 			request: "Audit the uploader and list every unbounded loop.",
 		});
-		const confirm = vi.spyOn(mode, "showHookConfirm").mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+		const confirm = vi.spyOn(mode, "showHookConfirm").mockResolvedValue(false);
 		const sessionId = session.sessionManager.getSessionId();
 
 		await mode.handleNewCommand();
@@ -1122,6 +1123,13 @@ describe("Multitask Mode", () => {
 		// Refused: same session, and the request was not cancelled.
 		expect(session.sessionManager.getSessionId()).toBe(sessionId);
 		expect(manager.getJob(jobId)?.status).toBe("running");
+
+		// Switching to another session asks the same question before anything is touched.
+		await mode.handleResumeSession(path.join(dir.path(), "another-session.jsonl"));
+		expect(confirm.mock.calls[1]?.[0]).toContain("Switch session: 1 background request is still running");
+		expect(session.sessionManager.getSessionId()).toBe(sessionId);
+		expect(manager.getJob(jobId)?.status).toBe("running");
+		confirm.mockResolvedValue(true);
 
 		await mode.handleNewCommand();
 		expect(session.sessionManager.getSessionId()).not.toBe(sessionId);
