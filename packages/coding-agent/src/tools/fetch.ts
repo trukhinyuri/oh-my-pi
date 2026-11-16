@@ -452,6 +452,22 @@ function feedField(parent: Element, selector: string): string {
 	return cleanFeedText(parent.querySelector(selector)?.textContent ?? "");
 }
 
+/** Characters of an RSS/Atom item body kept in the rendered feed. */
+const FEED_ITEM_BODY_CHARS = 500;
+
+/**
+ * The feed rendering is a digest: it keeps the newest items and the head of
+ * each body. State exactly what it dropped and name the read that returns the
+ * whole feed, so the digest is never mistaken for the full document.
+ */
+function feedDigestNote(shown: number, total: number, cutBodies: number): string {
+	const cuts: string[] = [];
+	if (total > shown) cuts.push(`${total - shown} of ${total} items not shown`);
+	if (cutBodies > 0)
+		cuts.push(`${cutBodies} item ${cutBodies === 1 ? "body" : "bodies"} cut at ${FEED_ITEM_BODY_CHARS} chars`);
+	return cuts.length === 0 ? "" : `[Feed digest: ${cuts.join("; ")}. Read the URL with :raw for the full feed]\n`;
+}
+
 /**
  * Parse RSS/Atom feed to markdown
  */
@@ -464,7 +480,9 @@ async function parseFeedToMarkdown(content: string, maxItems = 10): Promise<stri
 		const channel = doc.querySelector("channel");
 		if (channel) {
 			const title = feedField(channel, "title") || "RSS Feed";
-			const items = channel.querySelectorAll("item").slice(0, maxItems);
+			const allItems = channel.querySelectorAll("item");
+			const items = allItems.slice(0, maxItems);
+			let cutBodies = 0;
 
 			let md = `# ${title}\n\n`;
 			for (const item of items) {
@@ -475,18 +493,22 @@ async function parseFeedToMarkdown(content: string, maxItems = 10): Promise<stri
 
 				md += `## ${itemTitle}\n`;
 				if (pubDate) md += `*${pubDate}*\n\n`;
-				if (desc) md += `${desc.slice(0, 500)}${desc.length > 500 ? "..." : ""}\n\n`;
+				if (desc.length > FEED_ITEM_BODY_CHARS) cutBodies += 1;
+				if (desc)
+					md += `${desc.slice(0, FEED_ITEM_BODY_CHARS)}${desc.length > FEED_ITEM_BODY_CHARS ? "..." : ""}\n\n`;
 				if (link) md += `[Read more](${link})\n\n`;
 				md += "---\n\n";
 			}
-			return md;
+			return md + feedDigestNote(items.length, allItems.length, cutBodies);
 		}
 
 		// Try Atom
 		const feed = doc.querySelector("feed");
 		if (feed) {
 			const title = feedField(feed, "title") || "Atom Feed";
-			const entries = feed.querySelectorAll("entry").slice(0, maxItems);
+			const allEntries = feed.querySelectorAll("entry");
+			const entries = allEntries.slice(0, maxItems);
+			let cutBodies = 0;
 
 			let md = `# ${title}\n\n`;
 			for (const entry of entries) {
@@ -497,11 +519,13 @@ async function parseFeedToMarkdown(content: string, maxItems = 10): Promise<stri
 
 				md += `## ${entryTitle}\n`;
 				if (updated) md += `*${updated}*\n\n`;
-				if (summary) md += `${summary.slice(0, 500)}${summary.length > 500 ? "..." : ""}\n\n`;
+				if (summary.length > FEED_ITEM_BODY_CHARS) cutBodies += 1;
+				if (summary)
+					md += `${summary.slice(0, FEED_ITEM_BODY_CHARS)}${summary.length > FEED_ITEM_BODY_CHARS ? "..." : ""}\n\n`;
 				if (link) md += `[Read more](${link})\n\n`;
 				md += "---\n\n";
 			}
-			return md;
+			return md + feedDigestNote(entries.length, allEntries.length, cutBodies);
 		}
 	} catch {}
 

@@ -70,4 +70,41 @@ describe("read URL RSS/Atom feeds (#15954)", () => {
 		expect(text).toContain("## Second entry\nEntry content\n");
 		expect(text).not.toContain("Untitled");
 	});
+
+	it("states what the digest dropped and the :raw read returns the whole feed", async () => {
+		// The digest keeps 10 items and 500 chars per body. It used to drop the
+		// rest without a word, so a 12-item feed read as a 10-item one.
+		const longBody = "x".repeat(600);
+		const items = Array.from(
+			{ length: 12 },
+			(_, i) =>
+				`<item><title>Item ${i + 1}</title><description>${i === 0 ? longBody : "short"}</description></item>`,
+		).join("");
+		const feed = `<?xml version="1.0"?><rss version="2.0"><channel><title>Long feed</title>${items}</channel></rss>`;
+		const server = Bun.serve({
+			port: 0,
+			fetch: () => new Response(feed, { headers: { "content-type": "application/rss+xml" } }),
+		});
+		servers.push(server);
+		const url = `http://127.0.0.1:${server.port}/feed.xml`;
+		const tool = new ReadTool(makeSession());
+
+		const digest = (await tool.execute("digest", { path: url })).content.find(block => block.type === "text")?.text;
+		expect(digest).toContain(
+			"[Feed digest: 2 of 12 items not shown; 1 item body cut at 500 chars. Read the URL with :raw for the full feed]",
+		);
+		expect(digest).not.toContain("Item 12");
+
+		const raw = (await tool.execute("raw", { path: `${url}:raw` })).content.find(
+			block => block.type === "text",
+		)?.text;
+		expect(raw).toContain("<title>Item 12</title>");
+		expect(raw).toContain(longBody);
+	});
+
+	it("adds no digest note when every item and body is shown whole", async () => {
+		const text = await readFeed(RSS, "application/rss+xml");
+
+		expect(text).not.toContain("Feed digest");
+	});
 });

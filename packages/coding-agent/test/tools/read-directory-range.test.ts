@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as natives from "@oh-my-pi/pi-natives";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
@@ -105,6 +106,43 @@ describe("read tool directory listings honor line selectors (regression: was sil
 		const expanded = getTextOutput(await tool.execute("call-child", { path: child }));
 		expect(expanded).toContain("c-40.txt");
 		expect(expanded).not.toContain("more");
+	});
+
+	it("names the read that lists a capped child directory, and that read returns every elided entry", async () => {
+		// The `… N more` marker used to be a dead end: nothing said how to see
+		// the elided entries. It now carries the exact follow-up read.
+		const child = path.join(testDir, "child");
+		fs.mkdirSync(child);
+		const names = Array.from({ length: 40 }, (_, i) => `c-${String(i + 1).padStart(2, "0")}.txt`);
+		for (const name of names) fs.writeFileSync(path.join(child, name), "");
+
+		const output = getTextOutput(await tool.execute("call-capped-hint", { path: testDir }));
+		const marker = output.split("\n").find(line => line.includes("… 28 more"));
+		const followUp = marker?.match(/\(read (\S+) to list all (\d+)\)/);
+
+		expect(followUp?.[2]).toBe("40");
+		const expanded = getTextOutput(await tool.execute("call-follow-up", { path: followUp?.[1] ?? "" }));
+		for (const name of names) expect(expanded).toContain(name);
+	});
+
+	it("says the listing is incomplete when the directory scan hit its entry cap", async () => {
+		// The native scan drops entries past its cap without any per-directory
+		// marker, so the listing must say so and name a way to reach the rest.
+		vi.spyOn(natives, "listWorkspace").mockResolvedValue({
+			entries: [{ path: "kept.txt", fileType: natives.FileType.File, mtime: Date.now(), size: 1 }],
+			agentsMdFiles: [],
+			truncated: true,
+			unreadableDirectories: [],
+		});
+		try {
+			const output = getTextOutput(await tool.execute("call-scan-cap", { path: testDir }));
+
+			expect(output).toContain("kept.txt");
+			expect(output).toContain("this listing is incomplete");
+			expect(output).toContain('glob "*" and its offset argument');
+		} finally {
+			vi.restoreAllMocks();
+		}
 	});
 
 	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(

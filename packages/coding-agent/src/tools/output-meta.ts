@@ -52,7 +52,7 @@ const MIDDLE_ELISION_MARKER = /^\[…\d+(?:ln|B) elided…\]$/;
 export interface LimitsInput {
 	matchLimit?: number;
 	/** A bare number doubles as its suggestion; an object may pass `suggestion: null` to suppress the advice when the tool is already at its hard cap (#13263). */
-	resultLimit?: number | { reached: number; suggestion?: number | null };
+	resultLimit?: number | { reached: number; suggestion?: number | null; nextOffset?: number };
 	headLimit?: number;
 	columnMax?: number;
 	columnUnit?: "bytes" | "chars";
@@ -354,7 +354,7 @@ export class OutputMetaBuilder {
 			if (typeof limits.resultLimit === "number") {
 				this.resultLimit(limits.resultLimit);
 			} else {
-				this.resultLimit(limits.resultLimit.reached, limits.resultLimit.suggestion);
+				this.resultLimit(limits.resultLimit.reached, limits.resultLimit.suggestion, limits.resultLimit.nextOffset);
 			}
 		}
 		if (limits.headLimit !== undefined) {
@@ -370,13 +370,17 @@ export class OutputMetaBuilder {
 		return this;
 	}
 
-	/** Add result limit notice. No-op if reached <= 0. `suggestion: null` omits the "Use limit=" advice (hard cap reached); omitted suggestion defaults to doubling. */
-	resultLimit(reached: number, suggestion?: number | null): this {
+	/** Add result limit notice. No-op if reached <= 0. `suggestion: null` omits the "Use limit=" advice (hard cap reached); omitted suggestion defaults to doubling. `nextOffset` adds the "offset=" continuation that pages past the cap. */
+	resultLimit(reached: number, suggestion?: number | null, nextOffset?: number): this {
 		if (reached <= 0) return this;
 		const resolved = suggestion === null ? undefined : (suggestion ?? reached * 2);
 		this.#meta.limits = {
 			...this.#meta.limits,
-			resultLimit: { reached, ...(resolved !== undefined ? { suggestion: resolved } : {}) },
+			resultLimit: {
+				reached,
+				...(resolved !== undefined ? { suggestion: resolved } : {}),
+				...(nextOffset !== undefined ? { nextOffset } : {}),
+			},
 		};
 		return this;
 	}

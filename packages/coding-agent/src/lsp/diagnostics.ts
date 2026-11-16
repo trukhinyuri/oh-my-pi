@@ -121,11 +121,20 @@ export function hasRustWorkspaceAncestor(filePath: string): boolean {
 	}
 }
 
+/**
+ * Keep the first {@link DIAGNOSTIC_MESSAGE_LIMIT} diagnostics. The cut is
+ * stated as a final entry with the exact count: the list used to end at 50
+ * without a word, so a file with 300 errors read as one with 50.
+ */
 export function limitDiagnosticMessages(messages: string[]): string[] {
 	if (messages.length <= DIAGNOSTIC_MESSAGE_LIMIT) {
 		return messages;
 	}
-	return messages.slice(0, DIAGNOSTIC_MESSAGE_LIMIT);
+	const hidden = messages.length - DIAGNOSTIC_MESSAGE_LIMIT;
+	return [
+		...messages.slice(0, DIAGNOSTIC_MESSAGE_LIMIT),
+		`… ${hidden} more ${hidden === 1 ? "diagnostic" : "diagnostics"} not shown (${messages.length} total); they are listed once the ones above are fixed and diagnostics run again`,
+	];
 }
 
 const ORPHAN_TYPESCRIPT_PROJECT_DIAGNOSTIC_CODES: Record<number, true> = {

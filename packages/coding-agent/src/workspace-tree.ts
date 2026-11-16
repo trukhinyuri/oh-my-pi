@@ -20,6 +20,12 @@ export interface DirectoryTree {
 	rootPath: string;
 	rendered: string;
 	truncated: boolean;
+	/**
+	 * The native scan stopped at its entry cap, so entries are missing from the
+	 * tree without any per-directory marker. Unlike a per-directory `… N more`
+	 * elision, nothing in `rendered` shows it; callers must say so themselves.
+	 */
+	scanTruncated?: boolean;
 	totalLines: number;
 }
 
@@ -37,6 +43,12 @@ export interface BuildDirectoryTreeOptions {
 	rootLimit?: number | null;
 	/** Hard rendered line cap. `null` disables. Default: `null`. */
 	lineCap?: number | null;
+	/**
+	 * Maps a directory (path relative to the root, `/`-separated) to the path a
+	 * reader lists it by. When set, each `… N more` marker names that path and
+	 * the directory's entry total, so the elided entries stay reachable.
+	 */
+	expandPath?: (relativeDir: string) => string;
 }
 
 export interface BuildWorkspaceTreeOptions {
@@ -74,6 +86,7 @@ export async function buildDirectoryTree(cwd: string, options: BuildDirectoryTre
 		rootLimit,
 		lineCap: options.lineCap === undefined ? null : options.lineCap,
 		nativeTruncated: result.truncated,
+		expandPath: options.expandPath,
 		// Platform error text is untrusted display content: strip control
 		// characters and newlines, then bound it so one entry stays one line.
 		unreadable: new Map(
@@ -133,6 +146,8 @@ interface Node {
 	children: Node[];
 	/** When > 0, `children` is laid out as `[recent…, oldest]`. */
 	droppedCount: number;
+	/** Path relative to the tree root (`""` for the root itself). */
+	relPath: string;
 	/** Why this directory's contents could not be listed. */
 	unreadable?: string;
 }
@@ -150,6 +165,8 @@ interface AssembleOptions {
 	rootLimit: number | null;
 	lineCap: number | null;
 	nativeTruncated: boolean;
+	/** See {@link BuildDirectoryTreeOptions.expandPath}. */
+	expandPath?: (relativeDir: string) => string;
 	/** Relative directory path → listing error, rendered on that directory's line. */
 	unreadable?: ReadonlyMap<string, string>;
 	/**
@@ -201,6 +218,7 @@ function assembleTree(rootPath: string, entries: readonly GlobMatch[], opts: Ass
 			depth: parentPath ? parentPath.split("/").length + 1 : 1,
 			children: [],
 			droppedCount: 0,
+			relPath: entry.path,
 			unreadable: opts.unreadable?.get(entry.path),
 		};
 		const bucket = byParent.get(parentPath);
@@ -216,6 +234,7 @@ function assembleTree(rootPath: string, entries: readonly GlobMatch[], opts: Ass
 		depth: 0,
 		children: [],
 		droppedCount: 0,
+		relPath: "",
 	};
 
 	let truncated = opts.nativeTruncated;
@@ -238,13 +257,14 @@ function assembleTree(rootPath: string, entries: readonly GlobMatch[], opts: Ass
 	}
 
 	const rawLines: RenderedLine[] = [];
-	renderNode(root, makeAgeFormatter(opts.ageMode), rawLines);
+	renderNode(root, makeAgeFormatter(opts.ageMode), rawLines, opts.expandPath);
 	const { lines, elidedCount } = applyLineCap(rawLines, opts.lineCap);
 
 	return {
 		rootPath,
 		rendered: formatLines(lines, opts.compactMetadata),
 		truncated: truncated || elidedCount > 0,
+		scanTruncated: opts.nativeTruncated,
 		totalLines: lines.length,
 	};
 }
@@ -279,7 +299,12 @@ function formatMtimeStable(mtimeMs: number): string {
 	return new Date(mtimeMs).toISOString().slice(0, 16).replace("T", " ");
 }
 
-function renderNode(node: Node, formatNodeAge: (mtimeMs: number) => string, out: RenderedLine[]): void {
+function renderNode(
+	node: Node,
+	formatNodeAge: (mtimeMs: number) => string,
+	out: RenderedLine[],
+	expandPath?: (relativeDir: string) => string,
+): void {
 	if (node.depth === 0) {
 		out.push({ label: node.name, depth: 0, isRoot: true });
 	} else {
@@ -296,21 +321,25 @@ function renderNode(node: Node, formatNodeAge: (mtimeMs: number) => string, out:
 	}
 
 	if (node.droppedCount === 0) {
-		for (const child of node.children) renderNode(child, formatNodeAge, out);
+		for (const child of node.children) renderNode(child, formatNodeAge, out, expandPath);
 		return;
 	}
 
 	// Layout: recent children, then "… N more" marker, then the oldest child.
 	const recent = node.children.slice(0, -1);
 	const oldest = node.children.at(-1);
-	for (const child of recent) renderNode(child, formatNodeAge, out);
+	for (const child of recent) renderNode(child, formatNodeAge, out, expandPath);
 	const childDepth = node.depth + 1;
+	// With `expandPath` the marker is a followable instruction: listing that
+	// path shows this directory as a root, which is never capped.
+	const total = node.droppedCount + node.children.length;
+	const recovery = expandPath ? ` (read ${expandPath(node.relPath)} to list all ${total})` : "";
 	out.push({
-		label: `${"  ".repeat(childDepth)}- … ${node.droppedCount} more`,
+		label: `${"  ".repeat(childDepth)}- … ${node.droppedCount} more${recovery}`,
 		depth: childDepth,
 		isRoot: false,
 	});
-	if (oldest) renderNode(oldest, formatNodeAge, out);
+	if (oldest) renderNode(oldest, formatNodeAge, out, expandPath);
 }
 
 /**
@@ -348,6 +377,7 @@ function emptyTree(rootPath: string): DirectoryTree {
 		rootPath,
 		rendered: "",
 		truncated: false,
+		scanTruncated: false,
 		totalLines: 0,
 	};
 }

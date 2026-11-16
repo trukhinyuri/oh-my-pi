@@ -3476,6 +3476,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 				// `lineCap` truncates the rendered tree itself; selectors slice the full
 				// rendering below instead so `:N-M` and `:-N` see the same listing.
 				lineCap: null,
+				// A capped child directory names the read that lists it in full, so
+				// the `… N more` marker is an instruction, not a dead end.
+				expandPath: relativeDir =>
+					formatPathRelativeToCwd(path.join(absolutePath, relativeDir), this.session.cwd, {
+						trailingSlash: true,
+					}),
 			});
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -3483,7 +3489,17 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		}
 		throwIfAborted(signal);
 
-		const output = tree.totalLines <= 1 ? "(empty directory)" : tree.rendered;
+		// The native scan keeps at most a fixed number of entries across the two
+		// levels and drops the rest without a marker; say so and name the reads
+		// that reach them (a subdirectory read rescans from that directory, and
+		// `glob` pages a single level without the scan cap).
+		const scanRoot = formatPathRelativeToCwd(absolutePath, this.session.cwd, { trailingSlash: true });
+		const scanNotice = tree.scanTruncated
+			? `\n\n[Directory scan stopped at its entry cap: this listing is incomplete. Read a subdirectory to list it in full, or page this level with glob ${JSON.stringify(
+					scanRoot === "." ? "*" : `${scanRoot}*`,
+				)} and its offset argument]`
+			: "";
+		const output = tree.totalLines <= 1 ? "(empty directory)" : tree.rendered + scanNotice;
 		const details: ReadToolDetails = {
 			isDirectory: true,
 			resolvedPath: tree.rootPath,

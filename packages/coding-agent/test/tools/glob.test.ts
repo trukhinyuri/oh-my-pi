@@ -286,7 +286,96 @@ describe("GlobTool hard-cap limit notice", () => {
 	test("below the cap the doubled suggestion is capped at the hard limit and stays usable", async () => {
 		const result = await globToolWith(files230).execute("glob-below-cap", { path: ".", limit: 50, gitignore: false });
 
-		expect(limitNotice(result)).toContain("[50 results limit reached. Use limit=100 for more]");
+		expect(limitNotice(result)).toContain(
+			"[50 results limit reached. Use limit=100 for more, or offset=50 for the next page]",
+		);
+	});
+
+	test("at the hard cap the notice names the offset that returns the rest", async () => {
+		// 230 matches against a 200 cap: before `offset`, the last 30 could not be
+		// listed by any call. The notice must name a follow-up that returns them.
+		const tool = globToolWith(files230);
+		const first = await tool.execute("glob-cap-page-1", { path: ".", gitignore: false });
+		expect(limitNotice(first)).toContain("[200 results limit reached. Use offset=200 for the next page]");
+
+		const second = await tool.execute("glob-cap-page-2", { path: ".", offset: 200, gitignore: false });
+		const seen = new Set([...(first.details?.files ?? []), ...(second.details?.files ?? [])]);
+
+		expect(second.details?.fileCount).toBe(30);
+		expect(limitNotice(second)).toBe("");
+		expect([...seen].sort()).toEqual(files230);
+	});
+
+	test("an offset past the last match says so instead of claiming nothing matches", async () => {
+		const result = await globToolWith(files230).execute("glob-offset-past-end", {
+			path: ".",
+			offset: 500,
+			gitignore: false,
+		});
+
+		expect(textOf(result)).toBe("No more results: offset=500 is past the last match (230 total)");
+	});
+
+	test("rejects a negative offset", async () => {
+		await expect(
+			globToolWith(files230).execute("glob-negative-offset", { path: ".", offset: -1, gitignore: false }),
+		).rejects.toThrow("Offset must be a non-negative number");
+	});
+});
+
+describe("GlobTool pagination over a real directory", () => {
+	type GlobExecuteResult = AgentToolResult<GlobToolDetails>;
+
+	function nextOffset(result: GlobExecuteResult): number | undefined {
+		return result.details?.meta?.limits?.resultLimit?.nextOffset;
+	}
+
+	test("following the offset in each limit notice lists every match exactly once", async () => {
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "glob-pages-"));
+		try {
+			const names = Array.from({ length: 25 }, (_, i) => `page-${String(i).padStart(2, "0")}.txt`);
+			for (const name of names) fs.writeFileSync(path.join(cwd, name), "");
+			const tool = new GlobTool(createSession(cwd));
+
+			const collected: string[] = [];
+			let offset: number | undefined = 0;
+			let calls = 0;
+			while (offset !== undefined && calls < 10) {
+				const result: GlobExecuteResult = await tool.execute(`glob-page-${calls}`, {
+					path: "*.txt",
+					limit: 10,
+					offset,
+				});
+				collected.push(...(result.details?.files ?? []));
+				offset = nextOffset(result);
+				calls += 1;
+			}
+
+			expect(calls).toBe(3);
+			expect(collected).toHaveLength(25);
+			expect([...collected].sort()).toEqual(names);
+		} finally {
+			fs.rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("a result set that exactly fills the limit is not reported as cut", async () => {
+		// The native scan used to be asked for exactly `limit` matches, so a full
+		// page was indistinguishable from a cut one and always raised the notice.
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "glob-exact-"));
+		try {
+			for (let i = 0; i < 10; i += 1) fs.writeFileSync(path.join(cwd, `fit-${i}.txt`), "");
+			const result = await new GlobTool(createSession(cwd)).execute("glob-exact-fit", {
+				path: "*.txt",
+				limit: 10,
+			});
+
+			expect(result.details?.fileCount).toBe(10);
+			expect(result.details?.truncated).toBe(false);
+			expect(result.details?.meta?.limits).toBeUndefined();
+		} finally {
+			fs.rmSync(cwd, { recursive: true, force: true });
+		}
 	});
 });
 
