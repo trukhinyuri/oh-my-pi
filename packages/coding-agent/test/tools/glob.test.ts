@@ -322,7 +322,59 @@ describe("GlobTool hard-cap limit notice", () => {
 	test("rejects a negative offset", async () => {
 		await expect(
 			globToolWith(files230).execute("glob-negative-offset", { path: ".", offset: -1, gitignore: false }),
-		).rejects.toThrow("Offset must be a whole number from 0 to 4294967295");
+		).rejects.toThrow("Offset must be a non-negative whole number");
+	});
+
+	test("a path-ordered page asks the scan for no more than it needs, and paging stops at a stated ceiling", async () => {
+		// Offset paging used to read every match of the scan into memory, send a
+		// second copy through the progress preview and sort the lot: unbounded
+		// on a large tree. The scan now returns `offset + limit + 1` matches in
+		// path order, and `offset + limit` may not pass 100000.
+		const universe = Array.from({ length: 150_000 }, (_, i) => `tree/file-${String(i).padStart(6, "0")}.txt`);
+		const received: number[] = [];
+		const previews: number[] = [];
+		const tool = new GlobTool(createSession(), {
+			nativeGlob: async (options, onMatch) => {
+				const matches = universe
+					.slice(0, options.maxResults ?? universe.length)
+					.map(file => ({ path: file, mtime: 0, fileType: FileType.File }));
+				for (const match of matches) onMatch?.(null, match);
+				received.push(matches.length);
+				return { matches, totalMatches: matches.length };
+			},
+		});
+		const onUpdate = (update: { details?: GlobToolDetails }) => {
+			previews.push(update.details?.fileCount ?? 0);
+		};
+
+		const middle = await tool.execute(
+			"glob-bounded-middle",
+			{ path: ".", offset: 5000, gitignore: false },
+			undefined,
+			onUpdate,
+		);
+		expect(received).toEqual([5201]);
+		expect(middle.details?.files?.[0]).toBe("tree/file-005000.txt");
+		expect(middle.details?.meta?.limits?.resultLimit?.nextOffset).toBe(5200);
+
+		const last = await tool.execute(
+			"glob-bounded-last",
+			{ path: ".", offset: 99_800, gitignore: false },
+			undefined,
+			onUpdate,
+		);
+		expect(received).toEqual([5201, 100_001]);
+		expect(last.details?.files?.at(-1)).toBe("tree/file-099999.txt");
+		expect(last.details?.meta?.limits?.resultLimit?.nextOffset).toBeUndefined();
+		expect(textOf(last)).toContain(
+			"Path-ordered paging ends at 100000 matches and more exist; narrow the path or pattern",
+		);
+		expect(previews).toEqual([]);
+
+		await expect(tool.execute("glob-bounded-over", { path: ".", offset: 99_801, gitignore: false })).rejects.toThrow(
+			"offset pages the first 100000 matches in path order; offset=99801 with limit=200 goes past that",
+		);
+		expect(received).toHaveLength(2);
 	});
 });
 
@@ -400,7 +452,7 @@ describe("GlobTool pagination over a real directory", () => {
 		}
 	});
 
-	test("an offset near the 32-bit boundary reports the real total instead of an empty search", async () => {
+	test("an offset the native 32-bit count cannot hold is refused, not answered as an empty search", async () => {
 		// offset + limit + 1 used to go to the native scan as a 32-bit count: at
 		// 2^32 it wrapped to 0 and the call answered "No files found".
 		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "glob-offset-bound-"));
@@ -408,14 +460,49 @@ describe("GlobTool pagination over a real directory", () => {
 			for (let i = 0; i < 30; i += 1) fs.writeFileSync(path.join(cwd, `bound-${i}.txt`), "");
 			const tool = new GlobTool(createSession(cwd));
 
-			const past = await tool.execute("glob-offset-wrap", { path: "*.txt", limit: 10, offset: 2 ** 32 - 11 });
-			const first = past.content[0];
-			expect(first?.type === "text" ? first.text : "").toBe(
-				"No more results: offset=4294967285 is past the last match (30 total)",
-			);
+			for (const offset of [2 ** 32 - 11, 2 ** 32]) {
+				await expect(tool.execute("glob-offset-wrap", { path: "*.txt", limit: 10, offset })).rejects.toThrow(
+					"offset pages the first 100000 matches in path order",
+				);
+			}
+		} finally {
+			fs.rmSync(cwd, { recursive: true, force: true });
+		}
+	});
 
-			await expect(tool.execute("glob-offset-over", { path: "*.txt", limit: 10, offset: 2 ** 32 })).rejects.toThrow(
-				"Offset must be a whole number from 0 to 4294967295",
+	test("a scan that timed out names no next offset and says the listing is partial", async () => {
+		// One root finishes, the other hits the deadline. The partial list used
+		// to be paged like a complete one: its "next offset" pointed into a list
+		// the next call would not reproduce.
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "glob-offset-timeout-"));
+		try {
+			fs.mkdirSync(path.join(cwd, "done"));
+			fs.mkdirSync(path.join(cwd, "slow"));
+			const tool = new GlobTool(createSession(cwd), {
+				timeoutMs: 100,
+				nativeGlob: async (options, onMatch) => {
+					if (options.path.endsWith("slow")) throw new Error("GenericFailure, Aborted: Timeout");
+					const matches = Array.from({ length: 300 }, (_, i) => ({
+						path: `f-${String(i).padStart(3, "0")}.txt`,
+						mtime: 0,
+						fileType: FileType.File,
+					}));
+					for (const match of matches) onMatch?.(null, match);
+					return { matches, totalMatches: matches.length };
+				},
+			});
+
+			const result: GlobExecuteResult = await tool.execute("glob-offset-timeout", {
+				path: "done/*.txt;slow/*.txt",
+				offset: 0,
+			});
+
+			expect(result.details?.timedOut).toBe(true);
+			expect(result.details?.fileCount).toBe(200);
+			expect(result.details?.meta?.limits?.resultLimit).toBeUndefined();
+			const first = result.content[0];
+			expect(first?.type === "text" ? first.text : "").toContain(
+				"results are incomplete, scope to a deeper directory instead of retrying blindly. Offset paging needs a complete scan, so no next page is named: narrow the path or pattern and page again.",
 			);
 		} finally {
 			fs.rmSync(cwd, { recursive: true, force: true });
