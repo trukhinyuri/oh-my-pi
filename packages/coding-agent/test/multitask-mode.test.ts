@@ -1073,6 +1073,38 @@ describe("Multitask Mode", () => {
 		expect(String(statusSpy.mock.calls.at(-1)?.[0])).toContain("starts a separate background request");
 	});
 
+	it("keeps a failed background request in the status-line summary after its result was delivered, until the user's next message", async () => {
+		const { mode } = await createTuiHarness();
+		const registry = AgentRegistry.global();
+		registry.register({
+			id: "Tan-7",
+			displayName: "Audit the uploader",
+			kind: "sub",
+			session: null,
+			status: "parked",
+		});
+		registry.setBackgroundRequest?.("Tan-7", {
+			jobId: "bg_7",
+			title: "Audit the uploader",
+			status: "failed",
+			error: "model quota exhausted",
+		});
+		const shown = vi.spyOn(mode.statusLine, "setBackgroundRequests");
+		const failedShown = () =>
+			(shown.mock.calls.at(-1)?.[0] ?? []).filter(view => view.status === "failed").map(view => view.title);
+
+		// The job row is gone (its result was delivered), yet the failure is still summarized.
+		mode.syncRunningSubagentBadge();
+		expect(failedShown()).toEqual(["Audit the uploader"]);
+		mode.syncRunningSubagentBadge();
+		expect(failedShown()).toEqual(["Audit the uploader"]);
+
+		mode.recordLocalSubmission("I saw it, carry on.");
+		expect(failedShown()).toEqual([]);
+		mode.syncRunningSubagentBadge();
+		expect(failedShown()).toEqual([]);
+	});
+
 	it("asks before /new cancels a running background request, naming it, and keeps the session on No (T13)", async () => {
 		const { mode, session } = await createTuiHarness();
 		const manager = session.asyncJobManager!;

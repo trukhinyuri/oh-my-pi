@@ -404,7 +404,11 @@ import {
 	getRunningSubagentBadgeRegistry,
 	pinnedHudExpandedByDefault,
 } from "@oh-my-pi/pi-tui/overlays/running-subagent-badge";
-import { collectBackgroundRequests } from "@oh-my-pi/pi-tui/chat/background-request";
+import {
+	type BackgroundRequestView,
+	backgroundRequestOfAgent,
+	collectBackgroundRequests,
+} from "@oh-my-pi/pi-tui/chat/background-request";
 import { type ObservableSession, SessionObserverRegistry } from "@oh-my-pi/pi-tui/overlays/session-observer-registry";
 import { createSessionTeardown, type SessionTeardown } from "./session-teardown";
 import { sanitizeStatusText } from "@oh-my-pi/pi-tui/chrome/shared";
@@ -4148,6 +4152,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.isKnownSlashCommand(text)) {
 			return () => {};
 		}
+		this.#acknowledgeFailedBackgroundRequests();
 		const signature = `${text}\u0000${imageCount}`;
 		this.locallySubmittedUserSignatures.add(signature);
 		let disposed = false;
@@ -5217,18 +5222,53 @@ export class InteractiveMode implements InteractiveModeContext {
 		const costChanged = this.statusLine.setSubagentTreeCost(treeCost);
 		// Background requests by state, for the status line: read-only, from the
 		// same registry plus this session's own job rows (a guest mirrors neither).
-		const backgroundRequests = this.collabGuest
-			? []
-			: collectBackgroundRequests({
-					agents: AgentRegistry.global().list(),
-					jobs: this.session.getAsyncJobSnapshot({ recentLimit: 50 }),
-				});
+		const backgroundRequests = this.collabGuest ? [] : this.#backgroundRequestsForStatusLine();
 		const requestsChanged = this.statusLine.setBackgroundRequests(backgroundRequests);
 		// The badge sync can run while the mode is still being constructed, before its controllers exist.
 		this.#eventController?.noteBackgroundRequests(backgroundRequests);
 		const changed = agentsChanged || costChanged || inspectableChanged || requestsChanged;
 		if (changed && options.requestRender !== false) this.ui.requestRender();
 		return changed;
+	}
+
+	/** Agents of failed background requests the user has since written past; see {@link #backgroundRequestsForStatusLine}. */
+	#acknowledgedFailedRequests = new Set<string>();
+	/** Jobs whose result had not reached the conversation at the last sync: their card is not shown yet. */
+	#unreadBackgroundJobIds = new Set<string>();
+
+	/**
+	 * The background requests the status line summarizes. Beyond the live and undelivered ones,
+	 * a FAILED request stays in the summary after its result card was shown, until the user
+	 * submits their next message: a failure must not vanish the moment it is delivered.
+	 * (A request that needs input stays for as long as it is in that state.)
+	 */
+	#backgroundRequestsForStatusLine(): BackgroundRequestView[] {
+		const refs = AgentRegistry.global().list();
+		const views = collectBackgroundRequests({
+			agents: refs,
+			jobs: this.session.getAsyncJobSnapshot({ recentLimit: 50 }),
+		});
+		this.#unreadBackgroundJobIds = new Set(views.filter(view => view.unread).map(view => view.jobId));
+		for (const ref of refs) {
+			if (ref.backgroundRequest?.status !== "failed" || this.#acknowledgedFailedRequests.has(ref.id)) continue;
+			if (views.some(view => view.agentId === ref.id)) continue;
+			const view = backgroundRequestOfAgent(ref);
+			if (view?.status === "failed") views.push(view);
+		}
+		return views;
+	}
+
+	/** The user submitted a message: failed requests whose card they have seen leave the summary. */
+	#acknowledgeFailedBackgroundRequests(): void {
+		let changed = false;
+		for (const ref of AgentRegistry.global().list()) {
+			const request = ref.backgroundRequest;
+			if (request?.status !== "failed" || this.#acknowledgedFailedRequests.has(ref.id)) continue;
+			if (request.jobId && this.#unreadBackgroundJobIds.has(request.jobId)) continue;
+			this.#acknowledgedFailedRequests.add(ref.id);
+			changed = true;
+		}
+		if (changed) this.syncRunningSubagentBadge();
 	}
 
 	/**
