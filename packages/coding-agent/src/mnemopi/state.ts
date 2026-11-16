@@ -212,7 +212,7 @@ type MnemopiRetentionMessage = { role: string; content: string };
  * How long a budget-capped dispose waits for already-queued retention to hand its writes to the
  * next owner of the bank. That step does no I/O waits, so this only bounds an unexpected hang.
  */
-const DEFERRED_RETENTION_GRACE_MS = 250;
+const DEFERRED_RETENTION_GRACE_MS = 100;
 
 interface MnemopiRetentionCursorRow {
 	content: string;
