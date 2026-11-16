@@ -462,6 +462,17 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 							`A restricted folder (tools.restrictedFolders) asks in every approval mode.`,
 					);
 				}
+				// A prompt the tool itself decided on (a `bash.patterns` rule with `approval: prompt`,
+				// the disk guard) is asked in yolo mode too, and outranks `tools.approval.<tool>`:
+				// naming those settings as the way out would send the caller in a circle.
+				if (approvalMode === "yolo" && resolved.source === "tool") {
+					throw new Error(
+						`Tool "${this.tool.name}" requires approval but no interactive UI available.\n` +
+							(resolved.reason ? `Reason: ${resolved.reason}\n` : "") +
+							`This rule asks in every approval mode; tools.approvalMode and tools.approval.${this.tool.name} do not lift it.\n` +
+							`Run the call from a session with an interactive UI, or change the call so that the rule does not match it.`,
+					);
+				}
 				throw new Error(
 					`Tool "${this.tool.name}" requires approval but no interactive UI available.\n` +
 						`Options:\n` +
