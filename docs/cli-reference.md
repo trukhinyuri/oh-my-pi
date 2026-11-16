@@ -61,7 +61,8 @@ Argument handling:
   required.
 - With a prompt in the arguments, stdin is only extra context. If it is a socket that
   stays silent (what a host program often hands a child process), the run starts
-  without it after 3 s; set `OMP_STDIN_GRACE_MS` (milliseconds, or `inf`) to change
+  without it after 3 s; set `OMP_STDIN_GRACE_MS` (milliseconds; `0` never reads such
+  a stdin; `inf` waits for EOF) to change
   that, or redirect stdin (`< /dev/null`) to skip the wait. Input that began arriving
   is always read to EOF, and a shell pipeline is read to EOF however slow it is.
 - Stdin text, text attachments, and the first positional message are combined

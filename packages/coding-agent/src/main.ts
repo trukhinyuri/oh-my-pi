@@ -350,7 +350,7 @@ function stdinIsSocket(): boolean {
 	}
 }
 
-/** `OMP_STDIN_GRACE_MS`: milliseconds, or `inf` to wait for EOF as a shell pipeline does. */
+/** `OMP_STDIN_GRACE_MS`: milliseconds (`0` leaves such a stdin unread), or `inf` to wait for EOF as a shell pipeline does. */
 function optionalStdinGraceMs(): number {
 	const raw = $env.OMP_STDIN_GRACE_MS?.trim().toLowerCase();
 	if (!raw) return OPTIONAL_STDIN_GRACE_MS;
@@ -393,6 +393,8 @@ export async function readPipedInput(options: PipedInputOptions = {}): Promise<s
 	if (process.stdin.isTTY === true) return undefined;
 	if (options.optional && (options.idleProne ?? stdinIsSocket())) {
 		const graceMs = options.graceMs ?? optionalStdinGraceMs();
+		// Zero is a decision, not a race against input that may already be waiting: such a stdin is not read.
+		if (graceMs === 0) return undefined;
 		if (Number.isFinite(graceMs)) {
 			let text: string | null;
 			try {
