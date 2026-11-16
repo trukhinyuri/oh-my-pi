@@ -170,6 +170,11 @@ export interface BackgroundRequestAgentLike {
 	status: "running" | "idle" | "parked" | "aborted";
 	/** The contract, once the producer writes it to the registry entry. */
 	backgroundRequest?: BackgroundRequestContract;
+	/**
+	 * Set by the registry while this agent waits for the user's answer to a prompt relayed to the main
+	 * session (an approval or a question). A running request that carries it is shown as needing input.
+	 */
+	needsInput?: unknown;
 }
 
 /** The job-manager fields a request is read from. */
@@ -199,7 +204,9 @@ export function backgroundRequestOfAgent(ref: BackgroundRequestAgentLike): Backg
 	const fromRegistry: BackgroundRequestStatus =
 		ref.status === "running" ? "running" : ref.status === "aborted" ? "cancelled" : "completed";
 	// A killed agent is cancelled whatever its job reported on the way down.
-	const status = ref.status === "aborted" ? "cancelled" : backgroundRequestStatus(contract?.status, fromRegistry);
+	const reported = ref.status === "aborted" ? "cancelled" : backgroundRequestStatus(contract?.status, fromRegistry);
+	// Waiting on the user outranks "running": the request is stalled until the relayed prompt is answered.
+	const status = reported === "running" && ref.needsInput !== undefined ? "needs_input" : reported;
 	const displayName =
 		ref.displayName && ref.displayName !== "tan" && ref.displayName !== ref.id ? ref.displayName : "";
 	const title =
@@ -253,6 +260,7 @@ export function collectBackgroundRequests(input: {
 		// The job row is the fresher fact once it settles; a killed agent is cancelled either way.
 		if (jobStatus !== "running" && status !== "cancelled") status = jobStatus;
 		if (ref?.status === "aborted") status = "cancelled";
+		if (status === "running" && ref?.needsInput !== undefined) status = "needs_input";
 		const title =
 			(contract?.title || job.title ? backgroundRequestTitle({ title: contract?.title ?? job.title }) : undefined) ??
 			(job.label ? backgroundRequestTitle({ label: job.label }) : undefined) ??
