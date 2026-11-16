@@ -328,6 +328,11 @@ async function runFactExtraction(beam: BeamMemoryState, memoryId: string, conten
 	} catch {
 		// Background fact extraction is best-effort and never surfaces to the caller.
 	}
+	// A cancelled owner keeps the entry: it was handed to the next owner of the bank, and a
+	// model call that returns after the cancellation must not look like finished work.
+	if (beam.ownerSignal?.aborted !== true && beam.pendingFactExtractions?.get(memoryId) === content) {
+		beam.pendingFactExtractions.delete(memoryId);
+	}
 }
 
 /**
@@ -339,8 +344,9 @@ async function runFactExtraction(beam: BeamMemoryState, memoryId: string, conten
  * re-entered inside the task because the AsyncLocalStorage scope set by
  * `Mnemopi.#withRuntimeOptions` has already exited by the time the task runs.
  */
-function scheduleFactExtraction(beam: BeamMemoryState, memoryId: string, content: string): void {
+export function scheduleFactExtraction(beam: BeamMemoryState, memoryId: string, content: string): void {
 	if (content.trim() === "") return;
+	beam.pendingFactExtractions?.set(memoryId, content);
 	const runtimeOptions = getMnemopiRuntimeOptions();
 	const task = withMnemopiRuntimeOptions(runtimeOptions, () => runFactExtraction(beam, memoryId, content));
 	const pending = beam.pendingExtractions;

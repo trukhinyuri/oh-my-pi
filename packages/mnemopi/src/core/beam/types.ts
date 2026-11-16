@@ -110,6 +110,11 @@ export interface BeamMemoryState {
 	readonly ownerSignal?: AbortSignal;
 	/** Tracks in-flight background fact-extraction tasks scheduled by `remember(..., { extract: true })`. */
 	pendingExtractions?: Set<Promise<void>>;
+	/**
+	 * Memory id → text of every fact extraction that has not produced its facts yet. An owner
+	 * that is cancelled hands these to the next owner instead of dropping them.
+	 */
+	pendingFactExtractions?: Map<string, string>;
 }
 
 export interface AnnotationWriteOptions {

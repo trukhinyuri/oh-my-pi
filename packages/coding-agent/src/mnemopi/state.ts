@@ -208,6 +208,12 @@ export interface MnemopiScopedMemoryHit {
 
 type MnemopiRetentionMessage = { role: string; content: string };
 
+/**
+ * How long a budget-capped dispose waits for already-queued retention to hand its writes to the
+ * next owner of the bank. That step does no I/O waits, so this only bounds an unexpected hang.
+ */
+const DEFERRED_RETENTION_GRACE_MS = 250;
+
 interface MnemopiRetentionCursorRow {
 	content: string;
 	sourceId: string | null;
@@ -1107,13 +1113,17 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 * `timeoutMs` caps both synchronous SQLite lock waits during final retention
 	 * and the asynchronous consolidation drain (the user-visible `/quit`,
 	 * `/exit`, and print paths pass this so disposal stays within their shutdown
-	 * budget). When the cap is hit, dispose returns immediately and detaches the
-	 * still-in-flight consolidate; the SQLite handles are closed in the
+	 * budget). When the cap is hit, dispose hands every retain that has not
+	 * written its row (and every fact extraction still waiting on its model) to
+	 * the next owner of the bank — a file next to the bank database, applied when
+	 * the bank is next opened — then returns and detaches the still-in-flight
+	 * consolidate; the SQLite handles are closed in the
 	 * background once the consolidate settles so writes never race a closed handle,
 	 * and the session releases its embedding-client lease without another drain.
 	 * Other live sessions keep shared transports alive. Releasing the final lease
 	 * disconnects this process and may interrupt its remaining embeddings; stored
-	 * working-memory rows remain durable and machine-shared servers are not stopped.
+	 * working-memory rows remain durable, the next open re-derives their missing
+	 * vectors, and machine-shared servers are not stopped.
 	 */
 	#boundOwnedBusyTimeout(timeoutMs: number): void {
 		// SQLite lock waits block the JS thread, so a Promise race cannot interrupt
@@ -1158,17 +1168,29 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 					? await Promise.race([consolidatePromise.then(() => true), Bun.sleep(remainingMs).then(() => false)])
 					: false;
 			if (!completed) {
-				// Cancel this owner's queued/preparing operations before its embedding
-				// lease can be released. Do not drain another session's shared-DB queue.
-				for (const memory of scoped.owned) memory.cancelPendingOperations();
+				// Stop this owner's queued/preparing operations before its embedding
+				// lease can be released, without draining another session's shared-DB
+				// queue. Retains that have not written their row and fact extractions
+				// still waiting on a model are first written next to the bank, and the
+				// next session that opens the bank finishes them: the process usually
+				// exits right after this returns, so nothing may live only in memory.
+				for (const memory of scoped.owned) memory.deferPendingOperations();
+				// Retention that was still queued behind a cancelled write (the final
+				// transcript behind an agent_end retain) has not reached the bank yet.
+				// It no longer waits on anything — its write is handed over as well —
+				// so let it run before returning. The grace bounds a retention step
+				// that hangs for another reason.
+				await Promise.race([this.#retentionSerial.run(async () => {}), Bun.sleep(DEFERRED_RETENTION_GRACE_MS)]);
 				logger.warn("Mnemopi: consolidate-on-dispose exceeded shutdown budget; detaching to background.", {
 					timeoutMs,
+					deferredOperations: scoped.owned.reduce((total, memory) => total + memory.deferredOperationCount, 0),
 				});
 				// Defer close until the in-flight consolidate settles so SQLite
 				// writes don't race a closed handle. If the process exits first,
 				// the OS reclaims the handles. The final session's lease release
 				// may interrupt pending embeddings, but another live session
-				// retains the shared transport until its own teardown.
+				// retains the shared transport until its own teardown; the next
+				// open of the bank re-derives every vector a stored row is missing.
 				void consolidatePromise.finally(closeOwned);
 				return;
 			}

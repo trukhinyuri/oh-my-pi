@@ -20,6 +20,7 @@
 - A timed `wait` (`delayMs` / `until`) no longer fails with "A wake is already scheduled … End the turn": a new request replaces the pending wake (one wake per session, the newest request wins) and the result names the wake it replaced, saying when that wake was already due.
 - A timed `wait` in a session that cannot wake after its turn (subagents, plan mode) no longer refuses delays above `retry.maxDelayMs`: it holds the turn up to 4 minutes per call, reports the time held and left, and continues on the next `wait`; a finished background job still ends the hold early.
 
+- Fixed print-mode and `/quit` shutdown dropping the session transcript from memory when the Mnemopi bank was busy past the shutdown budget: unwritten retains are now handed to the next session that opens the bank
 - A running session (and any subagent it spawns) keeps its model after keys are added to or removed from its provider, or a login is replaced: the next turn rediscovers that provider and continues instead of failing with "The captured model authority is obsolete" until a manual `/models` refresh. A model the rediscovered catalog no longer lists is still refused.
 - A model of a provider with no credential at all now reports a missing key, so a session or subagent takes its authenticated fallback model instead of failing with "The captured model authority is obsolete".
 - Council stages no longer die with their configured provider: a stage tries its explicit model, then the active preset's role chain, skips a route that just failed, and reports the fallback in `degraded`.

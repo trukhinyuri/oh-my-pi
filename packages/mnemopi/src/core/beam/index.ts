@@ -131,6 +131,7 @@ export class BeamMemory implements BeamMemoryState {
 	readonly caches: BeamCaches;
 	readonly config: BeamConfig;
 	readonly pendingExtractions: Set<Promise<void>> = new Set();
+	readonly pendingFactExtractions: Map<string, string> = new Map();
 	#closed = false;
 
 	constructor(options?: BeamMemoryOptions);
