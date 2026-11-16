@@ -211,6 +211,7 @@ export function unresolvedPlaceholderToolError(tokens: readonly string[]): strin
 		`Tool call not run: its arguments hold ${tokens.length === 1 ? "a redaction placeholder" : "redaction placeholders"} this session cannot resolve to a value: ${list}.`,
 		"The value behind a placeholder is known only after this session has read it, and it has not (for example after a restart).",
 		"Read the source of that value again — the file or command output it came from — so the session sees it, then repeat the call with the same placeholder. If you cannot find the source, ask the user for the value.",
+		"If the token is meant as literal text (an example in a file, a quote from another transcript), write the call so it does not contain the whole token, for example split in two parts or described in words.",
 	].join(" ");
 }
 

@@ -183,8 +183,13 @@ export function redactJudgmentRequest<Q extends Questions>(
 			let changed = false;
 			for (const [label, criterion] of Object.entries(question.criteria)) {
 				const shown = redact(label);
-				// Two labels may not merge: one that would collide keeps its own text.
-				const key = shown !== label && !(shown in criteria) && !(shown in question.criteria) ? shown : label;
+				// Two labels may not merge, and a redacted label never goes out raw: one that would collide gets a
+				// numbered redacted form, which maps back to the caller's label like any other.
+				let key = label;
+				if (shown !== label) {
+					key = shown;
+					for (let n = 2; key in criteria || key in question.criteria; n++) key = `${shown} (${n})`;
+				}
 				const text = typeof criterion === "string" ? redact(criterion) : criterion;
 				if (key !== label) {
 					labels ??= new Map();

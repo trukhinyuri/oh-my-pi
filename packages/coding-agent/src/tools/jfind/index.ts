@@ -138,7 +138,9 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 				extraKeywords: params.grep_keywords,
 				judge,
 				verifyJudge,
-				spotlight: experiment ? { client: experiment.client, thinking: experiment.thinking } : undefined,
+				spotlight: experiment
+					? { client: experiment.client, thinking: experiment.thinking, redact: this.session.redactForModel }
+					: undefined,
 				includeHidden: false,
 				signal,
 				deadline,

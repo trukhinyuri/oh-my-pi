@@ -351,6 +351,49 @@ describe("side-channel model calls pass the session's secret boundary", () => {
 		expect(judgment.redactJudgmentRequest(plain, redact).request).toBe(plain);
 	});
 
+	it("gives colliding redacted labels a numbered form instead of sending one raw", () => {
+		const secrets = obfuscator();
+		const redact = (text: string): string => secrets.obfuscate(text);
+		const shown = secrets.obfuscate(`x ${PLAIN}`);
+		// The caller offers the raw label and its already-redacted twin at once.
+		const request = {
+			state: "",
+			questions: {
+				pick: {
+					type: "choice" as const,
+					instructions: "Pick one.",
+					criteria: { [shown]: null, [`x ${PLAIN}`]: null },
+				},
+			},
+		};
+
+		const redacted = judgment.redactJudgmentRequest(request, redact);
+
+		expect(hasRaw(redacted.request)).toBe(false);
+		const keys = Object.keys(redacted.request.questions.pick.criteria);
+		expect(keys).toEqual([shown, `${shown} (2)`]);
+		const answered = redacted.restore({
+			api: "stub",
+			provider: "stub",
+			model: "stub",
+			usage: {} as never,
+			answers: {
+				pick: {
+					type: "choice",
+					choice: `${shown} (2)`,
+					probabilities: { [shown]: 0.2, [`${shown} (2)`]: 0.8 },
+					confidence: 0.8,
+				},
+			} as never,
+		});
+		expect(answered.answers.pick).toEqual({
+			type: "choice",
+			choice: `x ${PLAIN}`,
+			probabilities: { [shown]: 0.2, [`x ${PLAIN}`]: 0.8 },
+			confidence: 0.8,
+		} as never);
+	});
+
 	it("redacts auto-parallel and auto-prewalk input before it is segmented and cut", async () => {
 		const secrets = obfuscator();
 		const redact = (text: string): string => secrets.obfuscate(text);
