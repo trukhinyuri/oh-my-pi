@@ -8125,6 +8125,15 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (lower === "fork" || lower.startsWith("fork ")) {
 			const forkArgs = parseBackgroundRequestArgs(raw.slice(4));
 			let work = forkArgs.work;
+			// The mode gates answer first and at once: a request Plan or Vibe refuses is never asked about.
+			if (this.planModeEnabled || this.planModePaused) {
+				this.#warnPlanModeBlocks();
+				return false;
+			}
+			if (overlayAdmission(this.#baseMode(), "multitask") === "suspend") {
+				this.showWarning("Exit vibe mode first.");
+				return false;
+			}
 			if (!work && !input?.images?.length) {
 				// Never invent the work: ask for it, and start nothing when no answer is given.
 				work =
@@ -8133,14 +8142,6 @@ export class InteractiveMode implements InteractiveModeContext {
 					this.showStatus("No background request started. Usage: /multitask fork <work> (or /bg <work>).");
 					return false;
 				}
-			}
-			if (this.planModeEnabled || this.planModePaused) {
-				this.#warnPlanModeBlocks();
-				return false;
-			}
-			if (overlayAdmission(this.#baseMode(), "multitask") === "suspend") {
-				this.showWarning("Exit vibe mode first.");
-				return false;
 			}
 			if (!this.multitaskModeEnabled) {
 				await this.#enterMultitaskMode();
