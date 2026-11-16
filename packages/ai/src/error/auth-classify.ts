@@ -1,13 +1,5 @@
 import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
-import {
-	classify,
-	Flag,
-	is,
-	isAccountPolicyError,
-	isClinePassSurfaceGateMessage,
-	isOAuthExpiry,
-	isUsageLimit,
-} from "./flags";
+import { classify, Flag, is, isClinePassSurfaceGateMessage, isOAuthExpiry } from "./flags";
 import { OAuthError } from "./oauth";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./rate-limit";
 
