@@ -43,6 +43,7 @@ import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isRecord, logger, prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { countFramingTokens } from "../output-budget";
 import { type AgentTelemetry, instrumentedCompleteSimple } from "../telemetry";
 import { ThinkingLevel } from "../thinking";
 import { Tokenizer } from "../tokenizer";
@@ -2296,6 +2297,12 @@ export async function compact(
 					?.retained;
 			}
 			const nativeMessages = preparedContext.messages;
+			// The same for every fold: each one sends this system prompt, these tool
+			// declarations and these instructions; only the messages change.
+			const fixedInput = withLoopPhase(
+				"compaction.estimate",
+				() => countFramingTokens(preparedContext, tokenizer) + tokenizer.countTokens(instructions),
+			);
 			let start = 0;
 			let safeCut = nativeMessages.length;
 			let chunkSize = safeCut;
@@ -2331,20 +2338,24 @@ export async function compact(
 							: (nativeMessages.slice(0, safeCut).findLast(message => message.role !== "toolResult")
 									?.timestamp ?? Number.NEGATIVE_INFINITY);
 				try {
+					// Counted in slices: a long transcript is megabytes of text, and
+					// this runs on the thread that draws the UI.
 					const estimatedInput =
-						tokenizer.countMessages(context.messages) +
-						tokenizer.countTokens([
-							...(context.systemPrompt ?? []),
-							JSON.stringify(context.tools ?? []),
-							JSON.stringify(context.inactiveTools ?? []),
-							instructions,
-						]);
+						fixedInput + (await tokenizer.countMessagesYielding(context.messages, undefined, signal));
 					// This is a local estimate, not a provider token-count guarantee.
-					// A real overflow below this budget takes the same shrinking path.
+					// Over the budget it folds a smaller prefix first, as a real
+					// overflow below this budget does; a single unit that cannot fit
+					// fails without a request.
 					if (contextWindow > 0 && estimatedInput > inputBudget) {
-						throw new Error(
-							`Anthropic compaction prompt is too long: estimated ${estimatedInput} tokens > ${inputBudget} input budget`,
-						);
+						const nextCut = smallerCut();
+						if (nextCut === undefined) {
+							throw new Error(
+								`Anthropic compaction prompt is too long: estimated ${estimatedInput} tokens > ${inputBudget} input budget`,
+							);
+						}
+						safeCut = nextCut;
+						chunkSize = safeCut - start;
+						continue;
 					}
 					signal?.throwIfAborted();
 					const remote = await requestAnthropicNativeCompaction(

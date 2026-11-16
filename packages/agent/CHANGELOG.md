@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Anthropic native compaction no longer fails on a session with many tools ("prompt is too long: estimated … tokens") or freezes the UI for seconds while sizing the request: tool definitions are counted as declared, and a long transcript is counted in slices.
 - Anthropic native compaction includes request controls placed before retained turns, preserves full-prefix coverage through overflow folds, and avoids splitting tool calls from their results.
 - The native compaction host supplies both prefix and retained messages from one provider transformation. Date/cwd reminders follow their journal anchors into the summarized prefix or retained tail, preserving controls even when a reminder falls exactly at the cut.
 

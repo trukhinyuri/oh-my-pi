@@ -143,13 +143,27 @@ function countPromptTokens(context: Context, tokenizer: Tokenizer): number {
 	return anchor.tokens + withMargin(tail) + (messages.length - anchor.index - 1) * MESSAGE_FRAMING_TOKENS;
 }
 
-function countContextTokens(context: Context, tokenizer: Tokenizer): number {
+/**
+ * Tokens of the request framing a provider bills beside the messages: the
+ * system prompt and every tool declaration (name, description, parameter
+ * schema). Only those declared fields are counted. The agent loop spreads live
+ * tool objects into the context, so their execution state (a session, an
+ * extension runner, caches) rides along without ever reaching the wire;
+ * serializing a whole tool object counts megabytes of it per tool.
+ */
+export function countFramingTokens(
+	context: Pick<Context, "systemPrompt" | "tools" | "inactiveTools">,
+	tokenizer: Tokenizer,
+): number {
 	const { systemPrompt, tools, inactiveTools } = context;
 	return (
 		countFraming(systemPrompt, tokenizer, () => [...(systemPrompt ?? [])]) +
 		countFraming(tools, tokenizer, () => toolFragments(tools ?? [])) +
 		// Anthropic replays retired tool definitions, so they are prompt too.
-		countFraming(inactiveTools, tokenizer, () => toolFragments(inactiveTools ?? [])) +
-		tokenizer.countMessages(context.messages)
+		countFraming(inactiveTools, tokenizer, () => toolFragments(inactiveTools ?? []))
 	);
+}
+
+function countContextTokens(context: Context, tokenizer: Tokenizer): number {
+	return countFramingTokens(context, tokenizer) + tokenizer.countMessages(context.messages);
 }
