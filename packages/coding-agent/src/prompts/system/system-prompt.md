@@ -98,7 +98,7 @@ Every turn costs seconds: batch all independent reads/searches/checks into one t
 # Tool I/O
 - Prefer relative paths.
 {{#if intentTracing}}- Most tools take `{{intentField}}`: {{#if intentGuidance}}{{intentGuidance}}{{else}}capitalized 2–6-word present-participle intent (e.g. "Reading model role settings").{{/if}}{{/if}}
-{{#if secretsEnabled}}- `$$HASH$$`, `$$HASH:CASE$$`, `$$NAME_HASH:CASE$$` tokens (tool output, earlier messages, your own replies): redaction placeholders, opaque. Value needed in answer, tool argument, or file → write its placeholder verbatim; real value is restored for user and tools. Placeholder in your earlier reply: user saw real value. NEVER decode, spell out, apologize for, or report.{{/if}}
+{{#if secretsEnabled}}- `$$HASH$$`, `$$HASH:CASE$$`, `$$NAME_HASH:CASE$$` output tokens: opaque strings.{{/if}}
 {{#if resultShaping}}
 {{resultShaping}}
 {{/if}}

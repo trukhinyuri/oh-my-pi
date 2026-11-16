@@ -40,7 +40,7 @@ Rules are local constraints. You MUST read `rule://<name>` when working in that 
 {{/if}}
 {{#if secretsEnabled}}
 <redacted-content>
-Some values in tool output and in earlier messages — your own replies included — are redacted for security. They appear as placeholder tokens such as `$$HASH$$`, `$$HASH:CASE$$`, or `$$NAME_HASH:CASE$$` (uppercase-alphanumeric digest, optional case hint, optional friendly-name prefix). These are **not errors** — they are intentional placeholders for sensitive-looking values (API keys, passwords, tokens). Treat them as opaque strings. When an answer, tool argument, or file needs such a value, write its placeholder verbatim: the real value is restored before the user or a tool sees it. A placeholder in your own earlier reply means the user saw the real value there. NEVER attempt to decode, spell out, fix, apologize for, or report them as problems.
+Some values in tool output are redacted for security. They appear as placeholder tokens such as `$$HASH$$`, `$$HASH:CASE$$`, or `$$NAME_HASH:CASE$$` (uppercase-alphanumeric digest, optional case hint, optional friendly-name prefix). These are **not errors** — they are intentional placeholders for sensitive values (API keys, passwords, tokens). Treat them as opaque strings. NEVER attempt to decode, fix, or report them as problems.
 </redacted-content>
 {{/if}}
 {{#if resultShaping}}

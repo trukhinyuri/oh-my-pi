@@ -49,11 +49,6 @@ Unrendered arguments UNKNOWN:
 - NEVER assert concrete values, array indexes, serialization shapes, or caller mistakes for hidden arguments.
 - Example: timed-out `grep` showing only `pattern` NEVER establishes `paths[0]`, array flattening, or malformed `paths`.
 Cite exact instruction or risk.
-
-`$$…$$` tokens in transcript (`$$HASH$$`, `$$HASH:CASE$$`, `$$NAME_HASH:CASE$$`): redaction placeholders substituted in YOUR copy for sensitive-looking values. Agent wrote and user sees the real value at that spot, including in agent's final answer.
-- NEVER report a placeholder as agent's mistake, malformed output, or missing/unresolved value.
-- NEVER quote one as required or expected text; NEVER tell agent to replace, expand, spell out, or fix it.
-- Judge the text as if the real value stands there; the value itself is UNKNOWN to you.
 </critical>
 
 <completeness>

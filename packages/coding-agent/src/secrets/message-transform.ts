@@ -102,33 +102,6 @@ export function deobfuscateAssistantContent(
 }
 
 /**
- * Restore placeholders in the visible text of a finished assistant message, in
- * place, so the session's own copy — live state, persisted entry, every reader
- * of either — carries the values the user sees. Outbound replay re-obfuscates
- * assistant content, so the provider keeps receiving the placeholder form.
- *
- * Text only. Thinking and tool-call arguments stay byte-identical to what the
- * provider wrote: replay signatures are bound to them, and tool execution and
- * display restore arguments on their own copies.
- * @returns whether any text block changed
- */
-export function restoreAssistantTextInPlace(obfuscator: SecretObfuscator, message: AssistantMessage): boolean {
-	if (!obfuscator.hasSecrets()) return false;
-	let content: AssistantMessage["content"] | undefined;
-	for (let index = 0; index < message.content.length; index++) {
-		const block = message.content[index];
-		if (block.type !== "text") continue;
-		const text = obfuscator.deobfuscate(block.text);
-		if (text === block.text) continue;
-		content ??= message.content.slice();
-		content[index] = { ...block, text };
-	}
-	if (!content) return false;
-	message.content = content;
-	return true;
-}
-
-/**
  * Restore placeholders in model-authored argument values. Argument keys name
  * tool parameters and must remain unchanged.
  */
