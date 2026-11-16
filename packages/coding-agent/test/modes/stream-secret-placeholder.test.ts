@@ -26,6 +26,7 @@ const TOKEN_PIECE = /\$\$[A-Z0-9_]/;
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
+	delete process.env.OMP_PRINT_RESTORE_SECRETS;
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 	vi.restoreAllMocks();
 });
@@ -208,6 +209,8 @@ describe("streamed replies that echo a redaction placeholder", () => {
 	});
 
 	test("the JSON print-mode stream adds up to the restored reply", async () => {
+		// Captured stdout is not a terminal: ask for restored output the way a script would.
+		process.env.OMP_PRINT_RESTORE_SECRETS = "1";
 		const answer = `TOKENFILE=${VALUE} is the file.`;
 		const { session } = await streamingSession(token => `TOKENFILE=${token} is the file.`, 3);
 		const stdout: string[] = [];
