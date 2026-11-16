@@ -480,6 +480,21 @@ describe("Multitask Enter reaches the same session (T1, T2, T5)", () => {
 		});
 	}
 
+	for (const mode of ["steer", "background"] as const) {
+		it(`steers a message injected by an extension or host into the running session and never forks it (enterWhileBusy: ${mode})`, async () => {
+			// What `pi.sendUserMessage` and a protocol host use: the session API, not the composer.
+			enterWhileBusy = mode;
+			const f = await fixture();
+			inputHarness(f);
+			f.session.setMultitaskModeState({ enabled: true });
+			f.agent.state.isStreaming = true;
+			await f.session.sendUserMessage("Stop waves 1-3.", { deliverAs: "steer" });
+			expect(f.register).not.toHaveBeenCalled();
+			expect(f.session.getQueuedMessages().steering).toEqual(["Stop waves 1-3."]);
+			expect(f.abort).not.toHaveBeenCalled();
+		});
+	}
+
 	it("takes a queued, not-yet-read message back into the editor with the dequeue action (T11)", async () => {
 		const f = await fixture();
 		const h = inputHarness(f);
