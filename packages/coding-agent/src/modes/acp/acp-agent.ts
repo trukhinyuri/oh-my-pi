@@ -80,6 +80,7 @@ import { normalizePlanTitle, type PlanApprovalDetails, resolveApprovedPlan } fro
 import { autosaveApprovedPlan } from "../../plan-mode/plan-autosave";
 import { restoreMessagesForUser } from "../../secrets/message-transform";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
+import { UserFacingEvents } from "../../session/user-facing-events";
 import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "../../session/messages";
 import type { UsageStatistics } from "../../session/session-entries";
@@ -1370,8 +1371,11 @@ export class AcpAgent implements Agent {
 					promise: pendingPrompt.promise,
 				};
 
+				// The client shows these updates to its user: map copies with redaction
+				// placeholders restored. The session's own events keep them.
+				const promptEvents = new UserFacingEvents(record.session);
 				record.promptTurn.unsubscribe = record.session.subscribe(event => {
-					this.#trackPromptEvent(record, event);
+					promptEvents.deliver(event, shown => this.#trackPromptEvent(record, shown));
 				});
 
 				// Cancelled before the turn ever started (dispatch window or
@@ -2170,8 +2174,10 @@ export class AcpAgent implements Agent {
 		// reconfiguration's `refreshMCPTools` rebuild renders its instructions.
 		session.setMcpServerInstructionsSource(() => record.mcpManager?.getServerInstructions());
 		try {
+			// Its own view: this subscription and the prompt's each see every event once.
+			const lifetimeEvents = new UserFacingEvents(session);
 			const unsubscribeEvents = session.subscribe(event => {
-				this.#handleLifetimeEvent(record, event);
+				lifetimeEvents.deliver(event, shown => this.#handleLifetimeEvent(record, shown));
 			});
 			record.lifetimeUnsubscribe = unsubscribeEvents;
 			await this.#configureExtensions(record);

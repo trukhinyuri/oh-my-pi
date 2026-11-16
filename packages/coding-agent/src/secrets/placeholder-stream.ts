@@ -195,8 +195,9 @@ export interface RestoredStreamEvent extends StreamUpdate {
 }
 
 /**
- * Restores placeholders in one streaming assistant message for listeners that
- * build the reply from `text_delta` events or render the partial message.
+ * Restores placeholders in one streaming assistant message for a consumer that
+ * shows it to a user: one that builds the reply from `text_delta` events or
+ * renders the partial message. The session's own event stream is not touched.
  *
  * Only answer text is restored. Thinking and tool-call deltas pass through as
  * the provider wrote them, matching the finished message (see
@@ -262,20 +263,24 @@ export class AssistantStreamRestorer {
 
 	/**
 	 * The stream closed. Returns one `text_delta` per block that still held
-	 * text because its `text_end` never arrived (an aborted stream).
+	 * text because its `text_end` never arrived (an aborted stream). Each frame
+	 * carries `message` as the user reads it once every block is flushed, so no
+	 * frame shows a placeholder the stream could resolve.
 	 */
 	finish(message: AssistantMessage): StreamUpdate[] {
-		const flushed: StreamUpdate[] = [];
+		const tails: Array<[contentIndex: number, tail: string]> = [];
 		for (const [contentIndex, block] of this.#blocks) {
 			const tail = block.restorer.flush();
 			if (!tail) continue;
 			block.text += tail;
-			flushed.push({
-				assistantMessageEvent: { type: "text_delta", contentIndex, delta: tail, partial: message },
-				message,
-			});
+			tails.push([contentIndex, tail]);
 		}
-		return flushed;
+		if (tails.length === 0) return [];
+		const shown = this.#shown(message);
+		return tails.map(([contentIndex, delta]) => ({
+			assistantMessageEvent: { type: "text_delta", contentIndex, delta, partial: shown },
+			message: shown,
+		}));
 	}
 
 	#block(contentIndex: number): StreamedBlock {

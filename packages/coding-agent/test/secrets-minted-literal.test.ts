@@ -7,6 +7,7 @@ import { describe, expect, it } from "bun:test";
 import type { Message } from "@oh-my-pi/pi-ai";
 import { buildShareSnapshot } from "@oh-my-pi/pi-coding-agent/export/share";
 import { builtinCredentialSecretEntries, SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
+import { LiteralIndex } from "@oh-my-pi/pi-coding-agent/secrets/literal-index";
 import { obfuscateMessages } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 
@@ -151,5 +152,123 @@ describe("values minted by a regex are redacted wherever they occur", () => {
 
 		expect(hasRaw(JSON.stringify(snapshot))).toBe(false);
 		expect(JSON.stringify(entries)).toContain(BEARER);
+	});
+});
+
+describe("LiteralIndex", () => {
+	it("finds occurrences left to right, the longest at each start, without overlap", () => {
+		const index = new LiteralIndex();
+		for (const literal of ["abcdefgh", "abcdefgh1234", "zzzzyyyy0", "12345678"])
+			expect(index.add(literal)).toBe(true);
+		expect(index.add("abcdefgh")).toBe(false);
+		expect(index.add("short")).toBe(false);
+		expect(index.size).toBe(4);
+		expect(index.added).toEqual(["abcdefgh", "abcdefgh1234", "zzzzyyyy0", "12345678"]);
+
+		const text = "x abcdefgh1234 y abcdefgh z abcdefgh12345678 zzzzyyyy0";
+		expect(index.matches(text).map(match => [text.slice(match.start, match.end), match.literal])).toEqual([
+			["abcdefgh1234", "abcdefgh1234"],
+			["abcdefgh", "abcdefgh"],
+			// The longer literal wins at its start; the rest of the run is scanned after it.
+			["abcdefgh1234", "abcdefgh1234"],
+			["zzzzyyyy0", "zzzzyyyy0"],
+		]);
+		expect(index.occursIn("nothing here to find at all")).toBe(false);
+		expect(index.occursIn("tail 12345678")).toBe(true);
+		expect(index.occursIn("1234567")).toBe(false);
+		expect(new LiteralIndex().matches(text)).toEqual([]);
+	});
+
+	it("agrees with a literal-by-literal search on random text", () => {
+		let seed = 0x51f15e;
+		const next = (bound: number): number => {
+			seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+			return seed % bound;
+		};
+		const word = (length: number): string => {
+			let out = "";
+			while (out.length < length) out += "abcd01"[next(6)];
+			return out;
+		};
+		for (let round = 0; round < 300; round++) {
+			const index = new LiteralIndex();
+			const literals = Array.from({ length: 1 + next(12) }, () => word(8 + next(5)));
+			for (const literal of literals) index.add(literal);
+			let text = "";
+			for (let part = 0; part < 30; part++)
+				text += next(3) === 0 ? literals[next(literals.length)] : word(1 + next(9));
+			// Reference: at each position the longest literal that starts there, then skip past it.
+			const expected: string[] = [];
+			for (let at = 0; at < text.length;) {
+				const hit = literals.filter(literal => text.startsWith(literal, at)).sort((a, b) => b.length - a.length)[0];
+				if (hit === undefined) {
+					at++;
+					continue;
+				}
+				expected.push(`${at}:${hit}`);
+				at += hit.length;
+			}
+			expect(index.matches(text).map(match => `${match.start}:${match.literal}`)).toEqual(expected);
+			expect(index.occursIn(text)).toBe(expected.length > 0);
+		}
+	});
+});
+
+describe("minting many values stays near the cost of not minting", () => {
+	// Before the index: one sorted list and three detector regexes were rebuilt per
+	// mint and the text was swept once per value — 20 s for the first case and 83 s
+	// for the second on the same machine. The bounds are loose on purpose.
+	let seed = 12345;
+	const next = (): number => {
+		seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
+		return seed;
+	};
+	const token = (): string => {
+		let out = "";
+		while (out.length < 28) out += next().toString(36);
+		return out.slice(0, 28);
+	};
+	const words = ["function", "return", "const", "import", "value", "export", "string", "number", "await", "session"];
+	let prose = "";
+	while (prose.length < 1_000_000) prose += words[next() % words.length] + (next() % 9 === 0 ? "\n" : " ");
+
+	it("redacts a 1 MB tool result holding 1000 distinct tokens in bounded time", () => {
+		const tokens = Array.from({ length: 1000 }, token);
+		let log = "";
+		for (let i = 0; i < tokens.length; i++) {
+			log += `${prose.slice(i * 1000, (i + 1) * 1000)}\nAuthorization: Bearer ${tokens[i]}\nagain ${tokens[i]}\n`;
+		}
+		const secrets = new SecretObfuscator(builtinCredentialSecretEntries(), KEY);
+
+		const started = performance.now();
+		const out = obfuscateMessages(secrets, [text("toolResult", log)]);
+		const elapsed = performance.now() - started;
+
+		const sent = textOf(out[0]);
+		expect(tokens.some(value => sent.includes(value))).toBe(false);
+		expect(elapsed).toBeLessThan(8000);
+	});
+
+	it("mints 3000 values one call at a time in bounded time, and re-sends clean history cheaply", () => {
+		const secrets = new SecretObfuscator(builtinCredentialSecretEntries(), KEY);
+		const tokens = Array.from({ length: 3000 }, token);
+
+		const started = performance.now();
+		for (const value of tokens) secrets.obfuscate(`Authorization: Bearer ${value}`);
+		const minting = performance.now() - started;
+
+		const history = Array.from({ length: 200 }, (_, i) =>
+			text("user", `${prose.slice(i * 5000, i * 5000 + 5000)} #${i}`),
+		);
+		obfuscateMessages(secrets, history);
+		secrets.obfuscate(`Authorization: Bearer ${token()}`);
+		const resendStarted = performance.now();
+		const resent = obfuscateMessages(secrets, history);
+		const resend = performance.now() - resendStarted;
+
+		expect(resent).toBe(history);
+		expect(secrets.obfuscate(`bare ${tokens[1500]} here`)).not.toContain(tokens[1500]!);
+		expect(minting).toBeLessThan(8000);
+		expect(resend).toBeLessThan(2000);
 	});
 });

@@ -23,6 +23,7 @@ import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
 import { restoreTextForUser } from "../secrets/message-transform";
 import { isSilentAbort } from "../session/messages";
+import { UserFacingEvents } from "../session/user-facing-events";
 import { flushTelemetryExport } from "../telemetry-export";
 import { parseSlashCommand, parseSubcommand } from "../slash-commands/helpers/parse";
 import type { SlashCommandRuntime } from "../slash-commands/types";
@@ -403,11 +404,14 @@ async function runPrintModeCore(
 		writeStderrLine(`Warning: ${formatPersistenceNotice(notice)}`);
 	});
 
+	// The JSON stream is read by the user (or a host showing it to one): frames
+	// carry real values. The session's own events keep redaction placeholders.
+	const userEvents = new UserFacingEvents(session);
 	// Always subscribe to enable session persistence via _handleAgentEvent
 	session.subscribe(event => {
 		// In JSON mode, output all events
 		if (mode === "json") {
-			stdout.writeLine(`${JSON.stringify(printableEvent(event))}\n`);
+			userEvents.deliver(event, shown => stdout.writeLine(`${JSON.stringify(printableEvent(shown))}\n`));
 		} else if (
 			event.type === "notice" &&
 			(event.source === CREDENTIAL_DISABLED_NOTICE_SOURCE ||

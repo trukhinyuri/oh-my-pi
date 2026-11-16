@@ -1,6 +1,7 @@
 // A reply that echoes a redaction placeholder, streamed in small deltas. ACP
 // clients, RPC/JSON stream readers and the TUI build what the user sees from
-// the stream, so the stream must add up to the restored text.
+// the stream, so what they are shown must add up to the restored text — while
+// the session's own event stream keeps the placeholder.
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -14,6 +15,7 @@ import { mapAgentSessionEventToAcpSessionUpdates } from "../../src/modes/acp/acp
 import { runPrintMode } from "../../src/modes/print-mode";
 import { createAgentSession } from "../../src/sdk";
 import type { AgentSessionEvent } from "../../src/session/agent-session";
+import { UserFacingEvents } from "../../src/session/user-facing-events";
 import { SessionManager } from "../../src/session/session-manager";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
@@ -116,15 +118,23 @@ function textOf(message: unknown): string {
 	return content.flatMap(block => (block.type === "text" ? [block.text as string] : [])).join("");
 }
 
+/**
+ * `bus` is what every subscriber of the session receives; `events` is what a
+ * user-facing consumer (JSON writer, RPC output, ACP mapper, terminal) shows,
+ * through its own {@link UserFacingEvents}.
+ */
 async function runAndCollect(reply: (token: string) => string, size: number) {
 	const { session, sent } = await streamingSession(reply, size);
+	const bus: AgentSessionEvent[] = [];
 	const events: AgentSessionEvent[] = [];
+	const userEvents = new UserFacingEvents(session);
 	session.subscribe(event => {
-		events.push(event);
+		bus.push(event);
+		userEvents.deliver(event, shown => events.push(shown));
 	});
 	await session.prompt(`Reply with exactly: TOKENFILE=${VALUE}`);
 	await session.waitForIdle();
-	return { session, sent, events };
+	return { session, sent, events, bus };
 }
 
 function streamedDeltas(events: AgentSessionEvent[]): string[] {
@@ -139,7 +149,11 @@ describe("streamed replies that echo a redaction placeholder", () => {
 	for (const size of [1, 2, 3, 7, 64]) {
 		test(`text deltas of ${size} characters add up to the restored reply`, async () => {
 			const answer = `TOKENFILE=${VALUE} is the file.`;
-			const { events, sent } = await runAndCollect(token => `TOKENFILE=${token} is the file.`, size);
+			const { events, sent, bus } = await runAndCollect(token => `TOKENFILE=${token} is the file.`, size);
+
+			// The session's own stream is untouched: its deltas spell the placeholder.
+			expect(streamedDeltas(bus).join("")).toMatch(PLACEHOLDER);
+			expect(streamedDeltas(bus).join("")).not.toContain(VALUE);
 
 			// The provider was sent the placeholder, never the value.
 			expect(sent.join("")).not.toContain(VALUE);

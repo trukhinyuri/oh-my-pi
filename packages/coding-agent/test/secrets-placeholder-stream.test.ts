@@ -4,7 +4,11 @@
 import { describe, expect, it } from "bun:test";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { deobfuscateCompactionSummary } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
-import { PlaceholderStreamRestorer } from "@oh-my-pi/pi-coding-agent/secrets/placeholder-stream";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import {
+	AssistantStreamRestorer,
+	PlaceholderStreamRestorer,
+} from "@oh-my-pi/pi-coding-agent/secrets/placeholder-stream";
 
 const VALUE = "file_271_fixture.txt";
 
@@ -148,6 +152,40 @@ describe("PlaceholderStreamRestorer", () => {
 		const plain = { summary: "Nothing redacted here.", firstKeptEntryId: "entry-1", tokensBefore: 10 };
 		expect(deobfuscateCompactionSummary(obfuscator, plain)).toBe(plain);
 		expect(deobfuscateCompactionSummary(undefined, result)).toBe(result);
+	});
+
+	it("flushes a stream that closed mid-block with frames that show no resolvable placeholder", () => {
+		const { obfuscator, placeholder } = fixture();
+		const stream = new AssistantStreamRestorer(token => obfuscator.deobfuscate(token));
+		const raw = `TOKENFILE=${placeholder} costs $`;
+		const partial = {
+			role: "assistant",
+			content: [{ type: "text", text: raw }],
+		} as unknown as AssistantMessage;
+		const shownDeltas: string[] = [];
+		for (let at = 0; at < raw.length; at += 5) {
+			const delta = raw.slice(at, at + 5);
+			const shown = stream.apply({ type: "text_delta", contentIndex: 0, delta, partial }, partial);
+			shownDeltas.push(
+				shown && shown.assistantMessageEvent.type === "text_delta" ? shown.assistantMessageEvent.delta : delta,
+			);
+		}
+		// No `text_end`: the provider's `done`/`error` closes the stream with a `$` still held.
+		const flushed = stream.finish(partial);
+
+		expect(flushed.length).toBe(1);
+		const frame = flushed[0]!;
+		expect(frame.assistantMessageEvent.type === "text_delta" ? frame.assistantMessageEvent.delta : "").toBe("$");
+		expect(shownDeltas.join("") + "$").toBe(`TOKENFILE=${VALUE} costs $`);
+		// The frame's message and partial are what the user reads, not the provider's raw partial.
+		for (const message of [
+			frame.message,
+			frame.assistantMessageEvent.type === "text_delta" ? frame.assistantMessageEvent.partial : undefined,
+		]) {
+			expect(message?.content).toEqual([{ type: "text", text: `TOKENFILE=${VALUE} costs $` }]);
+		}
+		expect(partial.content).toEqual([{ type: "text", text: raw }]);
+		expect(stream.finish(partial)).toEqual([]);
 	});
 
 	it("stays linear on a long run that never closes", () => {

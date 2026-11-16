@@ -21,6 +21,7 @@ import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, Snowflake, toError } from "@oh-my-pi/pi-utils";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
+import { UserFacingEvents } from "../../session/user-facing-events";
 import {
 	deobfuscateCompactionSummary,
 	restoreMessagesForUser,
@@ -1044,8 +1045,8 @@ function parseValueDialogResponse(
 }
 
 /**
- * Whether read commands return the stored form of the transcript, redaction
- * placeholders included. A client that relays replies to other models or posts
+ * Whether read commands and event frames keep the stored form of the
+ * transcript, redaction placeholders included. A client that relays replies to other models or posts
  * them onward (a council persona run) sets `OMP_RPC_KEEP_PLACEHOLDERS`; every
  * other client is a host UI showing the transcript to its user, and gets the
  * values restored in the copies it is sent.
@@ -1830,8 +1831,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	});
 
 	// Output all agent events as JSON; prompt results follow the frame that settled them.
+	// Frames go to a host UI, so they carry real values unless the client keeps
+	// placeholders; the observers below read the session's own events.
+	const userEvents = new UserFacingEvents(session);
 	session.subscribe(event => {
-		sessionEvents.forward(event);
+		if (keepPlaceholders) sessionEvents.forward(event);
+		else userEvents.deliver(event, shown => sessionEvents.forward(shown));
 		// Before the prompt-result and settle reports: a goal continuation decided at this
 		// agent_end is scheduled (and reported as pending) before either reads settlement.
 		goalController.observe(event);
