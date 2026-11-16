@@ -8,6 +8,7 @@ import { clearClaudePluginRootsCache } from "../discovery/helpers";
 import { rebindMemoryBackendForCwd } from "../hindsight/backend";
 import { memoryStatsUnavailableMessage, resolveMemoryBackend } from "../memory-backend";
 import { continuesConversation } from "../modes/utils/conversation-position";
+import { parseBackgroundRequestArgs } from "../multitask-mode/background-request";
 import type { FreshSessionResult, HandoffResult } from "../session/agent-session";
 import { COMPACT_MODES, parseCompactArgs } from "../session/compact-modes";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
@@ -504,16 +505,21 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		},
 	},
 	{
-		name: "tan",
+		// `/bg` is the name users are told; `/tan` stays as the earlier spelling.
+		name: "bg",
+		aliases: ["tan"],
 		icon: "rocket",
-		description: "Run a full background agent on tangential work",
-		inlineHint: "<work>",
+		description: "Start separate work as a background request while this session keeps going",
+		inlineHint: "[--force] <work>",
 		allowArgs: true,
 		handleTui: async (command, runtime) => {
-			const work = command.text.slice(`/${command.name}`.length).trim();
-			await runWithDetachedDraft(command, runtime, () => runtime.ctx.handleTanCommand(work, runtime.input?.images), {
-				restoreText: true,
-			});
+			const { work, force } = parseBackgroundRequestArgs(command.args);
+			await runWithDetachedDraft(
+				command,
+				runtime,
+				() => runtime.ctx.handleTanCommand(work, runtime.input?.images, ...(force ? [{ force }] : [])),
+				{ restoreText: true },
+			);
 		},
 	},
 	{

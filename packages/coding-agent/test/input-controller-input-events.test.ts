@@ -643,7 +643,8 @@ describe("interactive native input ingress", () => {
 		await h.pressSubmit(ENTER);
 
 		expect(run).not.toHaveBeenCalled();
-		expect(h.ctx.showStatus).toHaveBeenCalledWith("/tan is host-only during a collab session");
+		// T5/T6: `/tan` is now an alias of `/bg`; messages name the command users are told.
+		expect(h.ctx.showStatus).toHaveBeenCalledWith("/bg is host-only during a collab session");
 		expect(h.editor.getExpandedText()).toBe("/tan fix this block [Image #1]");
 		expect(h.editor.pendingImages).toEqual([originalImage]);
 		expect(h.editor.pendingImageLinks).toEqual(["local://original.png"]);

@@ -67,6 +67,7 @@ interface AppKeybindings {
 	"app.tree.nextBranch": true;
 	"app.plan.toggle": true;
 	"app.multitask.toggle": true;
+	"app.multitask.background": true;
 	"app.history.search": true;
 	"app.links.hint": true;
 	"app.stt.pushToTalk": true;
@@ -277,6 +278,11 @@ export const KEYBINDINGS = {
 	"app.multitask.toggle": {
 		defaultKeys: "alt+shift+m",
 		description: "Toggle multitask mode",
+	},
+	"app.multitask.background": {
+		// With Multitask off (or an empty draft) the key keeps inserting a new line.
+		defaultKeys: "alt+enter",
+		description: "Start the draft as a background request (Multitask)",
 	},
 	"app.history.search": {
 		defaultKeys: "ctrl+r",

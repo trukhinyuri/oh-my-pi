@@ -100,6 +100,7 @@ import {
 	cfgTuiMouse,
 } from "../settings";
 import { cfgHideThinkingBlock } from "../../session/settings";
+import { cfgMultitaskEnterWhileBusy } from "../../multitask-mode/settings";
 
 /** Bare words that quit (as `/<word>`) when typed alone into a session with no messages. */
 const BARE_EXIT_WORDS: Record<string, true> = { exit: true, quit: true, q: true };
@@ -225,6 +226,7 @@ const DETACHED_DRAFT_COMMANDS = new Set([
 	"goal",
 	"guided-goal",
 	"tan",
+	"bg",
 	"btw",
 	"omfg",
 	"handoff",
@@ -790,6 +792,9 @@ export class InputController {
 		for (const key of this.ctx.keybindings.getKeys("app.multitask.toggle")) {
 			this.ctx.editor.setCustomKeyHandler(key, () => void this.ctx.handleMultitaskModeCommand());
 		}
+		for (const key of this.ctx.keybindings.getKeys("app.multitask.background")) {
+			this.ctx.editor.setCustomKeyHandler(key, () => void this.handleBackgroundRequestKey());
+		}
 
 		for (const key of this.ctx.keybindings.getKeys("app.session.new")) {
 			this.ctx.editor.setCustomKeyHandler(key, () => this.ctx.handleNewCommand());
@@ -1323,19 +1328,33 @@ export class InputController {
 				return;
 			}
 
-			// Multitask changes model requests, not local commands, focused-agent
-			// chat, approval replies or compaction. Expand skills in the submitting
+			// A question the agent is asking (an open `ask` dialog) takes typed text as its
+			// answer: the composer stays usable beneath the dialog, and a message typed there
+			// is the reply to it — never a new request that closes the question unanswered.
+			// Commands, shell/Python input and attachments keep their own meaning.
+			if (
+				text &&
+				!hasInputImages &&
+				!this.ctx.focusedAgentId &&
+				this.#isPlainMessage(text) &&
+				this.ctx.answerOpenAskDialog?.(text)
+			) {
+				this.ctx.editor.addToHistory(text);
+				this.ctx.ui.requestRender();
+				return;
+			}
+
+			// With `multitask.enterWhileBusy: "background"`, Enter during a running turn starts a
+			// separate background request (the default, "steer", falls through to the same-session
+			// path below). It changes model requests, not local commands, focused-agent chat,
+			// approval replies or compaction. Expand skills in the submitting
 			// session before forking: the child must receive their actual contents,
 			// not rely on a second discovery pass finding the same skill aliases.
-			if (
-				this.#shouldForkMultitaskInput() &&
-				!text.startsWith("!") &&
-				!parsePythonCommandInput(text) &&
-				!this.#isLocalExtensionCommand(text) &&
-				!this.#isLocalCustomCommand(text)
-			) {
+			if (this.#shouldForkMultitaskInput() && this.#isModelRequest(text)) {
 				this.#dropSubmittedPending(submittedImages);
-				await this.#submitMultitaskRequest(text, inputImages, inputImageLinks);
+				await this.#submitMultitaskRequest(text, inputImages, inputImageLinks, () =>
+					this.#shouldForkMultitaskInput(),
+				);
 				return;
 			}
 
@@ -1572,15 +1591,28 @@ export class InputController {
 		this.ctx.editor.onSubmit = text => this.#trackSubmission(() => submit(text));
 	}
 
-	#shouldForkMultitaskInput(): boolean {
+	/** Whether the Multitask overlay may start a background request at all (mode gates only). */
+	#canDispatchBackgroundRequest(): boolean {
 		return (
 			this.ctx.multitaskModeEnabled &&
 			!this.ctx.multitaskModeSuspended &&
 			!this.ctx.planModeEnabled &&
 			!this.ctx.planModePaused &&
 			!this.ctx.vibeModeEnabled &&
+			!this.ctx.session.isCompacting
+		);
+	}
+
+	/**
+	 * Whether plain Enter starts a background request instead of reaching this session. Only
+	 * with `multitask.enterWhileBusy: "background"`; the default sends Enter to the session
+	 * the user is talking to, and a background request is an explicit act.
+	 */
+	#shouldForkMultitaskInput(): boolean {
+		return (
+			cfgMultitaskEnterWhileBusy.get(this.ctx.settings) === "background" &&
+			this.#canDispatchBackgroundRequest() &&
 			!this.ctx.approvalOwnsComposer &&
-			!this.ctx.session.isCompacting &&
 			this.ctx.session.isStreaming &&
 			// A turn blocked only in an interruptible wait takes the request as a
 			// steer (`wait` returns `interrupted: true`); a fork would hide it.
@@ -1588,11 +1620,65 @@ export class InputController {
 		);
 	}
 
-	/** Detached Enter request: a refused fork is an unsent draft, never a parent steer. */
+	/** Public form of the Enter decision, for `/multitask <prompt>` (which behaves like Enter). */
+	enterStartsBackgroundRequest(): boolean {
+		return this.#shouldForkMultitaskInput();
+	}
+
+	/** Free text or a skill: not a builtin/extension/custom command and not shell or Python input. */
+	#isModelRequest(text: string): boolean {
+		return (
+			!text.startsWith("!") &&
+			!parsePythonCommandInput(text) &&
+			!this.#isLocalExtensionCommand(text) &&
+			!this.#isLocalCustomCommand(text)
+		);
+	}
+
+	/** Plain prose: a model request that is not a slash command of any kind. */
+	#isPlainMessage(text: string): boolean {
+		return this.#isModelRequest(text) && !text.startsWith("/");
+	}
+
+	/**
+	 * The background key (`app.multitask.background`, Alt+Enter by default): start the draft as a
+	 * background request. Where that does not apply — Multitask off or suspended, Plan, an empty
+	 * draft, a focused agent's composer — the key keeps its editor meaning and inserts a new line.
+	 */
+	async handleBackgroundRequestKey(): Promise<void> {
+		const text = this.#compactDraftImages(this.ctx.editor.getExpandedText().trim());
+		const images = this.ctx.editor.pendingImages.length > 0 ? [...this.ctx.editor.pendingImages] : undefined;
+		const imageLinks =
+			images && this.ctx.editor.pendingImageLinks.length > 0 ? [...this.ctx.editor.pendingImageLinks] : undefined;
+		if (
+			(!text && !images) ||
+			!this.#canDispatchBackgroundRequest() ||
+			(this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer)
+		) {
+			this.ctx.editor.insertText("\n");
+			return;
+		}
+		if (text && (!this.#isModelRequest(text) || this.#matchesBuiltinSlashCommand(text))) {
+			this.ctx.showStatus("A background request takes a message or a skill, not a local command.");
+			return;
+		}
+		// Detach before the first await, as the follow-up key does: a second press cannot
+		// dispatch the same draft, and later typing belongs to the next submission.
+		this.ctx.editor.clearDraft();
+		await this.submitBackgroundRequest(text, images, imageLinks);
+	}
+
+	/** Explicit background request (the background key, `/multitask <prompt>` in background mode). */
+	submitBackgroundRequest(text: string, images?: ImageContent[], imageLinks?: (string | undefined)[]): Promise<void> {
+		return this.#submitMultitaskRequest(text, images, imageLinks, () => this.#canDispatchBackgroundRequest());
+	}
+
+	/** Detached background request: a refused dispatch is an unsent draft, never a parent steer. */
 	async #submitMultitaskRequest(
 		text: string,
-		images?: ImageContent[],
-		imageLinks?: (string | undefined)[],
+		images: ImageContent[] | undefined,
+		imageLinks: (string | undefined)[] | undefined,
+		stillAdmitted: () => boolean,
 	): Promise<void> {
 		const origin = conversationPosition(this.ctx.sessionManager);
 		try {
@@ -1611,10 +1697,11 @@ export class InputController {
 			}
 			// Skill loading yields. Recheck admission so entering Plan, switching
 			// conversation or disabling the overlay cannot dispatch a stale fork.
-			if (!this.#shouldForkMultitaskInput() || !continuesConversation(this.ctx.sessionManager, origin)) {
+			if (!stillAdmitted() || !continuesConversation(this.ctx.sessionManager, origin)) {
 				throw new Error("Multitask dispatch cancelled: session or mode changed; request restored.");
 			}
-			if (!(await this.ctx.handleTanCommand(work, images))) {
+			// The title is what the user typed (a skill command as typed), never the expanded body.
+			if (!(await this.ctx.handleTanCommand(work, images, { title: text || "Attached images" }))) {
 				throw new Error("Background request was not dispatched; request restored.");
 			}
 			this.ctx.editor.addToHistory(text);
@@ -1625,7 +1712,7 @@ export class InputController {
 		this.ctx.ui.requestRender();
 	}
 
-	/** Explicit `/multitask steer`: keep the parent-turn path available when Enter forks. */
+	/** Explicit `/multitask steer`: the same-session path, whatever `multitask.enterWhileBusy` says. */
 	async handleSteerCommand(text: string, input?: Pick<SubmittedUserInput, "images" | "imageLinks">): Promise<boolean> {
 		if (!text && !input?.images?.length) {
 			this.ctx.showStatus("Usage: /multitask steer <message>");
