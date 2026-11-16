@@ -63,6 +63,30 @@ export interface AgentHistorySummary {
 	nestedPatchPaths?: string[];
 }
 
+/**
+ * An agent that waits for the user: a prompt it could not show itself is waiting
+ * in, or shown by, the UI of the session it works for. Surfaces show such an
+ * agent as {@link NEEDS_INPUT_STATE} instead of its lifecycle `status`, which
+ * stays `running` (its turn is still in flight).
+ */
+export interface AgentNeedsInput {
+	kind: "approval" | "question";
+	/** One line saying what is asked. */
+	summary: string;
+	/** When the prompt was raised (ms epoch). */
+	since: number;
+}
+
+/** State name of an agent whose ref carries `needsInput`. */
+export const NEEDS_INPUT_STATE = "needs_input";
+
+/** What a surface shows for `ref`: {@link NEEDS_INPUT_STATE} while it waits for the user, else its status. */
+export function agentDisplayState(
+	ref: Pick<AgentRef, "status" | "needsInput">,
+): AgentStatus | typeof NEEDS_INPUT_STATE {
+	return ref.needsInput ? NEEDS_INPUT_STATE : ref.status;
+}
+
 export interface AgentRef {
 	id: string;
 	/** Unique per ref object, minted by the owning registry; `register`/`reopen` mint a new one. */
@@ -84,6 +108,8 @@ export interface AgentRef {
 	history?: AgentHistorySummary;
 	/** Run lifecycle milestones (launch is {@link createdAt}). */
 	lifecycle?: AgentRunLifecycle;
+	/** Set while the agent waits for the user's answer to a relayed prompt. */
+	needsInput?: AgentNeedsInput;
 }
 
 export type AgentRefExpectation = AgentRef | AgentSessionHandle;
@@ -156,6 +182,12 @@ export interface AgentRegistryApi {
 	staleAcceptedRuns(): AgentRef[];
 	/** Record a short activity gist for the work-aware roster. */
 	setActivity(id: string, activity: string): void;
+	/**
+	 * Mark `id` as waiting for the user (or, with `undefined`, as no longer
+	 * waiting) and notify listeners. Optional: a registry that does not track it
+	 * loses only the state shown beside the agent.
+	 */
+	setNeedsInput?(id: string, needsInput: AgentNeedsInput | undefined): void;
 	/** Attach a live session to `id` when it still matches `expected`. */
 	attachSession(
 		id: string,
@@ -404,6 +436,15 @@ export class AgentRegistry implements AgentRegistryApi {
 		ref.lastActivity = Date.now();
 		if (ref.activity === gist) return;
 		ref.activity = gist;
+	}
+
+	setNeedsInput(id: string, needsInput: AgentNeedsInput | undefined): void {
+		const ref = this.#refs.get(id);
+		if (!ref) return;
+		if (ref.needsInput === undefined && needsInput === undefined) return;
+		ref.needsInput = needsInput;
+		ref.lastActivity = Date.now();
+		this.#emit({ type: "status_changed", ref });
 	}
 
 	attachSession(

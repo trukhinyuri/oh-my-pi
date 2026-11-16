@@ -275,6 +275,7 @@ import {
 import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
+import { PromptRelayBroker } from "./session/prompt-relay";
 import { extractSessionInit, SessionManager } from "./session/session-manager";
 import { cfgOffline } from "./config/auxiliary-model-policy";
 import { SHAPE_RULE } from "./spotlight/shape";
@@ -4189,6 +4190,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// A dialog waits for the user, not the agent: the session lets the display sleep while one is open.
 		const trackUserWait: UserWaitTracker = dialog => (hasSession ? session.waitForUser(dialog) : dialog());
 		extensionRunner.setUserWaitTracker(trackUserWait);
+		// A session that works for another one (a background request, a subagent) has no UI:
+		// its approvals and questions go to the nearest ancestor that has one.
+		if (options.parentAgentId !== undefined) {
+			const parentAgentId = options.parentAgentId;
+			const promptRelay = () =>
+				extensionRunner.hasUI()
+					? undefined
+					: PromptRelayBroker.global().relayFor(resolvedAgentId, parentAgentId, agentRegistry);
+			extensionRunner.setPromptRelay(promptRelay);
+			toolSession.promptRelay = promptRelay;
+		}
 
 		credentialDisabledTarget = extensionRunner;
 		for (const event of startupCredentialDisabledEvents.splice(0)) {

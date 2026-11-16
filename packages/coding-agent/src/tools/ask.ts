@@ -49,6 +49,7 @@ import { askTimeoutMs, cfgAskNotify } from "../modes/settings";
 import askDescription from "../prompts/tools/ask.md" with { type: "text" };
 import askHeadlessForkMessage from "../prompts/tools/ask-headless-fork.md" with { type: "text" };
 import askResultTemplate from "../prompts/tools/ask-result.md" with { type: "text" };
+import { PromptRelayClosedError } from "../session/prompt-relay";
 import { cfgSpeechEnabled } from "../tts/settings";
 import { vocalizer } from "../tts/vocalizer";
 import type { ToolSession } from ".";
@@ -56,6 +57,17 @@ import { ToolAbortError } from "./tool-errors";
 
 /** Returned to a headless fork's model instead of aborting its run. */
 const HEADLESS_FORK_ASK_ERROR = prompt.render(askHeadlessForkMessage);
+
+/** The first question of the form in `html`, on one line: what a relayed ask waits for. */
+function firstQuestion(html: string): string {
+	const fallback = "asks a question";
+	try {
+		const question = fieldQuestions(parseHtmlForm(html)).values().next().value;
+		return question?.replace(/\s+/g, " ").trim().slice(0, 160) || fallback;
+	} catch {
+		return fallback;
+	}
+}
 
 const NO_NAMED_CONTROLS_ERROR =
 	"Error: the form has no named controls. Put at least one <input>, <select> or <textarea> with a `name` attribute inside the <form>.";
@@ -439,9 +451,9 @@ export class AskTool implements AgentTool<typeof askSchema, AskNavigationDetails
 		return `${baseResponseText}\n[Deferred queue: ${this.#deferredQueue.length} pending — remember to revisit before final step: ${labels}]`;
 	}
 
-	/** Send terminal notification when ask tool is waiting for input */
-	#sendAskNotification(): void {
-		if (!this.session.hasUI) return;
+	/** Send terminal notification when ask tool is waiting for input; `relayed`: the dialog is shown by the session this one works for. */
+	#sendAskNotification(relayed = false): void {
+		if (!this.session.hasUI && !relayed) return;
 		const method = cfgAskNotify.get(this.session.settings);
 		if (method === "off") return;
 		TERMINAL.sendNotification({
@@ -460,16 +472,40 @@ export class AskTool implements AgentTool<typeof askSchema, AskNavigationDetails
 		_onUpdate?: AgentToolUpdateCallback<AskNavigationDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<AskNavigationDetails>> {
-		// Headless fallback
-		if (!context?.hasUI || !context.ui) {
-			// A headless fork (`/tan`) keeps `ask` advertised only to share the parent's
-			// prompt-cache prefix. Aborting would end its run with no final answer, and the
-			// parent would receive an empty result; let the model put the question there.
-			if (this.session.advertiseHeadlessAsk) throw new ToolError(HEADLESS_FORK_ASK_ERROR);
-			context?.abort();
-			throw new ToolAbortError("Ask tool requires interactive mode");
+		if (context?.hasUI && context.ui) return this.#ask(params, signal, context, context.ui, false);
+		// No UI of its own: a background request or subagent asks through the session it
+		// works for, whose UI shows the form named by the agent that asks.
+		const relay = this.session.promptRelay?.();
+		if (relay) {
+			const summary = firstQuestion(params.html);
+			try {
+				return await relay.request({ kind: "question", summary, signal }, (ui, dialogSignal) =>
+					this.#ask(params, dialogSignal, context, ui, true),
+				);
+			} catch (error) {
+				// The session that showed the form ended: the question stays open, as in a session nobody can answer.
+				if (error instanceof PromptRelayClosedError)
+					throw new ToolError(`${error.message} ${HEADLESS_FORK_ASK_ERROR}`);
+				throw error;
+			}
 		}
+		// Headless fallback
+		// A headless fork (`/tan`) keeps `ask` advertised only to share the parent's
+		// prompt-cache prefix. Aborting would end its run with no final answer, and the
+		// parent would receive an empty result; let the model put the question there.
+		if (this.session.advertiseHeadlessAsk) throw new ToolError(HEADLESS_FORK_ASK_ERROR);
+		context?.abort();
+		throw new ToolAbortError("Ask tool requires interactive mode");
+	}
 
+	/** Show the form in `extensionUi` and turn the answer into the tool result; `relayed`: that UI is another session's. */
+	async #ask(
+		params: AskParams,
+		signal: AbortSignal | undefined,
+		context: AgentToolContext | undefined,
+		extensionUi: ExtensionUIContext,
+		relayed: boolean,
+	): Promise<AgentToolResult<AskNavigationDetails>> {
 		const form = parseHtmlForm(params.html);
 		const questions = fieldQuestions(form);
 		const named = form.fields.filter(field => field.name);
@@ -477,15 +513,13 @@ export class AskTool implements AgentTool<typeof askSchema, AskNavigationDetails
 			return { content: [{ type: "text", text: NO_NAMED_CONTROLS_ERROR }], details: { answers: [] } };
 		}
 
-		const extensionUi = context.ui;
-
 		// Determine timeout based on settings and plan mode
 		const planModeEnabled = this.session.getPlanModeState?.()?.enabled ?? false;
 		const timeout = planModeEnabled ? undefined : askTimeoutMs(this.session.settings);
 		// A message the user queues closes the dialog without cancelling the turn: they moved on, and the
 		// message reaches the agent at the batch boundary. Peer IRC, asides and finished background jobs are
 		// not the user's answer, so the dialog stays open for it.
-		const steeringSignal = context.toolCall?.steeringSignal;
+		const steeringSignal = context?.toolCall?.steeringSignal;
 		const userSteering = new AbortController();
 		const onSteer = () => {
 			if (steeringSignal?.reason === "user") userSteering.abort();
@@ -497,12 +531,12 @@ export class AskTool implements AgentTool<typeof askSchema, AskNavigationDetails
 			new ToolAbortError(userSteering.signal.aborted ? "Ask interrupted by message" : "Ask input was cancelled");
 		const cancelAsk = (): never => {
 			if (userSteering.signal.aborted) throw abortError();
-			context.abort();
+			context?.abort();
 			throw new ToolAbortError("Ask tool was cancelled by the user");
 		};
 
 		// Send notification if waiting and not suppressed
-		this.#sendAskNotification();
+		this.#sendAskNotification(relayed);
 
 		// Speak the questions aloud before surfacing them. Ask vocalizes in every
 		// mode — it's the assistant addressing the user — gated only by speech.enabled

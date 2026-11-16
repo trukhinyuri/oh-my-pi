@@ -30,8 +30,9 @@ import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
 import { normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
+import { PromptRelayClosedError } from "../../session/prompt-relay";
 import type { ExtensionRunner } from "./runner";
-import type { ExtensionAgentIdentity, RegisteredTool, ToolCallEventResult } from "./types";
+import type { ExtensionAgentIdentity, ExtensionUIContext, RegisteredTool, ToolCallEventResult } from "./types";
 
 /**
  * Second `renderCall` argument that satisfies both the omp and the upstream-pi
@@ -444,9 +445,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				});
 			};
 
+			// A session with no UI of its own (a background request, a subagent) shows the
+			// prompt in the UI of the session it works for, named by the agent that asks.
+			const promptRelay = this.runner.promptRelay();
 			// Provider safety checks fail closed without an interactive prompt. Unlike
 			// ordinary tier approval, no setting or yolo mode may bypass this gate.
-			if (!this.runner.hasUI()) {
+			if (!this.runner.hasUI() && !promptRelay) {
 				const reason = "no interactive UI available";
 				await emitApprovalResolved(false, reason);
 				cancelPreflight();
@@ -482,21 +486,33 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				);
 			}
 
-			const uiContext = this.runner.getUIContext();
 			const safetyAppendix =
 				pendingSafetyChecks.length > 0 ? ["Provider safety checks:", ...safetyCheckLines(pendingSafetyChecks)] : [];
+			const ask = (ui: Pick<ExtensionUIContext, "select" | "approve">, dialogSignal: AbortSignal | undefined) =>
+				requestApproval(ui, this.tool, resolvedArgs, {
+					reason: approvalCheck.reason,
+					appendix: safetyAppendix,
+					sessionSubject: sessionScope?.subject,
+					grants: cacheTargets,
+					signal: dialogSignal,
+				});
 			let approved: boolean;
 			try {
 				// The call's signal closes the prompt: aborting the turn (Esc, a session switch) must not
 				// wait on an approval the user can no longer see or answer.
 				const answer = await untilAborted(signal, () =>
-					requestApproval(uiContext, this.tool, resolvedArgs, {
-						reason: approvalCheck.reason,
-						appendix: safetyAppendix,
-						sessionSubject: sessionScope?.subject,
-						grants: cacheTargets,
-						signal,
-					}),
+					promptRelay
+						? promptRelay.request(
+								{
+									kind: "approval",
+									summary: approvalCheck.reason
+										? `${this.tool.name}: ${approvalCheck.reason}`
+										: `${this.tool.name} needs approval`,
+									signal,
+								},
+								ask,
+							)
+						: ask(this.runner.getUIContext(), signal),
 				);
 				approved = answer !== "deny";
 				if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
@@ -506,6 +522,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			} catch (err) {
 				await emitApprovalResolved(false, err instanceof Error ? err.message : "approval aborted");
 				cancelPreflight();
+				// The session whose UI showed (or would have shown) the prompt ended: a denial, with its reason.
+				if (err instanceof PromptRelayClosedError) {
+					throw new Error(`Tool call denied: ${this.tool.name}. ${err.message}`);
+				}
 				throw err;
 			}
 			await emitApprovalResolved(approved, approved ? undefined : "denied by user");

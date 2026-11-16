@@ -265,6 +265,7 @@ import type { SecretObfuscator } from "../secrets/obfuscator";
 import { PlaceholderStreamRestorer } from "../secrets/placeholder-stream";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../registry/agent-registry";
+import { PromptRelayBroker } from "./prompt-relay";
 import { cfgSecretsEnabled } from "../secrets/settings";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
@@ -1333,6 +1334,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	readonly #asyncJobManager: AsyncJobManagerApi | undefined;
 	/** Clears this session's owner delivery sink registration; set when a manager + agent id exist. */
 	#unregisterAsyncDeliverySink: (() => void) | undefined;
+	/** Stops this session from showing the prompts of its headless descendants (see `prompt-relay`). */
+	#unregisterPromptRelayHost: (() => void) | undefined;
 	/**
 	 * Async-delivery generation, bumped on every session transition that evicts
 	 * this owner's jobs (see {@link AgentSession.#cancelOwnAsyncJobs}). Stamped
@@ -3009,6 +3012,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// registered sink the manager dead-letters owned deliveries, so this
 		// registration is what makes background jobs usable — for the main
 		// session and for subagents inheriting the process manager alike.
+		// The background requests and subagents working for this session have no UI:
+		// their approvals and questions are shown in this session's, when it has one.
+		if (this.#agentId) {
+			this.#unregisterPromptRelayHost = PromptRelayBroker.global().registerHost(this.#agentId, () =>
+				this.#extensionRunner?.hasUI?.() ? this.#extensionRunner.getUIContext?.() : undefined,
+			);
+		}
 		if (this.#asyncJobManager && this.#agentId) {
 			const manager = this.#asyncJobManager;
 			this.#unregisterAsyncDeliverySink = manager.registerDeliverySink(this.#agentId, (jobId, text, job) =>
@@ -7338,6 +7348,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	beginDispose(): void {
 		this.#isDisposed = true;
+		// Prompts its descendants still wait on are denied: nobody will answer them here.
+		this.#unregisterPromptRelayHost?.();
+		this.#unregisterPromptRelayHost = undefined;
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		this.#modelDiscoveryAbortController.abort();
 		this.#queuedMessageDrainBlocked = false;
