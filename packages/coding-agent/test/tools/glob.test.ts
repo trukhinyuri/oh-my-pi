@@ -287,23 +287,26 @@ describe("GlobTool hard-cap limit notice", () => {
 		const result = await globToolWith(files230).execute("glob-below-cap", { path: ".", limit: 50, gitignore: false });
 
 		expect(limitNotice(result)).toContain(
-			"[50 results limit reached. Use limit=100 for more, or offset=50 for the next page]",
+			"[50 results limit reached. Use limit=100 for more, or offset=0 to page every match in path order]",
 		);
 	});
 
-	test("at the hard cap the notice names the offset that returns the rest", async () => {
+	test("at the hard cap the notice names the paging call, and its pages hold every match once", async () => {
 		// 230 matches against a 200 cap: before `offset`, the last 30 could not be
-		// listed by any call. The notice must name a follow-up that returns them.
+		// listed by any call. The newest-first page names the path-ordered list.
 		const tool = globToolWith(files230);
-		const first = await tool.execute("glob-cap-page-1", { path: ".", gitignore: false });
-		expect(limitNotice(first)).toContain("[200 results limit reached. Use offset=200 for the next page]");
+		const newest = await tool.execute("glob-cap-newest", { path: ".", gitignore: false });
+		expect(limitNotice(newest)).toContain(
+			"[200 results limit reached. Use offset=0 to page every match in path order]",
+		);
 
+		const first = await tool.execute("glob-cap-page-1", { path: ".", offset: 0, gitignore: false });
+		expect(limitNotice(first)).toContain("[200 results limit reached. Use offset=200 for the next page]");
 		const second = await tool.execute("glob-cap-page-2", { path: ".", offset: 200, gitignore: false });
-		const seen = new Set([...(first.details?.files ?? []), ...(second.details?.files ?? [])]);
 
 		expect(second.details?.fileCount).toBe(30);
 		expect(limitNotice(second)).toBe("");
-		expect([...seen].sort()).toEqual(files230);
+		expect([...(first.details?.files ?? []), ...(second.details?.files ?? [])]).toEqual(files230);
 	});
 
 	test("an offset past the last match says so instead of claiming nothing matches", async () => {
@@ -319,7 +322,7 @@ describe("GlobTool hard-cap limit notice", () => {
 	test("rejects a negative offset", async () => {
 		await expect(
 			globToolWith(files230).execute("glob-negative-offset", { path: ".", offset: -1, gitignore: false }),
-		).rejects.toThrow("Offset must be a non-negative number");
+		).rejects.toThrow("Offset must be a whole number from 0 to 4294967295");
 	});
 });
 
@@ -354,6 +357,66 @@ describe("GlobTool pagination over a real directory", () => {
 			expect(calls).toBe(3);
 			expect(collected).toHaveLength(25);
 			expect([...collected].sort()).toEqual(names);
+		} finally {
+			fs.rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("a file modified between two pages is still returned exactly once", async () => {
+		// Pages used to be cut from a newest-first ranking recomputed per call: a
+		// file touched after page 1 jumped to the front, so one entry repeated and
+		// the touched file never appeared.
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "glob-touched-"));
+		try {
+			const names = Array.from({ length: 25 }, (_, i) => `rank-${String(i).padStart(2, "0")}.txt`);
+			const base = Date.now() / 1000 - 10_000;
+			names.forEach((name, i) => {
+				fs.writeFileSync(path.join(cwd, name), "");
+				// rank-00 is the newest, rank-24 the oldest.
+				fs.utimesSync(path.join(cwd, name), base - i * 60, base - i * 60);
+			});
+			const tool = new GlobTool(createSession(cwd));
+
+			const first: GlobExecuteResult = await tool.execute("glob-touched-1", { path: "*.txt", limit: 10, offset: 0 });
+			// A file that belongs to a later page becomes the newest of all.
+			const touched = Date.now() / 1000;
+			fs.utimesSync(path.join(cwd, "rank-15.txt"), touched, touched);
+			const second: GlobExecuteResult = await tool.execute("glob-touched-2", {
+				path: "*.txt",
+				limit: 10,
+				offset: nextOffset(first),
+			});
+			const third: GlobExecuteResult = await tool.execute("glob-touched-3", {
+				path: "*.txt",
+				limit: 10,
+				offset: nextOffset(second),
+			});
+
+			const collected = [first, second, third].flatMap(result => result.details?.files ?? []);
+			expect(collected).toEqual(names);
+			expect(nextOffset(third)).toBeUndefined();
+		} finally {
+			fs.rmSync(cwd, { recursive: true, force: true });
+		}
+	});
+
+	test("an offset near the 32-bit boundary reports the real total instead of an empty search", async () => {
+		// offset + limit + 1 used to go to the native scan as a 32-bit count: at
+		// 2^32 it wrapped to 0 and the call answered "No files found".
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "glob-offset-bound-"));
+		try {
+			for (let i = 0; i < 30; i += 1) fs.writeFileSync(path.join(cwd, `bound-${i}.txt`), "");
+			const tool = new GlobTool(createSession(cwd));
+
+			const past = await tool.execute("glob-offset-wrap", { path: "*.txt", limit: 10, offset: 2 ** 32 - 11 });
+			const first = past.content[0];
+			expect(first?.type === "text" ? first.text : "").toBe(
+				"No more results: offset=4294967285 is past the last match (30 total)",
+			);
+
+			await expect(tool.execute("glob-offset-over", { path: "*.txt", limit: 10, offset: 2 ** 32 })).rejects.toThrow(
+				"Offset must be a whole number from 0 to 4294967295",
+			);
 		} finally {
 			fs.rmSync(cwd, { recursive: true, force: true });
 		}

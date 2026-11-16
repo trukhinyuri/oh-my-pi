@@ -93,6 +93,7 @@ import {
 } from "./output-meta";
 import {
 	expandPath,
+	escapeGlobMetachars,
 	formatPathRelativeToCwd,
 	probeLiteralPathExists,
 	resolveReadPathAsync,
@@ -3493,11 +3494,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails> {
 		// levels and drops the rest without a marker; say so and name the reads
 		// that reach them (a subdirectory read rescans from that directory, and
 		// `glob` pages a single level without the scan cap).
+		// The glob call is spelled out in full: its defaults differ from this
+		// listing (it honours .gitignore), a bare `*` would recurse, and a
+		// directory name with glob metacharacters (`app/[id]`) must stay literal.
 		const scanRoot = formatPathRelativeToCwd(absolutePath, this.session.cwd, { trailingSlash: true });
+		const levelPattern = `${scanRoot === "." ? "./" : escapeGlobMetachars(scanRoot)}*`;
 		const scanNotice = tree.scanTruncated
-			? `\n\n[Directory scan stopped at its entry cap: this listing is incomplete. Read a subdirectory to list it in full, or page this level with glob ${JSON.stringify(
-					scanRoot === "." ? "*" : `${scanRoot}*`,
-				)} and its offset argument]`
+			? `\n\n[Directory scan stopped at its entry cap: this listing is incomplete. Read a subdirectory to list it in full. To page this level, call glob with path ${JSON.stringify(
+					levelPattern,
+				)}, gitignore=false and offset=0 (hidden entries are included; glob leaves out .git/ and node_modules/, read those two directly)]`
 			: "";
 		const output = tree.totalLines <= 1 ? "(empty directory)" : tree.rendered + scanNotice;
 		const details: ReadToolDetails = {

@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as natives from "@oh-my-pi/pi-natives";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
@@ -139,7 +140,46 @@ describe("read tool directory listings honor line selectors (regression: was sil
 
 			expect(output).toContain("kept.txt");
 			expect(output).toContain("this listing is incomplete");
-			expect(output).toContain('glob "*" and its offset argument');
+			expect(output).toContain('call glob with path "./*", gitignore=false and offset=0');
+		} finally {
+			vi.restoreAllMocks();
+		}
+	});
+
+	it("the scan-cap notice names a glob call that lists what the listing lists", async () => {
+		// The notice used to advise `glob "<dir>/*"`: glob's defaults drop
+		// gitignored entries the listing shows, and `app/[id]/*` is a character
+		// class that matches `app/i/`, not the directory named `[id]`.
+		const dir = path.join(testDir, "app", "[id]");
+		fs.mkdirSync(path.join(dir, "ignored-dir"), { recursive: true });
+		fs.mkdirSync(path.join(testDir, "app", "i"));
+		fs.writeFileSync(path.join(testDir, "app", "i", "decoy.ts"), "");
+		fs.writeFileSync(path.join(testDir, ".gitignore"), "ignored-dir/\nignored.txt\n");
+		fs.writeFileSync(path.join(dir, "ignored.txt"), "");
+		fs.writeFileSync(path.join(dir, ".hidden"), "");
+		fs.writeFileSync(path.join(dir, "page.ts"), "");
+		const listWorkspace = natives.listWorkspace;
+		vi.spyOn(natives, "listWorkspace").mockImplementation(async options => ({
+			...(await listWorkspace(options)),
+			truncated: true,
+		}));
+		try {
+			const output = getTextOutput(await tool.execute("call-scan-cap-args", { path: dir }));
+			const pattern = output.match(/call glob with path ("[^"]+"), gitignore=false and offset=0/)?.[1];
+			expect(pattern).toBe('"app/[[]id]/*"');
+
+			const session = makeSession(testDir);
+			const globbed = await new GlobTool(session).execute("call-follow-glob", {
+				path: JSON.parse(pattern ?? '""') as string,
+				gitignore: false,
+				offset: 0,
+			});
+			expect([...(globbed.details?.files ?? [])].sort()).toEqual([
+				"app/[id]/.hidden",
+				"app/[id]/ignored-dir/",
+				"app/[id]/ignored.txt",
+				"app/[id]/page.ts",
+			]);
 		} finally {
 			vi.restoreAllMocks();
 		}

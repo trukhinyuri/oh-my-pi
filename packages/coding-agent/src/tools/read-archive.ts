@@ -11,7 +11,7 @@ import {
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { ToolSession } from "../sdk";
 import { convertBufferWithMarkit } from "../utils/markit";
-import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { DEFAULT_MAX_BYTES, truncateHead } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { resolveReadPath } from "./path-utils";
 import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
 import {
@@ -154,7 +154,6 @@ export async function resolveArchiveReadPath(
 	return null;
 }
 async function readArchiveDirectory(
-	session: ToolSession,
 	archive: ArchiveReader,
 	archivePath: string,
 	subPath: string,
@@ -171,33 +170,41 @@ async function readArchiveDirectory(
 	const entries = offset !== undefined && offset > 1 ? allEntries.slice(offset - 1) : allEntries;
 
 	const limitedEntries = entries.slice(0, effectiveLimit);
-	// Entries are addressed by line selector, so the continuation is the next
-	// entry's `:N` on the same path. `read` has no `limit` argument: a
-	// "Use limit=N" notice here named a call that does not exist.
-	const remaining = entries.length - limitedEntries.length;
-	const nextEntry = (offset !== undefined && offset > 1 ? offset : 1) + limitedEntries.length;
-
-	for (let index = 0; index < limitedEntries.length; index++) {
-		throwIfAborted(signal);
-	}
-	const results = formatArchiveEntryLines(limitedEntries);
-
-	const listing = results.length > 0 ? results.join("\n") : "(empty archive directory)";
-	const output =
-		remaining > 0 ? `${listing}\n\n[${remaining} more entries in listing. Use :${nextEntry} to continue]` : listing;
-	const text = prependSuffixResolutionNotice(output, details.suffixResolution);
+	throwIfAborted(signal);
+	const lines = formatArchiveEntryLines(limitedEntries);
+	const firstEntry = offset !== undefined && offset > 1 ? offset : 1;
 	const directoryDetails: ReadToolDetails = { ...details, isDirectory: true };
-	const resultBuilder = toolResult<ReadToolDetails>(directoryDetails);
-	const truncation = await resultBuilder.boundedText(text, {
-		maxBytes: DEFAULT_MAX_BYTES,
-		toolName: "read",
-		allocateArtifact: session.allocateOutputArtifact,
-	});
-	resultBuilder.sourcePath(archivePath);
-	if (truncation.truncated) {
-		directoryDetails.truncation = toReadTruncationStats(truncation);
+	// The continuation addresses entries by `:N` on the listing's own path, so
+	// the source names the subdirectory too.
+	const resultBuilder = toolResult<ReadToolDetails>(directoryDetails).sourcePath(
+		subPath ? `${archivePath}:${subPath}` : archivePath,
+	);
+
+	const listing = lines.length > 0 ? lines.join("\n") : "(empty archive directory)";
+	const text = prependSuffixResolutionNotice(listing, details.suffixResolution);
+	const cut = truncateHead(text, { maxBytes: DEFAULT_MAX_BYTES });
+	const noticeLines = text === listing ? 0 : 1;
+	const shownByBytes = Math.max(0, (cut.outputLines ?? 0) - noticeLines);
+	if (cut.truncated && shownByBytes > 0) {
+		// The page ends at the byte limit, on a whole entry. Its continuation is
+		// truncation metadata, added to the result after the body is cut: it
+		// counts the entries actually shown and cannot be dropped with the tail.
+		directoryDetails.truncation = toReadTruncationStats(cut);
+		return resultBuilder
+			.text(cut.content)
+			.truncation(cut, { direction: "head", maxBytes: DEFAULT_MAX_BYTES, nextOffset: firstEntry + shownByBytes })
+			.done();
 	}
-	return resultBuilder.done();
+
+	// The page ends at the entry limit (or holds one entry larger than the byte
+	// limit, shown whole so paging cannot stall). `read` has no `limit`
+	// argument: the next page is the next entry's `:N` selector on the same path.
+	const shown = cut.truncated ? Math.min(1, lines.length) : lines.length;
+	const remaining = entries.length - shown;
+	const body = cut.truncated ? prependSuffixResolutionNotice(lines[0] ?? "", details.suffixResolution) : text;
+	const footer =
+		remaining > 0 ? `\n\n[${remaining} more entries in listing. Use :${firstEntry + shown} to continue]` : "";
+	return resultBuilder.text(body + footer).done();
 }
 
 export async function readArchive(
@@ -263,15 +270,7 @@ export async function readArchive(
 		if (isMultiRange(sel)) {
 			throw new ToolError("Multi-range line selectors are not supported for archive directory listings.");
 		}
-		return readArchiveDirectory(
-			session,
-			archive,
-			resolvedArchivePath.absolutePath,
-			archiveSubPath,
-			sel,
-			details,
-			signal,
-		);
+		return readArchiveDirectory(archive, resolvedArchivePath.absolutePath, archiveSubPath, sel, details, signal);
 	}
 
 	const entry = await archive.readFile(archiveSubPath);

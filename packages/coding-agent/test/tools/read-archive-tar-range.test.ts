@@ -4,6 +4,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { RACY_STAMP_WINDOW_MS } from "@oh-my-pi/pi-coding-agent/tools/racy-stamp";
+import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as ar from "@oh-my-pi/pi-utils/ar";
 
@@ -147,4 +148,37 @@ it("pages a long archive listing by the :N selector its footer names", async () 
 	const listed = names.filter(name => first.includes(name) || second.includes(name));
 	expect(listed).toHaveLength(520);
 	expect(names.filter(name => first.includes(name) && second.includes(name))).toEqual([]);
+});
+
+it("a listing page cut by bytes names its exact next entry, and the pages hold every entry once", async () => {
+	// The continuation used to be appended to the body before the 50 KB cut: a
+	// page of long names lost it, and with it the only route to later entries.
+	await using temp = await TempDir.create("@read-zip-long-names-");
+	const archivePath = temp.join("long.zip");
+	const names = Array.from({ length: 520 }, (_, i) => `entry-${String(i).padStart(4, "0")}-${"n".repeat(180)}.txt`);
+	await ar.writeArchive(
+		archivePath,
+		"zip",
+		names.map((name): [string, string] => [name, "x"]),
+	);
+	const tool = new ReadTool(makeSession(temp.path()));
+
+	const collected: string[] = [];
+	const notices: string[] = [];
+	let selector = "";
+	for (let page = 0; page < 20; page += 1) {
+		const result = await tool.execute(`list-long-${page}`, { path: `${archivePath}${selector}` });
+		const text = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		collected.push(...text.split("\n").flatMap(line => line.match(/^entry-\d{4}-n+\.txt/)?.[0] ?? []));
+		// A byte-cut page carries its continuation as truncation metadata, which
+		// the tool pipeline renders after the body; an uncut page says it inline.
+		const notice = formatOutputNotice(result.details?.meta);
+		notices.push(notice);
+		const next = notice.match(/Read \S+(:\d+) to continue/)?.[1] ?? text.match(/Use (:\d+) to continue\]$/)?.[1];
+		if (!next) break;
+		selector = next;
+	}
+
+	expect(notices[0]).toContain(`Read ${archivePath}:`);
+	expect(collected).toEqual(names);
 });
