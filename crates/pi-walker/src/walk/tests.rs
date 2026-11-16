@@ -3,7 +3,7 @@ use std::{
 	path::{Path, PathBuf},
 	sync::{
 		Arc,
-		atomic::{AtomicUsize, Ordering},
+		atomic::{AtomicBool, AtomicUsize, Ordering},
 	},
 	time::Duration,
 };
@@ -290,6 +290,129 @@ async fn sorted_collect_matches_full_path_order() {
 		.expect("collect");
 	let got: Vec<String> = got.iter().map(|entry| lossy(&entry)).collect();
 	assert_eq!(got, ["B", "_", "a", "a-b", "a.c", "a/x", "a/y", "a/y/z", "a0", "é"]);
+}
+
+/// Native directory listings can complete without ever returning Pending.
+#[tokio::test(flavor = "current_thread")]
+async fn collect_cooperatively_yields_between_directories() {
+	let tmp = TempDir::new("collect-yield");
+	for d in 0..1024 {
+		std::fs::create_dir(tmp.path().join(format!("d{d}"))).expect("directory");
+		std::fs::write(tmp.path().join(format!("d{d}/file")), "").expect("file");
+	}
+	let probe = Arc::new(AtomicBool::new(false));
+	let observed = Arc::new(AtomicBool::new(false));
+	let seen = Arc::clone(&observed);
+	let started = AtomicBool::new(false);
+	let opts = Options { workers: Some(1), ..Default::default() };
+	collect(&Fs::native(), tmp.path(), &opts, false, move |_, entry| {
+		// Start after the root's listing, so this tests directory chaining.
+		if entry.depth > 1 && !started.swap(true, Ordering::Relaxed) {
+			let probe = Arc::clone(&probe);
+			tokio::spawn(async move { probe.store(true, Ordering::Relaxed) });
+		}
+		if probe.load(Ordering::Relaxed) {
+			seen.store(true, Ordering::Relaxed);
+		}
+		Action::Skip
+	})
+	.await
+	.expect("collect");
+	assert!(observed.load(Ordering::Relaxed), "probe never ran during the walk");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn collect_cooperative_timeout_stops_before_all_entries() {
+	let tmp = TempDir::new("collect-timeout");
+	for d in 0..1024 {
+		std::fs::create_dir(tmp.path().join(format!("d{d}"))).expect("directory");
+		std::fs::write(tmp.path().join(format!("d{d}/file")), "").expect("file");
+	}
+	let visited = Arc::new(AtomicUsize::new(0));
+	let counted = Arc::clone(&visited);
+	let opts = Options { workers: Some(1), ..Default::default() };
+	let result = tokio::time::timeout(
+		Duration::from_millis(1),
+		collect(&Fs::native(), tmp.path(), &opts, false, move |_, _| {
+			if counted.fetch_add(1, Ordering::Relaxed) == 0 {
+				// Make the deadline expire while a synchronous listing is visited.
+				std::thread::sleep(Duration::from_millis(5));
+			}
+			Action::Skip
+		}),
+	)
+	.await;
+	assert!(result.is_err(), "collect finished instead of timing out");
+	let stopped = visited.load(Ordering::Relaxed);
+	assert!(stopped < 2048, "timeout only ran after all {stopped} entries");
+	tokio::task::yield_now().await;
+	assert_eq!(visited.load(Ordering::Relaxed), stopped, "visits continued after cancellation");
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[expect(clippy::used_underscore_binding, reason = "inspect storage kept alive by the collection")]
+async fn collect_skipped_files_do_not_consume_arena_storage() {
+	let tmp = TempDir::new("collect-arena");
+	std::fs::create_dir(tmp.path().join("dir")).expect("directory");
+	for f in 0..1024 {
+		std::fs::write(tmp.path().join(format!("dir/file{f}")), "").expect("file");
+	}
+	for sorted in [false, true] {
+		let opts = Options { workers: Some(1), ..Default::default() };
+		let got = collect(&Fs::native(), tmp.path(), &opts, sorted, |_, _| Action::Skip)
+			.await
+			.expect("collect");
+		assert_eq!(got.iter().count(), 0);
+		assert_eq!(
+			got._arenas.iter().map(Arena::used_bytes).sum::<usize>(),
+			b"dir".len(),
+			"only the descended directory path belongs in the arena"
+		);
+	}
+}
+
+/// A worker context owns the visitor and its path arenas. Neither completed
+/// nor cancelled collections may keep that context alive across repeated calls.
+#[tokio::test(flavor = "current_thread")]
+async fn repeated_collections_release_worker_contexts() {
+	let tmp = TempDir::new("collect-lifetime");
+	for d in 0..1024 {
+		std::fs::create_dir(tmp.path().join(format!("d{d}"))).expect("directory");
+		std::fs::write(tmp.path().join(format!("d{d}/file")), "").expect("file");
+	}
+	let fs = Fs::native();
+	let opts = Options { workers: Some(1), ..Default::default() };
+	for _ in 0..8 {
+		for sorted in [false, true] {
+			for cancel in [false, true] {
+				let visits = Arc::new(AtomicUsize::new(0));
+				let owner = Arc::downgrade(&visits);
+				let collecting = collect(&fs, tmp.path(), &opts, sorted, move |_, _| {
+					if visits.fetch_add(1, Ordering::Relaxed) == 0 && cancel {
+						std::thread::sleep(Duration::from_millis(5));
+					}
+					Action::Skip
+				});
+				if cancel {
+					assert!(
+						tokio::time::timeout(Duration::from_millis(1), collecting)
+							.await
+							.is_err(),
+						"walk completed instead of being cancelled"
+					);
+				} else {
+					drop(collecting.await.expect("collect"));
+				}
+				tokio::time::timeout(Duration::from_secs(1), async {
+					while owner.strong_count() != 0 {
+						tokio::task::yield_now().await;
+					}
+				})
+				.await
+				.expect("a finished or cancelled walk retained its worker context");
+			}
+		}
+	}
 }
 
 /// Enough directories and long names that work is shared between workers

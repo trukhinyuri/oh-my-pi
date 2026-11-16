@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -47,5 +48,29 @@ describe("auth-gateway serve --clients reload", () => {
 		await Bun.write(file, original);
 		await reload();
 		expect(applied).toEqual([["ci", "ops"], [], ["ci"]]);
+	});
+
+	it("re-runs a queued reload when a second call arrives while the first read is in flight", async () => {
+		const file = path.join(dir, "clients.json");
+		const initial = JSON.stringify({ first: { tokenSha256: hashAuthGatewayToken("tok-1") } });
+		await Bun.write(file, initial);
+
+		const applied: string[][] = [];
+		let triggeredSecond = false;
+		const reload = createAuthGatewayClientsReloader(file, "{}", clients => {
+			applied.push(clients.map(client => client.name));
+			if (!triggeredSecond) {
+				triggeredSecond = true;
+				const updated = JSON.stringify({
+					first: { tokenSha256: hashAuthGatewayToken("tok-1") },
+					second: { tokenSha256: hashAuthGatewayToken("tok-2") },
+				});
+				fsSync.writeFileSync(file, updated, "utf8");
+				void reload();
+			}
+		});
+
+		await reload();
+		expect(applied).toEqual([["first"], ["first", "second"]]);
 	});
 });

@@ -3,6 +3,7 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { register } from "../config/registry";
+import { TOOL_TIMEOUTS } from "../tools/tool-timeouts";
 
 // Eval (per-backend toggles; add more as new backends ship, e.g. eval.ts)
 export const cfgEvalPy = register({
@@ -86,6 +87,27 @@ export const cfgEvalAutoBackgroundThresholdMs = register({
 	protocolDefault: ["rpc"],
 	type: "number",
 	default: 60_000,
+});
+
+export const cfgEvalDefaultTimeout = register({
+	id: "eval.defaultTimeout",
+	type: "number",
+	default: TOOL_TIMEOUTS.eval.default,
+	ui: {
+		tab: "shell",
+		group: "Eval & Runtimes",
+		label: "Default Cell Timeout",
+		description:
+			"Deadline in seconds for an eval cell when the agent sets no timeout. The eval tool's timeout argument can still raise or lower it per cell",
+		options: [
+			{ value: "30", label: "30 seconds", description: "Default" },
+			{ value: "60", label: "1 minute" },
+			{ value: "120", label: "2 minutes" },
+			{ value: "300", label: "5 minutes" },
+			{ value: "600", label: "10 minutes" },
+			{ value: "1800", label: "30 minutes" },
+		],
+	},
 });
 
 // Runtime knobs (consumed by eval backends and the /python slash command)

@@ -1,6 +1,8 @@
 import { scheduler } from "node:timers/promises";
+import { getEnvApiKey } from "../env-api-key";
 import * as AIError from "../error";
-import { isUsageLimitOutcome } from "../error/rate-limit";
+import { isRateLimitOr429Outcome, isUsageLimitOutcome } from "../error/rate-limit";
+import type { Provider } from "../types";
 import { extractProviderRetryHint } from "../utils/retry-after";
 import type { CredentialRankingContext, CredentialRankingStrategy } from "../usage";
 import type { RankingStrategyResolver } from "../usage/registry";
@@ -18,9 +20,11 @@ import type { KeyOverrides } from "./cascade";
 import type { SessionAffinity } from "./affinity";
 import type { CredentialPool } from "./pool";
 import type { AuthCredentialStore } from "./store";
+import { oauthAccountFilter } from "./types";
 import type {
 	AuthCredential,
 	CredentialRotation,
+	HasSiblingCredentialOptions,
 	InvalidateCredentialMatchingOptions,
 	LimitsApi,
 	MarkUsageLimitOptions,
@@ -147,6 +151,7 @@ export class RateLimits implements LimitsApi {
 		blockedUntil: number,
 		routing: CredentialBlockRouting,
 		providerTimed: boolean,
+		accountIds: readonly string[] | undefined,
 		probe: { baseUrl?: string; signal?: AbortSignal } = {},
 	): Promise<UsageLimitMarkResult> {
 		// Snapshot the live block deadline BEFORE this call's mark: the merged
@@ -185,15 +190,24 @@ export class RateLimits implements LimitsApi {
 					blockedUntil)
 				: blockedUntil;
 
-		const remainingCredentials = this.#deps.pool
+		const sessionCredentials = this.#deps.pool
 			.credentials(provider)
 			.map((credential, index) => ({ credential, index }))
 			.filter(
 				(entry): entry is { credential: AuthCredential; index: number } =>
 					entry.credential.type === credentialType &&
-					entry.index !== targetIndex &&
 					this.#deps.affinity.allows(provider, sessionId, entry.credential),
 			);
+		// Selection hands out a listed account, even a blocked one, before any
+		// other, so only a listed sibling can serve the next resolve.
+		const accountFilter = oauthAccountFilter(
+			sessionCredentials.map(entry => entry.credential),
+			accountIds,
+			provider,
+		);
+		const remainingCredentials = sessionCredentials.filter(
+			entry => entry.index !== targetIndex && (accountFilter === undefined || accountFilter(entry.credential)),
+		);
 
 		let availability = this.#siblingAvailability(provider, routing, remainingCredentials);
 		// Selection re-checks live usage for a blocked account whose block a
@@ -203,49 +217,58 @@ export class RateLimits implements LimitsApi {
 		if (!availability.free && (await this.#probeHealableSiblings(provider, routing, remainingCredentials, probe))) {
 			availability = this.#siblingAvailability(provider, routing, remainingCredentials);
 		}
-		return availability.free
-			? { switched: true, blockedUntilMs: mergedBlockedUntil, priorBlockedUntilMs, priorBlockedUntilTimed }
-			: {
-					switched: false,
-					retryAtMs: availability.retryAtMs,
-					blockedUntilMs: mergedBlockedUntil,
-					priorBlockedUntilMs,
-					priorBlockedUntilTimed,
-				};
+		return {
+			switched: availability.free,
+			...(availability.free
+				? { availableCredentialIds: availability.availableCredentialIds }
+				: { retryAtMs: availability.retryAtMs }),
+			blockedUntilMs: mergedBlockedUntil,
+			priorBlockedUntilMs,
+			priorBlockedUntilTimed,
+		};
 	}
 
 	/**
-	 * Whether any sibling is unblocked under the scopes selection reads; else the
-	 * earliest unblock. A sibling with a live model-policy block was refused the
-	 * requested model, and no block expiry restores that, so it adds no unblock
-	 * time a caller could usefully wait for.
+	 * Whether any sibling is unblocked under the scopes selection reads, with the
+	 * ids of every unblocked sibling; else the earliest unblock. A sibling with a
+	 * live model-policy block was refused the requested model, and no block
+	 * expiry restores that, so it adds no unblock time a caller could usefully
+	 * wait for.
 	 */
 	#siblingAvailability(
 		provider: string,
 		routing: CredentialBlockRouting,
 		siblings: readonly { credential: AuthCredential; index: number }[],
-	): { free: boolean; retryAtMs?: number } {
+	): { free: boolean; availableCredentialIds: number[]; retryAtMs?: number } {
 		const modelPolicyScope = modelAccountPolicyBlockScope(routing.rankingContext.modelId);
+		const stored = this.#deps.pool.entries(provider);
+		const availableCredentialIds: number[] = [];
+		let free = false;
 		let retryAtMs: number | undefined;
 		for (const sibling of siblings) {
 			// Sibling availability must use the same scope set selection reads, or
 			// this reports a sibling as free that selection will then refuse.
-			const siblingBlockedUntil = this.#deps.blocks.blockedUntil(
+			const blockedUntil = this.#deps.blocks.blockedUntil(
 				provider,
 				routing.providerKey,
 				sibling.index,
 				routing.siblingBlockScopes,
 			);
-			if (siblingBlockedUntil === undefined) return { free: true };
+			if (blockedUntil === undefined) {
+				free = true;
+				const credentialId = stored[sibling.index]?.id;
+				if (credentialId !== undefined) availableCredentialIds.push(credentialId);
+				continue;
+			}
 			if (
 				modelPolicyScope !== undefined &&
 				this.#deps.blocks.isScopeBlocked(provider, routing.providerKey, sibling.index, modelPolicyScope)
 			) {
 				continue;
 			}
-			if (retryAtMs === undefined || siblingBlockedUntil < retryAtMs) retryAtMs = siblingBlockedUntil;
+			if (retryAtMs === undefined || blockedUntil < retryAtMs) retryAtMs = blockedUntil;
 		}
-		return { free: false, retryAtMs };
+		return { free, availableCredentialIds, retryAtMs };
 	}
 
 	/**
@@ -358,6 +381,7 @@ export class RateLimits implements LimitsApi {
 			blockedUntil,
 			routing,
 			providerTimed,
+			options?.accountIds,
 			{ baseUrl: options?.baseUrl, signal: options?.signal },
 		);
 		return {
@@ -470,7 +494,29 @@ export class RateLimits implements LimitsApi {
 		if (AIError.isMismatchedModelEntitlementDenial(error, provider, options?.modelId)) return { switched: false };
 		const modelPolicy = AIError.isModelEntitlementDenial(error, provider, options?.modelId);
 		const accountPolicy = modelPolicy || AIError.isAccountPolicyError(error);
-		if (!accountPolicy && (AIError.isUsageLimit(error) || isUsageLimitOutcome(status, message))) {
+		const classified = AIError.classify(error);
+		if (
+			!accountPolicy &&
+			(AIError.hasSafetyRefusalEvidence(error) || AIError.is(classified, AIError.Flag.ContentBlocked))
+		) {
+			return { switched: false };
+		}
+		const usageLimit = !accountPolicy && (AIError.isUsageLimit(error) || isUsageLimitOutcome(status, message));
+		const rateLimitOr429 =
+			!accountPolicy &&
+			!usageLimit &&
+			provider !== "google-antigravity" &&
+			!AIError.isConcurrencyCapExclusion(status, message) &&
+			isRateLimitOr429Outcome(status, message);
+		const rateLimitWithSibling =
+			rateLimitOr429 &&
+			(await this.hasSibling(provider, sessionId, {
+				modelId: options?.modelId,
+				credentialId: options?.credentialId,
+				apiKey: options?.apiKey,
+				signal: options?.signal,
+			}));
+		if (usageLimit || rateLimitWithSibling) {
 			// Thread the provider-specified reset window (e.g. Devin "Your limit
 			// will reset in 13 minutes") into the block duration so the credential
 			// is not reselected and hammered while the cap remains active.
@@ -480,11 +526,15 @@ export class RateLimits implements LimitsApi {
 				providerTimed: retryAfterMs !== undefined,
 				baseUrl: options?.baseUrl,
 				modelId: options?.modelId,
+				accountIds: options?.accountIds,
 				apiKey: options?.apiKey,
 				credentialId: options?.credentialId,
 				signal: options?.signal,
 			});
 			return awaitSiblingUnblock(mark, options?.signal, options?.waitForSibling);
+		}
+		if (!accountPolicy && (rateLimitOr429 || status === 429)) {
+			return { switched: false };
 		}
 
 		const sessionCredential = await this.#resolveCredentialTarget(provider, sessionId, {
@@ -519,7 +569,8 @@ export class RateLimits implements LimitsApi {
 				Date.now() + DEFAULT_BLOCK_MS,
 				routing,
 				false,
-				{ signal: options?.signal },
+				options?.accountIds,
+				{ baseUrl: options?.baseUrl, signal: options?.signal },
 			);
 			return awaitSiblingUnblock(mark, options?.signal, options?.waitForSibling);
 		}
@@ -580,6 +631,113 @@ export class RateLimits implements LimitsApi {
 		}
 
 		return { switched: hasSibling };
+	}
+
+	async hasSibling(
+		provider: string,
+		sessionId: string | undefined,
+		options?: HasSiblingCredentialOptions,
+	): Promise<boolean> {
+		if (provider === "google-antigravity") return false;
+		options?.signal?.throwIfAborted();
+		await this.#deps.pool.adoptExternalChanges();
+		if (this.#deps.overrides.runtimeKey(provider) !== undefined) return false;
+		const configKey = this.#deps.overrides.configKey(provider);
+		if (configKey !== undefined && (await this.#deps.overrides.resolve(configKey)) !== undefined) {
+			return false;
+		}
+		const stored = this.#deps.pool.entries(provider).map((entry, index) => ({
+			index,
+			id: entry.id,
+			credential: entry.credential,
+		}));
+		if (stored.length < 2) return false;
+
+		const oauthEntries = stored.filter(
+			entry =>
+				entry.credential.type === "oauth" && this.#deps.affinity.allows(provider, sessionId, entry.credential),
+		);
+		let activePool: typeof stored;
+		let credentialType: AuthCredential["type"];
+		if (oauthEntries.length > 0) {
+			activePool = oauthEntries;
+			credentialType = "oauth";
+		} else {
+			if (this.#deps.affinity.isRestricted(provider, sessionId)) return false;
+			const apiKeyEntries = stored.filter(entry => entry.credential.type === "api_key");
+			const loginEntries = apiKeyEntries.filter(
+				entry =>
+					entry.credential.type === "api_key" &&
+					entry.credential.source === "login" &&
+					entry.credential.key !== "",
+			);
+			if (loginEntries.length > 0) {
+				activePool = loginEntries;
+			} else {
+				if (getEnvApiKey(provider) !== undefined) return false;
+				activePool = apiKeyEntries.filter(
+					entry => entry.credential.type === "api_key" && entry.credential.key !== "",
+				);
+			}
+			credentialType = "api_key";
+		}
+		if (activePool.length < 2) return false;
+
+		const target = await this.#resolveCredentialTarget(provider, sessionId, {
+			credentialId: options?.credentialId,
+			apiKey: options?.apiKey,
+			allowStaleOAuthBearer: true,
+		});
+		const activeIndex = target?.type === credentialType ? target.index : undefined;
+
+		const routing = this.#credentialBlockRouting(provider, credentialType, options?.modelId);
+		const planGate = routing.strategy?.planGate?.(routing.rankingContext);
+		let usableCount = 0;
+
+		for (const candidate of activePool) {
+			if (activeIndex !== undefined && candidate.index === activeIndex) continue;
+			let blockedUntil = this.#deps.blocks.blockedUntil(
+				provider,
+				routing.providerKey,
+				candidate.index,
+				routing.siblingBlockScopes,
+			);
+			const report = await this.#deps.usage.peekReport(provider as Provider, candidate.credential, {
+				baseUrl: options?.baseUrl,
+				signal: options?.signal,
+			});
+			if (
+				blockedUntil !== undefined &&
+				report !== null &&
+				this.#deps.blocks.canHeal(
+					provider as Provider,
+					routing.providerKey,
+					candidate.index,
+					routing.siblingBlockScopes,
+				)
+			) {
+				this.#deps.blocks.reconcile(provider as Provider, candidate.id, report);
+				blockedUntil = this.#deps.blocks.blockedUntil(
+					provider,
+					routing.providerKey,
+					candidate.index,
+					routing.siblingBlockScopes,
+				);
+			}
+			if (blockedUntil !== undefined) continue;
+			if (report !== null) {
+				if (planGate && planGate(report) === false) {
+					continue;
+				}
+				const scopedLimits = routing.strategy
+					? scopedUsageLimits(routing.strategy, report, routing.rankingContext)
+					: report.limits;
+				if (isUsageLimitReached(scopedLimits)) continue;
+			}
+			usableCount++;
+			if (activeIndex !== undefined || usableCount >= 2) return true;
+		}
+		return false;
 	}
 }
 

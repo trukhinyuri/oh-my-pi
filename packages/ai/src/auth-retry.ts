@@ -3,7 +3,7 @@ import type { CredentialRotation, LimitsApi, OAuthAccess, OAuthApi, OAuthRequest
 import * as AIError from "./error";
 import { isAuthRetryableError, isInvalidatedOAuthTokenError } from "./error/auth-classify";
 import { isAccountPolicyError, isUsageLimit } from "./error/flags";
-import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
+import { isConcurrencyCapExclusion, isRateLimitOr429Outcome, isUsageLimitOutcome } from "./error/rate-limit";
 
 /**
  * Context passed to an {@link ApiKeyResolver} on each resolution attempt.
@@ -57,6 +57,12 @@ export interface ResolvedApiKey {
 	afterSiblingWait?: boolean;
 	/** Non-secret request scope belonging to this bearer, replaced on account rotation. */
 	oauthIdentity?: OAuthRequestIdentity;
+	/**
+	 * Predicate returning `true` when the provider has another usable sibling
+	 * credential (not blocked or depleted for this model) that can take over on
+	 * a 429 or usage-limit / rate-limit failure without in-provider retries.
+	 */
+	hasSiblingCredential?: (signal?: AbortSignal) => boolean | Promise<boolean>;
 }
 
 export type ApiKeyResolution = string | ResolvedApiKey | undefined;
@@ -68,12 +74,20 @@ export function resolvedApiKeyBearer(resolved: ApiKeyResolution): string | undef
 	return (typeof resolved === "string" ? resolved : resolved?.apiKey) || undefined;
 }
 
+/** Extract the sibling-availability probe attached to a resolved key, when present. */
+export function resolveHasSiblingCredential(
+	resolved: ApiKeyResolution | undefined,
+): ((signal?: AbortSignal) => boolean | Promise<boolean>) | undefined {
+	return typeof resolved === "object" && resolved !== null ? resolved.hasSiblingCredential : undefined;
+}
+
 /**
  * Step (c) after {@link LimitsApi.rotate}: re-resolve the session credential,
- * or return `undefined` when quota exhaustion found no sibling, so the outer
+ * or return `undefined` when a safety refusal, an account- or model-policy
+ * denial, quota exhaustion or a rate limit found no sibling, so the outer
  * retry layer honours the recorded backoff instead of resending a blocked
- * fallback. Other declines re-resolve: a peer may have refreshed the failed
- * bearer. A resolution after a sibling-unblock wait is marked so the retry
+ * fallback. Hard-auth declines still re-resolve: a peer may have refreshed the
+ * failed bearer. A resolution after a sibling-unblock wait is marked so the retry
  * driver may resend a bearer it already tried. Shared by every rotating
  * resolver (`KeyCascade.resolver`, the auth gateway, coding-agent
  * `createApiKeyResolver`).
@@ -94,8 +108,17 @@ export async function resolveAfterRotation(
 	resolve: () => Promise<ApiKeyResolution>,
 ): Promise<ApiKeyResolution> {
 	if (!rotation.switched) {
+		const status = AIError.status(error);
 		const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
-		if (isUsageLimit(error) || isUsageLimitOutcome(AIError.status(error), message)) return undefined;
+		if (
+			isSafetyRefusalError(error) ||
+			isAccountPolicyError(error) ||
+			isUsageLimit(error) ||
+			isUsageLimitOutcome(status, message) ||
+			isRateLimitOr429Outcome(status, message)
+		) {
+			return undefined;
+		}
 	}
 	const resolved = await resolve();
 	const apiKey = resolvedApiKeyBearer(resolved);
@@ -200,9 +223,17 @@ export const AUTH_RETRY_STEPS: readonly boolean[] = [false, true];
 
 export const AUTH_RETRY_MAX_ATTEMPTS = 64;
 
+function isSafetyRefusalError(error: unknown): boolean {
+	if (AIError.hasSafetyRefusalEvidence(error)) return true;
+	const classified = AIError.classify(error);
+	return AIError.is(classified, AIError.Flag.ContentBlocked) && !AIError.is(classified, AIError.Flag.AccountPolicy);
+}
+
 function isDirectCredentialRotationError(error: unknown): boolean {
-	if (isAccountPolicyError(error)) return true;
-	if (isUsageLimit(error) || isInvalidatedOAuthTokenError(error)) return true;
+	if (isSafetyRefusalError(error)) {
+		return false;
+	}
+	if (isAccountPolicyError(error) || isUsageLimit(error) || isInvalidatedOAuthTokenError(error)) return true;
 	const status = AIError.status(error);
 	const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
 	// A 403 normally means a valid token lacks access, so rotate through
@@ -212,16 +243,33 @@ function isDirectCredentialRotationError(error: unknown): boolean {
 		status === 403 ||
 		(status === undefined && message !== undefined && extractHttpStatusFromError({ message }) === 403);
 	if (isForbidden && !isConcurrencyCapExclusion(status, message)) return true;
+	if (!isConcurrencyCapExclusion(status, message) && isRateLimitOr429Outcome(status, message)) return true;
 	return isUsageLimitOutcome(status, message);
 }
 
-/** Keep a quota reset actionable when a rotated sibling fails authentication. */
+/**
+ * A rotated sibling's own non-quota denial: 401, a 403 other than a
+ * concurrency cap, or an account- or model-policy denial. It says when that
+ * credential can serve, not when the pool can.
+ */
+function isCredentialScopedDenial(error: unknown): boolean {
+	if (isUsageLimit(error)) return false;
+	if (isAccountPolicyError(error)) return true;
+	const status = AIError.status(error);
+	const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
+	return status === 401 || (status === 403 && !isConcurrencyCapExclusion(status, message));
+}
+
+/**
+ * Keep a quota reset actionable when a rotated sibling fails with a
+ * credential-scoped denial; the reset tells recovery when to retry or redeem.
+ * A safety refusal is never masked.
+ */
 export function preferAuthRetryError(reported: unknown, next: unknown): unknown {
+	if (isSafetyRefusalError(next)) return next;
 	const message = reported instanceof Error ? reported.message : typeof reported === "string" ? reported : undefined;
-	return (isUsageLimit(reported) || isUsageLimitOutcome(AIError.status(reported), message)) &&
-		AIError.status(next) === 401
-		? reported
-		: next;
+	const quota = isUsageLimit(reported) || isUsageLimitOutcome(AIError.status(reported), message);
+	return quota && isCredentialScopedDenial(next) ? reported : next;
 }
 
 /** Resolve a single retry step, swallowing resolver failures into `undefined`. */
@@ -233,6 +281,7 @@ export async function resolveRetryKey(
 	previousKey?: string,
 	onResolved?: (resolved: ApiKeyResolution) => void,
 ): Promise<string | undefined> {
+	if (error !== undefined && isSafetyRefusalError(error)) return undefined;
 	try {
 		const rotateSibling = lastChance || (!lastChance && isDirectCredentialRotationError(error));
 		const resolved = await resolver({ lastChance: rotateSibling, error, signal, previousKey });
@@ -291,6 +340,7 @@ export async function resolveNextAuthRetryKey(
 ): Promise<string | undefined> {
 	if (signal?.aborted) return undefined;
 	if (state.attempts >= AUTH_RETRY_MAX_ATTEMPTS) return undefined;
+	if (error !== undefined && isSafetyRefusalError(error)) return undefined;
 	if (error instanceof AIError.OAuthError && error.kind === "token-refresh") {
 		if (state.tokenRefreshReplayUsed) return undefined;
 		state.tokenRefreshReplayUsed = true;
@@ -490,7 +540,7 @@ export async function withOAuthAccess<T>(
 	let reportedError: unknown = lastError;
 	while (true) {
 		let next: OAuthAccess | undefined;
-		if (signal?.aborted || attemptCount >= AUTH_RETRY_MAX_ATTEMPTS) break;
+		if (signal?.aborted || attemptCount >= AUTH_RETRY_MAX_ATTEMPTS || isSafetyRefusalError(lastError)) break;
 		const tokenRefreshReplay = lastError instanceof AIError.OAuthError && lastError.kind === "token-refresh";
 		if (tokenRefreshReplay) {
 			if (tokenRefreshReplayUsed) break;

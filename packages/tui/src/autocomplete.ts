@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fuzzyFind } from "@oh-my-pi/pi-natives";
-import { getProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, isUnboundedWalkRoot } from "@oh-my-pi/pi-utils";
 
 const PATH_DELIMITERS = new Set([" ", "\t", '"', "'", "="]);
 
@@ -858,7 +858,7 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			// Replace ONLY the partial slash token (e.g. "/sec") at the cursor with
 			// `/skill:<name> `; the rest of the user's draft — prose typed before
 			// the slash, text after the cursor, and any other lines — is preserved.
-			// The submit-time parser (`parseSkillInvocation` in coding-agent/skills)
+			// The submit-time parser (`parseSkillInvocations` in coding-agent/skills)
 			// detects the mid-prompt `/skill:<name>` token and threads the surrounding
 			// prose through as `args`, so the skill still invokes (issue #3913, after
 			// the original mid-prompt autocomplete landed in #3654 wiped the draft).
@@ -1245,6 +1245,9 @@ export class CombinedAutocompleteProvider implements AutocompleteProvider {
 			const scopedQuery = await this.#resolveScopedFuzzyQuery(query);
 			if (options.signal?.aborted) return [];
 			const searchPath = scopedQuery?.baseDir ?? this.#basePath;
+			// An empty result uses the caller's immediate-directory listing fallback.
+			// Check the effective scope so projects below home still get fuzzy search.
+			if (isUnboundedWalkRoot(searchPath)) return [];
 			const fuzzyQuery = scopedQuery?.query ?? query;
 			const result = await fuzzyFind(buildAutocompleteFuzzyDiscoveryProfile(fuzzyQuery, searchPath, options.signal));
 			const lowerQuery = fuzzyQuery.toLowerCase();

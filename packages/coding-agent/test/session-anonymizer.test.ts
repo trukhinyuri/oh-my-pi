@@ -207,6 +207,15 @@ describe("SessionAnonymizer", () => {
 		});
 	});
 
+	test("preserves a bounded auto child's ceiling for revival", () => {
+		const metadata = {
+			type: "session_init",
+			perCallThinkingLevel: "auto",
+			thinkingLevelCeiling: "high",
+		};
+		expect(new SessionAnonymizer().entry(metadata)).toEqual(metadata);
+	});
+
 	test("keeps a session_init's mounted-device list beside its tool list", () => {
 		const anonymizer = new SessionAnonymizer();
 		const result = anonymizer.entry({

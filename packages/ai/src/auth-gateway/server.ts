@@ -1041,6 +1041,9 @@ export function startAuthGateway(opts: AuthGatewayBootOptions): AuthGatewayServe
 			let misplaceable: ReadonlySet<string> = tokens;
 			if (requireBearer && !(tokens.size > 0 && isAuthorized(req, tokens))) {
 				const bearer = readBearerToken(req);
+				if (bearer !== undefined && opts.beforeClientAuth) {
+					await opts.beforeClientAuth();
+				}
 				client = bearer === undefined ? undefined : clients.authenticate(bearer);
 				if (bearer === undefined || client === undefined) {
 					logger.info("auth-gateway request unauthorized", {

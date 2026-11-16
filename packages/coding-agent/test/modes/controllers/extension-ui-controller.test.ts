@@ -134,41 +134,47 @@ describe("ExtensionUiController Ask dialog input", () => {
 	];
 
 	it("waits for clipboard text before advancing the custom answer exactly once", async () => {
-		const harness = makeHarness();
-		const clipboard = Promise.withResolvers<string>();
-		const input = harness.inputController(() => clipboard.promise);
-		const pending = harness.controller.showAskDialog([
-			{ id: "first", question: "Choose several?", options: [{ label: "Alpha" }], multi: true },
-			{ id: "second", question: "Next answer?", options: [{ label: "Beta" }, { label: "Gamma" }] },
-		]);
-		harness.handleInput(" ");
-		harness.handleInput("\x1b[B");
-		harness.handleInput("\r");
-		const prompt = harness.getPrompt();
+		const now = vi.spyOn(performance, "now").mockReturnValue(1_000);
+		try {
+			const harness = makeHarness();
+			const clipboard = Promise.withResolvers<string>();
+			const input = harness.inputController(() => clipboard.promise);
+			const pending = harness.controller.showAskDialog([
+				{ id: "first", question: "Choose several?", options: [{ label: "Alpha" }], multi: true },
+				{ id: "second", question: "Next answer?", options: [{ label: "Beta" }, { label: "Gamma" }] },
+			]);
+			now.mockReturnValue(2_000);
+			harness.handleInput(" ");
+			harness.handleInput("\x1b[B");
+			harness.handleInput("\r");
+			const prompt = harness.getPrompt();
 
-		const paste = input.handleImagePaste();
-		harness.handleInput("\r");
-		harness.handleInput("\r");
-		await Promise.resolve();
-		expect(harness.getFocused()).toBe(prompt);
+			const paste = input.handleImagePaste();
+			harness.handleInput("\r");
+			harness.handleInput("\r");
+			await Promise.resolve();
+			expect(harness.getFocused()).toBe(prompt);
 
-		clipboard.resolve("clipboard answer");
-		expect(await paste).toBe(true);
-		await Promise.resolve();
-		expect(harness.getFocused()).toBeInstanceOf(AskDialogComponent);
-		harness.handleInput("\x1b[B");
-		harness.handleInput("\r");
-		harness.handleInput("\r");
+			clipboard.resolve("clipboard answer");
+			expect(await paste).toBe(true);
+			await Promise.resolve();
+			expect(harness.getFocused()).toBeInstanceOf(AskDialogComponent);
+			harness.handleInput("\x1b[B");
+			harness.handleInput("\r");
+			harness.handleInput("\r");
 
-		expect(await pending).toMatchObject({
-			kind: "submit",
-			results: [
-				{ id: "first", selectedOptions: ["Alpha"], customInput: "clipboard answer" },
-				{ id: "second", selectedOptions: ["Gamma"], customInput: undefined },
-			],
-		});
-		expect(harness.editor.getText()).toBe("");
-		expect(harness.getFocused()).toBe(harness.editor);
+			expect(await pending).toMatchObject({
+				kind: "submit",
+				results: [
+					{ id: "first", selectedOptions: ["Alpha"], customInput: "clipboard answer" },
+					{ id: "second", selectedOptions: ["Gamma"], customInput: undefined },
+				],
+			});
+			expect(harness.editor.getText()).toBe("");
+			expect(harness.getFocused()).toBe(harness.editor);
+		} finally {
+			now.mockRestore();
+		}
 	});
 
 	it("does not expose the Ask dialog before a custom answer is applied", async () => {
@@ -293,7 +299,10 @@ describe("ExtensionUiController form dialog", () => {
 		const pending = harness.controller.showFormDialog(html);
 		const dialog = harness.getFocused();
 		expect(dialog).toBeInstanceOf(HtmlFormDialog);
-		expect(harness.editorContainer.children).toEqual([dialog!]);
+		// Fork ef51a8a68d: the composer stays mounted beneath every dialog, even with an empty
+		// draft, so in-flight typing and Space-hold push-to-talk land on a visible surface. The
+		// form keeps focus and, with no recent typing, the keyboard.
+		expect(harness.editorContainer.children).toEqual([dialog!, harness.editor]);
 		dialog!.render(80);
 
 		harness.handleInput("\x1b[B");
@@ -419,38 +428,44 @@ describe("ExtensionUiController editor UI", () => {
 	});
 
 	it("keeps a populated prompt visible and routes input to it until the draft is cleared", async () => {
-		const harness = makeHarness();
-		harness.editor.setText("finish this wor");
-		const questions: ExtensionAskDialogQuestion[] = [
-			{ id: "confirm", question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] },
-		];
+		const now = vi.spyOn(performance, "now").mockReturnValue(1_000);
+		try {
+			const harness = makeHarness();
+			harness.editor.setText("finish this wor");
+			const questions: ExtensionAskDialogQuestion[] = [
+				{ id: "confirm", question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] },
+			];
 
-		const pending = harness.controller.showAskDialog(questions);
-		const ask = harness.editorContainer.children[0];
-		expect(ask).toBeInstanceOf(AskDialogComponent);
-		expect(harness.editorContainer.children).toEqual([ask, harness.editor]);
+			const pending = harness.controller.showAskDialog(questions);
+			const ask = harness.editorContainer.children[0];
+			expect(ask).toBeInstanceOf(AskDialogComponent);
+			expect(harness.editorContainer.children).toEqual([ask, harness.editor]);
 
-		ask?.handleInput?.("d");
-		expect(harness.editor.getText()).toBe("finish this word");
+			now.mockReturnValue(2_000);
+			ask?.handleInput?.("d");
+			expect(harness.editor.getText()).toBe("finish this word");
 
-		harness.editor.setText("");
-		ask?.handleInput?.("\n");
-		expect(await pending).toEqual({
-			kind: "submit",
-			results: [
-				{
-					id: "confirm",
-					question: "Continue?",
-					options: ["Yes", "No"],
-					multi: false,
-					selectedOptions: ["Yes"],
-					customInput: undefined,
-					note: undefined,
-					timedOut: undefined,
-				},
-			],
-		});
-		expect(harness.editorContainer.children).toEqual([harness.editor]);
+			harness.editor.setText("");
+			ask?.handleInput?.("\n");
+			expect(await pending).toEqual({
+				kind: "submit",
+				results: [
+					{
+						id: "confirm",
+						question: "Continue?",
+						options: ["Yes", "No"],
+						multi: false,
+						selectedOptions: ["Yes"],
+						customInput: undefined,
+						note: undefined,
+						timedOut: undefined,
+					},
+				],
+			});
+			expect(harness.editorContainer.children).toEqual([harness.editor]);
+		} finally {
+			now.mockRestore();
+		}
 	});
 
 	it("lets up/down take the ask from a populated prompt and restores the untouched draft", async () => {
@@ -532,68 +547,157 @@ describe("ExtensionUiController editor UI", () => {
 	});
 
 	it("lets the clear action empty the draft and lift the ask guard (#6738)", () => {
-		const harness = makeHarness();
-		// Route Ctrl+C to the guard: keep app.clear on Ctrl+C but move the ask
-		// cancel key off it, so Ctrl+C reaches draft editing instead of cancelling.
-		setKeybindings(KeybindingsManager.inMemory({ "tui.select.cancel": "ctrl+g" }));
-		harness.editor.setActionKeys("app.clear", ["ctrl+c"]);
-		let cleared = 0;
-		// Mirror interactive wiring: app.clear (Ctrl+C) clears the draft.
-		harness.editor.onClear = () => {
-			cleared++;
-			harness.editor.setText("");
-		};
-		harness.editor.setText("half typed prompt");
-		const questions: ExtensionAskDialogQuestion[] = [
-			{ id: "confirm", question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] },
-		];
+		const now = vi.spyOn(performance, "now").mockReturnValue(1_000);
+		try {
+			const harness = makeHarness();
+			// Route Ctrl+C to the guard: keep app.clear on Ctrl+C but move the ask
+			// cancel key off it, so Ctrl+C reaches draft editing instead of cancelling.
+			setKeybindings(KeybindingsManager.inMemory({ "tui.select.cancel": "ctrl+g" }));
+			harness.editor.setActionKeys("app.clear", ["ctrl+c"]);
+			let cleared = 0;
+			// Mirror interactive wiring: app.clear (Ctrl+C) clears the draft.
+			harness.editor.onClear = () => {
+				cleared++;
+				harness.editor.setText("");
+			};
+			harness.editor.setText("half typed prompt");
+			const questions: ExtensionAskDialogQuestion[] = [
+				{ id: "confirm", question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] },
+			];
 
-		harness.controller.showAskDialog(questions);
-		const ask = harness.editorContainer.children[0];
-		expect(ask).toBeInstanceOf(AskDialogComponent);
+			harness.controller.showAskDialog(questions);
+			const ask = harness.editorContainer.children[0];
+			expect(ask).toBeInstanceOf(AskDialogComponent);
 
-		// Ctrl+C is reserved by the base editor and never clears; the guard must
-		// dispatch the configured clear action so the "finish or clear" hint works.
-		ask?.handleInput?.("\x03");
-		expect(cleared).toBe(1);
-		expect(harness.editor.getText()).toBe("");
+			now.mockReturnValue(2_000);
+			// Ctrl+C is reserved by the base editor and never clears; the guard must
+			// dispatch the configured clear action so the "finish or clear" hint works.
+			ask?.handleInput?.("\x03");
+			expect(cleared).toBe(1);
+			expect(harness.editor.getText()).toBe("");
 
-		// With the draft gone the guard releases: the next key reaches the ask
-		// controls and submits the highlighted option.
-		ask?.handleInput?.("\n");
-		expect(harness.editorContainer.children).toEqual([harness.editor]);
+			// With the draft gone the guard releases: the next key reaches the ask
+			// controls and submits the highlighted option.
+			ask?.handleInput?.("\n");
+			expect(harness.editorContainer.children).toEqual([harness.editor]);
+		} finally {
+			now.mockRestore();
+		}
 	});
 
 	it("remounts the draft editor when the ask surface is restored after a nested prompt (#6738)", async () => {
-		const harness = makeHarness();
-		harness.editor.setText("half typed prompt");
-		const questions: ExtensionAskDialogQuestion[] = [
-			{ id: "confirm", question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] },
-		];
+		const now = vi.spyOn(performance, "now").mockReturnValue(1_000);
+		try {
+			const harness = makeHarness();
+			harness.editor.setText("half typed prompt");
+			const questions: ExtensionAskDialogQuestion[] = [
+				{ id: "confirm", question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] },
+			];
 
-		harness.controller.showAskDialog(questions);
-		const ask = harness.editorContainer.children[0];
-		expect(ask).toBeInstanceOf(AskDialogComponent);
-		expect(harness.editorContainer.children).toEqual([ask, harness.editor]);
+			harness.controller.showAskDialog(questions);
+			const ask = harness.editorContainer.children[0];
+			expect(ask).toBeInstanceOf(AskDialogComponent);
+			expect(harness.editorContainer.children).toEqual([ask, harness.editor]);
 
-		// Draft submitted: the guard lifts and ask controls take input; open the
-		// note prompt, which swaps the container to the nested editor.
-		harness.editor.setText("");
-		ask?.handleInput?.("n");
-		const promptEditor = harness.editorContainer.children[0];
-		expect(promptEditor).not.toBe(ask);
+			now.mockReturnValue(2_000);
+			// Draft submitted: the guard lifts and ask controls take input; open the
+			// note prompt, which swaps the container to the nested editor.
+			harness.editor.setText("");
+			ask?.handleInput?.("n");
+			const promptEditor = harness.editorContainer.children[0];
+			expect(promptEditor).not.toBe(ask);
 
-		// A failed async submission restores the draft while the nested prompt is
-		// open, re-blocking the guard.
-		harness.editor.setText("half typed prompt");
+			// A failed async submission restores the draft while the nested prompt is
+			// open, re-blocking the guard.
+			harness.editor.setText("half typed prompt");
 
-		// Cancelling the nested prompt settles its awaited state before restoring
-		// the ask surface and remounting the guarded draft editor.
-		promptEditor?.handleInput?.("\x1b");
-		await Promise.resolve();
-		expect(harness.editorContainer.children).toEqual([ask, harness.editor]);
-		ask?.handleInput?.("!");
-		expect(harness.editor.getText()).toBe("half typed prompt!");
+			// Cancelling the nested prompt settles its awaited state before restoring
+			// the ask surface and remounting the guarded draft editor.
+			promptEditor?.handleInput?.("\x1b");
+			await Promise.resolve();
+			expect(harness.editorContainer.children).toEqual([ask, harness.editor]);
+			ask?.handleInput?.("!");
+			expect(harness.editor.getText()).toBe("half typed prompt!");
+		} finally {
+			now.mockRestore();
+		}
+	});
+
+	it("mounts the draft editor even when empty, suppresses empty draft submit on Enter, does not self-renew idle guard, and runs Space-hold PTT under an open card", async () => {
+		vi.useFakeTimers();
+		const now = vi.spyOn(performance, "now").mockReturnValue(1_000);
+		try {
+			const harness = makeHarness();
+			const editorSubmit = vi.fn();
+			harness.editor.onSubmit = editorSubmit;
+			const pttEvents: string[] = [];
+			harness.editor.spaceHold.handler = {
+				enabled: () => true,
+				onStart: () => pttEvents.push("start"),
+				onEnd: () => pttEvents.push("end"),
+			};
+			const questions: ExtensionAskDialogQuestion[] = [
+				{ id: "confirm", question: "Approve?", options: [{ label: "Yes" }, { label: "No" }] },
+			];
+
+			// User typed then backspaced to empty 100ms before the ask dialog mounts.
+			harness.editor.handleInput("a");
+			harness.editor.handleInput("\x7f");
+			expect(harness.editor.getText()).toBe("");
+
+			now.mockReturnValue(1_100);
+			const pending = harness.controller.showAskDialog(questions);
+			const ask = harness.editorContainer.children[0];
+			expect(ask).toBeInstanceOf(AskDialogComponent);
+			expect(harness.editorContainer.children).toEqual([ask, harness.editor]);
+
+			// Enter at +50ms (arming window) and at +450ms (550ms since last composer key < 600ms):
+			// neither answers the card nor invokes editor.onSubmit(""), and does NOT self-renew the 600ms clock.
+			now.mockReturnValue(1_150);
+			harness.handleInput("\r");
+			now.mockReturnValue(1_550);
+			harness.handleInput("\r");
+			expect(editorSubmit).not.toHaveBeenCalled();
+			expect(harness.editorContainer.children).toEqual([ask, harness.editor]);
+
+			// Only 200ms after the earlier Enter at 1_550 (so it would still be blocked if Enter renewed the 600ms clock):
+			// since composer is empty and last real composer key was at 1_000 (>600ms ago), isBlocked() is already false.
+			// Holding Space (1_750..2_075ms) on the idle single-select option row starts PTT via matchesPushToTalk and leaves draft empty.
+			for (const t of [1_750, 2_000, 2_025, 2_050, 2_075]) {
+				now.mockReturnValue(t);
+				harness.handleInput(" ");
+			}
+			expect(pttEvents).toEqual(["start"]);
+			expect(harness.editor.getText()).toBe("");
+			now.mockReturnValue(2_325);
+			vi.advanceTimersByTime(250);
+			expect(pttEvents).toEqual(["start", "end"]);
+
+			// And Enter at 2_325 answers the card cleanly.
+			harness.handleInput("\r");
+			const result = await pending;
+			expect(editorSubmit).not.toHaveBeenCalled();
+			expect(result?.kind === "submit" ? result.results[0]?.selectedOptions : undefined).toEqual(["Yes"]);
+
+			// Direct regression proof for non-renewing idle guard: Enter at +450ms (3_550), then Enter 200ms later (3_750) answers immediately.
+			now.mockReturnValue(3_000);
+			harness.editor.handleInput("b");
+			harness.editor.handleInput("\x7f");
+			now.mockReturnValue(3_100);
+			const pending2 = harness.controller.showAskDialog(questions);
+			await Promise.resolve();
+			now.mockReturnValue(3_550);
+			harness.handleInput("\r"); // 550ms since real key (<600ms): suppressed, NOT renewing clock
+			expect(harness.editorContainer.children).toHaveLength(2);
+			now.mockReturnValue(3_750); // 200ms after Enter, 750ms since real key (>=600ms): answers card!
+			harness.handleInput("\r");
+			const result2 = await pending2;
+			expect(editorSubmit).not.toHaveBeenCalled();
+			expect(result2?.kind === "submit" ? result2.results[0]?.selectedOptions : undefined).toEqual(["Yes"]);
+		} finally {
+			now.mockRestore();
+			vi.useRealTimers();
+		}
 	});
 
 	it("bridges addAutocompleteProvider factories to the interactive mode context (#4919)", async () => {

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import { readJsonl, TempDir } from "@oh-my-pi/pi-utils";
+import { CHILD_RUNTIME_ENV } from "./helpers/child-runtime";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 
@@ -100,6 +101,7 @@ describe("headless startup resume", () => {
 							USERPROFILE: tempDir.join("home"),
 							TMPDIR: process.env.TMPDIR,
 							NO_COLOR: "1",
+							...CHILD_RUNTIME_ENV,
 						},
 						stdin: "pipe",
 						stdout: "pipe",
@@ -262,6 +264,7 @@ describe("headless runtime session switch", () => {
 					USERPROFILE: path.join(cwd, "home"),
 					TMPDIR: process.env.TMPDIR,
 					NO_COLOR: "1",
+					...CHILD_RUNTIME_ENV,
 				},
 				stdin: "pipe",
 				stdout: "pipe",

@@ -5,6 +5,7 @@ import {
 	invalidModelSelectorReason,
 	normalizeModelSelector,
 	resolveEffectiveSubagentPolicy,
+	StructuredSubagentError,
 } from "../task/structured-subagent";
 import { type WorkPoolPeekResult, type WorkPoolStatus, WorkPoolRegistry } from "../task/workpool";
 import type { ToolSession } from "../tools";
@@ -74,6 +75,11 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 		const requestedName = optionalString(record, "name");
 		const context = optionalString(record, "context");
 		const tools = optionalTools(record);
+		const host = optionalString(record, "host");
+		if (record.isolated !== undefined && typeof record.isolated !== "boolean") {
+			throw new ToolError("workpool isolated must be a boolean");
+		}
+		const isolated = typeof record.isolated === "boolean" ? record.isolated : undefined;
 		const model = normalizeModelSelector(record.model);
 		const modelProblem = invalidModelSelectorReason(model, "workpool()", {
 			settings: options.session.settings,
@@ -85,13 +91,21 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 		if (tools?.length && options.session.getPlanModeState?.()?.enabled === true) {
 			throw new ToolError("Eval-defined tools are unavailable in plan mode.");
 		}
-		const policy = await resolveEffectiveSubagentPolicy({
-			session: options.session,
-			invocationKind: "eval",
-			assignment: `Create workpool ${requestedName ?? agent ?? "worker"}`,
-			...(agent ? { agent } : {}),
-			...(perCallModel !== undefined ? { perCallModel } : {}),
-		});
+		let policy;
+		try {
+			policy = await resolveEffectiveSubagentPolicy({
+				session: options.session,
+				invocationKind: "eval",
+				assignment: `Create workpool ${requestedName ?? agent ?? "worker"}`,
+				...(agent ? { agent } : {}),
+				...(perCallModel !== undefined ? { perCallModel } : {}),
+				...(isolated !== undefined ? { isolation: { requested: isolated } } : {}),
+				...(host !== undefined ? { host } : {}),
+			});
+		} catch (error) {
+			if (error instanceof StructuredSubagentError) throw new ToolError(error.message);
+			throw error;
+		}
 		const customTools = tools?.length
 			? createEvalCustomTools(options.session, await describeEvalTools(options.session, tools, options.signal))
 			: [];
@@ -110,6 +124,8 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 			policy,
 			...(perCallModel !== undefined ? { model: perCallModel } : {}),
 			...(context ? { context } : {}),
+			...(isolated !== undefined ? { isolated } : {}),
+			...(host !== undefined ? { host } : {}),
 			customTools,
 		});
 		options.emitStatus?.({ op: "workpool", action: "create", pool: name, count: pool.limit() });
@@ -127,7 +143,13 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 		return { ids };
 	}
 	if (op === "status") return pool.status();
-	if (op === "peek") return pool.peek();
+	if (op === "peek") {
+		const result = pool.peek();
+		if (result.details?.blocker) {
+			options.emitStatus?.({ op: "workpool", action: "peek", pool: name, blocker: result.details.blocker });
+		}
+		return result;
+	}
 	if (op === "close") {
 		const result = pool.close();
 		options.emitStatus?.({ op: "workpool", action: "close", pool: name, count: result.dropped.length });

@@ -2,6 +2,7 @@ import { createRequire } from "node:module";
 import { ensureRuntimeInstalled, getTinyModelsCacheDir, resolveRuntimeModule } from "@oh-my-pi/pi-utils";
 import type { ProgressInfo, RawAudio } from "../subprocess/transformers-types";
 import {
+	ensureOnnxRuntimeCudaProviders,
 	errorMessage,
 	errorText,
 	installSharpStubResolver,
@@ -154,6 +155,11 @@ function loadKokoroRuntime(
 					event: { modelKey, status: phase, name: `${KOKORO_PACKAGE}@${KOKORO_VERSION}` },
 				}),
 		});
+		try {
+			await ensureOnnxRuntimeCudaProviders(runtimeDir, ttsDevicePreference.device);
+		} catch {
+			// Best-effort CUDA provider setup; CPU fallback remains available.
+		}
 		const nodeModules = await installSharpStubResolver(runtimeDir);
 		const kokoroEntry = resolveRuntimeModule(nodeModules, KOKORO_PACKAGE);
 		if (!kokoroEntry) throw new Error(`Unable to resolve ${KOKORO_PACKAGE} in runtime at ${nodeModules}`);

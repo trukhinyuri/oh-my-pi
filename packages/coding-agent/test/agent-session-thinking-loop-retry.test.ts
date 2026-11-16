@@ -109,6 +109,17 @@ function errorIdOnlyThinkingLoopStream(model: Model<Api>): AssistantMessageEvent
 	return stream;
 }
 
+/**
+ * OpenRouter's roster is credential-scoped (upstream babfee5671), so the catalog authority
+ * admits a request only for a row it publishes for the key, at that row's endpoint. The mock
+ * keeps the scripted stream while standing at the published OpenRouter endpoint.
+ */
+function publishedOpenRouterMockModel(registry: ModelRegistry, id: string): Model<Api> {
+	const published = registry.find("openrouter", id);
+	if (!published) throw new Error(`Expected the catalog to publish openrouter/${id}`);
+	return createMockModel({ provider: "openrouter", id, baseUrl: published.baseUrl }).model;
+}
+
 describe("AgentSession thinking-loop retry", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
@@ -133,7 +144,7 @@ describe("AgentSession thinking-loop retry", () => {
 	});
 
 	it("drops a chunked thinking-loop error and retries the turn", async () => {
-		const model = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" }).model;
+		const model = publishedOpenRouterMockModel(modelRegistry, "google/gemini-3.5-flash");
 		const calls: string[] = [];
 		const agent = new Agent({
 			getApiKey: requestedModel => `${requestedModel.provider}-test-key`,
@@ -193,7 +204,7 @@ describe("AgentSession thinking-loop retry", () => {
 	});
 
 	it("starts retry for thinking-loop errorId even without transient wording", async () => {
-		const model = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" }).model;
+		const model = publishedOpenRouterMockModel(modelRegistry, "google/gemini-3.5-flash");
 		const calls: string[] = [];
 		const agent = new Agent({
 			getApiKey: requestedModel => `${requestedModel.provider}-test-key`,
@@ -244,7 +255,7 @@ describe("AgentSession thinking-loop retry", () => {
 	});
 
 	it("injects a redirect notice into the retried turn after a thinking loop", async () => {
-		const model = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" }).model;
+		const model = publishedOpenRouterMockModel(modelRegistry, "google/gemini-3.5-flash");
 		const calls: string[] = [];
 		const contexts: Context[] = [];
 		const agent = new Agent({
@@ -311,7 +322,7 @@ describe("AgentSession thinking-loop retry", () => {
 	});
 
 	it("injects a redirect notice on each consecutive thinking-loop retry", async () => {
-		const model = createMockModel({ provider: "openrouter", id: "google/gemini-3.5-flash" }).model;
+		const model = publishedOpenRouterMockModel(modelRegistry, "google/gemini-3.5-flash");
 		const calls: string[] = [];
 		const contexts: Context[] = [];
 		const agent = new Agent({

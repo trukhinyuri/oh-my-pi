@@ -80,12 +80,17 @@ Run one agent synchronously.
 {{#if structured}}
 - `schemaMode`: default permissive warns after retries; strict fails.
 {{/if}}
+{{#if batchEnabled}}
+- `dependsOn`: optional sibling `name`s in `tasks[]` that must finish first (DAG wave depth ≤4; upstream outputs auto-injected).
+  - Prefix with `?` or `or:` (e.g. `"?ProbeA"`, `"?ProbeB"`) for Set-Based `OR` branches that run if at least one succeeds and auto-prune failed branches.
+{{/if}}
 {{#if isolationEnabled}}
 {{#if applyIsolatedChanges}}
 - `isolated`: worktree; successful changes apply to parent.
 {{else}}
 - `isolated`: worktree; changes retained, not applied.
 {{/if}}
+- `host`: remote SSH host name or `"auto"` (requires `isolated: true` and `remote.enabled`).
 {{/if}}
 
 {{#if seanceGuidance}}{{seanceGuidance}}{{/if}}Shared edits need one integration owner; give each task its files{{#unless batchEnabled}} and interfaces{{/unless}}.

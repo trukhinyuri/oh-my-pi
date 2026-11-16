@@ -392,9 +392,11 @@ export type MessageUpdates = "full" | "delta";
 
 export type TodoStatus = "pending" | "in_progress" | "completed" | "abandoned";
 
-export type GoalOp = "get" | "create" | "resume" | "pause" | "drop";
+export type GoalOp = "get" | "create" | "resume" | "pause" | "drop" | "set_checks" | "clear_checks" | "refreeze_checks";
 
 export type GoalStatus = "active" | "paused" | "budget-limited" | "complete" | "dropped";
+
+export type GoalGateStage = "evidence" | "no-checks" | "tampered" | "checks" | "verifier" | "acceptance" | "changed";
 
 export type SlashCommandSource = "builtin" | "skill" | "extension" | "custom" | "mcp_prompt" | "file";
 
@@ -438,6 +440,49 @@ export interface ToolDescriptor {
 	examples?: unknown[];
 }
 
+export interface GoalAcceptance {
+	checks: string[];
+	source: "objective" | "user" | "agent";
+	scriptHashes: Record<string, string>;
+	frozenAt: number;
+}
+
+export interface GoalCheckResult {
+	command: string;
+	exitCode: number | null;
+	timedOut: boolean;
+	durationMs: number;
+	outputTail: string;
+}
+
+export interface GoalVerifierResult {
+	verdict: "pass" | "fail" | "error" | "off";
+	model?: string;
+	summary?: string;
+	unmet?: string[];
+	inadequateChecks?: string[];
+}
+
+export interface GoalCompletionSettings {
+	requireChecks: boolean;
+	verifier: "required" | "off";
+	userAcceptance: "interactive" | "always" | "off";
+}
+
+export interface GoalCompletionAttempt {
+	at: number;
+	acceptanceDigest: string;
+	goalRevision: number;
+	outcome: "complete" | "refused";
+	checks: GoalCheckResult[];
+	settings?: GoalCompletionSettings;
+	refusedAt?: GoalGateStage;
+	reason?: string;
+	unfrozenScripts?: string[];
+	verifier?: GoalVerifierResult;
+	acceptance?: "accepted" | "rejected" | "off" | "no-ui";
+}
+
 /** A tracked goal: its objective, lifecycle status, and resource accounting. */
 export interface Goal {
 	id: string;
@@ -447,7 +492,10 @@ export interface Goal {
 	timeUsedSeconds: number;
 	createdAt: number;
 	updatedAt: number;
+	revision?: number;
 	tokenBudget?: number;
+	acceptance?: GoalAcceptance;
+	lastCompletionAttempt?: GoalCompletionAttempt;
 }
 
 /** Session goal mode; `mode` is `"exiting"` while a completed goal unwinds. */
@@ -1002,6 +1050,18 @@ export interface AdvisorYieldedEvent {
 	type: "advisor_yielded";
 }
 
+/** Terminal-boundary advisor review status, separate from the streamed answer. */
+export interface AdvisorReviewEvent {
+	type: "advisor_review";
+	phase: "start" | "end";
+	/** Present on end. revised_unchecked has no start when the continuation's re-review limit is exhausted. */
+	outcome?: "clean" | "continuing" | "notes" | "unchecked" | "revised_unchecked";
+	/** Present for unchecked: why the review wait released without completion. */
+	reason?: string;
+	/** True when this wait reviews an advisor-triggered revision. */
+	revision?: boolean;
+}
+
 /** Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`. */
 export interface TtsrTriggeredEvent {
 	type: "ttsr_triggered";
@@ -1058,7 +1118,7 @@ export interface QueueUpdateEvent {
 }
 
 /** A session event, discriminated by `type`; `set_event_filter` selects which are sent. */
-export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
+export type RpcAgentEvent = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorReviewEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent;
 
 /** First frame after startup; transport fields are absent on servers without protocol v2. */
 export interface ReadyEvent {
@@ -1618,6 +1678,7 @@ export interface GoalParams {
 	op: GoalOp;
 	objective?: string;
 	token_budget?: number;
+	checks?: string[];
 }
 
 export interface SetAskDialogParams {

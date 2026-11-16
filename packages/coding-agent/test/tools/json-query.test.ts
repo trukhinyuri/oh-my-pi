@@ -123,16 +123,74 @@ describe("JSON query in read tool", () => {
 		expect(lines).toEqual(["alice", "charlie"]);
 	});
 
-	it("names the byte budget when pretty-printed query output is truncated", async () => {
-		const largeJsonlFile = path.join(tempDir, "large-events.jsonl");
-		await Bun.write(
-			largeJsonlFile,
-			`${JSON.stringify({ id: 0, text: "x".repeat(60_000) })}\n${JSON.stringify({ id: 1, text: "short" })}\n`,
-		);
+	describe("query output larger than one page", () => {
+		const first = { id: 0, text: "x".repeat(60_000) };
+		const second = { id: 1, text: "short" };
+		// jaq pretty-prints each value of the 8-line page; line 3 alone is 60,012 bytes.
+		const fullOutput = `${JSON.stringify(first, null, 2)}\n${JSON.stringify(second, null, 2)}`;
+		const line3 = fullOutput.split("\n")[2];
+		let largeJsonlFile: string;
+		let artifacts: Map<string, string>;
+		let tool: ReadTool;
 
-		const tool = wrapToolWithMetaNotice(new ReadTool(session));
-		const result = await tool.execute("call_large_pretty", { path: `${largeJsonlFile}?q=.&limit=8` });
-		expect(getText(result)).toBe('{\n  "id": 0,\n\n[Showing lines 1-2 of 8 (50.0KB limit). Use :3 to continue]');
+		beforeAll(async () => {
+			largeJsonlFile = path.join(tempDir, "large-events.jsonl");
+			await Bun.write(largeJsonlFile, `${JSON.stringify(first)}\n${JSON.stringify(second)}\n`);
+			artifacts = new Map();
+			const artifactSession = createSession(tempDir, {
+				allocateOutputArtifact: async () => {
+					const id = String(artifacts.size);
+					const artifactPath = path.join(tempDir, `artifact-${id}.log`);
+					artifacts.set(id, artifactPath);
+					return { id, path: artifactPath };
+				},
+			});
+			tool = wrapToolWithMetaNotice(new ReadTool(artifactSession));
+		});
+
+		async function artifactText(text: string): Promise<string> {
+			const id = /Read artifact:\/\/(\d+) for full captured output/.exec(text)?.[1];
+			expect(id).toBeDefined();
+			return Bun.file(artifacts.get(id!)!).text();
+		}
+
+		it("persists the whole output instead of pointing past the end of the file", async () => {
+			expect(Buffer.byteLength(line3)).toBe(60_012);
+			const text = getText(await tool.execute("call_large_pretty", { path: `${largeJsonlFile}?q=.&limit=8` }));
+			expect(text).toMatch(
+				/^\{\n {2}"id": 0,\n\n\[Showing lines 1-2 of 8 \(50\.0KB limit\)\. Read artifact:\/\/\d+ for full captured output\]$/,
+			);
+			// Byte-for-byte: line 3 keeps its closing quote and the second value is intact.
+			expect(await artifactText(text)).toBe(fullOutput);
+		});
+
+		it("pages a selected range of the output by path and query", async () => {
+			const query = `${largeJsonlFile}?q=.&limit=8`;
+			const text = getText(await tool.execute("call_large_range", { path: `${query}:1-4` }));
+			expect(text).toContain(`Read ${query}:3 to continue`);
+
+			const next = getText(await tool.execute("call_large_range_next", { path: `${query}:3` }));
+			expect(next).not.toContain("beyond end of file");
+			expect(next).toStartWith(line3.slice(0, 1000));
+			expect(await artifactText(next)).toBe(fullOutput);
+		});
+
+		it("keeps an over-budget raw line recoverable and reports the bytes it emitted", async () => {
+			const result = await tool.execute("call_large_raw", { path: `${largeJsonlFile}?q=.&limit=8:raw:3-3` });
+			const text = getText(result);
+			const shown = text.slice(0, text.indexOf("\n"));
+			expect(line3.startsWith(shown)).toBe(true);
+			expect(shown.length).toBeLessThan(line3.length);
+			const truncation = result.details?.meta?.truncation;
+			expect(truncation?.outputBytes).toBe(Buffer.byteLength(shown));
+			expect(truncation?.totalBytes).toBe(Buffer.byteLength(line3));
+			expect(text).toContain(
+				`[Showing line 3 (partial, 50.0KB of 58.6KB) of 8. Read artifact://${truncation?.artifactId} for full captured output]`,
+			);
+			const persisted = await artifactText(text);
+			expect(persisted).toBe(fullOutput);
+			expect(persisted.split("\n")[2]).toBe(line3);
+		});
 	});
 
 	it("fails cleanly with descriptive error on invalid jq syntax", async () => {

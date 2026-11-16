@@ -22,6 +22,19 @@ const PROBE_INTERVAL_MS = 200;
 const READY_TIMEOUT_MS = 120_000;
 /** Time for a stale worker to honour `shutdown` and release its endpoint. */
 const SHUTDOWN_WAIT_MS = 5_000;
+/** Re-probe budget after our child lost the bind race: the winner was already listening but may not answer yet. */
+const BIND_RACE_ADOPT_MS = 5_000;
+const BIND_RACE_MAX_BACKOFF_MS = 1_000;
+const WORKER_TAG_ENV_KEYS = ["OMP_MNEMOPI_EMBED_TAG", "OMP_TINY_WORKER_TAG"] as const;
+
+/**
+ * Return the explicit protocol/launch identity `baseTag` without mixing in the
+ * on-disk binary's `(ino, mtimeMs)` so compatible rebuilds reuse the existing
+ * live shared worker instead of spawning duplicate model servers.
+ */
+export function sharedWorkerTag(baseTag: string): string {
+	return baseTag;
+}
 
 /** Requests every shared worker answers inline: a tagged `ping`, and `shutdown` (a client found a stale tag). */
 export type SharedWorkerControl = { type: "ping"; id: string } | { type: "shutdown"; id: string };
@@ -51,6 +64,11 @@ export interface SharedWorkerLaunch {
 /** Stdout/stderr log file of the worker called `name` (kept beside its endpoint, never derived from a pipe name). */
 export function sharedWorkerLogPath(runtimeDir: string, name: string): string {
 	return path.join(runtimeDir, `${name.replace(/[^A-Za-z0-9._-]/g, "_")}.log`);
+}
+
+/** Isolate incompatible builds while retaining one shared worker per launch identity. */
+export function sharedWorkerName(name: string, tag: string): string {
+	return `${name}-${Bun.hash(sharedWorkerTag(tag)).toString(16).padStart(16, "0")}`;
 }
 
 /**
@@ -201,7 +219,12 @@ export class LazyWorkerHandle<Req, Res> implements RefCountedWorkerHandle<Req, R
 type ProbeResult = { kind: "live"; channel: LineChannel } | { kind: "stale" } | { kind: "absent" };
 
 /** Connect and ping. `stale` means a worker answered with a different launch tag (and was told to shut down). */
-async function probeSharedWorker(endpoint: string, tag: string): Promise<ProbeResult> {
+async function probeSharedWorker(
+	endpoint: string,
+	rawTag: string,
+	options: { replaceOnMismatch?: boolean } = {},
+): Promise<ProbeResult> {
+	const tag = sharedWorkerTag(rawTag);
 	let connection: IpcConnection;
 	try {
 		connection = await IpcConnection.connect(endpoint, { framing: "lines", timeoutMs: CONNECT_TIMEOUT_MS });
@@ -219,8 +242,10 @@ async function probeSharedWorker(endpoint: string, tag: string): Promise<ProbeRe
 	clearTimeout(timer);
 	if (reply?.type === "pong" && reply.tag === tag) return { kind: "live", channel };
 	if (reply?.type === "pong") {
-		logger.debug("shared-worker: launch tag mismatch; replacing", { endpoint, running: reply.tag, expected: tag });
-		connection.send(JSON.stringify({ type: "shutdown", id: "replace" } satisfies SharedWorkerControl));
+		if (options.replaceOnMismatch !== false) {
+			logger.debug("shared-worker: launch tag mismatch; replacing", { endpoint, running: reply.tag, expected: tag });
+			connection.send(JSON.stringify({ type: "shutdown", id: "replace" } satisfies SharedWorkerControl));
+		}
 		connection.end();
 		return { kind: "stale" };
 	}
@@ -228,11 +253,7 @@ async function probeSharedWorker(endpoint: string, tag: string): Promise<ProbeRe
 	return { kind: "absent" };
 }
 
-/**
- * Detach a worker so it outlives this omp process; its output goes to
- * `logPath`, truncated first unless `append` (for a worker that may lose a
- * start race to a live one writing the same log).
- */
+/** Detach a worker so it outlives this omp process; its output goes to `logPath`. */
 export function spawnDetached(
 	cmd: string[],
 	cwd: string | undefined,
@@ -240,12 +261,16 @@ export function spawnDetached(
 	logPath: string,
 	options: { append?: boolean } = {},
 ): SpawnedWorker {
-	const log = fs.openSync(logPath, options.append ? "a" : "w");
+	const taggedEnv = { ...env };
+	for (const key of WORKER_TAG_ENV_KEYS) {
+		if (taggedEnv[key]) taggedEnv[key] = sharedWorkerTag(taggedEnv[key]);
+	}
+	const log = fs.openSync(logPath, options.append === false ? "w" : "a");
 	try {
 		const proc = Bun.spawn({
 			cmd,
 			cwd,
-			env,
+			env: taggedEnv,
 			detached: true,
 			stdin: "ignore",
 			stdout: log,
@@ -262,7 +287,7 @@ export function spawnDetached(
 async function waitForEndpointRelease(endpoint: string): Promise<void> {
 	const deadline = Date.now() + SHUTDOWN_WAIT_MS;
 	while (Date.now() < deadline) {
-		if ((await probeSharedWorker(endpoint, "")).kind === "absent") return;
+		if ((await probeSharedWorker(endpoint, "", { replaceOnMismatch: false })).kind === "absent") return;
 		await Bun.sleep(PROBE_INTERVAL_MS);
 	}
 }
@@ -282,6 +307,17 @@ async function logTail(logPath: string): Promise<string> {
 	}
 }
 
+/** Re-probe with backoff for the sibling worker whose live listener made our child exit with `EADDRINUSE`. */
+async function probeBindRaceWinner(endpoint: string, tag: string): Promise<LineChannel | null> {
+	const deadline = Date.now() + BIND_RACE_ADOPT_MS;
+	for (let delay = PROBE_INTERVAL_MS; ; delay = Math.min(delay * 2, BIND_RACE_MAX_BACKOFF_MS)) {
+		const result = await probeSharedWorker(endpoint, tag);
+		if (result.kind === "live") return result.channel;
+		if (Date.now() + delay >= deadline) return null;
+		await Bun.sleep(delay);
+	}
+}
+
 /** Probe until the spawned worker answers with the launch tag; throws with its log tail once it exits or the time runs out. */
 async function awaitSpawnedWorker(
 	launch: SharedWorkerLaunch,
@@ -294,9 +330,13 @@ async function awaitSpawnedWorker(
 		const result = await probeSharedWorker(endpoint, launch.tag);
 		if (result.kind === "live") return result.channel;
 		if (spawned.proc.exitCode !== null) {
-			// Our child is gone: either it lost the bind race to a sibling omp
-			// (adopted by the probe above if so) or it crashed.
+			// Our child is gone: either it lost the bind race to a sibling omp,
+			// whose listener may not have answered the probe above yet, or it crashed.
 			const tail = await logTail(spawned.logPath);
+			if (tail.includes("EADDRINUSE")) {
+				const winner = await probeBindRaceWinner(endpoint, launch.tag);
+				if (winner) return winner;
+			}
 			throw new Error(`${launch.label} exited with code ${spawned.proc.exitCode}${tail ? `: ${tail}` : ""}`);
 		}
 		await Bun.sleep(PROBE_INTERVAL_MS);
@@ -308,7 +348,7 @@ async function awaitSpawnedWorker(
  * Connect to the worker called `name` under `runtimeDir`, spawning it when
  * absent or replacing it when its launch tag is stale. A concurrent omp
  * process may win the spawn race; our child then fails to bind (`EADDRINUSE`)
- * and exits while the probe adopts the winner.
+ * and exits, and we re-probe briefly to adopt the winner.
  */
 export async function connectSharedWorker<Req, Res>(
 	launch: SharedWorkerLaunch,
@@ -316,8 +356,9 @@ export async function connectSharedWorker<Req, Res>(
 	name: string,
 ): Promise<RefCountedWorkerHandle<Req, Res>> {
 	await fs.promises.mkdir(runtimeDir, { recursive: true, mode: 0o700 });
-	const endpoint = ipcEndpoint(runtimeDir, name);
-	const logPath = sharedWorkerLogPath(runtimeDir, name);
+	const scopedName = sharedWorkerName(name, launch.tag);
+	const endpoint = ipcEndpoint(runtimeDir, scopedName);
+	const logPath = sharedWorkerLogPath(runtimeDir, scopedName);
 	const probed = await probeSharedWorker(endpoint, launch.tag);
 	if (probed.kind === "live") return createSocketWorkerHandle(probed.channel, logPath);
 	if (probed.kind === "stale") await waitForEndpointRelease(endpoint);

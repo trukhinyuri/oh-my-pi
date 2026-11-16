@@ -8,6 +8,7 @@ import {
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { serializeAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
+import { applyCanonicalLimitFallback, applyGeneratedModelPolicies } from "../scripts/generated-policies";
 
 describe("QwenCloud Token Plan provider", () => {
 	test("bundles curated capabilities before dynamic discovery", () => {
@@ -57,6 +58,7 @@ describe("QwenCloud Token Plan provider", () => {
 						{ id: "happyhorse-1.1-t2v", owned_by: "qwencloud" },
 						{ id: "text-embedding-v4", owned_by: "qwencloud" },
 						{ id: "wan2.7-image", owned_by: "qwencloud" },
+						{ id: "wan3.0-video", owned_by: "qwencloud" },
 					],
 				}),
 			);
@@ -190,6 +192,55 @@ describe("QwenCloud Token Plan provider", () => {
 			});
 		}
 		expect(options.dynamicModelsAuthoritative).toBe(true);
+	});
+
+	test("uses confirmed Team capabilities without inventing host limits or effort controls", async () => {
+		// https://www.alibabacloud.com/help/en/model-studio/token-plan-team-overview
+		const visionIds = ["deepseek-v4.1-flash", "deepseek-v4.1-flash-1017"];
+		const textIds = ["glm-5", "glm-5.1", "glm-5.3"];
+		// Qwen4 Max Preview's Chat Completions contract documents its limits and effort
+		// levels (#18986): the fallback passes must keep exactly those, not drop or replace them.
+		const documentedIds = ["qwen4-max-preview", "qwen4.0-max-preview"];
+		const ids = [...visionIds, ...textIds, ...documentedIds];
+		const options = alibabaTokenPlanModelManagerOptions({
+			apiKey: "sk-sp-test",
+			fetch: async () => Response.json({ data: ids.map(id => ({ id, owned_by: "qwencloud" })) }),
+		});
+		const specs = await options.fetchDynamicModels?.();
+		if (!specs) throw new Error("Token Plan discovery did not return models");
+		applyGeneratedModelPolicies(specs);
+		const glm = specs.find(model => model.id === "glm-5.3");
+		if (!glm) throw new Error("glm-5.3 missing from discovery");
+		// A direct-host card is not evidence of Token Plan's enforced limits.
+		applyCanonicalLimitFallback([
+			...specs,
+			{ ...glm, provider: "zai", contextWindow: 1_000_000, maxTokens: 131_072 },
+		]);
+		expect(specs.map(spec => spec.id).sort()).toEqual([...ids].sort());
+		for (const spec of specs) {
+			const model = buildModel(spec);
+			expect(model.reasoning).toBe(true);
+			if (documentedIds.includes(model.id)) {
+				expect(model).toMatchObject({
+					contextWindow: 1_000_000,
+					maxTokens: 393_216,
+					input: ["text", "image"],
+					thinking: {
+						mode: "effort",
+						efforts: [Effort.Low, Effort.Medium, Effort.XHigh],
+						defaultLevel: Effort.XHigh,
+					},
+				});
+				continue;
+			}
+			expect(model.input).toEqual(visionIds.includes(model.id) ? ["text", "image"] : ["text"]);
+			expect(model.thinking).toBeUndefined();
+			expect(model.compat.trustExplicitThinkingOnly).toBe(true);
+			if (visionIds.includes(model.id) || model.id === "glm-5.3") {
+				expect(model.contextWindow).toBeNull();
+				expect(model.maxTokens).toBeNull();
+			}
+		}
 	});
 
 	test("routes discovery to the credential's region when it is China (Beijing)", async () => {

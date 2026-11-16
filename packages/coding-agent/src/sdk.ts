@@ -1,4 +1,24 @@
+import { modelPresetSessionRole, reconcileRestoredPresetThinkingLevel } from "./auto-thinking/policy";
+import { AutoThinkingStepController } from "./auto-thinking/steps";
 import * as path from "node:path";
+import { admitModelPresetSessionSelection, getModelPreset, validateModelPresetExecution } from "./config/model-presets";
+import { authLoadBalanceOptions, cfgModelPreset } from "./config/model-settings";
+import {
+	MODEL_PRESET_EXECUTION_ENTRY,
+	assertModelPresetRequest,
+	assertModelPresetCredential,
+	modelPresetAllowedEfforts,
+	modelPresetExecutionSnapshot,
+	snapshotModelPresetRoles,
+	replaceModelPresetRoles,
+	getModelPresetExecutionScope,
+	updateModelPresetExecution,
+	readModelPresetExecution,
+	scopeModelPresetRegistry,
+	unwrapModelPresetRegistry,
+	presetServiceTiers,
+	type ModelPresetExecution,
+} from "./config/model-preset-execution";
 import { type CallRecord, ChangeJournal, callLabel } from "./commit/selective/journal";
 import { createCommitPrelude } from "./commit/selective/prelude-definition";
 import {
@@ -27,7 +47,8 @@ import type {
 	SimpleStreamOptions,
 	TextContent,
 } from "@oh-my-pi/pi-ai";
-import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
+import { resolveSimpleRequestPolicy } from "@oh-my-pi/pi-ai";
+import { type ApiKeyResolver, resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import type { DiscoverAuthStorageOptions } from "@oh-my-pi/pi-ai/auth-broker/discover";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import { anthropicHostRunsTool } from "@oh-my-pi/pi-ai/providers/anthropic";
@@ -37,6 +58,7 @@ import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-mes
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
+import { getBundledModel, modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { Component } from "@oh-my-pi/pi-tui";
 import { $env } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
@@ -69,6 +91,7 @@ import type { EffectiveExtensionRoots } from "./capability/types";
 import { type OAuthAccountPools, SessionAccountPoolScope } from "./config/account-pools";
 import { shouldEnableAppendOnlyContext } from "./config/append-only-context-mode";
 import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mode";
+import { createReacquiringResolver } from "./config/api-key-resolver";
 import { isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import {
 	disabledProviderIds,
@@ -82,6 +105,7 @@ import {
 	resolveCliModel,
 	type ResolveCliModelResult,
 	resolveConfiguredModelPatterns,
+	resolveExplicitModelRole,
 	resolveModelRoleValue,
 	resolveSessionModelSelector,
 	sessionModelDiscoveryProviders,
@@ -91,6 +115,7 @@ import { loadPromptTemplates as loadPromptTemplatesInternal, type PromptTemplate
 import { buildServiceTierByFamily } from "./config/service-tier";
 import { bindEffects, combine } from "./config/registry";
 import { Settings } from "./config/settings";
+import { cfgRoutingEnabled, routeModels, startLiveCatalogRefreshTimer } from "./routing";
 import { CursorExecHandlers, type CursorMcpResourceAdapter } from "./cursor";
 import { createBridgeEditTool, createBridgeGrepFactory } from "./cursor-bridge-tools";
 import "./discovery";
@@ -238,14 +263,17 @@ import {
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
+	getPresetRetryFallbackSelectors,
+	getRetryFallbackChains,
 	installRetryFallbackRole,
+	providerScopedPool,
 	type RetryFallbackResolutionContext,
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
 import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
-import { SessionManager } from "./session/session-manager";
+import { extractSessionInit, SessionManager } from "./session/session-manager";
 import { cfgOffline } from "./config/auxiliary-model-policy";
 import { SHAPE_RULE } from "./spotlight/shape";
 import { buildCallContext } from "./spotlight/context";
@@ -288,10 +316,12 @@ import { isMainThread } from "./thread/identity";
 import type { StructuredSubagentSchemaMode } from "@oh-my-pi/pi-tui/tools/task";
 import {
 	AUTO_THINKING,
+	clampThinkingLevelToCeiling,
 	type ConfiguredThinkingLevel,
 	concreteThinkingLevel,
 	newSessionThinkingLevel,
 	parseConfiguredThinkingLevel,
+	parseEffort,
 	parseThinkingLevel,
 	resolveConfiguredThinkingLevel,
 	shouldDisableReasoning,
@@ -397,7 +427,6 @@ import {
 	cfgProviderAppendOnlyContext,
 	cfgProvidersCacheWarming,
 	cfgProvidersKimiApiFormat,
-	cfgRetryFallbackChains,
 	cfgRetryModelFallback,
 	cfgRetryUsageAwareFallback,
 	cfgRetryUsageReservePct,
@@ -411,6 +440,7 @@ import {
 	systemPromptTemplatePatterns,
 } from "./session/settings";
 import { cfgInterruptMode } from "./modes/settings";
+import { cfgSteeringRestartPendingRequest } from "./modes/settings";
 import { cfgFollowUpMode } from "./modes/settings";
 import { cfgSteeringMode } from "./modes/settings";
 import {
@@ -421,6 +451,7 @@ import {
 	cfgDisabledExtensions,
 	cfgExtensions,
 	cfgSkills,
+	cfgSkillsFullDescriptions,
 	type SkillsSettings,
 } from "./extensibility/settings";
 import { cfgTtsr } from "./export/ttsr-settings";
@@ -593,6 +624,8 @@ function applyMCPEnvironment(result: { exaApiKeys: string[] }): void {
 export interface CreateAgentSessionOptions {
 	/** Working directory for project-local discovery. Default: getProjectDir() */
 	cwd?: string;
+	/** Captured parent policy; null explicitly preserves a legacy unrestricted session. */
+	modelPresetExecution?: ModelPresetExecution | null;
 	/** Additional workspace directories beyond cwd (multi-root), absolute or cwd-relative. */
 	additionalDirectories?: string[];
 	/** Global config directory. Default: ~/.omp/agent */
@@ -657,6 +690,8 @@ export interface CreateAgentSessionOptions {
 	modelPatternAuthFallback?: string;
 	/** Role name used to install retry fallbacks after deferred subagent patterns resolve. */
 	modelPatternFallbackRole?: string;
+	/** Original role before a spawn expanded its model patterns. */
+	modelPatternRole?: string;
 	/** Validated inherited retry chain for a deferred singleton pattern; empty explicitly disables fallbacks. */
 	modelPatternDefaultFallbackChain?: string[];
 	/**
@@ -846,6 +881,8 @@ export interface CreateAgentSessionOptions {
 	contextFiles?: Array<{ path: string; content: string }>;
 	/** Discover no context files: not from cwd (on start or a cwd change), not for additional workspace roots, and no nested AGENTS.md list. Explicit `contextFiles` still load. Inherited by subagents. */
 	noContextFiles?: boolean;
+	/** Send no per-request date/cwd reminder (council verdict sessions need an empty harness context, I1). Default: false. */
+	omitDateCwdReminder?: boolean;
 	/** Drop every context file named `AGENTS.md`: from `contextFiles`, cwd discovery, and additional workspace roots. Set for task subagents. */
 	excludeAgentsMd?: boolean;
 	/** Pre-built workspace tree (skips re-scanning; passed by parents to subagents). */
@@ -992,6 +1029,16 @@ export interface CreateAgentSessionOptions {
 	 * keeps saved-reset consent off the extension UI context. Default: `hasUI`.
 	 */
 	interactivePrompts?: boolean;
+	/**
+	 * Run MCP discovery after the session is created instead of blocking creation on
+	 * the servers' startup window. The first turn waits for it: a UI session (`hasUI`)
+	 * waits at most `MCP_DISCOVERY_TURN_WAIT_MS`, a headless one until discovery has
+	 * applied its final snapshot (the startup window plus the same bounded wait for
+	 * servers still connecting), so its tool set is never smaller than blocking
+	 * discovery gave it. Tools named in `toolNames` get placeholders until then.
+	 * Default: `hasUI`.
+	 */
+	deferMCPDiscovery?: boolean;
 	/** Keep `ask` advertised in a headless fork sharing a parent's tool-schema prefix; calls still fail without UI. */
 	advertiseHeadlessAsk?: boolean;
 	/**
@@ -1167,6 +1214,7 @@ export async function discoverAuthStorage(
 		authStorageOptions: {
 			...discoveryOptions.authStorageOptions,
 			defaultReservePct: discoveryOptions.authStorageOptions?.defaultReservePct ?? policy.defaultReservePct,
+			loadBalance: discoveryOptions.authStorageOptions?.loadBalance ?? authLoadBalanceOptions(effective),
 		},
 	});
 }
@@ -1517,7 +1565,7 @@ const TOOL_DEFINITION_MARKER = Symbol("__isToolDefinition");
 /** Matches the truncation applied to per-server instructions inside `rebuildSystemPrompt`. */
 const MAX_MCP_INSTRUCTIONS_LENGTH = 4000;
 /** Built-ins `createTools` force-includes into explicit tool lists; the active set mirrors them. */
-const SESSION_MANAGED_BUILTIN_TOOL_NAMES = ["manage_skill", "learn", "context_notes", "new_context"];
+const SESSION_MANAGED_BUILTIN_TOOL_NAMES = ["manage_skill", "learn", "context_notes", "new_context", "operator_guard"];
 
 let sshCleanupRegistered = false;
 
@@ -1977,6 +2025,8 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
 	return await withOmpExtensionRootScope(explicit, mode, () => createAgentSessionScoped(options));
 }
 
+const sessionSettingsInUse = new WeakSet<Settings>();
+
 async function createAgentSessionScoped(options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> {
 	if (options.systemPromptTemplate !== undefined && options.customSystemPrompt !== undefined) {
 		throw new Error("systemPromptTemplate cannot be combined with a literal custom system prompt");
@@ -1989,9 +2039,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	registerSshCleanup();
 	registerEvalCleanup();
 
-	const settings = await (options.settings ??
+	const rawSettings = await (options.settings ??
 		options.settingsManager ??
 		logger.time("settings", Settings.init, { cwd, agentDir }));
+	const settings = sessionSettingsInUse.has(rawSettings) ? rawSettings.overlay() : rawSettings;
 	// Discovery provider toggles and process-wide setting effects (theme, request limits, …)
 	// follow the newest holder: each top-level session holds both on its settings until disposed,
 	// then hands them back to the previous holder. Subagents and helper sessions never take them,
@@ -2004,6 +2055,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// Until the session is handed back (its dispose wrapper then owns the process-state holds
 	// and the credential listener), any startup failure below releases them.
 	using startupCleanup = new DisposableStack();
+	sessionSettingsInUse.add(settings);
+	startupCleanup.defer(() => sessionSettingsInUse.delete(settings));
 	if (restoreProviderToggles) startupCleanup.defer(restoreProviderToggles);
 	if (unbindSessionEffects) startupCleanup.defer(unbindSessionEffects);
 	// Snapshot this session's effective configured lane onto its invocation scope
@@ -2019,7 +2072,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// failures through that instance, so any divergent storage handed to the bridge / mcpManager
 	// / session would silently miss credential_disabled events.
 	let modelRegistry =
-		options.modelRegistry ??
+		(options.modelRegistry ? unwrapModelPresetRegistry(options.modelRegistry) : undefined) ??
 		new ModelRegistry(
 			options.authStorage ?? (await logger.time("discoverModels", discoverAuthStorage, agentDir, { settings, cwd })),
 			path.join(agentDir, "models.yml"),
@@ -2060,6 +2113,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 	});
 	startupCleanup.defer(unsubscribeCredentialDisabled);
+	const stopCatalogRefreshTimer = bindsProcessState
+		? startLiveCatalogRefreshTimer(modelRegistry, settings)
+		: undefined;
+	if (stopCatalogRefreshTimer) startupCleanup.defer(stopCatalogRefreshTimer);
 	// Local-only and never rejects; awaited just before the first catalog read so
 	// its credential/cache I/O overlaps the cwd-scoped discoveries started below.
 	const credentialScopedCacheHydration = logger.time("hydrateCredentialScopedModelCaches", () =>
@@ -2199,6 +2256,44 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		modelRegistry = accountPoolScope.registry(modelRegistry);
 		startupCleanup.defer(() => accountPoolScope.release());
 	}
+	// Capture once: changing the global default never changes a session with an explicit saved/passed execution policy.
+	const savedExecution = readModelPresetExecution(sessionManager);
+	const inheritedExecution =
+		options.modelPresetExecution !== undefined
+			? options.modelPresetExecution
+			: settings !== rawSettings &&
+				  getModelPresetExecutionScope(rawSettings)?.active &&
+				  !getModelPresetExecutionScope(rawSettings)?.globalOnly
+				? getModelPresetExecutionScope(rawSettings)?.execution
+				: undefined;
+	let capturedExecution = savedExecution?.execution ?? inheritedExecution;
+	let trackedPresetName: string | undefined;
+	const isExplicitlyPinned = savedExecution !== undefined || inheritedExecution !== undefined;
+	if (!isExplicitlyPinned) {
+		const selectedPreset = cfgModelPreset.get(settings);
+		if (selectedPreset) {
+			const lookup = getModelPreset(settings, selectedPreset);
+			if (lookup.kind !== "found")
+				throw new Error(`Cannot initialize model preset ${selectedPreset}: ${lookup.kind}`);
+			if (lookup.preset.availability) throw new Error(lookup.preset.availability.reason);
+			capturedExecution = lookup.preset.execution ?? null;
+			trackedPresetName = selectedPreset;
+			if (lookup.preset.execution) replaceModelPresetRoles(settings, lookup.preset.modelRoles);
+			else cfgModelRoles.override(settings, { ...lookup.preset.modelRoles });
+			if (lookup.preset.defaultThinkingLevel !== undefined)
+				cfgDefaultThinkingLevel.override(settings, lookup.preset.defaultThinkingLevel);
+		}
+	}
+	// A saved null is authoritative, not a reason to adopt a newly configured profile.
+	if (savedExecution) capturedExecution = savedExecution.execution;
+	if (savedExecution?.modelRoles) replaceModelPresetRoles(settings, savedExecution.modelRoles);
+	updateModelPresetExecution(settings, capturedExecution, {
+		pinned: isExplicitlyPinned,
+		presetName: trackedPresetName,
+		declaredRoles: savedExecution?.modelRoles,
+	});
+	const presetExecutionScope = getModelPresetExecutionScope(settings)!;
+	modelRegistry = scopeModelPresetRegistry(modelRegistry, presetExecutionScope);
 	const forkCacheShapeChanged =
 		options.model !== undefined ||
 		options.modelPattern !== undefined ||
@@ -2256,8 +2351,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		deobfuscateSessionContext(sessionManager.buildSessionContext(), obfuscator),
 	);
 	const hasExistingSession = existingBranch.length > 0;
-	const hasThinkingEntry = existingBranch.some(entry => entry.type === "thinking_level_change");
+	// A retry-fallback hop's own level entry does not count: resume reapplies the defaults it replaced.
+	const hasThinkingEntry = existingSession.hasThinkingEntry === true;
 	const hasServiceTierEntry = existingBranch.some(entry => entry.type === "service_tier_change");
+	const savedThinkingCeiling = parseEffort(extractSessionInit(existingBranch)?.thinkingLevelCeiling);
+	const thinkingLevelCeiling = clampThinkingLevelToCeiling(
+		undefined,
+		savedThinkingCeiling ?? options.thinkingLevelCeiling,
+		options.thinkingLevelCeiling,
+	);
 
 	const deferredModelPatterns = Array.isArray(options.modelPattern)
 		? options.modelPattern.map(pattern => pattern.trim()).filter(Boolean)
@@ -2300,6 +2402,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}),
 	);
 	let model = options.model;
+	// A catalog constant supplied by an embedder is a fresh selection, not a
+	// previously captured account model. Acquire its authority from this registry.
+	// Never rebind serialized shapes, stale captures, or a different endpoint.
+	if (
+		model &&
+		model === getBundledModel(model.provider as Parameters<typeof getBundledModel>[0], model.id) &&
+		modelRegistry.getModelRequestBinding(model) === null
+	) {
+		const published = modelRegistry.find(model.provider, model.id);
+		if (published && published.api === model.api && published.baseUrl === model.baseUrl) model = published;
+	}
 	let modelFallbackMessage: string | undefined;
 	let initialRetryFallback: InitialRetryFallbackState | undefined;
 	let modelPatternRetryFallbackRole: string | undefined;
@@ -2336,6 +2449,49 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	// If still no model, try settings default.
 	// Skip settings fallback when an explicit model was requested.
+	if (
+		!hasExplicitModel &&
+		!model &&
+		(options.taskDepth ?? 0) === 0 &&
+		!options.parentTaskPrefix &&
+		cfgRoutingEnabled.get(settings) &&
+		Boolean(defaultRoleSpec.model || defaultRoleValue?.trim())
+	) {
+		const defaultPatterns =
+			resolveConfiguredModelPatterns(defaultRoleValue, settings) ??
+			(defaultRoleSpec.model
+				? [
+						formatModelSelectorValue(
+							formatModelStringWithRouting(defaultRoleSpec.model),
+							defaultRoleSpec.thinkingLevel,
+						),
+					]
+				: []);
+		if (defaultPatterns.length > 0) {
+			const routedDefault = await routeModels({
+				role: "default",
+				patterns: defaultPatterns,
+				settings,
+				registry: modelRegistry,
+				authStorage,
+				accountPools: options.oauthAccountPools,
+			});
+			if (
+				routedDefault.chosen?.model &&
+				modelRegistry.hasConfiguredAuth(routedDefault.chosen.model) &&
+				((cfgEnabledModels.get(settings)?.length ?? 0) === 0 ||
+					allowedModels.some(candidate => modelsAreEqual(candidate, routedDefault.chosen!.model)))
+			) {
+				defaultRoleSpec = {
+					...defaultRoleSpec,
+					model: routedDefault.chosen.model,
+					...(routedDefault.chosen.effort !== undefined
+						? { thinkingLevel: routedDefault.chosen.effort, explicitThinkingLevel: true }
+						: {}),
+				};
+			}
+		}
+	}
 	if (!hasExplicitModel && !model && defaultRoleSpec.model) {
 		const settingsDefaultModel = defaultRoleSpec.model;
 		logger.time("resolveSettingsDefaultModel", () => {
@@ -2348,32 +2504,46 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	const taskDepth = options.taskDepth ?? 0;
 
 	// Resolves the session/agent thinking level using the same precedence we
-	// apply at startup: explicit option → persisted session entry → restored
-	// model selector suffix → default role's explicit selector → selected
-	// model's defaultLevel → global settings default. A global `auto` is always
-	// an explicit user choice (the setting defaults to a concrete level), so it
-	// outranks the model's defaultLevel. Run again after extension role reclaim
-	// so the final model's own defaults aren't masked by an earlier fallback
-	// model's.
+	// apply at startup: explicit option → thinking selection in effect in the
+	// transcript → restored model selector suffix → default role's explicit
+	// selector → selected model's defaultLevel → global settings default. A
+	// global `auto` is always an explicit user choice (the setting defaults to a
+	// concrete level), so it outranks the model's defaultLevel. Run again after
+	// extension role reclaim so the final model's own defaults aren't masked by
+	// an earlier fallback model's.
+	// A deferred pattern's `:level` never outranks the transcript: a subagent
+	// revival re-supplies its spawn selector, so a level picked since spawn must
+	// survive; a caller overriding the transcript passes `thinkingLevel`. With no
+	// selection in effect, that suffix applies as given and fails closed under a
+	// preset like `--thinking`, instead of being reconciled.
 	const pickInitialThinkingLevel = (selectedModel: Model | undefined): ConfiguredThinkingLevel | undefined => {
-		let level = options.thinkingLevel;
-		if (level === undefined && hasExistingSession && hasThinkingEntry) {
+		if (options.thinkingLevel !== undefined) return options.thinkingLevel;
+		if (hasExplicitModel && !hasThinkingEntry && restoredSessionThinkingLevel !== undefined)
+			return restoredSessionThinkingLevel;
+		let level: ConfiguredThinkingLevel | undefined;
+		if (hasExistingSession && hasThinkingEntry) {
 			level =
 				parseConfiguredThinkingLevel(existingSession.configuredThinkingLevel) ??
 				parseThinkingLevel(existingSession.thinkingLevel);
-		}
-		if (level === undefined && !hasThinkingEntry && restoredSessionThinkingLevel !== undefined) {
+		} else if (!hasThinkingEntry && restoredSessionThinkingLevel !== undefined) {
 			level = restoredSessionThinkingLevel;
+		} else {
+			const roleLevel =
+				!hasExplicitModel && !hasThinkingEntry && defaultRoleSpec.explicitThinkingLevel
+					? defaultRoleSpec.thinkingLevel
+					: undefined;
+			level = newSessionThinkingLevel(
+				selectedModel,
+				roleLevel,
+				parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings)),
+			);
 		}
-		if (level !== undefined) return level;
-		const roleLevel =
-			!hasExplicitModel && !hasThinkingEntry && defaultRoleSpec.explicitThinkingLevel
-				? defaultRoleSpec.thinkingLevel
-				: undefined;
-		return newSessionThinkingLevel(
+		return reconcileRestoredPresetThinkingLevel(
+			settings,
 			selectedModel,
-			roleLevel,
-			parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings)),
+			level,
+			modelPresetSessionRole(sessionManager, options.modelPatternRole),
+			thinkingLevelCeiling,
 		);
 	};
 	let thinkingLevel = pickInitialThinkingLevel(model);
@@ -2382,7 +2552,38 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	// provisional level shown until the first per-turn classification resolves;
 	// `auto` itself stays a session-only concept handled by AgentSession.
 	let effectiveThinkingLevel: ThinkingLevel | undefined = concreteThinkingLevel(thinkingLevel);
+	// A started or resumed selection the preset scope refuses degrades to the role's next admitted
+	// model or effort with one notice; it never ends the process before the first turn.
+	// An explicit `--model`/`--thinking` (or SDK caller choice) stays fail-closed: it is the user's
+	// own request, so it is refused rather than silently replaced.
+	const admitSessionSelection = (role: string): void => {
+		if (!model || !presetExecutionScope.active) return;
+		if ((options.model !== undefined && model === options.model) || options.thinkingLevel !== undefined) {
+			presetExecutionScope.assertSelection(model, thinkingLevel, role);
+			return;
+		}
+		const admission = admitModelPresetSessionSelection(
+			settings,
+			modelRegistry,
+			presetExecutionScope,
+			role,
+			model,
+			thinkingLevel,
+		);
+		if (!admission.notice) return;
+		logger.warn("Model preset admission degraded the session selection", {
+			role,
+			admitted: admission.admitted,
+			notice: admission.notice,
+		});
+		modelFallbackMessage = modelFallbackMessage ? `${modelFallbackMessage}. ${admission.notice}` : admission.notice;
+		model = admission.model;
+		thinkingLevel = admission.thinkingLevel;
+		autoThinking = thinkingLevel === AUTO_THINKING;
+		effectiveThinkingLevel = resolveConfiguredThinkingLevel(admission.model, thinkingLevel);
+	};
 	if (model) {
+		admitSessionSelection(modelPresetSessionRole(sessionManager, options.modelPatternRole) ?? "default");
 		const resolvedModel = model;
 		effectiveThinkingLevel = logger.time("resolveThinkingLevelForModel", () =>
 			resolveConfiguredThinkingLevel(resolvedModel, thinkingLevel),
@@ -2511,8 +2712,28 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let contextFiles = initialContextFiles;
 
 	let agent: Agent;
-	const effectiveGetApiKey =
-		options.getApiKey ?? (requestModel => modelRegistry.resolver(requestModel, agent.sessionId));
+	// The session owns its model: a capture refused after its catalog is republished is
+	// reacquired and replaced on the live agent.
+	const reacquiringResolver = (requestModel: Model, sessionId: string | undefined): ApiKeyResolver =>
+		createReacquiringResolver(modelRegistry, requestModel, sessionId, settings, fresh => {
+			if (agent.state.model === requestModel) agent.setModel(fresh);
+		});
+	const effectiveGetApiKey: NonNullable<AgentOptions["getApiKey"]> = async requestModel => {
+		const key = options.getApiKey
+			? await options.getApiKey(requestModel)
+			: reacquiringResolver(requestModel, agent.sessionId);
+		if (typeof key !== "function") {
+			assertModelPresetCredential(settings, requestModel, key);
+			return key;
+		}
+		const guarded: ApiKeyResolver = async context => {
+			const resolution = await key(context);
+			if (resolution === undefined && (context.error !== undefined || context.signal?.aborted)) return undefined;
+			assertModelPresetCredential(settings, requestModel, resolution);
+			return resolution;
+		};
+		return guarded;
+	};
 	let session!: AgentSession;
 	let hasSession = false;
 	let hasRegistered = false;
@@ -2611,6 +2832,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// mutation (any tool) bumped it in the meantime.
 		const fileMutationVersions = new Map<string, number>();
 		const disposeCallbacks = new Set<() => void>();
+		disposeCallbacks.add(() => sessionSettingsInUse.delete(settings));
 		const activeToolNames = new Set<string>();
 		const toolRegistry = new Map<string, Tool & Pick<ToolDefinition, "defaultInactive">>();
 		const setActiveToolNames = (names: Iterable<string>): void => {
@@ -2699,6 +2921,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			isDisposed: () => session?.isDisposed ?? false,
 			getHindsightSessionState: () => session?.getHindsightSessionState(),
 			getMnemopiSessionState: () => session?.getMnemopiSessionState(),
+			ensureMnemopiSessionState: () => session?.ensureMnemopiSessionState(),
 			getAgentId: () => resolvedAgentId,
 			getPromptCacheKey: () => {
 				if (!session) return undefined;
@@ -2725,9 +2948,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getServiceTierByFamily: () => session?.serviceTierByFamily,
 			getImageAttachments: () => session?.getImageAttachments() ?? [],
 			getPlanModeState: () => session?.getPlanModeState(),
+			getMultitaskModeState: () => session?.getMultitaskModeState(),
 			getPlanReferencePath: () => session?.getPlanReferencePath() ?? "local://PLAN.md",
 			getGoalModeState: () => session?.getGoalModeState(),
 			getGoalRuntime: () => session?.goalRuntime,
+			getOperatorGuardRuntime: () => session?.operatorGuard,
 			getUsageStatistics: () => sessionManager.getUsageStatistics(),
 			getTurnBudget: () => sessionManager.getTurnBudget(),
 			recordEvalSubagentUsage: output => sessionManager.recordEvalSubagentOutput(output),
@@ -2738,11 +2963,27 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			queueLaunchCompletion: notification =>
 				session?.queueLaunchCompletion(notification) ??
 				Promise.reject(new Error("Session unavailable for launch completion delivery")),
+			canWakeAfterTurn: () => session?.canWakeAfterTurn ?? false,
+			trackWaitTimerWake: wake => session?.trackWaitTimerWake(wake),
+			queueWaitTimerWake: async (wakeAt, admitTurn) => {
+				if (!session || session.isDisposed) return;
+				await session.sendCustomMessage(
+					{
+						customType: "wait-timer",
+						content: `Wait timer elapsed (scheduled for ${new Date(wakeAt).toISOString()}).`,
+						display: true,
+						attribution: "agent",
+						details: { wakeAt },
+					},
+					{ triggerTurn: true, deliverAs: "aside", admitTurn },
+				);
+			},
 			registerDisposeCallback: callback => {
 				disposeCallbacks.add(callback);
 				return () => disposeCallbacks.delete(callback);
 			},
 			registerSessionChangeCallback: callback => session?.registerSessionChangeCallback(callback),
+			registerWaitTimerCancelCallback: callback => session?.registerWaitTimerCancelCallback(callback),
 			bumpFileMutationVersion: path => {
 				const next = (fileMutationVersions.get(path) ?? 0) + 1;
 				fileMutationVersions.set(path, next);
@@ -2907,7 +3148,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		toolSession.mcpManager = mcpManager;
 		toolSession.mcpToolScope = options.mcpToolScope;
 		toolSession.enableMCP = enableMCP;
-		const deferMCPDiscoveryForUI = enableMCP && !mcpManager && options.hasUI === true;
+		const deferMCPDiscovery = enableMCP && !mcpManager && (options.deferMCPDiscovery ?? options.hasUI === true);
 		const customTools: CustomTool[] = [];
 		const initialMcpManagerTools: CustomTool[] = [];
 		let startDeferredMCPDiscovery: ((liveSession: AgentSession) => void) | undefined;
@@ -2938,7 +3179,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			extensionRoots: buildSessionExtensionRoots(),
 		};
 		if (enableMCP && !mcpManager && isMainThread()) {
-			if (deferMCPDiscoveryForUI) {
+			if (deferMCPDiscovery) {
 				const cacheStorage = settings.getStorage();
 				const deferredMCPManager = new MCPManager(cwd, cacheStorage ? new MCPToolCache(cacheStorage) : null);
 				ownedMcpManager = deferredMCPManager;
@@ -2984,7 +3225,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							});
 						}
 					})();
-					liveSession.setPendingMCPDiscovery(discovery);
+					// A UI turn waits a bounded time so the TUI never stalls on a hung server; a
+					// headless turn (print, rpc) waits for the whole chain, which is what blocking
+					// discovery cost it before, so its tool set stays the same.
+					liveSession.setPendingMCPDiscovery(
+						discovery,
+						options.hasUI === true ? MCP_DISCOVERY_TURN_WAIT_MS : undefined,
+					);
 				};
 			} else {
 				const mcpResult = await logger.time("discoverAndLoadMCPTools", discoverAndLoadMCPTools, cwd, {
@@ -3089,10 +3336,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// Restricted children retain parent hooks, not ambient discovery, new
 			// extension inputs, or parent-bound instances. Tool admission stays clamped.
 			const preparedExtensions = options.preloadedPreparedExtensions ?? [];
-			// As above, `<inline-N>` source ids are not source paths: a child falling back to
-			// this list would try to import them as modules.
+			// Only module imports have a file path; in-memory factories (`<inline-N>`)
+			// reach children through `preparedExtensions`, never as importable paths:
+			// a child falling back to this list would try to import them as modules.
 			extensionPaths = preparedExtensions
-				.filter(prepared => isFilesystemSourcePath(prepared.resolvedPath))
+				.filter(prepared => prepared.source === "module" && isFilesystemSourcePath(prepared.resolvedPath))
 				.map(prepared => prepared.path);
 			extensionsResult = await logger.time(
 				"bindPreparedExtensions",
@@ -3152,6 +3400,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					extensionsResult.preparedExtensions.push({
 						path: sourceId,
 						resolvedPath: sourceId,
+						source: "factory",
 						factory,
 						error: null,
 					});
@@ -3272,13 +3521,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// already kicked off above (stash + reuse avoids a second concurrent
 			// `#refreshRuntimeDiscoveries` pass for the same runtime model
 			// managers; it resolves instantly when no runtime managers are
-			// registered). `refreshRuntimeProviders()` only covers runtime model
-			// managers, not config-discovery providers (e.g. user-configured
-			// ollama); fall back to a full cache-aware refresh only when the
-			// runtime pass didn't surface a match AND config-discovery providers
-			// exist to fetch from. By then runtime managers short-circuit on the
-			// fresh cache written by the awaited pass, closing the double-fetch
-			// window.
+			// registered). That pass excludes native and configured discovery.
+			// A native provider with only baseUrl/apiKey is not listed by
+			// getDiscoverableProviders(), so that list cannot gate the retry.
+			// On a remaining miss, await one normal cache-aware pass before
+			// rejecting the selector. Warm resolved paths do not take this pass,
+			// and runtime managers reuse the fresh cache from the awaited pass.
 			await logger.time("resolveModelDiscoveryDeferredRetry", startRuntimeDiscovery);
 			const matchPreferences = getModelMatchPreferences(settings);
 			const disabledProviders = new Set(cfgDisabledProviders.get(settings));
@@ -3304,7 +3552,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					return resolved.model !== undefined && !disabledProviders.has(resolved.model.provider);
 				}),
 			);
-			if (!runtimeResolved && modelRegistry.getDiscoverableProviders().length > 0) {
+			if (!runtimeResolved) {
 				await logger.time("resolveModelDiscoveryFallbackNonRuntime", () =>
 					modelRegistry.refresh("online-if-uncached"),
 				);
@@ -3339,10 +3587,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							return primaryPatterns;
 						}
 						const fallbackContext: RetryFallbackResolutionContext = {
-							chains: expandDefaultRetryFallbackChains(cfgRetryFallbackChains.get(settings), [
+							chains: expandDefaultRetryFallbackChains(settings.getRetryFallbackChains(), [
 								...Object.keys(settings.getModelRoles()),
 								resolved.configuredRole,
 							]),
+							fallbackTargetsOnly: settings.getRetryFallbackPolicy() !== undefined,
 							getModelRole: role => settings.getModelRole(role),
 							modelLookup: modelRegistry,
 						};
@@ -3397,6 +3646,39 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			)
 				? availableModels
 				: allEnabledModels;
+			if (settings.getRetryFallbackPolicy() !== undefined) {
+				const firstResolved = expandedModelPatterns.findIndex(
+					entry => parseModelPattern(entry.pattern, resolutionModels, matchPreferences).model !== undefined,
+				);
+				if (firstResolved >= 0) {
+					const entry = expandedModelPatterns[firstResolved];
+					const primary = parseModelPattern(entry.pattern, resolutionModels, matchPreferences);
+					const roleHint = options.modelPatternRole ?? resolveExplicitModelRole(deferredModelPatterns, settings);
+					const targets =
+						getPresetRetryFallbackSelectors(
+							settings,
+							entry.pattern,
+							primary.model!,
+							resolutionModels,
+							roleHint,
+						) ?? [];
+					const context: RetryFallbackResolutionContext = {
+						chains: getRetryFallbackChains(settings),
+						getModelRole: role => settings.getModelRole(role),
+						modelLookup: modelRegistry,
+					};
+					const retryFallback: InitialRetryFallbackState = {
+						role: resolveRetryFallbackChainKey(context, entry.pattern, primary.model, roleHint) ?? "default",
+						originalSelector: entry.pattern,
+						originalThinkingLevel: primary.thinkingLevel,
+					};
+					expandedModelPatterns.splice(
+						firstResolved + 1,
+						expandedModelPatterns.length,
+						...targets.map(pattern => ({ pattern, retryFallback })),
+					);
+				}
+			}
 			let usageFallbackTriggered = false;
 			let usageFallbackReason: { from: string; reason: string } | undefined;
 			for (let patternIndex = 0; patternIndex < expandedModelPatterns.length; patternIndex += 1) {
@@ -3491,26 +3773,58 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					selectedExplicitThinkingLevel = true;
 				}
 				let authFallbackUsed = false;
-				if (options.modelPatternAuthFallback) {
+				if (options.modelPatternAuthFallback || settings.getRetryFallbackPolicy() !== undefined) {
 					const primaryKey = await modelRegistry.getApiKey(primary.model);
 					if (primaryKey !== kNoAuth && !isAuthenticated(primaryKey)) {
-						const fallback = parseModelPattern(
-							options.modelPatternAuthFallback,
-							resolutionModels,
-							matchPreferences,
-						);
-						if (fallback.model) {
+						const fallbackPatterns =
+							getPresetRetryFallbackSelectors(
+								settings,
+								pattern,
+								primary.model,
+								resolutionModels,
+								options.modelPatternRole ?? resolveExplicitModelRole(deferredModelPatterns, settings),
+							) ?? (options.modelPatternAuthFallback ? [options.modelPatternAuthFallback] : []);
+						for (const fallbackPattern of fallbackPatterns) {
+							const fallback = parseModelPattern(fallbackPattern, resolutionModels, matchPreferences);
+							if (!fallback.model) continue;
 							const fallbackKey = await modelRegistry.getApiKey(fallback.model);
-							if (isAuthenticated(fallbackKey)) {
-								selectedModel = fallback.model;
-								selectedThinkingLevel = fallback.thinkingLevel;
-								selectedExplicitThinkingLevel = fallback.explicitThinkingLevel;
-								authFallbackUsed = true;
-							}
+							if (!isAuthenticated(fallbackKey)) continue;
+							selectedModel = fallback.model;
+							selectedThinkingLevel = fallback.thinkingLevel;
+							selectedExplicitThinkingLevel = fallback.explicitThinkingLevel;
+							authFallbackUsed = true;
+							break;
 						}
 					}
 				}
-				if (!authFallbackUsed && options.modelPatternFallbackRole) {
+				if (options.modelPatternFallbackRole && settings.getRetryFallbackPolicy() !== undefined) {
+					const chains = getRetryFallbackChains(settings);
+					const primarySelector = formatModelSelectorValue(
+						formatModelStringWithRouting(selectedModel),
+						selectedThinkingLevel,
+					);
+					const chainKey = resolveRetryFallbackChainKey(
+						{
+							chains,
+							getModelRole: role => settings.getModelRole(role),
+							modelLookup: modelRegistry,
+						},
+						primarySelector,
+						selectedModel,
+						options.modelPatternRole ?? resolveExplicitModelRole(deferredModelPatterns, settings),
+					);
+					installRetryFallbackRole(settings, options.modelPatternFallbackRole, {
+						primary: primarySelector,
+						// Keep raw wildcard entries: the runtime resolves them against its failing model.
+						chain: chainKey ? chains[chainKey] : [],
+					});
+					modelPatternRetryFallbackRole = options.modelPatternFallbackRole;
+				}
+				if (
+					!authFallbackUsed &&
+					options.modelPatternFallbackRole &&
+					settings.getRetryFallbackPolicy() === undefined
+				) {
 					const primarySelector = formatModelSelectorValue(
 						formatModelStringWithRouting(primary.model),
 						primary.thinkingLevel,
@@ -3545,7 +3859,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				}
 				model = selectedModel;
 				initialRetryFallback =
-					retryFallback && usageFallbackTriggered ? { ...retryFallback, pinned: true } : retryFallback;
+					retryFallback && usageFallbackTriggered
+						? { ...retryFallback, pinned: true, pinnedByUsagePreflight: true }
+						: retryFallback;
 				modelFallbackMessage = undefined;
 				if (selectedExplicitThinkingLevel) {
 					restoredSessionThinkingLevel = selectedThinkingLevel;
@@ -3614,7 +3930,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const tryResolveDefaultRoleFallback = (fallbackCandidates: Model[]): boolean => {
 				const originalSelector = settings.getModelRole("default");
 				if (hasExplicitModel || !originalSelector || !cfgRetryModelFallback.get(settings)) return false;
-				const chains = expandDefaultRetryFallbackChains(cfgRetryFallbackChains.get(settings), [
+				const chains = expandDefaultRetryFallbackChains(settings.getRetryFallbackChains(), [
 					...Object.keys(settings.getModelRoles()),
 					"default",
 				]);
@@ -3624,6 +3940,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (!Object.values(chains).some(chain => Array.isArray(chain) && chain.length > 0)) return false;
 				const fallbackContext: RetryFallbackResolutionContext = {
 					chains,
+					fallbackTargetsOnly: settings.getRetryFallbackPolicy() !== undefined,
 					getModelRole: role => settings.getModelRole(role),
 					modelLookup: modelRegistry,
 				};
@@ -3687,6 +4004,39 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return false;
 			};
 
+			// Startup notice for the `pick` below: why the configured default role
+			// cannot start the session (the `. Using …` suffix names the model that
+			// does). A provider-qualified selector is looked up in its providers'
+			// catalog slice; only a provider-less one composes the full catalog.
+			const describeUnusableDefaultRole = (selector: string, allowedCandidates: readonly Model[]): string => {
+				const label = `Default model ${selector}`;
+				const catalog =
+					providerScopedPool(modelRegistry, resolveConfiguredModelPatterns(selector, settings)) ??
+					modelRegistry.getAll();
+				const configured = resolveModelRoleValue(selector, catalog, {
+					settings,
+					matchPreferences: modelMatchPreferences,
+				}).model;
+				if (!configured) return `${label} is not in the model catalog`;
+				if (disabledProviderIds(settings).has(configured.provider)) {
+					return `${label} belongs to a disabled provider`;
+				}
+				if (
+					!modelRegistry
+						.getAvailableForProviders(new Set([configured.provider]), "all")
+						.some(candidate => modelsAreEqual(candidate, configured))
+				) {
+					return `${label} has no usable credentials`;
+				}
+				if (
+					(cfgEnabledModels.get(settings)?.length ?? 0) > 0 &&
+					!allowedCandidates.some(candidate => modelsAreEqual(candidate, configured))
+				) {
+					return `${label} is outside enabledModels`;
+				}
+				return `${label} cannot be used`;
+			};
+
 			await tryResolveDefaultRole();
 
 			if (!model) {
@@ -3723,17 +4073,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					adoptThinkingForModel(pick);
 					// A configured default that no longer resolves (a renamed or retired
 					// id) must not be replaced silently; the suffix below names `pick`.
-					// The checks above ran against usable models only, so tell a model
-					// the catalog lacks apart from one without credentials or scope.
-					const configuredDefault = settings.getModelRole("default");
-					if (configuredDefault && !hasExplicitModel) {
-						const inCatalog = resolveModelRoleValue(configuredDefault, modelRegistry.getAll(), {
-							settings,
-							matchPreferences: modelMatchPreferences,
-						}).model;
-						const defaultReason = inCatalog
-							? `Default model ${configuredDefault} is unavailable (no credentials, or not in enabledModels)`
-							: `Default model ${configuredDefault} not found`;
+					const defaultSelector = settings.getModelRole("default");
+					if (defaultSelector && !hasExplicitModel) {
+						const defaultReason = describeUnusableDefaultRole(defaultSelector, fallbackCandidates);
 						// Keep an earlier diagnostic (a saved session model that could not be restored).
 						modelFallbackMessage = modelFallbackMessage
 							? `${modelFallbackMessage}. ${defaultReason}`
@@ -3953,7 +4295,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const tool = nativeToolsByName.get(name);
 			return tool ? { tool, makeContext: () => toolContextStore.getContext() } : undefined;
 		});
-		if (deferMCPDiscoveryForUI && mcpManager) {
+		if (deferMCPDiscovery && mcpManager) {
 			for (const name of collectPendingMCPToolNames(options.toolNames)) {
 				if (!toolRegistry.has(name)) {
 					toolRegistry.set(name, createPendingMCPTool(name));
@@ -4138,6 +4480,36 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					: native.hidden !== true;
 				added.push({ name, builtIn: true, activate });
 			}
+			{
+				const guardName = "operator_guard";
+				const guardRegistered = toolRegistry.has(guardName);
+				if (!plan.isAllowed(guardName)) {
+					nativeToolsByName.delete(guardName);
+					if (guardRegistered && isBuiltIn(guardName)) {
+						toolRegistry.delete(guardName);
+						builtInRegistryToolNames.delete(guardName);
+						removed.push(guardName);
+					}
+				} else if (
+					planned.has(guardName) &&
+					!(guardRegistered && (isBuiltIn(guardName) || nativeToolsByName.has(guardName)))
+				) {
+					const guardTool = await logger.time(
+						"createTools:operator_guard:settings",
+						HIDDEN_TOOLS.operator_guard,
+						toolSession,
+					);
+					if (guardTool) {
+						const nativeGuard = wrapToolWithMetaNotice(guardTool);
+						nativeToolsByName.set(guardName, nativeGuard);
+						if (!guardRegistered) {
+							toolRegistry.set(guardName, new ExtensionToolWrapper(nativeGuard, extensionRunner) as Tool);
+							builtInRegistryToolNames.add(guardName);
+							added.push({ name: guardName, builtIn: true, activate: true });
+						}
+					}
+				}
+			}
 			const custom = await reconcileSettingsGatedCustomTools();
 			removed.push(...custom.removed);
 			for (const entry of custom.added) {
@@ -4154,7 +4526,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// explicit-list session that omitted it, so xdev state always implies one.
 		const hasDeferrableTools = Array.from(toolRegistry.values()).some(tool => tool.deferrable === true);
 		const planModeAvailable = cfgPlanEnabled.get(settings);
-		if (!restrictToolNames && (hasDeferrableTools || planModeAvailable || deferMCPDiscoveryForUI)) {
+		if (!restrictToolNames && (hasDeferrableTools || planModeAvailable || deferMCPDiscovery)) {
 			await ensureWriteRegistered();
 		}
 
@@ -4282,6 +4654,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				? undefined
 				: openSessionSkillDescriptionStore(agentDir);
 		const skillDescriptions = new SkillDescriptionCatalog({
+			fullDescriptions: cfgSkillsFullDescriptions.get(settings),
 			store: ownedSkillDescriptionStore,
 			// Held until AgentSession exists: before then the root cost gate does not, so a request
 			// sent from the startup prompt render could go out ungated (see `startCompression` below).
@@ -4801,6 +5174,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const createTransformProviderContext = (journal?: DateCwdReminderJournal) => {
 			const dateCwdReminder = new DateCwdReminderInjector(journal);
 			return async (context: Context, transformModel: Model): Promise<Context> => {
+				presetExecutionScope.assertModel(transformModel);
+				if (
+					presetExecutionScope.active &&
+					!transformModel.input.includes("image") &&
+					context.messages.some(
+						message => Array.isArray(message.content) && message.content.some(part => part.type === "image"),
+					)
+				) {
+					throw new Error(
+						`Model preset cannot send image evidence to text-only ${transformModel.provider}/${transformModel.id}`,
+					);
+				}
 				let transformed = obfuscator ? obfuscateProviderContext(obfuscator, context) : context;
 				// The archive was sized for the model active at the last context build; a model switch may have lowered the budget.
 				transformed = capArchiveFrameBytes(transformed, transformModel);
@@ -4817,6 +5202,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// Keep per-request volatility out of the system prompt: the date/cwd
 				// reminder rides on the first user turn so open-weight providers keep
 				// their tool-schema prefix cache (#7404).
+				if (options.omitDateCwdReminder) return transformed;
 				return dateCwdReminder.transform(
 					transformed,
 					formatLocalCalendarDate(),
@@ -4828,7 +5214,57 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			createSessionDateCwdReminderJournal(sessionManager),
 		);
 		const onPayload = async (payload: unknown, model?: Model, signal?: AbortSignal) => {
-			return await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
+			if (model) presetExecutionScope.assertModel(model);
+			const protectedFields = (value: unknown): string => {
+				const fields: unknown[] = [];
+				const walk = (item: unknown, path: string) => {
+					if (!item || typeof item !== "object") return;
+					for (const [key, child] of Object.entries(item)) {
+						const next = `${path}/${key}`;
+						if (
+							[
+								"model",
+								"models",
+								"modelId",
+								"model_id",
+								"service_tier",
+								"serviceTier",
+								"speed",
+								"reasoning",
+								"reasoning_effort",
+								"reasoningEffort",
+								"thinking",
+								"thinkingConfig",
+								"thinking_config",
+								"effort",
+								"thinkingBudgetTokens",
+								"thinkingBudget",
+								"budgetTokens",
+								"budget_tokens",
+								"disableReasoning",
+								"forceReasoningOff",
+								"fallbacks",
+								"fallback_models",
+								"disableServerSideFallback",
+								"allow_fallbacks",
+								"provider",
+							].includes(key)
+						)
+							fields.push([next, child]);
+						else if (key !== "messages" && key !== "input" && key !== "contents" && key !== "tools")
+							walk(child, next);
+					}
+				};
+				walk(value, "");
+				return JSON.stringify(fields);
+			};
+			const before = presetExecutionScope.active ? protectedFields(payload) : undefined;
+			const result = await extensionRunner.emitBeforeProviderRequest(payload, model, signal);
+			if (before !== undefined && before !== protectedFields(result))
+				throw new Error(
+					"Model preset execution policy rejects extension request model/tier rewrite or reasoning/fallback rewrite",
+				);
+			return result;
 		};
 		const onResponse: SimpleStreamOptions["onResponse"] = async (response, model, signal) => {
 			await extensionRunner.emitAfterProviderResponse(response, model, signal);
@@ -4844,6 +5280,37 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 		// `model` is final here: deferred patterns, auth fallback, and extension
 		// role reclaim have all run, so a resolver can scope tiers to its family.
+		if (presetExecutionScope.active) {
+			const preset = {
+				modelRoles: snapshotModelPresetRoles(settings),
+				execution: presetExecutionScope.execution,
+			};
+			const role = modelPresetSessionRole(sessionManager, options.modelPatternRole) ?? "default";
+			presetExecutionScope.assertRole(role);
+			const unavailable = validateModelPresetExecution(settings, modelRegistry, preset);
+			if (unavailable) {
+				const requestedUnavailable = validateModelPresetExecution(settings, modelRegistry, preset, role);
+				if (requestedUnavailable) {
+					// The configured role (or a declared fallback of it) is not admitted. The live
+					// selection is what runs: keep it when admitted, otherwise degrade; never fatal.
+					logger.warn("Model preset role configuration unavailable; the session keeps an admitted selection", {
+						role,
+						unavailable: requestedUnavailable,
+					});
+					const before = modelFallbackMessage;
+					admitSessionSelection(role);
+					if (modelFallbackMessage === before) {
+						const notice = `Model preset ${role} configuration not admitted (${requestedUnavailable}); running on ${model ? `${model.provider}/${model.id}` : "no model"}`;
+						modelFallbackMessage = modelFallbackMessage ? `${modelFallbackMessage}. ${notice}` : notice;
+					}
+				} else {
+					logger.warn("Model preset configuration unavailable outside the session role; checked again on use", {
+						role,
+						unavailable,
+					});
+				}
+			}
+		}
 		const resolvedServiceTierByFamily = options.resolveServiceTierByFamily?.(model);
 		const configuredServiceTierByFamily =
 			resolvedServiceTierByFamily ??
@@ -4861,6 +5328,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			delete initialServiceTierByFamily.openai;
 		} else if (options.openAIServiceTier !== undefined) {
 			initialServiceTierByFamily.openai = options.openAIServiceTier;
+		}
+		if (presetExecutionScope.execution) {
+			// The policy overlays only the families its execution sets explicitly: global AA admission
+			// alone keeps the live `tier.*` / `/fast` selection, a named preset's `none` still clears it.
+			const withPolicy = presetServiceTiers(presetExecutionScope.execution, initialServiceTierByFamily);
+			for (const family of Object.keys(initialServiceTierByFamily))
+				delete initialServiceTierByFamily[family as keyof ServiceTierByFamily];
+			Object.assign(initialServiceTierByFamily, withPolicy);
+			if (model) presetExecutionScope.tier(model);
 		}
 
 		// One-shot launch-latency marker: fired the first time the loop dispatches
@@ -4883,9 +5359,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					createSettingsAwareStreamFn(settings, undefined, {
 						canAutoAccept: streamModel =>
 							anthropicSlowModeHasNoSiblingHeadroom(modelRegistry.authStorage, streamModel, session?.sessionId),
+						hasSiblingCredential: (streamModel, streamOpts) =>
+							modelRegistry.authStorage.limits.hasSibling(
+								streamModel.provider,
+								session?.sessionId ?? streamOpts?.sessionId,
+								{
+									modelId: streamModel.id,
+									baseUrl: streamModel.baseUrl,
+									credentialId: streamOpts?.credentialId,
+									apiKey: typeof streamOpts?.apiKey === "string" ? streamOpts.apiKey : undefined,
+									signal: streamOpts?.signal,
+								},
+							),
 						notify: (level, message) => session?.emitNotice(level, message, "anthropic-slow-mode"),
 						onLane: lane => session?.noteAnthropicSlowModeLane(lane),
-						disableServerSideFallback: options.disableServerSideFallback,
+						get disableServerSideFallback() {
+							return presetExecutionScope.active || options.disableServerSideFallback;
+						},
 					}),
 					currentCostGate,
 				),
@@ -4895,14 +5385,91 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Outbound credential-pattern redaction follows THIS session's `secrets.enabled` per
 		// request, not the process-wide switch (the newest effect holder's): concurrent ACP/SDK
 		// sessions in one process each keep their own policy.
-		const settingsAwareStreamFn: StreamFn = (streamModel, context, streamOptions) => {
-			if (cfgOffline.get(settings) && streamModel.provider !== session?.model?.provider) {
-				return Promise.reject(new Error("Offline mode restricts model calls to the active session provider."));
-			}
-			return withCredentialRedaction(cfgSecretsEnabled.get(settings), () =>
-				settingsBoundStreamFn(streamModel, context, streamOptions),
-			);
-		};
+		const streamForRole =
+			(getRole: () => string | undefined, primary = false): StreamFn =>
+			async (streamModel, context, streamOptions) => {
+				streamOptions?.signal?.throwIfAborted();
+				if (cfgOffline.get(settings) && streamModel.provider !== session?.model?.provider) {
+					throw new Error("Offline mode restricts model calls to the active session provider.");
+				}
+				presetExecutionScope.assertModel(streamModel);
+				const role = getRole();
+				const strict = modelPresetAllowedEfforts(settings, streamModel, role) !== undefined;
+				const incomingKey = streamOptions?.apiKey;
+				let guardedKey = incomingKey;
+				if (typeof incomingKey === "function") {
+					const resolver: ApiKeyResolver = async credentialContext => {
+						const resolution = await incomingKey(credentialContext);
+						if (
+							resolution === undefined &&
+							(credentialContext.error !== undefined || credentialContext.signal?.aborted)
+						)
+							return undefined;
+						assertModelPresetCredential(settings, streamModel, resolution);
+						return resolution;
+					};
+					guardedKey = resolver;
+				} else {
+					assertModelPresetCredential(settings, streamModel, incomingKey);
+				}
+				const stepEffort =
+					primary && hasSession
+						? await session.applyAutoThinkingStep(
+								streamModel,
+								context,
+								streamOptions?.signal,
+								streamOptions?.toolChoice,
+							)
+						: undefined;
+				streamOptions?.signal?.throwIfAborted();
+				const options =
+					strict || presetExecutionScope.active
+						? {
+								...streamOptions,
+								apiKey: guardedKey,
+								...(stepEffort !== undefined
+									? { reasoning: stepEffort, disableReasoning: false, forceReasoningOff: false }
+									: {}),
+								// A policy fixes the serving tier, and refuses a silent downgrade, only for a family its
+								// execution sets; otherwise the live tier the loop resolved goes out unchanged.
+								...(presetExecutionScope.ownsServiceTier(streamModel)
+									? { serviceTier: presetExecutionScope.tier(streamModel), requireServiceTier: true }
+									: {}),
+								disableServerSideFallback: true,
+								minimizeEffort: false,
+							}
+						: streamOptions;
+				if (strict) {
+					assertModelPresetRequest(settings, { ...resolveSimpleRequestPolicy(streamModel, options), role });
+				}
+				const guardedOptions = strict
+					? {
+							...options,
+							onPayload: async (payload: unknown, payloadModel?: Model, signal?: AbortSignal) => {
+								signal?.throwIfAborted();
+								streamOptions?.signal?.throwIfAborted();
+								assertModelPresetRequest(settings, {
+									...resolveSimpleRequestPolicy(streamModel, options, payload),
+									role,
+								});
+								const changed = await options?.onPayload?.(payload, payloadModel, signal);
+								streamOptions?.signal?.throwIfAborted();
+								assertModelPresetRequest(settings, {
+									...resolveSimpleRequestPolicy(streamModel, options, changed ?? payload),
+									role,
+								});
+								return changed;
+							},
+						}
+					: options;
+				return withCredentialRedaction(cfgSecretsEnabled.get(settings), () =>
+					settingsBoundStreamFn(streamModel, context, guardedOptions),
+				);
+			};
+		const settingsAwareStreamFn = streamForRole(
+			() => modelPresetSessionRole(sessionManager, options.modelPatternRole),
+			true,
+		);
 		// Primary-agent (and its auto-learn capture twin) provider options read per
 		// request, so `/settings` changes to budgets, Kimi format, or the Codex
 		// websocket policy reach the next call without a session recreate.
@@ -4971,6 +5538,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			steeringMode: cfgSteeringMode.get(settings),
 			followUpMode: cfgFollowUpMode.get(settings),
 			interruptMode: cfgInterruptMode.get(settings),
+			steeringRestart: cfgSteeringRestartPendingRequest.get(settings),
 			...cfgSampling.get(settings),
 			getToolContext: tc => toolContextStore.getContext(tc),
 			getApiKey: effectiveGetApiKey,
@@ -4998,7 +5566,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const externalThinking =
 					cfgExternalThinking.get(settings) &&
 					agent.state.tools.some(tool => tool.name === "think") &&
-					supportsExternalThinking(streamModel);
+					supportsExternalThinking(streamModel) &&
+					(modelPresetAllowedEfforts(
+						settings,
+						streamModel,
+						modelPresetSessionRole(sessionManager, options.modelPatternRole),
+					)?.includes("off") ??
+						true);
 				const fallbackCreditRedemption = session?.consumeActiveFallbackCreditRedemption(streamModel);
 				if (streamOptions?.promptCacheKey === undefined) session?.promoteTaskSiblingCandidate(streamModel);
 				const merged: SimpleStreamOptions = {
@@ -5111,7 +5685,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// Catalog rows carry the registry settings' extended-window opt-ins; this
 		// session adopts every model with the window its own settings select (a
 		// subagent with a compaction override must not inherit the parent's).
-		agent.setModelResolver(next => modelRegistry.fitContextWindow(next, settings));
+		agent.setModelResolver(next => {
+			presetExecutionScope.assertModel(next);
+			presetExecutionScope.tier(next);
+			return modelRegistry.fitContextWindow(next, settings);
+		});
 
 		cursorEventEmitter = event => agent.emitExternalEvent(event);
 
@@ -5149,7 +5727,18 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}
 		} else {
 			// Save initial model, thinking level, and service tier for new sessions so they can be restored on resume.
-			if (model) recordInitialModelChange(`${model.provider}/${model.id}`);
+			if (model) {
+				const initialModel = `${model.provider}/${model.id}`;
+				sessionManager.appendModelChange(initialModel);
+				// A spawn's original role is journaled so preset admission resolves it on resume and revival.
+				if (options.modelPatternRole && options.modelPatternRole !== retryRole) {
+					sessionManager.appendModelChange(initialModel, options.modelPatternRole);
+				}
+				// The retry role (CLI alias role or a deferred pattern's own role) follows the explicit
+				// default entry, as the task executor records it, so chain lookup prefers its chain
+				// while resume still restores this model as the default.
+				if (retryRole && retryRole !== "default") sessionManager.appendModelChange(initialModel, retryRole);
+			}
 			if (!autoThinking) {
 				// Do not write the `auto` selector before the first turn resolves; auto
 				// classification persists its concrete effort once a real user turn runs.
@@ -5183,6 +5772,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// (defaulting to read/grep/glob).
 		const createAdvisorToolSession = (): ToolSession => ({
 			...toolSession,
+			// An advisor must not schedule wakes into the primary session past its one-wake guard.
+			queueWaitTimerWake: undefined,
 			state: new ToolConversationState(),
 			// The primary may carry a dormant xd:// write transport. Advisors use
 			// their own configured tool slate, so a selected write is always full.
@@ -5305,7 +5896,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			advisorConfigWarnings: discoveredAdvisors.warnings,
 			agent,
 			thinkingLevel: autoThinking ? AUTO_THINKING : effectiveThinkingLevel,
-			thinkingLevelCeiling: options.thinkingLevelCeiling,
+			thinkingLevelCeiling,
+			modelRole: options.modelPatternRole,
 			disableModelFallback: options.disableModelFallback,
 			initialRetryFallback,
 			deferRetryFallbackValidation: options.deferRetryFallbackValidation,
@@ -5374,8 +5966,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			createAdvisorTransformProviderContext: () => createTransformProviderContext(),
 			onPayload,
 			onResponse,
-			sideStreamFn: settingsAwareStreamFn,
-			advisorStreamFn: settingsAwareStreamFn,
+			sideStreamFn: streamForRole(() => "side"),
+			advisorStreamFn: streamForRole(() => "advisor"),
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
 			systemPromptSources,
@@ -5418,9 +6010,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			accountPoolScope,
 			providerPromptCacheKeySource,
 			advisorTools,
-			// The advisor's bridge tools are wrapped for approval, but the wrapper
-			// reads the mode and per-tool policies only from the execute-time
-			// context — the primary bridge passes the same store.
+			// Both ordinary advisor tools and Cursor bridge tools need the live
+			// owner context for approval and artifact persistence: the approval
+			// wrapper reads the mode and per-tool policies only from the
+			// execute-time context, the same store the primary bridge passes.
+			// Preserve the per-call batch context and additional-context sink.
 			advisorGetToolContext: toolCall => toolContextStore.getContext(toolCall),
 			// Same live connections the primary bridge reads; an advisor's
 			// resource frame would otherwise report every server as empty.
@@ -5783,6 +6377,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					unsubscribeCredentialDisabled();
 					unbindSessionEffects?.();
 					restoreProviderToggles?.();
+					stopCatalogRefreshTimer?.();
 					unsubscribeMcpNotifications?.();
 					unregisterMcpPostmortem?.();
 					for (const callback of disposeCallbacks) callback();
@@ -5932,7 +6527,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const captureModel = captureOptions.initialState?.model;
 				const captureSessionId = captureOptions.sessionId;
 				if (!captureModel || !captureSessionId) throw new Error("Auto-learn capture identity is incomplete");
-				return new Agent({
+				const captureSteps = new AutoThinkingStepController();
+				const captureStream = streamForRole(() => "side");
+				const captureAgent = new Agent({
 					...captureOptions,
 					cwd: sessionManager.getCwd(),
 					cwdResolver: () => sessionManager.getCwd(),
@@ -5953,7 +6550,50 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					hideThinkingSummary: agent.hideThinkingSummary,
 					maxRetryDelayMs: agent.maxRetryDelayMs,
 					getToolContext: toolCall => toolContextStore.getContext(toolCall),
-					streamFn: primaryStreamFn,
+					streamFn: async (requestModel, context, streamOptions) => {
+						const strict = modelPresetAllowedEfforts(settings, requestModel, "side") !== undefined;
+						const effort =
+							strict && session.isAutoThinking
+								? await captureSteps.resolve(
+										context,
+										{
+											settings,
+											registry: modelRegistry,
+											model: requestModel,
+											role: "side",
+											sessionId: captureSessionId,
+											signal: streamOptions?.signal,
+											thinkingLevelCeiling,
+											metadataResolver: provider => captureAgent.metadataForProvider(provider),
+											onUsage: usage => {
+												sessionManager.appendModelUsage(usage, {
+													sessionId: captureSessionId,
+													parentId: sessionManager.getLeafId(),
+												});
+											},
+											telemetry: captureAgent.telemetry,
+										},
+										message => session.emitNotice("warning", message, "auto-thinking"),
+										streamOptions?.toolChoice,
+									)
+								: undefined;
+						streamOptions?.signal?.throwIfAborted();
+						if (effort !== undefined) {
+							captureAgent.setThinkingLevel(effort);
+							captureAgent.setDisableReasoning(false);
+						}
+						// Per-request provider options, as the primary's wrapper reads them.
+						const kimiApiFormat = cfgProvidersKimiApiFormat.get(settings);
+						return captureStream(requestModel, context, {
+							...streamOptions,
+							thinkingBudgets: streamOptions?.thinkingBudgets ?? cfgThinkingBudgets.get(settings),
+							kimiApiFormat:
+								streamOptions?.kimiApiFormat ?? (kimiApiFormat === "auto" ? undefined : kimiApiFormat),
+							...(effort !== undefined
+								? { reasoning: effort, disableReasoning: false, forceReasoningOff: false }
+								: {}),
+						});
+					},
 					transformToolCallArguments,
 					// No fallback resolver: only `learn`/`manage_skill` execute here (the rest are refused
 					// copies), and the primary's resolver could reach main-session MCP tools.
@@ -5969,6 +6609,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						? new AppendOnlyContextManager()
 						: undefined,
 				});
+				return captureAgent;
 			},
 		});
 
@@ -6095,7 +6736,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			});
 		}
 
-		if (ownedMcpManager && !deferMCPDiscoveryForUI) {
+		if (ownedMcpManager && !deferMCPDiscovery) {
 			const currentMcpManagerTools = ownedMcpManager.getTools();
 			let sameMcpManagerTools = currentMcpManagerTools.length === initialMcpManagerTools.length;
 			for (let i = 0; sameMcpManagerTools && i < currentMcpManagerTools.length; i++) {
@@ -6136,6 +6777,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		}
 		startDeferredMCPDiscovery?.(session);
 
+		// An explicit capture, including a passed null, must outlive the global default on reopen.
+		if (!savedExecution && (presetExecutionScope.active || presetExecutionScope.pinned))
+			sessionManager.appendCustomEntry(MODEL_PRESET_EXECUTION_ENTRY, modelPresetExecutionSnapshot(settings));
 		startupCleanup.move();
 		return {
 			session,

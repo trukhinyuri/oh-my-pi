@@ -46,6 +46,14 @@ describe("tiny model device selection", () => {
 	it("rejects unknown ONNX execution providers", () => {
 		expect(() => resolveTinyModelDevicePreference("neural-magic")).toThrow("Unsupported PI_TINY_DEVICE");
 	});
+
+	it("routes cuda/gpu/auto to CPU_ONLY_ORDER on linux-arm64 where the ORT CUDA bridge intercepts CPU", () => {
+		for (const device of ["cuda", "gpu", "auto"] as const) {
+			const expectedOrder: readonly TinyOnnxDevice[] =
+				process.platform === "linux" && process.arch === "arm64" ? ["cpu"] : [device, "cpu"];
+			expect(tinyModelDeviceLoadOrder(resolveTinyModelDevicePreference(device))).toEqual(expectedOrder);
+		}
+	});
 });
 
 describe("tiny model device setting → PI_TINY_DEVICE mapping", () => {

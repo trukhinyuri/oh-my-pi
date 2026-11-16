@@ -6,7 +6,7 @@
 /**
  * @typedef {Object} EmbeddedAddonFile
  * @property {EmbeddedAddonVariant} variant
- * @property {string} filename
+ * @property {string} filename Content-addressed basename: `<addon>.<sha256-of-decompressed-bytes>.node`.
  * @property {number} size Decompressed `.node` size in bytes.
  * @property {string} zstdPath Embedded zstd frame holding the addon bytes.
  */

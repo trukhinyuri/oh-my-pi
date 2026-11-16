@@ -10,6 +10,7 @@ import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { AUTO_THINKING, clampAutoThinkingEffort, resolveProvisionalAutoLevel } from "@oh-my-pi/pi-tui/thinking";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -541,6 +542,45 @@ describe("AgentSession role model thinking behavior", () => {
 		// Resumes in auto and pending — not frozen to the last resolved level, and
 		// not pre-seeded; the next user turn reclassifies.
 		expect(session.autoResolvedThinkingLevel()).toBeUndefined();
+	});
+
+	it("resumes auto, not a retry-fallback hop's level, when no thinking entry preceded the hop", async () => {
+		const model = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const agent = new Agent({
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+				thinkingLevel: resolveProvisionalAutoLevel(model),
+			},
+		});
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const sessionManager = SessionManager.create(tempDir.path(), tempDir.path());
+		sessionSettings = Settings.isolated();
+		cfgDefaultThinkingLevel.set(sessionSettings, AUTO_THINKING);
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: sessionSettings,
+			modelRegistry,
+			thinkingLevel: AUTO_THINKING,
+		});
+		// A `:max` chain entry: the hop records the fallback model, then the entry's level.
+		sessionManager.appendModelChange(`${model.provider}/${model.id}`);
+		sessionManager.appendModelChange("openai-codex/gpt-5.6-sol", EPHEMERAL_MODEL_CHANGE_ROLE, true);
+		sessionManager.appendThinkingLevelChange(Effort.Max, Effort.Max);
+		sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
+		sessionManager.appendMessage(createAssistantMessage("done"));
+		expect(sessionManager.buildSessionContext().hasThinkingEntry).toBe(false);
+
+		const sessionFile = session.sessionFile;
+		expect(sessionFile).toBeDefined();
+		await sessionManager.flush();
+
+		expect(await session.switchSession(sessionFile!)).toBe(true);
+		expect(session.model?.id).toBe(model.id);
+		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
 	});
 
 	it("keeps a manual concrete pin (not auto) on resume even when the global default is auto", async () => {

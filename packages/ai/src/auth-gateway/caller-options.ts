@@ -49,6 +49,8 @@ const OPTION_TIERS = {
 	requestMetadata: "gateway",
 	// Billing and data handling.
 	serviceTier: "gateway",
+	// omp-ng: refuse a request whose service tier the provider would silently downgrade (same trust as serviceTier).
+	requireServiceTier: "gateway",
 	openrouterVariant: "gateway",
 	codexAccessPrograms: "gateway",
 	cacheRetention: "gateway",
@@ -96,6 +98,8 @@ const OPTION_TIERS = {
 	fallbacks: "server",
 	disableServerSideFallback: "server",
 	textVerbosity: "server",
+	// omp-ng: in-process credential rotation probe (a function); never crosses the wire.
+	hasSiblingCredential: "server",
 } as const satisfies Record<keyof SimpleStreamOptions, OptionTier>;
 
 const TIERED_KEYS = Object.entries(OPTION_TIERS) as [keyof SimpleStreamOptions, OptionTier][];

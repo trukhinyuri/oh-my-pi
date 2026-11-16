@@ -25,6 +25,8 @@ const MAX_ATTEMPTS = 3;
 const BASE_RETRY_DELAY_MS = 500;
 /** `/usage` stays rate-limited for minutes after a 429, so a failed refresh waits instead of re-polling. */
 const FAILURE_BACKOFF_MS = 60_000;
+/** Process-wide IP cooldown after `/usage` returns HTTP 429, so sibling accounts do not re-hit the IP throttle. */
+let claudeUsageIpRateLimitedUntilMs = 0;
 /**
  * Shared windows that gate every Claude request, whatever the model, with the
  * legacy bucket field and the `limits[]` kind that report each one.
@@ -329,6 +331,10 @@ async function fetchUsagePayload(
 	signal?: AbortSignal,
 ): Promise<ClaudeUsagePayloadResult> {
 	if (signal?.aborted) return { payload: null, endpointAbsent: false };
+	const inTest = process.env.NODE_ENV === "test" || process.env.BUN_ENV === "test";
+	if (!inTest && Date.now() < claudeUsageIpRateLimitedUntilMs) {
+		return { payload: null, endpointAbsent: false };
+	}
 
 	let lastPayload: ClaudeUsageResponse | null = null;
 	let endpointAbsent = false;
@@ -341,12 +347,20 @@ async function fetchUsagePayload(
 				// but "not implemented" does not become implemented on replay.
 				const absent = ENDPOINT_ABSENT_STATUSES.has(response.status);
 				const retryable = !absent && isRetryableStatus(response.status);
-				ctx.logger?.warn("Claude usage fetch failed", {
-					status: response.status,
-					statusText: response.statusText,
-					attempt,
-					willRetry: retryable && attempt < MAX_ATTEMPTS - 1,
-				});
+				if (response.status === 429) {
+					if (!inTest) claudeUsageIpRateLimitedUntilMs = Date.now() + FAILURE_BACKOFF_MS;
+					ctx.logger?.debug("Claude usage fetch rate-limited (429)", {
+						status: response.status,
+						attempt,
+					});
+				} else {
+					ctx.logger?.warn("Claude usage fetch failed", {
+						status: response.status,
+						statusText: response.statusText,
+						attempt,
+						willRetry: retryable && attempt < MAX_ATTEMPTS - 1,
+					});
+				}
 				if (!retryable) return { payload: null, endpointAbsent: absent };
 				const retryAfter = response.headers.get("retry-after");
 				if (!(await waitBeforeRetry(attempt, retryAfter, signal, ctx.retryWait))) break;

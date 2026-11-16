@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { readLines, TempDir } from "@oh-my-pi/pi-utils";
+import { CHILD_RUNTIME_ENV } from "./helpers/child-runtime";
 
 describe("set_event_filter over RPC", () => {
 	test("rejects invalid replacements atomically and echoes projection resets in v1 and v2", async () => {
@@ -72,6 +73,7 @@ describe("set_event_filter over RPC", () => {
 					XDG_DATA_HOME: home,
 					PI_CODING_AGENT_DIR: join(home, ".omp/agent"),
 					NO_COLOR: "1",
+					...CHILD_RUNTIME_ENV,
 				},
 				stdin: "pipe",
 				stdout: "pipe",

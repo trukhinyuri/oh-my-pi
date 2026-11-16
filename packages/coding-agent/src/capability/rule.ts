@@ -6,6 +6,7 @@
  */
 import { logger } from "@oh-my-pi/pi-utils";
 import { defineCapability } from ".";
+import { compileRegexWithInlineFlags } from "../utils/regex-inline-flags";
 import type { SourceMeta } from "./types";
 
 const CONDITION_GLOB_SCOPE_TOOLS = ["edit", "write"] as const;
@@ -295,12 +296,6 @@ export function parseRuleConditionAndScope(
 	};
 }
 
-/** Leading PCRE-style inline flag group, e.g. `(?i)` or `(?ims)`. */
-const INLINE_FLAG_PREFIX = /^\(\?([a-z]+)\)/;
-
-/** Inline flags that map cleanly onto native `RegExp` flags. */
-const TRANSLATABLE_INLINE_FLAGS = /^[ims]+$/;
-
 /**
  * A sequence of positive lookaheads whose bodies all begin with greedy `[\s\S]*`
  * has the same result at index zero as it does at any later index. Each body
@@ -360,18 +355,11 @@ function optimizeRuleCondition(condition: RegExp): RegExp {
  *
  * JS/Bun `RegExp` rejects inline flag prefixes such as `(?i)`, so a rule written
  * `condition: "(?i)pre.existing"` would otherwise throw at compile time and be
- * silently dropped (see issue #4796). Only a *leading* group of `i`/`m`/`s`
- * flags is translated; anything else — mid-pattern groups, unsupported flags —
- * is passed through verbatim so the native error still surfaces for genuinely
- * invalid patterns.
+ * silently dropped (see issue #4796). The translation rules are those of
+ * {@link compileRegexWithInlineFlags}.
  */
 export function compileRuleCondition(pattern: string): RegExp {
-	const match = INLINE_FLAG_PREFIX.exec(pattern);
-	if (match && TRANSLATABLE_INLINE_FLAGS.test(match[1])) {
-		const flags = Array.from(new Set(match[1])).join("");
-		return optimizeRuleCondition(new RegExp(pattern.slice(match[0].length), flags));
-	}
-	return optimizeRuleCondition(new RegExp(pattern));
+	return optimizeRuleCondition(compileRegexWithInlineFlags(pattern));
 }
 
 let activeRules: readonly Rule[] = [];

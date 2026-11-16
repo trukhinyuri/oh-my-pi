@@ -1,0 +1,5 @@
+{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_284236","name":"glob"}]}}
+{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_193542","name":"read"}]}}
+{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_232761","name":"glob"}]}}
+{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_221269","name":"read"}]}}
+{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_161713","name":"read"}]}}

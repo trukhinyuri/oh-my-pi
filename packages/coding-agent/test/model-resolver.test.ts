@@ -33,6 +33,14 @@ import {
 } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { DEFAULT_MODEL_ROLE_ALIAS, LEGACY_MODEL_ROLE_ALIAS_PREFIX } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import {
+	ModelPresetExecutionScope,
+	scopeModelPresetRegistry,
+	updateModelPresetExecution,
+} from "@oh-my-pi/pi-coding-agent/config/model-preset-execution";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 
 // Mock models for testing
 const mockModels: Model<"anthropic-messages">[] = [
@@ -1272,10 +1280,26 @@ describe("resolveAgentModelPatterns", () => {
 		).toEqual({ patterns: ["openai/gpt-4o"], role: undefined });
 	});
 
-	test("falls back to the active session model when @task is unset", () => {
+	test("inherits the configured default role when @task is unset", () => {
+		// Fork behaviour (feat/yuri-argon-frontier-defaults): plan/task/commit/vision follow the
+		// configured `default` role before the active session model, so a switched session model
+		// does not silently re-route delegated work away from the operator's default.
 		const settings = Settings.isolated({
 			modelRoles: { default: "anthropic/claude-sonnet-4-5" },
 		});
+
+		const result = resolveAgentModelPatterns({
+			agentModel: "@task",
+			settings,
+			activeModelPattern: "openai/gpt-4o",
+		});
+
+		expect(result).toEqual(["anthropic/claude-sonnet-4-5"]);
+	});
+
+	test("falls back to the active session model when neither @task nor default is configured", () => {
+		// Upstream behaviour: no built-in personal chain outranks the session's own model.
+		const settings = Settings.isolated({ modelRoles: {} });
 
 		const result = resolveAgentModelPatterns({
 			agentModel: "@task",
@@ -2221,6 +2245,85 @@ describe("resolveModelScope", () => {
 		}
 	});
 
+	test("suppresses false unmatched warnings for preset-excluded chat, runner, glob, and role patterns while still warning on typos", async () => {
+		const auth = createInMemoryAuthStorage();
+		auth.keys.setRuntime("anthropic", "test-key");
+		auth.keys.setRuntime("google-antigravity", "test-key");
+		// Upstream pauses google-antigravity (#18341); this fixture models the user who turned it back on.
+		setUnpausedProviders(["google-antigravity"]);
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		try {
+			const baseRegistry = new ModelRegistry(auth);
+			const allUnderlying = baseRegistry.getAvailable("all").map(model => `${model.provider}/${model.id}`);
+			expect(allUnderlying).toContain("google-antigravity/gemini-4-argon");
+			expect(allUnderlying).toContain("google-antigravity/gemini-3-pro-image");
+			expect(allUnderlying).toContain("anthropic/claude-sonnet-4-5");
+
+			const execution = {
+				policy: { allowedModels: ["anthropic/claude-sonnet-4-5"] },
+				blockedRoles: ["fable"],
+			};
+			const patterns = [
+				"anthropic/claude-sonnet-4-5",
+				"google-antigravity/gemini-4-argon",
+				"google-antigravity/gemini-3-pro-image",
+				"google-antigravity/*",
+				"@fable",
+				"@typoRole",
+				"anthropic/nonexistent-typo-model",
+				"google-antigravity/nonexistent-typo-model",
+			];
+			const settings = Settings.isolated({
+				enabledModels: patterns,
+				modelRoles: {
+					fable: "google-antigravity/gemini-4-argon:high",
+					typoRole: "anthropic/nonexistent-typo-model",
+				},
+			});
+			updateModelPresetExecution(settings, execution);
+			const scopedRegistry = scopeModelPresetRegistry(baseRegistry, new ModelPresetExecutionScope(execution));
+
+			// Cold cache before initial discovery settles: 0 warnings and only the preset-allowed chat model in scope.
+			const allowedPreDiscovery = await resolveAllowedModels(scopedRegistry, settings);
+			expect(allowedPreDiscovery.map(model => `${model.provider}/${model.id}`)).toEqual([
+				"anthropic/claude-sonnet-4-5",
+			]);
+			expect(warn.mock.calls).toEqual([]);
+
+			// Warm cache / settled discovery: genuine typos warn while preset-excluded chat, runner, glob, and role entries stay silent.
+			warn.mockClear();
+			const pendingSpy = vi.spyOn(baseRegistry, "isProviderDiscoveryPending").mockReturnValue(false);
+			try {
+				const settledScopedRegistry = scopeModelPresetRegistry(
+					baseRegistry,
+					new ModelPresetExecutionScope(execution),
+				);
+				const allowed = await resolveAllowedModels(settledScopedRegistry, settings);
+				expect(allowed.map(model => `${model.provider}/${model.id}`)).toEqual(["anthropic/claude-sonnet-4-5"]);
+				expect(warn.mock.calls.map(call => call[0])).toEqual([
+					'No models match pattern "@typoRole"',
+					'No models match pattern "anthropic/nonexistent-typo-model"',
+					'No models match pattern "google-antigravity/nonexistent-typo-model"',
+				]);
+
+				// The scope is re-resolved on every allowed-model lookup: an unchanged registry state
+				// already reported its typos once (524a3f68f0), so a re-resolution stays silent.
+				warn.mockClear();
+				const scoped = await resolveModelScope(patterns, settledScopedRegistry, undefined, settings);
+				expect(scoped.map(entry => `${entry.model.provider}/${entry.model.id}`)).toEqual([
+					"anthropic/claude-sonnet-4-5",
+				]);
+				expect(warn.mock.calls).toEqual([]);
+			} finally {
+				setUnpausedProviders([]);
+				pendingSpy.mockRestore();
+			}
+		} finally {
+			warn.mockRestore();
+			auth.close();
+		}
+	});
+
 	test("resolves role aliases in --models scope to the role's model with its thinking level", async () => {
 		const settings = Settings.isolated({
 			modelRoles: { fable: "anthropic/claude-sonnet-4-5:high" },
@@ -2424,9 +2527,16 @@ describe("expandRoleAlias", () => {
 		expect(expandRoleAlias("@vision", settings)).toBe("openai/gpt-4o");
 	});
 
-	test("keeps @vision alias when vision role is unset", () => {
+	test("expands @vision to the configured default role when vision is unset", () => {
+		// Fork behaviour: vision follows the configured `default` role (configuredOnly fallback).
 		const settings = Settings.isolated();
 		settings.setModelRole("default", "anthropic/claude-sonnet-4-5");
+
+		expect(expandRoleAlias("@vision", settings)).toBe("anthropic/claude-sonnet-4-5");
+	});
+
+	test("leaves @vision unexpanded when neither vision nor default is configured", () => {
+		const settings = Settings.isolated({ modelRoles: {} });
 
 		expect(expandRoleAlias("@vision", settings)).toBe("@vision");
 	});

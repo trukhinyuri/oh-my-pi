@@ -1,14 +1,28 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { parseImageMetadata } from "@oh-my-pi/pi-utils";
+import { BracketedPasteHandler } from "../bracketed-paste";
 import {
+	compactImageMarkers,
+	formatVisionMarker,
+	PLACEHOLDER_REGEX,
+	renderPlaceholders,
+} from "../prompt/composer-attachments";
+import { extractImagePastePathsFromText } from "../prompt/custom-editor";
+import {
+	type AutocompleteProvider,
 	type Component,
+	Editor,
 	Ellipsis,
+	type Focusable,
 	Markdown,
 	type MarkdownTheme,
 	matchesKey,
 	padding,
+	parseSgrMouse,
 	renderInlineMarkdown,
 	replaceTabs,
 	ScrollView,
+	type SgrMouseEvent,
 	type Tab,
 	TabBar,
 	Text,
@@ -65,6 +79,7 @@ export interface ExtensionAskDialogResultItem {
 export interface ExtensionAskDialogSubmitResult {
 	kind: "submit";
 	results: ExtensionAskDialogResultItem[];
+	operatorElapsedMs?: number;
 }
 
 /** Request to discuss the question instead of answering it. */
@@ -72,12 +87,37 @@ export interface ExtensionAskDialogChatResult {
 	kind: "chat";
 }
 
+/** Request to revisit the previous answered step (`← Назад`). */
+export interface ExtensionAskDialogBackResult {
+	kind: "back";
+	draft?: ExtensionAskDialogResultItem;
+	operatorElapsedMs?: number;
+	/** Empty on navigation results so callers narrowing `result.kind !== "chat"` read `results[0] === undefined` safely. */
+	results: ExtensionAskDialogResultItem[];
+}
+
+/** Request to defer the current question for later (`Отложить`). */
+export interface ExtensionAskDialogDeferResult {
+	kind: "defer";
+	questionId: string;
+	draft?: ExtensionAskDialogResultItem;
+	operatorElapsedMs?: number;
+	/** Empty on navigation results so callers narrowing `result.kind !== "chat"` read `results[0] === undefined` safely. */
+	results: ExtensionAskDialogResultItem[];
+}
+
 /** Completed dialog action, distinct from cancellation. */
-export type ExtensionAskDialogResult = ExtensionAskDialogSubmitResult | ExtensionAskDialogChatResult;
+export type ExtensionAskDialogResult =
+	| ExtensionAskDialogSubmitResult
+	| ExtensionAskDialogChatResult
+	| ExtensionAskDialogBackResult
+	| ExtensionAskDialogDeferResult;
 import { disambiguateDisplayLabels, expandKeyHint, sanitizeCarriageReturns } from "../render/render-utils";
 import { getTabBarTheme } from "../chrome/shared";
-import { getMarkdownTheme, highlightCode, theme } from "../theme/theme";
+import { getEditorTheme, getMarkdownTheme, highlightCode, theme } from "../theme/theme";
 import {
+	matchesAppExternalEditor,
+	matchesAppFollowUp,
 	matchesAppToolsExpand,
 	matchesSelectCancel,
 	matchesSelectDown,
@@ -102,7 +142,12 @@ import {
 } from "../native/node";
 import { actionBar, actionButton } from "../native/overlay";
 import { getKeybindings } from "../keybindings";
+import { extractPrintableText } from "../keys";
 import { plainText } from "../native/spans";
+
+/** Post-mount arming window (ms) during which printable keys, Space, and Enter route to the draft handler
+ *  until the user explicitly navigates (`Up`/`Down`/`Left`/`Right`/`Tab`) or clicks the dialog. */
+export const ASK_ARM_MS = 400;
 
 const OTHER_OPTION = "Other (type your own)";
 const SUBMIT_OPTION = "Submit";
@@ -141,8 +186,9 @@ export interface AskDialogPrompt {
 	question: string;
 }
 
-interface AskDialogCallbacks {
+export interface AskDialogCallbacks {
 	onSubmit(result: ExtensionAskDialogSubmitResult): void;
+	onNavigate?(result: ExtensionAskDialogBackResult | ExtensionAskDialogDeferResult): void;
 	onCancel(): void;
 	/** Resolves the submitted text; on cancel, the editor's draft, or `undefined` when none is kept. */
 	onPrompt(prompt: AskDialogPrompt, prefill?: string): Promise<string | AskDialogPromptDraft | undefined>;
@@ -162,6 +208,8 @@ interface AskDialogCallbacks {
 export interface AskDialogInputGuard {
 	isBlocked(): boolean;
 	handleInput(keyData: string): void;
+	/** Optional check for push-to-talk keys while a single-select option row has no use for Space. */
+	matchesPushToTalk?(keyData: string): boolean;
 	/** Shown after the release keys while the guard holds input. */
 	hint: string;
 	/** Mirror the guard's blocked state onto the proxied draft surface each
@@ -170,17 +218,38 @@ export interface AskDialogInputGuard {
 	syncPresentation?(blocked: boolean): void;
 }
 
-interface AskDialogOptions {
+export interface AskDialogOptions {
 	timeout?: number;
 	onTimeout?: () => void;
 	tui?: TUI;
 	inputGuard?: AskDialogInputGuard;
+	onDraftInput?: (keyData: string) => void;
+	armingDelayMs?: number;
+	autoInlineOther?: boolean;
+	tripleEnterConfirm?: boolean;
+	confirmDecayMs?: number;
+	undoCountdownMs?: number;
+	canGoBack?: boolean;
+	previousStepLabel?: string;
+	allowDefer?: boolean;
+	deferredCount?: number;
+	priorOperatorElapsedMs?: number;
+	stageStartedAtMs?: number;
+	now?: () => number;
+	autocompleteProvider?: AutocompleteProvider;
+	acceptImages?: boolean;
+	externalEditor?: (text: string) => Promise<string | null>;
+	onPasteImage?: () => Promise<boolean>;
+	onPasteImagePath?: (path: string) => void | Promise<void>;
 }
 
 interface QuestionState {
 	selectedOptions: Set<string>;
 	customInput: string | undefined;
 	customInputImages: ImageContent[] | undefined;
+	rawImages: ImageContent[];
+	inlineEditor: Editor;
+	inlineCustomDirty?: boolean;
 	/** Unsubmitted custom answer left by a cancelled prompt; prefills the next one over `customInput`. */
 	customDraft: AskDialogPromptValue | undefined;
 	note: string | undefined;
@@ -219,6 +288,16 @@ function clamp(value: number, min: number, max: number): number {
 	return Math.max(min, Math.min(value, max));
 }
 
+function formatElapsedClock(totalSeconds: number): string {
+	const clamped = Math.max(0, Math.floor(totalSeconds));
+	const hours = Math.floor(clamped / 3600);
+	const minutes = Math.floor((clamped % 3600) / 60);
+	const seconds = clamped % 60;
+	const mm = String(minutes).padStart(2, "0");
+	const ss = String(seconds).padStart(2, "0");
+	return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
 /** Full tab label; the ANSI tab strip and review list clip it to a chip. */
 function questionTabName(question: ExtensionAskDialogQuestion, index: number): string {
 	return replaceTabs(question.header?.trim() || sanitizeCarriageReturns(question.id) || `Q${index + 1}`);
@@ -229,7 +308,7 @@ function questionTabLabel(question: ExtensionAskDialogQuestion, index: number): 
 }
 
 function wrapQuestionTitle(question: ExtensionAskDialogQuestion, width: number): string[] {
-	return renderPreviewContent(sanitizeCarriageReturns(question.question), Math.max(1, width), "text");
+	return renderPreviewContent(sanitizeCarriageReturns(question.question), Math.max(1, width));
 }
 
 function renderQuestionTitle(question: ExtensionAskDialogQuestion, width: number, maxRows = MAX_HEADER_ROWS): string[] {
@@ -242,9 +321,19 @@ function renderQuestionTitle(question: ExtensionAskDialogQuestion, width: number
 }
 /** Wrap an option description exactly as the option list renders it, so
  *  overflow detection and expanded rendering stay in sync with the row. */
-function wrapOptionDescription(description: string, contentWidth: number): string[] {
+function wrapOptionDescription(description: string, contentWidth: number, selected = false): string[] {
 	const mdTheme = getMarkdownTheme();
-	const rendered = renderInlineMarkdown(description.trim(), mdTheme, t => theme.fg("muted", t));
+	const baseColor = selected ? "text" : "dim";
+	const stylePart = (t: string): string => {
+		const parts = t.split(/(Риск:|Risk:)/g);
+		if (parts.length === 1) return theme.fg(baseColor, t);
+		return parts
+			.map(part =>
+				part === "Риск:" || part === "Risk:" ? theme.fg("warning", part) : part ? theme.fg(baseColor, part) : "",
+			)
+			.join("");
+	};
+	const rendered = renderInlineMarkdown(description.trim(), mdTheme, stylePart);
 	return wrapTextWithAnsi(rendered, Math.max(1, contentWidth - 6));
 }
 
@@ -312,10 +401,11 @@ function splitPreviewSegments(preview: string): PreviewSegment[] {
 	return segments;
 }
 
-function renderPreviewContent(preview: string, width: number, textColor: "muted" | "text" = "muted"): string[] {
+function renderPreviewContent(preview: string, width: number): string[] {
 	const out: string[] = [];
 	const mdTheme = getMarkdownTheme();
-	const accentStyle = { color: (text: string) => theme.fg(textColor, text) };
+	// Primary text colour: a preview is content to read, and `muted` loses contrast on light terminals.
+	const accentStyle = { color: (text: string) => theme.fg("text", text) };
 	for (const segment of splitPreviewSegments(preview)) {
 		if (segment.kind === "code") {
 			const highlighted = highlightCode(segment.text, segment.language);
@@ -345,6 +435,101 @@ function renderCachedPreview(cache: PreviewRenderCache, preview: string, width: 
 
 function normalizedInlineInput(input: string): string {
 	return replaceTabs(input).replace(/\s+/g, " ").trim();
+}
+
+const ASK_INLINE_LANG_ALIASES: Readonly<Record<string, string>> = {
+	auto: "auto",
+	en: "en",
+	english: "en",
+	ru: "ru",
+	russian: "ru",
+	nl: "nl",
+	dutch: "nl",
+	nederlands: "nl",
+	de: "de",
+	german: "de",
+	deutsch: "de",
+	es: "es",
+	spanish: "es",
+	fr: "fr",
+	french: "fr",
+	it: "it",
+	italian: "it",
+	pt: "pt",
+	portuguese: "pt",
+	zh: "zh",
+	chinese: "zh",
+	ja: "ja",
+	japanese: "ja",
+	uk: "uk",
+	ukrainian: "uk",
+	hy: "hy",
+	armenian: "hy",
+};
+
+function resolveAskInlineTranslate(rawInput: string | undefined):
+	| {
+			directionLabel: string;
+			resolvedTargetLang: string;
+			sourceText: string;
+			formattedCustomInput: string;
+	  }
+	| undefined {
+	if (!rawInput) return undefined;
+	const cmdMatch = /^\s*\/(?:translate|transtate|traslate|tr|перевод)(?:\s+([\s\S]*))?$/i.exec(rawInput);
+	if (!cmdMatch) return undefined;
+	const rest = (cmdMatch[1] ?? "").trim();
+	let explicitLang = "auto";
+	let sourceText = rest;
+
+	const naturalPrefixes: ReadonlyArray<{ re: RegExp; lang: string }> = [
+		{ re: /^(?:на\s+английский|to\s+english)(?:\s*[:—-]\s*|\s+)([\s\S]*)$/i, lang: "en" },
+		{ re: /^(?:на\s+русский|to\s+russian)(?:\s*[:—-]\s*|\s+)([\s\S]*)$/i, lang: "ru" },
+		{
+			re: /^(?:на\s+(?:нидерландский|голландский)|to\s+(?:dutch|nederlands))(?:\s*[:—-]\s*|\s+)([\s\S]*)$/i,
+			lang: "nl",
+		},
+		{ re: /^(?:на\s+немецкий|to\s+(?:german|deutsch))(?:\s*[:—-]\s*|\s+)([\s\S]*)$/i, lang: "de" },
+		{ re: /^(?:на\s+испанский|to\s+spanish)(?:\s*[:—-]\s*|\s+)([\s\S]*)$/i, lang: "es" },
+		{ re: /^(?:на\s+французский|to\s+french)(?:\s*[:—-]\s*|\s+)([\s\S]*)$/i, lang: "fr" },
+	];
+	let matchedNatural = false;
+	for (const entry of naturalPrefixes) {
+		const m = entry.re.exec(rest);
+		if (m) {
+			explicitLang = entry.lang;
+			sourceText = (m[1] ?? "").trim();
+			matchedNatural = true;
+			break;
+		}
+	}
+	if (!matchedNatural && rest) {
+		const tokens = rest.split(/\s+/);
+		const firstTok = (tokens[0] ?? "").toLowerCase().replace(/[:—-]+$/, "");
+		const mapped = ASK_INLINE_LANG_ALIASES[firstTok];
+		if (mapped) {
+			explicitLang = mapped;
+			sourceText = tokens.slice(1).join(" ").trim();
+		}
+	}
+
+	const isCyrillic = /[а-яёіїєґ]/i.test(sourceText);
+	const resolvedTargetLang = explicitLang !== "auto" ? explicitLang : isCyrillic ? "en" : "ru";
+	const directionLabel =
+		explicitLang !== "auto"
+			? `→ ${explicitLang} (${isCyrillic ? "RU" : "EN"} → ${explicitLang.toUpperCase()})`
+			: isCyrillic
+				? "RU → EN"
+				: "EN → RU";
+	const formattedCustomInput = sourceText
+		? `[🌐 Translate ${directionLabel}] ${sourceText}`
+		: `[🌐 Translate ${directionLabel}]`;
+	return {
+		directionLabel,
+		resolvedTargetLang,
+		sourceText,
+		formattedCustomInput,
+	};
 }
 
 /**
@@ -485,6 +670,19 @@ function noteForSubmittedAnswer(
 	return option && state.selectedOptions.has(option.label) ? { text: state.note, option: option.label } : undefined;
 }
 
+/** Note attached to an in-progress draft (preserves notes on highlighted options before Enter commits them). */
+function noteForDraftAnswer(
+	question: ExtensionAskDialogQuestion,
+	state: QuestionState,
+): { text: string; option?: string } | undefined {
+	if (state.note === undefined || state.noteRowKey === undefined) return undefined;
+	if (state.noteRowKey === "other") return { text: state.note };
+	const match = /^option:(\d+)$/.exec(state.noteRowKey);
+	const optionIndex = match?.[1] === undefined ? Number.NaN : Number.parseInt(match[1], 10);
+	const option = Number.isInteger(optionIndex) ? question.options[optionIndex] : undefined;
+	return option ? { text: state.note, option: option.label } : { text: state.note };
+}
+
 function renderRowLabel(
 	rowItem: QuestionRow,
 	question: ExtensionAskDialogQuestion,
@@ -494,33 +692,68 @@ function renderRowLabel(
 	previewCache: PreviewRenderCache,
 	width: number,
 	expanded = false,
+	confirmDots = "",
+	options?: {
+		inlineOtherEnabled?: boolean;
+		inlineEditorFocused?: boolean;
+		measureOnly?: boolean;
+	},
 ): string[] {
 	const isOption = rowItem.kind === "option";
 	const isOther = rowItem.kind === "other";
+	const inlineOtherEnabled = options?.inlineOtherEnabled ?? true;
+	const measureOnly = options?.measureOnly ?? false;
 	const option = isOption ? question.options[rowItem.optionIndex ?? -1] : undefined;
+	const hasCustomImages = !measureOnly && isOther && (state.customInputImages?.length ?? 0) > 0;
+	const hasCustomText = !measureOnly && isOther && state.customInput !== undefined && state.customInput.length > 0;
 	const checked =
-		option !== undefined ? state.selectedOptions.has(option.label) : isOther && state.customInput !== undefined;
-	const color = selected ? "accent" : checked ? "toolOutput" : "text";
-	const marker = `${theme.fg(checked ? "success" : "dim", optionMarker(theme, question.multi, checked))} `;
-	const cursor = selected ? theme.fg("accent", `${theme.nav.cursor} `) : "  ";
-	const label = renderInlineMarkdown(rowItem.label, mdTheme, t => theme.fg(color, t));
-	const noteMarker = state.note && state.noteRowKey === rowItem.key ? theme.fg("success", "  ✎ note") : "";
-	// `width` is already the inner content width supplied by OverlayPanel; when
-	// a scrollbar is needed, renderRows() calls this again with one less column.
-	// Keep the cursor, option marker, first wrapped label line, and optional
-	// note marker within that budget so the outer fit() never truncates them.
+		option !== undefined
+			? state.selectedOptions.has(option.label)
+			: !measureOnly && isOther && (state.customInput !== undefined || hasCustomImages);
+	const color = selected ? "accent" : hasCustomText || hasCustomImages ? "warning" : checked ? "toolOutput" : "muted";
+	const markerColor = checked ? "success" : selected ? "accent" : "dim";
+	const marker = `${theme.fg(markerColor, optionMarker(theme, question.multi, checked))} `;
+	const cursor = selected ? theme.bold(theme.fg("accent", `${theme.nav.cursor} `)) : "  ";
+	const styleLabelText = (t: string): string =>
+		selected ? theme.bold(theme.fg(isOther ? "text" : "accent", t)) : theme.fg(color, t);
+	let rawLabel = rowItem.label;
+	let recommendedBadge = "";
+	if (rawLabel.endsWith(RECOMMENDED_SUFFIX)) {
+		rawLabel = rawLabel.slice(0, -RECOMMENDED_SUFFIX.length);
+		recommendedBadge = theme.fg("muted", RECOMMENDED_SUFFIX);
+	}
+	const otherCue = isOther && selected ? theme.bold(theme.fg("text", "✎ ")) : "";
+	let inlineCustomSuffix = "";
+	if (isOther && !measureOnly) {
+		const charCount = state.customInput?.length ?? 0;
+		const imageCount = state.customInputImages?.length ?? 0;
+		const metaParts: string[] = [];
+		if (selected && inlineOtherEnabled) metaParts.push("Editor");
+		if (charCount > 0) metaParts.push(`${charCount} char${charCount === 1 ? "" : "s"}`);
+		if (imageCount > 0) metaParts.push(`${imageCount} image${imageCount === 1 ? "" : "s"}`);
+		if (metaParts.length > 0) {
+			const badgeText = ` [${metaParts.join(" · ")}]`;
+			inlineCustomSuffix = selected
+				? theme.fg(charCount > 0 || imageCount > 0 ? "text" : "muted", badgeText)
+				: theme.fg("warning", badgeText);
+		}
+	}
+	const dotsBadge = selected && confirmDots ? ` ${theme.fg("warning", `[${confirmDots}]`)}` : "";
+	const label = `${otherCue}${renderInlineMarkdown(rawLabel, mdTheme, styleLabelText)}${recommendedBadge}${inlineCustomSuffix}${dotsBadge}`;
+	const noteMarker =
+		!measureOnly && state.note && state.noteRowKey === rowItem.key ? theme.fg("success", "  ✎ note") : "";
 	const noteWidth = noteMarker ? visibleWidth(noteMarker) : 0;
 	const labelWidth = Math.max(1, width - visibleWidth(cursor) - visibleWidth(marker) - noteWidth);
 	const wrappedLabel = wrapTextWithAnsi(label, labelWidth);
 	const indent = padding(visibleWidth(cursor) + visibleWidth(marker));
-	const lines = [`${cursor}${marker}${wrappedLabel[0] ?? ""}${noteMarker}`];
+	const headerLines = [`${cursor}${marker}${wrappedLabel[0] ?? ""}${noteMarker}`];
 	for (let i = 1; i < wrappedLabel.length; i++) {
-		lines.push(`${indent}${wrappedLabel[i] ?? ""}`);
+		headerLines.push(`${indent}${wrappedLabel[i] ?? ""}`);
 	}
-	if (rowItem.kind === "option") {
-		const option = question.options[rowItem.optionIndex ?? -1];
+	if (isOption) {
+		const lines = [...headerLines];
 		if (option?.description?.trim()) {
-			const wrapped = wrapOptionDescription(option.description, width);
+			const wrapped = wrapOptionDescription(option.description, width, selected);
 			const shown = expanded ? wrapped : wrapped.slice(0, MAX_DESC_ROWS);
 			for (const line of shown) {
 				lines.push(`      ${truncateToWidth(line, Math.max(1, width - 6), Ellipsis.Unicode)}`);
@@ -530,12 +763,46 @@ function renderRowLabel(
 			const previewWidth = Math.max(1, width - 8);
 			lines.push(...renderCachedPreview(previewCache, option.preview, previewWidth));
 		}
+		return selected ? lines.map(line => theme.bg("selectedBg", line)) : lines;
 	}
-	if (isOther && state.customInput !== undefined) {
-		const preview = replaceTabs(state.customInput).replace(/\s+/g, " ").trim();
-		lines.push(theme.fg("muted", `      ${truncateToWidth(preview, Math.max(1, width - 6), Ellipsis.Unicode)}`));
+
+	const styledHeader = selected ? headerLines.map(line => theme.bg("selectedBg", line)) : headerLines;
+	if (measureOnly) return styledHeader;
+
+	const bodyLines: string[] = [];
+	if (selected && inlineOtherEnabled) {
+		const editorWidth = Math.max(12, width - 6);
+		state.inlineEditor.focused = options?.inlineEditorFocused ?? true;
+		const editorRendered = state.inlineEditor.render(editorWidth);
+		const gutterPrefix = `    ${theme.fg("accent", "│")} `;
+		for (const editorLine of editorRendered) {
+			bodyLines.push(`${gutterPrefix}${editorLine}`);
+		}
+		const trResolved = resolveAskInlineTranslate(state.customInput);
+		if (trResolved) {
+			const trPreview = `🌐 Translate [${trResolved.directionLabel}]: ${trResolved.sourceText || "(auto)"}`;
+			for (const pLine of wrapTextWithAnsi(trPreview, Math.max(1, width - 6))) {
+				bodyLines.push(`      ${theme.fg("muted", pLine)}`);
+			}
+		}
+	} else if (state.customInput !== undefined || hasCustomImages) {
+		const trResolved = resolveAskInlineTranslate(state.customInput);
+		const fallbackMarkers =
+			state.customInput === undefined && state.customInputImages?.length
+				? state.customInputImages.map((_, idx) => formatVisionMarker("image", idx + 1)).join(" ")
+				: "";
+		const rawPreview = trResolved
+			? `🌐 Translate [${trResolved.directionLabel}]: ${trResolved.sourceText || "(auto)"}`
+			: replaceTabs(sanitizeCarriageReturns(state.customInput ?? fallbackMarkers));
+		const wrapWidth = Math.max(1, width - 6);
+		const wrappedPreviewLines = rawPreview
+			.split("\n")
+			.flatMap(paragraph => wrapTextWithAnsi(paragraph || " ", wrapWidth));
+		for (const pLine of wrappedPreviewLines) {
+			bodyLines.push(theme.fg(selected ? "text" : "warning", `      ${pLine}`));
+		}
 	}
-	return lines;
+	return [...styledHeader, ...bodyLines];
 }
 
 /**
@@ -584,7 +851,8 @@ export function normalizeDialogQuestions(questions: ExtensionAskDialogQuestion[]
 	return out;
 }
 
-export class AskDialogComponent implements Component {
+export class AskDialogComponent implements Component, Focusable {
+	focused = false;
 	#states: QuestionState[];
 	#activeTabIndex = 0;
 	#submitScrollOffset = 0;
@@ -600,7 +868,10 @@ export class AskDialogComponent implements Component {
 	#previewCache: PreviewRenderCache = new Map();
 	#overflowLayouts = new WeakMap<ExtensionAskDialogQuestion, Set<string>>();
 	#expanded = false;
+	#dialogWidth = 80;
 	#contentWidth = 76;
+	#visitHistory: number[] = [];
+	#deferredTabs = new Set<number>();
 	#headerExpandable = false;
 	#descExpandable = false;
 	/** Collapsed to one line (`app.ask.hide` / the Hide button) while the question stays pending. */
@@ -611,15 +882,38 @@ export class AskDialogComponent implements Component {
 	#nativeBlocked = false;
 	/** Set once the user explicitly takes the dialog (up/down, or a pointer action) while a draft held input. */
 	#guardReleased = false;
+	/** Set once the user explicitly navigates or clicks the dialog, lifting the post-mount arming guard. */
+	#armed = false;
 	/** When the countdown runs out (epoch ms), for the native ring. */
 	#countdownDeadline = 0;
 	/** Once-a-second re-describe while the native countdown ring is shown. */
 	#ringTick: NodeJS.Timeout | undefined;
+	#elapsedTimer: NodeJS.Timeout | undefined;
+	#confirmTapCount = 0;
+	#confirmDecayTimer: NodeJS.Timeout | undefined;
+	#undoActive = false;
+	#undoRemainingMs = 0;
+	#undoTimer: NodeJS.Timeout | undefined;
+	#savedUndoTabIndex = 0;
+	#savedUndoCursorIndex = 0;
+	#lastHeaderLinesCount = 1;
+	#lastLineStartByRow: number[] = [];
+	#autocompleteProvider: AutocompleteProvider | undefined;
+	#syncingInlineEditor = false;
+	#pasteHandler = new BracketedPasteHandler();
+	#pendingPastes: { questionIndex: number; settled: boolean; text: string | undefined }[] = [];
+	#inlineSubmitQueuedQuestionIndex: number | undefined;
 	readonly #panel: OverlayPanel;
 	readonly #headerRegion: PanelRows;
 	readonly #bodyRegion: PanelRows;
 	readonly #footerRegion: PanelRows;
 	readonly #questions: ExtensionAskDialogQuestion[];
+	readonly #now: () => number;
+	readonly #mountedAtMs: number;
+	readonly #armMountedAtMs: number;
+	readonly #armingDelayMs: number;
+	readonly #stageStartedAtMs: number;
+	readonly #tracksOperatorElapsed: boolean;
 
 	constructor(
 		questions: ExtensionAskDialogQuestion[],
@@ -627,13 +921,25 @@ export class AskDialogComponent implements Component {
 		private readonly options: AskDialogOptions = {},
 	) {
 		this.#questions = normalizeDialogQuestions(questions);
-		this.#states = this.#questions.map(question => {
+		this.#now = options.now ?? Date.now;
+		this.#mountedAtMs = this.#now();
+		this.#armMountedAtMs = performance.now();
+		this.#armingDelayMs = options.armingDelayMs ?? ASK_ARM_MS;
+		this.#stageStartedAtMs = options.stageStartedAtMs ?? this.#mountedAtMs;
+		this.#tracksOperatorElapsed =
+			options.priorOperatorElapsedMs !== undefined ||
+			options.stageStartedAtMs !== undefined ||
+			options.now !== undefined;
+		this.#autocompleteProvider = options.autocompleteProvider;
+		this.#states = this.#questions.map((question, index) => {
 			const recommended = Number.isInteger(question.recommended) ? question.recommended : 0;
 			const maxIndex = Math.max(0, question.options.length - 1);
 			return {
 				selectedOptions: new Set<string>(),
 				customInput: undefined,
 				customInputImages: undefined,
+				rawImages: [],
+				inlineEditor: this.#createInlineEditor(index),
 				customDraft: undefined,
 				note: undefined,
 				noteImages: undefined,
@@ -666,6 +972,7 @@ export class AskDialogComponent implements Component {
 		this.#panel.addChild(this.#bodyRegion);
 		this.#panel.addChild(new PanelDivider());
 		this.#panel.addChild(this.#footerRegion);
+		this.#startElapsedTick();
 	}
 
 	invalidate(): void {
@@ -679,9 +986,169 @@ export class AskDialogComponent implements Component {
 
 	dispose(): void {
 		this.#closed = true;
+		this.#inlineSubmitQueuedQuestionIndex = undefined;
+		this.#pendingPastes.length = 0;
 		this.#countdown?.dispose();
+		this.#stopElapsedTick();
 		this.#stopRingTick();
+		this.#clearConfirmDecayTimer();
+		this.#clearUndoTimer();
 		this.#panel.dispose();
+	}
+
+	/** Attach or replace the inline Other editor's autocomplete provider across all questions. */
+	setAutocompleteProvider(provider: AutocompleteProvider): void {
+		this.#autocompleteProvider = provider;
+		for (const state of this.#states) {
+			state.inlineEditor.setAutocompleteProvider(provider);
+		}
+	}
+
+	/** Keep nested inline editors aligned with software/hardware terminal cursor mode. */
+	setUseTerminalCursor(useTerminalCursor: boolean): void {
+		for (const state of this.#states) {
+			state.inlineEditor.setUseTerminalCursor(useTerminalCursor);
+		}
+	}
+
+	/** Whether inline Other answers currently accept clipboard image attachments (`PasteTarget`). */
+	get acceptsImages(): boolean {
+		return (this.options.acceptImages ?? true) && !this.#closed && !this.#promptActive;
+	}
+
+	/** True when this dialog already carries its own empty-bracketed-paste callback (`onPasteImage`). */
+	get hasPasteImageCallback(): boolean {
+		return typeof this.options.onPasteImage === "function";
+	}
+
+	/** True when inline Other is focused and configured with an external editor (`Ctrl+G`). */
+	isInlineExternalEditorAvailable(): boolean {
+		if (this.#closed || this.#promptActive || this.#hidden || !this.options.externalEditor) return false;
+		return this.#isInlineEditorFocused();
+	}
+
+	#ensureOtherTargetQuestionIndex(): number | undefined {
+		if (this.#questions.length === 0) return undefined;
+		let questionIndex = this.#currentQuestionIndex();
+		if (this.#isSubmitTab()) {
+			questionIndex = clamp(this.#visitHistory.at(-1) ?? 0, 0, this.#questions.length - 1);
+			this.#activeTabIndex = questionIndex;
+		}
+		const question = this.#questions[questionIndex];
+		const state = this.#states[questionIndex];
+		if (!question || !state) return undefined;
+		const rows = this.#questionRows(question);
+		const otherIdx = rows.findIndex(r => r.kind === "other");
+		if (otherIdx >= 0 && state.cursorIndex !== otherIdx) {
+			state.cursorIndex = otherIdx;
+			state.manualScroll = false;
+		}
+		return questionIndex;
+	}
+
+	/** Attach an image to the active question's Other answer and return its `[Image #N]` marker (`PasteTarget`). */
+	attachImage(image: ImageContent, dims?: { width: number; height: number }): string | undefined {
+		if (!this.acceptsImages) return undefined;
+		const questionIndex = this.#ensureOtherTargetQuestionIndex();
+		if (questionIndex === undefined) return undefined;
+		const state = this.#states[questionIndex];
+		if (!state) return undefined;
+		state.rawImages.push(image);
+		state.inlineCustomDirty = true;
+		return formatVisionMarker("image", state.rawImages.length, dims);
+	}
+
+	/** Reserve ordered clipboard delivery into the active question's inline Other editor (`PasteTarget`). */
+	beginPaste(): (text: string | undefined) => boolean {
+		if (this.#closed || this.#promptActive) return () => false;
+		const questionIndex = this.#ensureOtherTargetQuestionIndex();
+		if (questionIndex === undefined) return () => false;
+		const pending = { questionIndex, settled: false, text: undefined as string | undefined };
+		this.#pendingPastes.push(pending);
+		return text => {
+			if (this.#closed || pending.settled) return false;
+			pending.settled = true;
+			pending.text = text;
+			if (!text) this.#inlineSubmitQueuedQuestionIndex = undefined;
+			let delivered = 0;
+			for (const item of this.#pendingPastes) {
+				if (!item.settled) break;
+				if (item.text) {
+					const targetState = this.#states[item.questionIndex];
+					if (targetState) {
+						targetState.inlineCustomDirty = true;
+						targetState.inlineEditor.pasteText(item.text);
+						this.#syncQuestionFromInlineEditor(item.questionIndex);
+					}
+				}
+				delivered++;
+			}
+			if (delivered > 0) this.#pendingPastes.splice(0, delivered);
+			if (this.#pendingPastes.length === 0 && this.#inlineSubmitQueuedQuestionIndex !== undefined) {
+				const queuedIdx = this.#inlineSubmitQueuedQuestionIndex;
+				this.#inlineSubmitQueuedQuestionIndex = undefined;
+				const q = this.#questions[queuedIdx];
+				const st = this.#states[queuedIdx];
+				const row = q && st ? this.#questionRows(q)[st.cursorIndex] : undefined;
+				if (q && st && row?.kind === "other") {
+					this.#submitInlineOtherAnswer(q, st, row);
+				}
+			}
+			this.#requestRender();
+			return !!text;
+		};
+	}
+
+	/** Route pasted text into the active question's inline Other editor (`PasteTarget`). */
+	pasteText(text: string): void {
+		if (this.#closed || this.#promptActive || this.options.autoInlineOther === false) return;
+		const questionIndex = this.#ensureOtherTargetQuestionIndex();
+		if (questionIndex === undefined) return;
+		if (this.#pendingPastes.length > 0) {
+			this.beginPaste()(text);
+			return;
+		}
+		const state = this.#states[questionIndex];
+		if (!state) return;
+		state.inlineCustomDirty = true;
+		state.inlineEditor.pasteText(text);
+		this.#syncQuestionFromInlineEditor(questionIndex);
+		this.#requestRender();
+	}
+
+	/** Load and attach an image from a local file path into the active question's Other answer (`PasteTarget`). */
+	async pasteImagePath(path: string): Promise<boolean> {
+		if (this.#closed || this.#promptActive) return false;
+		if (!this.acceptsImages) {
+			this.pasteText(path);
+			return false;
+		}
+		if (this.options.onPasteImagePath) {
+			this.#ensureOtherTargetQuestionIndex();
+			await this.options.onPasteImagePath(path);
+			return true;
+		}
+		const finish = this.beginPaste();
+		try {
+			const bytes = await Bun.file(path).bytes();
+			const meta = parseImageMetadata(bytes);
+			if (!meta) return finish(path);
+			const dims = meta.width && meta.height ? { width: meta.width, height: meta.height } : undefined;
+			const marker = this.attachImage({ type: "image", data: bytes.toBase64(), mimeType: meta.mimeType }, dims);
+			return finish(marker);
+		} catch {
+			finish(undefined);
+			return false;
+		}
+	}
+
+	/** Total active operator time (ms) across prior dialogs plus the current mounted dialog. */
+	getOperatorElapsedMs(): number {
+		return (this.options.priorOperatorElapsedMs ?? 0) + this.#dialogElapsedMs();
+	}
+
+	#dialogElapsedMs(): number {
+		return Math.max(0, this.#now() - this.#mountedAtMs);
 	}
 	/**
 	 * Toggle truncated question headers and option descriptions. Returns false
@@ -694,6 +1161,17 @@ export class AskDialogComponent implements Component {
 		this.invalidate();
 		this.#requestRender();
 		return true;
+	}
+
+	/** Save in-progress draft when HookEditorComponent returns to options via Shift+Up / Up. */
+	saveDraftOnReturnToOptions(draft: string): void {
+		const active = this.#activeQuestionState();
+		if (!active) return;
+		const trimmed = draft.trim();
+		active.state.customInput = trimmed.length > 0 ? draft : undefined;
+		active.state.inlineCustomDirty = trimmed.length > 0;
+		this.#setInlineEditorText(active.state, active.state.customInput ?? "");
+		this.#requestRender();
 	}
 
 	#canToggleExpansion(): boolean {
@@ -709,10 +1187,61 @@ export class AskDialogComponent implements Component {
 
 	handleInput(keyData: string): void {
 		if (this.#closed || this.#promptActive) return;
+		if (this.#undoActive) {
+			if (
+				keyData === "\x1b" ||
+				matchesKey(keyData, "escape") ||
+				matchesKey(keyData, "esc") ||
+				matchesSelectCancel(keyData) ||
+				matchesKey(keyData, "backspace") ||
+				keyData === "\x7f" ||
+				keyData === "\b"
+			) {
+				this.#clearUndoTimer();
+				this.#undoActive = false;
+				this.#undoRemainingMs = 0;
+				this.#confirmTapCount = 0;
+				this.#activeTabIndex = this.#savedUndoTabIndex;
+				const active = this.#activeQuestionState();
+				if (active) active.state.cursorIndex = this.#savedUndoCursorIndex;
+				this.#requestRender();
+				return;
+			}
+			if (matchesKey(keyData, "enter") || matchesKey(keyData, "return") || keyData === "\n") {
+				this.#clearUndoTimer();
+				this.#undoActive = false;
+				this.#undoRemainingMs = 0;
+				this.#commitFinalSubmit();
+				return;
+			}
+			return;
+		}
 		// Reset the inactivity countdown on any key that reaches past the
 		// closed/prompt guards, matching HookSelector/HookInput semantics.
 		this.#countdown?.reset();
 		this.#native = undefined;
+		const paste = this.#pasteHandler.process(keyData);
+		if (paste.handled) {
+			if (paste.pasteContent === undefined) return;
+			const content = paste.pasteContent;
+			if (this.acceptsImages && content.length === 0 && this.options.onPasteImage) {
+				void this.options.onPasteImage();
+			} else {
+				const imagePaths = this.acceptsImages ? extractImagePastePathsFromText(content) : undefined;
+				if (imagePaths && this.options.onPasteImagePath) {
+					this.#ensureOtherTargetQuestionIndex();
+					for (const path of imagePaths) void this.options.onPasteImagePath(path);
+				} else if (this.options.autoInlineOther !== false) {
+					this.pasteText(content);
+				}
+			}
+			if (paste.remaining.length > 0) this.handleInput(paste.remaining);
+			return;
+		}
+		if (this.#handleInlineAutocompleteInput(keyData)) {
+			this.#requestRender();
+			return;
+		}
 		if (matchesSelectCancel(keyData)) {
 			this.#finishCancel();
 			return;
@@ -727,6 +1256,23 @@ export class AskDialogComponent implements Component {
 			this.toggleQuestionExpansion();
 			return;
 		}
+		if (keyData.startsWith("\x1b[<")) {
+			const mouse = parseSgrMouse(keyData);
+			if (mouse) {
+				// Motion/hover/release reports must never release the draft guard; only a real wheel or left click acts.
+				if (this.#guardBlocks() && mouse.wheel === null && !mouse.leftClick) return;
+				this.handleMouse(mouse);
+				return;
+			}
+		}
+		const inArmingWindow =
+			!this.#armed &&
+			(this.options.onDraftInput !== undefined || this.options.inputGuard !== undefined) &&
+			performance.now() - this.#armMountedAtMs < this.#armingDelayMs;
+		if (inArmingWindow && this.#isArmingEnterKey(keyData)) {
+			// Swallow Enter during post-mount arming: neither answer the newly mounted card nor submit/abort the composer.
+			return;
+		}
 		if (this.#guardBlocks()) {
 			if (
 				getKeybindings().matches(keyData, "tui.select.up") ||
@@ -735,7 +1281,8 @@ export class AskDialogComponent implements Component {
 				this.#releaseGuard();
 				return;
 			}
-			this.options.inputGuard?.handleInput(keyData);
+			if (this.options.onDraftInput) this.options.onDraftInput(keyData);
+			else this.options.inputGuard?.handleInput(keyData);
 			this.#requestRender();
 			return;
 		}
@@ -745,7 +1292,51 @@ export class AskDialogComponent implements Component {
 			}
 			return;
 		}
-		if (this.#hasSubmitTab() && handleTabSwitchKey(keyData, direction => this.#switchTab(direction))) {
+		if (inArmingWindow) {
+			if (this.#isNavigationArmKey(keyData)) {
+				this.#armed = true;
+			} else if (this.#isArmingGuardedInput(keyData)) {
+				if (this.options.onDraftInput) this.options.onDraftInput(keyData);
+				else this.options.inputGuard?.handleInput(keyData);
+				this.#requestRender();
+				return;
+			}
+		}
+		const inlineTyping = this.#isInlineEditorFocused();
+		if (this.#isBackShortcut(keyData, inlineTyping)) {
+			this.#handleBackNavigation();
+			return;
+		}
+		if (this.#isDeferShortcut(keyData, inlineTyping)) {
+			this.#handleDeferNavigation();
+			return;
+		}
+		if (
+			matchesKey(keyData, "shift+up") ||
+			matchesKey(keyData, "shift+down") ||
+			matchesKey(keyData, "ctrl+pageUp") ||
+			matchesKey(keyData, "ctrl+pageDown")
+		) {
+			const dir = matchesKey(keyData, "shift+up") || matchesKey(keyData, "ctrl+pageUp") ? -1 : 1;
+			if (this.#questions.length > 1) {
+				this.#switchTab(dir);
+			} else {
+				const active = this.#activeQuestionState();
+				if (active) {
+					const rows = this.#questionRows(active.question);
+					active.state.cursorIndex = clamp(active.state.cursorIndex + dir, 0, Math.max(0, rows.length - 1));
+					active.state.manualScroll = false;
+				}
+			}
+			this.#requestRender();
+			return;
+		}
+		const inlineEditorFocused = this.#isInlineEditorFocused();
+		if (
+			this.#hasSubmitTab() &&
+			!inlineEditorFocused &&
+			handleTabSwitchKey(keyData, direction => this.#switchTab(direction))
+		) {
 			this.#requestRender();
 			return;
 		}
@@ -756,40 +1347,156 @@ export class AskDialogComponent implements Component {
 		this.#handleQuestionInput(keyData);
 	}
 
+	handleMouse(mouse: SgrMouseEvent): void {
+		if (this.#closed || this.#promptActive || this.#hidden) return;
+		this.#countdown?.reset();
+		this.#native = undefined;
+		if (mouse.leftClick) this.#releaseGuardForPointer();
+
+		if (mouse.wheel !== null) {
+			if (this.#isSubmitTab()) {
+				this.#submitScrollOffset = Math.max(0, this.#submitScrollOffset + mouse.wheel);
+			} else {
+				const active = this.#activeQuestionState();
+				if (active) {
+					const rows = this.#questionRows(active.question);
+					this.#confirmTapCount = 0;
+					this.#clearConfirmDecayTimer();
+					active.state.cursorIndex = clamp(
+						active.state.cursorIndex + mouse.wheel,
+						0,
+						Math.max(0, rows.length - 1),
+					);
+					active.state.manualScroll = false;
+				}
+			}
+			this.#requestRender();
+			return;
+		}
+
+		if (!mouse.leftClick) return;
+
+		if (this.#hasSubmitTab() && mouse.row <= 1) {
+			const tabLabels = [...this.#questions.map((q, idx) => this.#questionChipLabel(q, idx)), "Submit"];
+			let colCursor = 2;
+			let matchedTab: number | undefined;
+			for (let t = 0; t < tabLabels.length; t++) {
+				const tabW = visibleWidth(tabLabels[t] ?? "") + 4;
+				if (mouse.col >= colCursor && mouse.col < colCursor + tabW) {
+					matchedTab = t;
+					break;
+				}
+				colCursor += tabW;
+			}
+			if (matchedTab !== undefined && matchedTab !== this.#activeTabIndex) {
+				this.#recordTabVisit(this.#activeTabIndex);
+				this.#activeTabIndex = matchedTab;
+				this.#submitScrollOffset = 0;
+			} else {
+				this.#switchTab(1);
+			}
+			this.#requestRender();
+			return;
+		}
+
+		if (this.#isSubmitTab()) {
+			this.#finishSubmit();
+			return;
+		}
+
+		const active = this.#activeQuestionState();
+		if (!active) return;
+		const rows = this.#questionRows(active.question);
+		const headerCount = this.#lastHeaderLinesCount > 0 ? this.#lastHeaderLinesCount : this.#hasSubmitTab() ? 2 : 1;
+		const bodyStartRow = 1 + headerCount + 1;
+		const relativeBodyLine = Math.max(0, mouse.row - bodyStartRow) + active.state.scrollOffset;
+		let targetIdx = clamp(mouse.row - bodyStartRow, 0, Math.max(0, rows.length - 1));
+		if (this.#lastLineStartByRow.length === rows.length) {
+			for (let i = this.#lastLineStartByRow.length - 1; i >= 0; i--) {
+				if (relativeBodyLine >= (this.#lastLineStartByRow[i] ?? 0)) {
+					targetIdx = i;
+					break;
+				}
+			}
+		}
+		this.#confirmTapCount = 0;
+		this.#clearConfirmDecayTimer();
+		active.state.cursorIndex = targetIdx;
+		active.state.manualScroll = false;
+		const clickedRow = rows[targetIdx];
+		if (clickedRow?.kind === "option") {
+			const option = active.question.options[clickedRow.optionIndex ?? -1];
+			if (option) {
+				if (active.question.multi) {
+					if (active.state.selectedOptions.has(option.label)) {
+						active.state.selectedOptions.delete(option.label);
+						clearNoteIfRow(active.state, clickedRow.key);
+					} else {
+						active.state.selectedOptions.add(option.label);
+					}
+				} else {
+					active.state.selectedOptions = new Set([option.label]);
+					active.state.customInput = undefined;
+					active.state.customInputImages = undefined;
+					active.state.rawImages = [];
+					active.state.inlineCustomDirty = false;
+					this.#setInlineEditorText(active.state, "");
+					clearNoteUnlessRow(active.state, clickedRow.key);
+				}
+			}
+		}
+		this.#requestRender();
+	}
+
+	routeMouse(event: SgrMouseEvent, line: number, col: number): void {
+		this.handleMouse({ ...event, row: line, col });
+	}
+
 	render(width: number): readonly string[] {
 		// Keep the proxied draft's cursor visible while it owns input (the editor
 		// renders as the next sibling in the same container, so this lands in the
 		// same frame).
 		this.options.inputGuard?.syncPresentation?.(this.#guardBlocks());
 		if (this.#hidden) return this.#renderHidden(width);
+		this.#dialogWidth = width;
 		const innerWidth = Math.max(1, width - 4);
 		this.#contentWidth = innerWidth;
-		// Fixed panel height: measured from the tallest tab at spawn and
-		// re-measured only when the viewport changes. Tab switches, cursor
-		// moves, and later answers never resize the box; content that
-		// outgrows it scrolls. Expanding a truncated question uses the space
-		// available within the existing height cap.
-		const totalRows = this.#dialogHeight(innerWidth, process.stdout.rows || 40);
+		// re-measured only when the viewport or the footer height changes. Tab
+		// switches, cursor moves, and later answers never resize the box;
+		// content that outgrows it scrolls. Expanding a truncated question
+		// uses the space available within the existing height cap.
+		const termRows = this.options.tui?.terminal?.rows || process.stdout.rows || 40;
+		const undoFooterLines = this.#undoActive ? this.#renderUndoFooterLines(innerWidth) : undefined;
+		const footerRowCount = undoFooterLines ? undoFooterLines.length : 1;
+		const totalRows = this.#dialogHeight(innerWidth, termRows, footerRowCount);
 		const tabBarRows = this.#hasSubmitTab() ? 1 : 0;
-		const maxTitleRows = Math.max(1, totalRows - 5 - MIN_BODY_ROWS - tabBarRows);
+		// topBorder (1) + header (N) + divider (1) + body + divider (1) +
+		// footer + bottomBorder (1): 4 + footer rows outside header and body.
+		// Without the bottom border term the dialog overflowed the viewport
+		// by one row (PRRT_kwDOQxs0bc6OFbDY).
+		const chromeRows = 4 + footerRowCount;
+		const maxTitleRows = Math.max(1, totalRows - chromeRows - MIN_BODY_ROWS - tabBarRows);
 		const headerLines = this.#renderHeader(innerWidth, maxTitleRows);
-		// top border (1) + header(N) + two dividers + footer(1) + bottom
-		// border (1) = N + 5 fixed rows outside the body. Without the bottom
-		// border term the dialog overflowed the viewport by one row
-		// (PRRT_kwDOQxs0bc6OFbDY).
-		const fixedRows = 1 + headerLines.length + 1 + 1 + 1 + 1;
-		const bodyRows = Math.max(MIN_BODY_ROWS, totalRows - fixedRows);
+		this.#lastHeaderLinesCount = headerLines.length;
+		// The header is capped so the body keeps MIN_BODY_ROWS; in a pane too
+		// short for both, the body takes what is left rather than pushing the
+		// panel past its measured height.
+		const bodyRows = Math.max(1, totalRows - chromeRows - headerLines.length);
 		this.#bodyRows = bodyRows;
 		const bodyLines = this.#isSubmitTab()
 			? this.#renderSubmitBody(innerWidth, bodyRows)
 			: this.#renderQuestionBody(innerWidth, bodyRows);
-		const footer = this.#footerHintText(bodyLines.indicator);
+		const finalFooterLines = undoFooterLines ?? [theme.fg("dim", this.#footerHintText(bodyLines.indicator))];
 		this.#panel.title = this.#titleText();
 		this.#headerRegion.setLines(headerLines);
 		this.#bodyRegion.setLines(bodyLines.lines);
 		this.#bodyRegion.setHeight(bodyRows);
-		this.#footerRegion.setLines([theme.fg("dim", footer)]);
-		return this.#panel.render(width);
+		this.#footerRegion.setHeight(finalFooterLines.length);
+		this.#footerRegion.setLines(finalFooterLines);
+		const panelLines = this.#panel.render(width);
+		const customTopBorder = this.#renderTopBorderWithStatus(width, this.#titleText());
+		if (!customTopBorder || panelLines.length === 0) return panelLines;
+		return [customTopBorder, ...panelLines.slice(1)];
 	}
 
 	/**
@@ -835,7 +1542,11 @@ export class AskDialogComponent implements Component {
 			const state = this.#states[index];
 			return {
 				id: String(index),
-				label: state && isAnswered(state) ? [span("✓ ", "success"), span(name)] : [span(name)],
+				label: this.#deferredTabs.has(index)
+					? [span("⏸ ", "warning"), span(name)]
+					: state && isAnswered(state)
+						? [span("✓ ", "success"), span(name)]
+						: [span(name)],
 			};
 		});
 		items.push({ id: "submit", label: [span(REVIEW_TAB)] });
@@ -1085,6 +1796,7 @@ export class AskDialogComponent implements Component {
 			const index = event.item === "submit" ? this.#submitTabIndex() : Number(event.item);
 			if (!Number.isInteger(index) || index < 0 || index > this.#submitTabIndex()) return;
 			this.#countdown?.reset();
+			if (index !== this.#activeTabIndex) this.#recordTabVisit(this.#activeTabIndex);
 			this.#activeTabIndex = index;
 			this.#submitScrollOffset = 0;
 			this.#requestRender();
@@ -1158,8 +1870,27 @@ export class AskDialogComponent implements Component {
 	}
 
 	/** Re-describe once a second while a countdown ring is shown (the ring's value is data, not a terminal clock). */
+	#startElapsedTick(): void {
+		if (this.#elapsedTimer || this.#closed) return;
+		this.#elapsedTimer = setInterval(() => {
+			if (this.#closed) {
+				this.#stopElapsedTick();
+				return;
+			}
+			this.#requestRender();
+		}, 1000);
+		this.#elapsedTimer.unref?.();
+	}
+
+	#stopElapsedTick(): void {
+		if (!this.#elapsedTimer) return;
+		clearInterval(this.#elapsedTimer);
+		this.#elapsedTimer = undefined;
+	}
+
+	/** Re-describe once a second while a countdown ring is shown (no-op when `#elapsedTimer` already ticks). */
 	#startRingTick(): void {
-		if (this.#ringTick || this.#closed) return;
+		if (this.#ringTick || this.#elapsedTimer || this.#closed) return;
 		this.#ringTick = setInterval(() => {
 			if (this.#closed) {
 				this.#stopRingTick();
@@ -1176,21 +1907,24 @@ export class AskDialogComponent implements Component {
 		this.#ringTick = undefined;
 	}
 
-	#dialogHeight(width: number, termRows: number): number {
-		const key = `${width}:${termRows}:${this.#expanded ? 1 : 0}`;
+	#dialogHeight(width: number, termRows: number, footerRows: number): number {
+		const key = `${width}:${termRows}:${footerRows}:${this.#expanded ? 1 : 0}`;
 		if (this.#stableHeight?.key === key) return this.#stableHeight.total;
-		const total = this.#measureHeight(width, termRows);
+		const total = this.#measureHeight(width, termRows, footerRows);
 		this.#stableHeight = { key, total };
 		return total;
 	}
 
 	/** Measure the tallest tab's natural content height, clamped to
-	 *  DIALOG_HEIGHT_RATIO of the terminal. Derived from questions and
-	 *  viewport only — never from cursor, tab, or answer state — so the box
-	 *  size is stable for the dialog's lifetime at a given terminal size. */
-	#measureHeight(width: number, termRows: number): number {
-		const maxHeight = Math.max(MIN_DIALOG_ROWS, Math.floor(termRows * DIALOG_HEIGHT_RATIO));
-		const chrome = 5; // topBorder + divider + divider + footer + bottomBorder
+	 *  DIALOG_HEIGHT_RATIO of the terminal and never taller than the terminal
+	 *  itself: MIN_DIALOG_ROWS is a preference, a short split pane is a limit.
+	 *  Derived from questions, viewport and footer rows only — never from
+	 *  cursor, tab, or answer state — so the box size is stable for the
+	 *  dialog's lifetime at a given terminal size. */
+	#measureHeight(width: number, termRows: number, footerRows: number): number {
+		const safeRows = Math.max(6, termRows);
+		const maxHeight = Math.min(safeRows, Math.max(MIN_DIALOG_ROWS, Math.floor(safeRows * DIALOG_HEIGHT_RATIO)));
+		const chrome = 4 + footerRows; // topBorder + divider + divider + footer + bottomBorder
 		const tabBarRows = this.#hasSubmitTab() ? 1 : 0;
 		const mdTheme = getMarkdownTheme();
 		let needed = MIN_DIALOG_ROWS;
@@ -1213,6 +1947,8 @@ export class AskDialogComponent implements Component {
 						this.#previewCache,
 						listWidth,
 						this.#expanded,
+						"",
+						{ inlineOtherEnabled: this.options.autoInlineOther !== false, measureOnly: true },
 					).length;
 				}
 				return total;
@@ -1233,6 +1969,47 @@ export class AskDialogComponent implements Component {
 		return this.#remainingSeconds === undefined ? "Ask" : `Ask (${this.#remainingSeconds}s)`;
 	}
 
+	#questionChipLabel(question: ExtensionAskDialogQuestion, index: number): string {
+		const base = questionTabLabel(question, index);
+		return this.#deferredTabs.has(index) ? `⏸ ${base}` : base;
+	}
+
+	#renderTopBorderWithStatus(width: number, title: string): string | undefined {
+		if (width < 44) return undefined;
+		const operatorSec = Math.floor(this.getOperatorElapsedMs() / 1000);
+		const stageSec = Math.floor(Math.max(0, this.#now() - this.#stageStartedAtMs) / 1000);
+		const opClock = formatElapsedClock(operatorSec);
+		const stageClock = formatElapsedClock(stageSec);
+		const timerPart = width >= 64 ? `⏱ твоё ${opClock} · этап ${stageClock}` : `⏱ ${opClock}/${stageClock}`;
+		const deferredCount = this.options.deferredCount ?? 0;
+		const candidates: string[] = [];
+		if (deferredCount > 0) {
+			candidates.push(`отложено: ${deferredCount} · ${timerPart}`);
+			candidates.push(`отл:${deferredCount} · ${timerPart}`);
+		}
+		candidates.push(timerPart);
+
+		const box = theme.boxRound;
+		const inner = Math.max(0, width - 2);
+		const shownTitle = title ? truncateToWidth(` ${title} `, Math.max(0, inner - 2)) : "";
+		const titleCols = visibleWidth(shownTitle);
+		for (const candidate of candidates) {
+			const paddedBadge = ` ${candidate} `;
+			const badgeCols = visibleWidth(paddedBadge);
+			const fillWidth = inner - 2 - titleCols - badgeCols;
+			if (fillWidth >= 1) {
+				return (
+					theme.fg("border", box.topLeft + box.horizontal) +
+					(shownTitle ? theme.bold(theme.fg("accent", shownTitle)) : "") +
+					theme.fg("border", box.horizontal.repeat(fillWidth)) +
+					theme.fg("muted", paddedBadge) +
+					theme.fg("border", box.horizontal + box.topRight)
+				);
+			}
+		}
+		return undefined;
+	}
+
 	#setHidden(hidden: boolean): void {
 		if (this.#hidden === hidden) return;
 		this.#hidden = hidden;
@@ -1247,6 +2024,7 @@ export class AskDialogComponent implements Component {
 
 	/** Up/down hand the keyboard to the dialog for good; the draft stays untouched beneath it. */
 	#releaseGuard(): void {
+		this.#armed = true;
 		this.#guardReleased = true;
 		this.#native = undefined;
 		this.#hidden = false;
@@ -1254,9 +2032,48 @@ export class AskDialogComponent implements Component {
 	}
 
 	#releaseGuardForPointer(): void {
+		this.#armed = true;
 		if (!this.#guardBlocks()) return;
 		this.#guardReleased = true;
 		this.#native = undefined;
+	}
+
+	#isNavigationArmKey(keyData: string): boolean {
+		if (matchesSelectUp(keyData) || matchesSelectDown(keyData)) return true;
+		return (
+			matchesKey(keyData, "up") ||
+			matchesKey(keyData, "down") ||
+			matchesKey(keyData, "left") ||
+			matchesKey(keyData, "right") ||
+			matchesKey(keyData, "shift+up") ||
+			matchesKey(keyData, "shift+down") ||
+			matchesKey(keyData, "tab") ||
+			matchesKey(keyData, "shift+tab")
+		);
+	}
+
+	#isArmingEnterKey(keyData: string): boolean {
+		return (
+			matchesKey(keyData, "enter") ||
+			matchesKey(keyData, "return") ||
+			keyData === "\n" ||
+			keyData === "\r" ||
+			matchesKey(keyData, "shift+enter") ||
+			matchesKey(keyData, "shift+return") ||
+			keyData === "\x1b[13;2u" ||
+			keyData === "\x1b[27;2;13~"
+		);
+	}
+
+	#isArmingGuardedInput(keyData: string): boolean {
+		if (matchesKey(keyData, "space") || keyData === " ") return true;
+		if (extractPrintableText(keyData) !== undefined) return true;
+		return (
+			!keyData.startsWith("\x1b") &&
+			keyData.length >= 1 &&
+			(keyData.charCodeAt(0) >= 32 || (keyData.length > 1 && keyData.includes("\n"))) &&
+			keyData !== "\x7f"
+		);
 	}
 
 	#guardHint(inputGuard: AskDialogInputGuard): string {
@@ -1315,7 +2132,7 @@ export class AskDialogComponent implements Component {
 			const tabs: Tab[] = [
 				...this.#questions.map((question, index) => ({
 					id: String(index),
-					label: questionTabLabel(question, index),
+					label: this.#questionChipLabel(question, index),
 				})),
 				{ id: "submit", label: "Submit" },
 			];
@@ -1339,7 +2156,7 @@ export class AskDialogComponent implements Component {
 		const wrapped = wrapQuestionTitle(question, width);
 		this.#headerExpandable = wrapped.length > MAX_HEADER_ROWS;
 		this.#descExpandable = questionDescriptionsOverflow(question, width);
-		const maxRows = this.#expanded ? maxTitleRows : MAX_HEADER_ROWS;
+		const maxRows = this.#expanded ? maxTitleRows : Math.min(MAX_HEADER_ROWS, maxTitleRows);
 		lines.push(...renderQuestionTitle(question, width, maxRows));
 		return lines;
 	}
@@ -1362,6 +2179,16 @@ export class AskDialogComponent implements Component {
 			return `${enter} submit · ${upDown} scroll ·${scroll} ${cancel}`;
 		}
 		const question = this.#questions[this.#currentQuestionIndex()];
+		if (
+			this.options.tripleEnterConfirm &&
+			!question?.multi &&
+			this.#confirmTapCount > 0 &&
+			this.#confirmTapCount < 3
+		) {
+			const dots = this.#formatConfirmDots();
+			const remaining = 3 - this.#confirmTapCount;
+			return `Подтверждение: ${dots} (нажми Enter ещё ${remaining} раз) · ${upDown} move · ${cancel}`;
+		}
 		// Enter advances in multi-question dialogs and submits single-question ones.
 		const enterAction = this.#questions.length > 1 ? "next" : "submit";
 		const action = question?.multi
@@ -1374,7 +2201,108 @@ export class AskDialogComponent implements Component {
 			return `${action} · ${upDown}${tabs} · ${cancel}${expand} · ${pageKeys} ${indicator}`;
 		}
 		const scroll = indicator ? ` ${indicator} scroll ·` : "";
+		const navHint = this.#navigationHintSegment();
+		if (!this.#hasSubmitTab() && !indicator && !question?.multi) {
+			const cancelOnly = `${editorKey("tui.select.cancel")} cancel`;
+			if (navHint) {
+				if (this.#dialogWidth >= 96) {
+					const wide = `${action} · ${navHint} · ${cancel}${expand}`;
+					if (visibleWidth(wide) <= this.#contentWidth) return wide;
+				}
+				if (this.#dialogWidth >= 72) {
+					const full = `${action} · ${navHint} · ${cancelOnly}${expand}`;
+					if (visibleWidth(full) <= this.#contentWidth) return full;
+					return `${enter} select · ${navHint} · ${cancelOnly}`;
+				}
+				const mid = `${enter} select · ${navHint} · ${cancelOnly}`;
+				if (visibleWidth(mid) <= this.#contentWidth) return mid;
+				const compact = `${enter} · ${navHint} · ${editorKey("tui.select.cancel")}`;
+				if (visibleWidth(compact) <= this.#contentWidth) return compact;
+				return navHint;
+			}
+			if (this.#contentWidth >= 96) {
+				return `${action} · Shift+↑/↓ вопросы · ${cancel}${expand}`;
+			}
+			const std = `${enter} select · Shift+↑/↓ вопросы · ${cancelOnly}${expand}`;
+			if (visibleWidth(std) <= this.#contentWidth) return std;
+			return `${enter} select · ${cancelOnly}`;
+		}
+		if (navHint && this.#dialogWidth >= 96) {
+			const wideMulti = `${action} · ${upDown} move${tabs} · ${navHint} ·${scroll} ${cancel}${expand}`;
+			if (visibleWidth(wideMulti) <= this.#contentWidth) return wideMulti;
+		}
 		return `${action} · ${upDown} move${tabs} ·${scroll} ${cancel}${expand}`;
+	}
+
+	#navigationHintSegment(): string {
+		if (this.#dialogWidth < 48) return "";
+		const showBack = this.#visitHistory.length > 0 || Boolean(this.options.canGoBack);
+		const showDefer = !this.#isSubmitTab() && (this.options.allowDefer ?? this.#questions.length > 1);
+		if (!showBack && !showDefer) return "";
+		const parts: string[] = [];
+		if (this.#dialogWidth >= 72) {
+			if (showBack) {
+				const rawPrev = this.#visitHistory.length === 0 ? this.options.previousStepLabel?.trim() : undefined;
+				const prevSuffix =
+					rawPrev && this.#dialogWidth >= 96
+						? ` (${truncateToWidth(sanitizeCarriageReturns(rawPrev), 14, Ellipsis.Unicode)})`
+						: "";
+				parts.push(`Alt+← Назад${prevSuffix}`);
+			}
+			if (showDefer) parts.push("Alt+D Отложить");
+		} else {
+			if (showBack) parts.push("Alt+← назад");
+			if (showDefer) parts.push("Alt+D отл.");
+		}
+		return parts.join(" · ");
+	}
+
+	#formatConfirmDots(): string {
+		if (this.#confirmTapCount <= 0) return "○ ○ ○";
+		if (this.#confirmTapCount === 1) return "● ○ ○";
+		if (this.#confirmTapCount === 2) return "● ● ○";
+		return "● ● ●";
+	}
+
+	#clearConfirmDecayTimer(): void {
+		if (!this.#confirmDecayTimer) return;
+		clearTimeout(this.#confirmDecayTimer);
+		this.#confirmDecayTimer = undefined;
+	}
+
+	#scheduleConfirmDecay(): void {
+		this.#clearConfirmDecayTimer();
+		const decayMs = this.options.confirmDecayMs ?? 1200;
+		this.#confirmDecayTimer = setTimeout(() => {
+			this.#confirmDecayTimer = undefined;
+			if (this.#closed || this.#confirmTapCount <= 0) return;
+			this.#confirmTapCount = Math.max(0, this.#confirmTapCount - 1);
+			this.#requestRender();
+			if (this.#confirmTapCount > 0) {
+				this.#scheduleConfirmDecay();
+			}
+		}, decayMs);
+		this.#confirmDecayTimer.unref?.();
+	}
+
+	#clearUndoTimer(): void {
+		if (!this.#undoTimer) return;
+		clearInterval(this.#undoTimer);
+		this.#undoTimer = undefined;
+	}
+
+	#renderUndoFooterLines(innerWidth: number): string[] {
+		const totalSec = Math.max(1, Math.ceil((this.options.undoCountdownMs ?? 10_000) / 1000));
+		const remSec = Math.max(0, Math.ceil(this.#undoRemainingMs / 1000));
+		const filledBars = clamp(Math.round((remSec / totalSec) * 10), 0, 10);
+		const bar = `${"█".repeat(filledBars)}${"░".repeat(10 - filledBars)}`;
+		const fullBanner = `⏱ ОТПРАВКА ЧЕРЕЗ ${remSec}с [${bar}] · Esc / Backspace — ОТМЕНИТЬ и вернуться к выбору · Enter — отправить сейчас`;
+		if (innerWidth >= visibleWidth(fullBanner)) {
+			return [theme.bold(theme.fg("warning", fullBanner))];
+		}
+		const line1 = `⏱ ОТПРАВКА ЧЕРЕЗ ${remSec}с [${bar}] · Esc / Backspace — ОТМЕНИТЬ`;
+		const line2 = `Esc / Backspace — ОТМЕНИТЬ и вернуться к выбору · Enter — отправить сейчас`;
+		return [theme.bold(theme.fg("warning", line1)), theme.bold(theme.fg("warning", line2))];
 	}
 
 	#questionRows(question: ExtensionAskDialogQuestion): QuestionRow[] {
@@ -1401,6 +2329,8 @@ export class AskDialogComponent implements Component {
 		if (!active) return;
 		const { question, state } = active;
 		const rows = this.#questionRows(question);
+		const rowItem = rows[state.cursorIndex];
+		const onInlineOther = rowItem?.kind === "other" && this.options.autoInlineOther !== false;
 		if (matchesSelectPageUp(keyData)) {
 			state.scrollOffset = Math.max(0, state.scrollOffset - Math.max(1, this.#bodyRows - 1));
 			state.manualScroll = true;
@@ -1414,25 +2344,107 @@ export class AskDialogComponent implements Component {
 			return;
 		}
 		if (matchesSelectUp(keyData)) {
+			if (onInlineOther && state.inlineEditor.getCursor().line > 0) {
+				state.inlineEditor.handleInput(keyData);
+				this.#requestRender();
+				return;
+			}
+			this.#confirmTapCount = 0;
+			this.#clearConfirmDecayTimer();
 			state.cursorIndex = clamp(state.cursorIndex - 1, 0, Math.max(0, rows.length - 1));
 			state.manualScroll = false;
 			this.#requestRender();
 			return;
 		}
 		if (matchesSelectDown(keyData)) {
+			if (onInlineOther && state.inlineEditor.getCursor().line < state.inlineEditor.getLines().length - 1) {
+				state.inlineEditor.handleInput(keyData);
+				this.#requestRender();
+				return;
+			}
+			this.#confirmTapCount = 0;
+			this.#clearConfirmDecayTimer();
 			state.cursorIndex = clamp(state.cursorIndex + 1, 0, Math.max(0, rows.length - 1));
 			state.manualScroll = false;
 			this.#requestRender();
 			return;
 		}
-		const rowItem = rows[state.cursorIndex];
 		if (!rowItem) return;
+		const isShiftEnter =
+			matchesKey(keyData, "shift+enter") ||
+			matchesKey(keyData, "shift+return") ||
+			keyData === "\x1b[13;2u" ||
+			keyData === "\x1b[13;2~" ||
+			keyData === "\x1b[27;2;13~";
+		const isEnter =
+			!isShiftEnter && (matchesKey(keyData, "enter") || matchesKey(keyData, "return") || keyData === "\n");
+		const isSpace = matchesKey(keyData, "space") || keyData === " ";
+		if (onInlineOther) {
+			if (matchesAppFollowUp(keyData)) {
+				if (
+					(state.customInput && state.customInput.trim().length > 0) ||
+					(state.customInputImages && state.customInputImages.length > 0)
+				) {
+					this.#submitInlineOtherAnswer(question, state, rowItem);
+				}
+				return;
+			}
+			if (matchesAppExternalEditor(keyData) && this.options.externalEditor) {
+				void this.#openInlineExternalEditor(this.#currentQuestionIndex());
+				return;
+			}
+			if (isEnter) {
+				if (this.#pendingPastes.length > 0) {
+					this.#inlineSubmitQueuedQuestionIndex = this.#currentQuestionIndex();
+					return;
+				}
+				const hasAnswer =
+					Boolean(state.customInput && state.customInput.trim().length > 0) ||
+					Boolean(state.customInputImages && state.customInputImages.length > 0);
+				if ((state.inlineCustomDirty || this.options.autoInlineOther) && hasAnswer) {
+					this.#submitInlineOtherAnswer(question, state, rowItem);
+					return;
+				}
+				if (this.options.autoInlineOther) {
+					state.inlineCustomDirty = true;
+					this.#requestRender();
+					return;
+				}
+				this.#commitRow(question, state, rowItem, true);
+				return;
+			}
+			const isNoteShortcutOnEmptyOther =
+				(keyData === "n" || keyData === "N") &&
+				state.customInput === undefined &&
+				!state.inlineCustomDirty &&
+				!this.options.autoInlineOther;
+			if (!isNoteShortcutOnEmptyOther) {
+				this.#confirmTapCount = 0;
+				this.#clearConfirmDecayTimer();
+				if (isShiftEnter) {
+					state.inlineCustomDirty = true;
+					state.inlineEditor.handleInput("\x1b[13;2u");
+				} else if (!keyData.startsWith("\x1b") && keyData.length > 1 && keyData.includes("\n")) {
+					state.inlineCustomDirty = true;
+					state.inlineEditor.pasteText(keyData.replace(/\r\n/g, "\n"));
+				} else {
+					state.inlineEditor.handleInput(keyData);
+				}
+				this.#syncQuestionFromInlineEditor(this.#currentQuestionIndex());
+				this.#requestRender();
+				return;
+			}
+		}
 		if (keyData === "n" || keyData === "N") {
 			this.#pressNote();
 			return;
 		}
-		const isEnter = matchesKey(keyData, "enter") || matchesKey(keyData, "return") || keyData === "\n";
-		const isSpace = matchesKey(keyData, "space") || keyData === " ";
+		if (!question.multi && rowItem.kind === "option" && this.options.inputGuard?.matchesPushToTalk?.(keyData)) {
+			if (this.options.onDraftInput) this.options.onDraftInput(keyData);
+			else this.options.inputGuard.handleInput(keyData);
+			this.#requestRender();
+			return;
+		}
 		if (!isEnter && !(question.multi && isSpace)) return;
 		this.#commitRow(question, state, rowItem, isEnter);
 	}
@@ -1468,9 +2480,21 @@ export class AskDialogComponent implements Component {
 			this.#requestRender();
 			return;
 		}
+		if (this.options.tripleEnterConfirm && isEnter) {
+			this.#confirmTapCount = Math.min(3, this.#confirmTapCount + 1);
+			if (this.#confirmTapCount < 3) {
+				this.#scheduleConfirmDecay();
+				this.#requestRender();
+				return;
+			}
+			this.#clearConfirmDecayTimer();
+		}
 		state.selectedOptions = new Set([option.label]);
 		state.customInput = undefined;
 		state.customInputImages = undefined;
+		state.rawImages = [];
+		state.inlineCustomDirty = false;
+		this.#setInlineEditorText(state, "");
 		clearNoteUnlessRow(state, rowItem.key);
 		this.#advanceAfterQuestion();
 	}
@@ -1491,20 +2515,322 @@ export class AskDialogComponent implements Component {
 		if (isEnter) this.#finishSubmit();
 	}
 
+	#recordTabVisit(tabIndex: number): void {
+		if (this.#visitHistory.at(-1) === tabIndex) return;
+		this.#visitHistory.push(tabIndex);
+		if (this.#visitHistory.length > 64) {
+			this.#visitHistory.splice(0, this.#visitHistory.length - 64);
+		}
+	}
+
+	#createInlineEditor(questionIndex: number): Editor {
+		const editor = new Editor(getEditorTheme());
+		editor.setBorderVisible(false);
+		editor.setPromptGutter("> ");
+		editor.disableSubmit = true;
+		editor.setMaxHeight(6);
+		editor.setScrollbarVisible(true);
+		editor.atomicTokenPattern = PLACEHOLDER_REGEX;
+		editor.decorateText = text =>
+			renderPlaceholders(
+				text,
+				{
+					renderText: value => value,
+					renderReference: value => theme.bold(theme.fg("accent", value)),
+					renderSkill: label => label,
+					renderMention: label => label,
+				},
+				PLACEHOLDER_REGEX,
+			);
+		if (this.#autocompleteProvider) {
+			editor.setAutocompleteProvider(this.#autocompleteProvider);
+		}
+		editor.onAutocompleteUpdate = () => {
+			this.#native = undefined;
+			this.#requestRender();
+		};
+		editor.onChange = () => {
+			this.#syncQuestionFromInlineEditor(questionIndex);
+		};
+		return editor;
+	}
+
+	#setInlineEditorText(state: QuestionState, text: string): void {
+		this.#syncingInlineEditor = true;
+		try {
+			state.inlineEditor.setText(text);
+		} finally {
+			this.#syncingInlineEditor = false;
+		}
+	}
+
+	#syncQuestionFromInlineEditor(questionIndex: number): void {
+		if (this.#syncingInlineEditor) return;
+		const question = this.#questions[questionIndex];
+		const state = this.#states[questionIndex];
+		if (!question || !state) return;
+		const rawText = state.inlineEditor.getExpandedText();
+		let keptImages: ImageContent[] | undefined;
+		if (state.rawImages.length > 0) {
+			const compacted = compactImageMarkers(rawText, state.rawImages.length, { byAppearance: true });
+			if (compacted === null) {
+				keptImages = [...state.rawImages];
+			} else if (compacted.keep.length > 0) {
+				keptImages = compacted.keep
+					.map(i => state.rawImages[i])
+					.filter((img): img is ImageContent => img !== undefined);
+			} else {
+				state.rawImages = [];
+				keptImages = undefined;
+			}
+		}
+		if (rawText.length > 0 || (keptImages && keptImages.length > 0)) {
+			state.customInput = rawText;
+			state.customInputImages = keptImages;
+			state.inlineCustomDirty = true;
+			if (!question.multi) {
+				state.selectedOptions.clear();
+				clearNoteUnlessRow(state, "other");
+			}
+		} else {
+			state.customInput = undefined;
+			state.customInputImages = undefined;
+			state.inlineCustomDirty = false;
+			clearNoteIfRow(state, "other");
+		}
+	}
+
+	#submitInlineOtherAnswer(question: ExtensionAskDialogQuestion, state: QuestionState, rowItem: QuestionRow): void {
+		state.inlineCustomDirty = false;
+		if (!question.multi) {
+			state.selectedOptions.clear();
+			clearNoteUnlessRow(state, rowItem.key);
+		}
+		if (this.options.tripleEnterConfirm && !question.multi) {
+			this.#confirmTapCount = Math.min(3, this.#confirmTapCount + 1);
+			if (this.#confirmTapCount < 3) {
+				this.#scheduleConfirmDecay();
+				this.#requestRender();
+				return;
+			}
+			this.#clearConfirmDecayTimer();
+		}
+		if (question.multi && this.#questions.length === 1) {
+			this.#deferredTabs.delete(this.#currentQuestionIndex());
+			if (this.#activeTabIndex !== this.#submitTabIndex()) this.#recordTabVisit(this.#activeTabIndex);
+			this.#activeTabIndex = this.#submitTabIndex();
+			this.#submitScrollOffset = 0;
+			this.#requestRender();
+		} else {
+			this.#advanceAfterQuestion();
+		}
+	}
+
+	async #openInlineExternalEditor(questionIndex: number): Promise<void> {
+		const externalEditor = this.options.externalEditor;
+		const state = this.#states[questionIndex];
+		if (!externalEditor || !state) return;
+		this.#promptActive = true;
+		try {
+			const result = await externalEditor(state.inlineEditor.getExpandedText());
+			if (!this.#closed && result !== null) {
+				this.#setInlineEditorText(state, result);
+				this.#syncQuestionFromInlineEditor(questionIndex);
+			}
+		} finally {
+			this.#promptActive = false;
+			this.#runDeferredTimeout();
+			this.#requestRender();
+		}
+	}
+
+	#handleInlineAutocompleteInput(keyData: string): boolean {
+		if (this.#isSubmitTab() || this.options.autoInlineOther === false) return false;
+		const active = this.#activeQuestionState();
+		if (!active) return false;
+		const rowItem = this.#questionRows(active.question)[active.state.cursorIndex];
+		if (rowItem?.kind !== "other" || !active.state.inlineEditor.isShowingAutocomplete()) return false;
+		if (matchesSelectCancel(keyData) || matchesKey(keyData, "escape") || matchesKey(keyData, "esc")) {
+			const primaryCancel = getKeybindings().getKeys("tui.select.cancel")[0];
+			const cancelKey = matchesSelectCancel(keyData)
+				? keyData
+				: primaryCancel === "ctrl+g"
+					? "\x07"
+					: primaryCancel === "ctrl+c"
+						? "\x03"
+						: "\x1b";
+			active.state.inlineEditor.handleInput(cancelKey);
+			return true;
+		}
+		if (
+			matchesKey(keyData, "up") ||
+			matchesKey(keyData, "down") ||
+			matchesKey(keyData, "pageUp") ||
+			matchesKey(keyData, "pageDown") ||
+			matchesKey(keyData, "right")
+		) {
+			active.state.inlineEditor.handleInput(keyData);
+			return true;
+		}
+		if (
+			matchesKey(keyData, "tab") ||
+			keyData === "\t" ||
+			matchesKey(keyData, "enter") ||
+			matchesKey(keyData, "return") ||
+			keyData === "\r" ||
+			keyData === "\n"
+		) {
+			active.state.inlineEditor.handleInput("\t");
+			this.#syncQuestionFromInlineEditor(this.#currentQuestionIndex());
+			return true;
+		}
+		return false;
+	}
+
+	#isInlineEditorFocused(): boolean {
+		if (this.#isSubmitTab() || this.options.autoInlineOther === false) return false;
+		const active = this.#activeQuestionState();
+		if (!active) return false;
+		const rowItem = this.#questionRows(active.question)[active.state.cursorIndex];
+		if (rowItem?.kind !== "other") return false;
+		return Boolean(
+			this.options.autoInlineOther ||
+			active.state.inlineCustomDirty ||
+			(active.state.customInput && active.state.customInput.length > 0) ||
+			(active.state.customInputImages && active.state.customInputImages.length > 0) ||
+			active.state.inlineEditor.isShowingAutocomplete(),
+		);
+	}
+
+	#isBackShortcut(keyData: string, inlineTyping: boolean): boolean {
+		if (inlineTyping) return false;
+		if (matchesKey(keyData, "alt+left") || keyData === "\x1b\x1b[D" || keyData === "\x1b\x1bOD") return true;
+		return matchesKey(keyData, "ctrl+b") || keyData === "\x02";
+	}
+
+	#isDeferShortcut(keyData: string, inlineTyping: boolean): boolean {
+		if (matchesKey(keyData, "alt+d") || keyData === "\x1bd" || keyData === "\x1bD") return true;
+		return !inlineTyping && (matchesKey(keyData, "ctrl+d") || keyData === "\x04");
+	}
+
+	#handleBackNavigation(): void {
+		this.#confirmTapCount = 0;
+		this.#clearConfirmDecayTimer();
+		if (this.#visitHistory.length > 0) {
+			const prevTab = this.#visitHistory.pop()!;
+			this.#activeTabIndex = prevTab;
+			this.#submitScrollOffset = 0;
+			this.#requestRender();
+			return;
+		}
+		if (this.options.canGoBack) {
+			const draft = this.#buildDraftItem(this.#currentQuestionIndex());
+			this.#finishNavigate({
+				kind: "back",
+				draft,
+				operatorElapsedMs: this.#dialogElapsedMs(),
+				results: [],
+			});
+		}
+	}
+
+	#handleDeferNavigation(): void {
+		if (!(this.options.allowDefer ?? this.#questions.length > 1)) return;
+		this.#confirmTapCount = 0;
+		this.#clearConfirmDecayTimer();
+		if (this.#questions.length === 1) {
+			const question = this.#questions[0];
+			if (!question) return;
+			const draft = this.#buildDraftItem(0);
+			this.#finishNavigate({
+				kind: "defer",
+				questionId: question.id,
+				draft,
+				operatorElapsedMs: this.#dialogElapsedMs(),
+				results: [],
+			});
+			return;
+		}
+		if (this.#isSubmitTab()) {
+			if (this.#deferredTabs.size > 0) {
+				const firstDeferred = Math.min(...this.#deferredTabs);
+				this.#recordTabVisit(this.#activeTabIndex);
+				this.#activeTabIndex = firstDeferred;
+				this.#submitScrollOffset = 0;
+				this.#requestRender();
+			}
+			return;
+		}
+		const current = this.#currentQuestionIndex();
+		this.#deferredTabs.add(current);
+		const count = this.#questions.length;
+		let nextTab: number | undefined;
+		for (let offset = 1; offset < count; offset++) {
+			const idx = (current + offset) % count;
+			const state = this.#states[idx];
+			if (state && !this.#deferredTabs.has(idx) && !isAnswered(state)) {
+				nextTab = idx;
+				break;
+			}
+		}
+		if (nextTab === undefined) {
+			for (let offset = 1; offset < count; offset++) {
+				const idx = (current + offset) % count;
+				if (this.#deferredTabs.has(idx)) {
+					nextTab = idx;
+					break;
+				}
+			}
+		}
+		if (nextTab !== undefined && nextTab !== this.#activeTabIndex) {
+			this.#recordTabVisit(this.#activeTabIndex);
+			this.#activeTabIndex = nextTab;
+			this.#submitScrollOffset = 0;
+		}
+		this.#requestRender();
+	}
+
 	#switchTab(direction: 1 | -1): void {
+		const prev = this.#activeTabIndex;
 		const tabCount = this.#questions.length + 1;
-		this.#activeTabIndex = (this.#activeTabIndex + direction + tabCount) % tabCount;
+		const next = (this.#activeTabIndex + direction + tabCount) % tabCount;
+		if (next !== prev) this.#recordTabVisit(prev);
+		this.#activeTabIndex = next;
 		this.#submitScrollOffset = 0;
 	}
 
 	/** Move past the current question (submits a single-question dialog). */
 	#advanceAfterQuestion(): void {
 		const current = this.#currentQuestionIndex();
+		const wasDeferred = this.#deferredTabs.delete(current);
 		if (this.#questions.length === 1) {
 			this.#finishSubmit();
 			return;
 		}
-		this.#activeTabIndex = current + 1 < this.#questions.length ? current + 1 : this.#submitTabIndex();
+		let nextTab: number;
+		if (wasDeferred || this.#deferredTabs.size > 0) {
+			const count = this.#questions.length;
+			let nextNonDeferredUnanswered: number | undefined;
+			for (let offset = 1; offset < count; offset++) {
+				const idx = (current + offset) % count;
+				const state = this.#states[idx];
+				if (state && !this.#deferredTabs.has(idx) && !isAnswered(state)) {
+					nextNonDeferredUnanswered = idx;
+					break;
+				}
+			}
+			if (nextNonDeferredUnanswered !== undefined) {
+				nextTab = nextNonDeferredUnanswered;
+			} else if (this.#deferredTabs.size > 0) {
+				nextTab = Math.min(...this.#deferredTabs);
+			} else {
+				nextTab = this.#submitTabIndex();
+			}
+		} else {
+			nextTab = current + 1 < this.#questions.length ? current + 1 : this.#submitTabIndex();
+		}
+		if (nextTab !== this.#activeTabIndex) this.#recordTabVisit(this.#activeTabIndex);
+		this.#activeTabIndex = nextTab;
 		this.#submitScrollOffset = 0;
 		this.#requestRender();
 	}
@@ -1548,16 +2874,24 @@ export class AskDialogComponent implements Component {
 				// Submitting an empty value unselects the custom answer.
 				state.customInput = undefined;
 				state.customInputImages = undefined;
+				state.rawImages = [];
+				state.inlineCustomDirty = false;
+				this.#setInlineEditorText(state, "");
 				clearNoteIfRow(state, rowItem.key);
 				return;
 			}
 			state.customInput = input.text;
 			state.customInputImages = input.images;
+			state.rawImages = input.images ? [...input.images] : [];
+			state.inlineCustomDirty = false;
+			this.#setInlineEditorText(state, input.text);
 			if (!question.multi) {
 				state.selectedOptions.clear();
 				clearNoteUnlessRow(state, rowItem.key);
 			}
 			if (question.multi && this.#questions.length === 1) {
+				this.#deferredTabs.delete(this.#currentQuestionIndex());
+				if (this.#activeTabIndex !== this.#submitTabIndex()) this.#recordTabVisit(this.#activeTabIndex);
 				this.#activeTabIndex = this.#submitTabIndex();
 				this.#submitScrollOffset = 0;
 			} else {
@@ -1631,12 +2965,17 @@ export class AskDialogComponent implements Component {
 						this.#previewCache,
 						contentWidth,
 						this.#expanded,
+						this.options.tripleEnterConfirm && !question.multi ? this.#formatConfirmDots() : "",
+						{
+							inlineOtherEnabled: this.options.autoInlineOther !== false,
+							inlineEditorFocused: !this.#guardBlocks() && !this.#promptActive && !this.#hidden,
+						},
 					),
 				);
 			}
 			return { allLines, lineStartByRow };
 		};
-		const layoutKey = `${width}:${rows}:${state.customInput === undefined ? 0 : 1}`;
+		const layoutKey = `${width}:${rows}:${state.inlineEditor.getLines().length}:${state.inlineEditor.isShowingAutocomplete() ? 1 : 0}:${state.customInput?.length ?? 0}:${state.customInputImages?.length ?? 0}`;
 		let overflowLayouts = this.#overflowLayouts.get(question);
 		const knownOverflow = overflowLayouts?.has(layoutKey) ?? false;
 		let renderedRows = renderRows(knownOverflow && width > 1 ? width - 1 : width);
@@ -1649,6 +2988,7 @@ export class AskDialogComponent implements Component {
 			renderedRows = renderRows(width - 1);
 		}
 		const { allLines, lineStartByRow } = renderedRows;
+		this.#lastLineStartByRow = lineStartByRow;
 		const cursorStart = lineStartByRow[state.cursorIndex] ?? 0;
 		const cursorEnd = lineStartByRow[state.cursorIndex + 1] ?? allLines.length;
 		this.#questionCanPage = cursorEnd - cursorStart > rows;
@@ -1796,18 +3136,130 @@ export class AskDialogComponent implements Component {
 
 	#finishSubmit(): void {
 		if (this.#closed) return;
+		if (
+			this.options.undoCountdownMs &&
+			this.options.undoCountdownMs > 0 &&
+			!this.#undoActive &&
+			!this.#timeoutExpired
+		) {
+			this.#savedUndoTabIndex = this.#activeTabIndex;
+			const active = this.#activeQuestionState();
+			if (active) this.#savedUndoCursorIndex = active.state.cursorIndex;
+			this.#undoActive = true;
+			this.#undoRemainingMs = this.options.undoCountdownMs;
+			this.#clearUndoTimer();
+			this.#undoTimer = setInterval(() => {
+				if (this.#closed) {
+					this.#clearUndoTimer();
+					return;
+				}
+				this.#undoRemainingMs = Math.max(0, this.#undoRemainingMs - 1000);
+				if (this.#undoRemainingMs <= 0) {
+					this.#clearUndoTimer();
+					this.#undoActive = false;
+					this.#commitFinalSubmit();
+					return;
+				}
+				this.#requestRender();
+			}, 1000);
+			this.#undoTimer.unref?.();
+			this.#requestRender();
+			return;
+		}
+		this.#commitFinalSubmit();
+	}
+
+	#commitFinalSubmit(): void {
+		if (this.#closed) return;
 		this.#closed = true;
 		this.#countdown?.dispose();
+		this.#stopElapsedTick();
 		this.#stopRingTick();
-		this.callbacks.onSubmit({ kind: "submit", results: this.#buildResults() });
+		this.#clearConfirmDecayTimer();
+		this.#clearUndoTimer();
+		this.callbacks.onSubmit({
+			kind: "submit",
+			results: this.#buildResults(),
+			...(this.#tracksOperatorElapsed ? { operatorElapsedMs: this.#dialogElapsedMs() } : {}),
+		});
+	}
+
+	#finishNavigate(result: ExtensionAskDialogBackResult | ExtensionAskDialogDeferResult): void {
+		if (this.#closed || !this.callbacks.onNavigate) return;
+		this.#closed = true;
+		this.#countdown?.dispose();
+		this.#stopElapsedTick();
+		this.#stopRingTick();
+		this.#clearConfirmDecayTimer();
+		this.#clearUndoTimer();
+		this.callbacks.onNavigate(result);
 	}
 
 	#finishCancel(): void {
 		if (this.#closed) return;
 		this.#closed = true;
 		this.#countdown?.dispose();
+		this.#stopElapsedTick();
 		this.#stopRingTick();
+		this.#clearConfirmDecayTimer();
+		this.#clearUndoTimer();
 		this.callbacks.onCancel();
+	}
+
+	#buildDraftItem(questionIndex: number): ExtensionAskDialogResultItem | undefined {
+		const question = this.#questions[questionIndex];
+		const state = this.#states[questionIndex];
+		if (!question || !state) return undefined;
+		if (
+			state.selectedOptions.size === 0 &&
+			state.customInput === undefined &&
+			(state.customInputImages?.length ?? 0) === 0 &&
+			state.note === undefined
+		) {
+			return undefined;
+		}
+		const selectedOptions = question.options
+			.map(option => option.label)
+			.filter(label => state.selectedOptions.has(label));
+		const note = noteForDraftAnswer(question, state);
+		const resolvedCustom = this.#resolveSubmittedCustomAnswer(state);
+		return {
+			id: question.id,
+			question: question.question,
+			options: question.options.map(option => option.label),
+			multi: question.multi ?? false,
+			selectedOptions,
+			customInput: resolvedCustom.customInput,
+			customInputImages: resolvedCustom.customInputImages,
+			note: note?.text,
+			noteImages: note === undefined ? undefined : state.noteImages,
+			noteOption: note?.option,
+		};
+	}
+
+	#resolveSubmittedCustomAnswer(state: QuestionState): {
+		customInput: string | undefined;
+		customInputImages: ImageContent[] | undefined;
+	} {
+		let customText = state.customInput;
+		let customImages = state.customInputImages;
+		if (customText !== undefined && state.rawImages.length > 0) {
+			const compacted = compactImageMarkers(customText, state.rawImages.length, { byAppearance: true });
+			if (compacted === null) {
+				customImages = [...state.rawImages];
+			} else if (compacted.keep.length > 0) {
+				customText = compacted.text;
+				customImages = compacted.keep
+					.map(i => state.rawImages[i])
+					.filter((img): img is ImageContent => img !== undefined);
+			} else {
+				customImages = undefined;
+			}
+		}
+		return {
+			customInput: resolveAskInlineTranslate(customText)?.formattedCustomInput ?? customText,
+			customInputImages: customImages && customImages.length > 0 ? customImages : undefined,
+		};
 	}
 
 	#buildResults(): ExtensionAskDialogResultItem[] {
@@ -1820,14 +3272,15 @@ export class AskDialogComponent implements Component {
 				.map(option => option.label)
 				.filter(label => state.selectedOptions.has(label));
 			const note = noteForSubmittedAnswer(question, state);
+			const resolvedCustom = this.#resolveSubmittedCustomAnswer(state);
 			results.push({
 				id: question.id,
 				question: question.question,
 				options: question.options.map(option => option.label),
 				multi: question.multi ?? false,
 				selectedOptions,
-				customInput: state.customInput,
-				customInputImages: state.customInputImages,
+				customInput: resolvedCustom.customInput,
+				customInputImages: resolvedCustom.customInputImages,
 				note: note?.text,
 				noteImages: note === undefined ? undefined : state.noteImages,
 				noteOption: note?.option,

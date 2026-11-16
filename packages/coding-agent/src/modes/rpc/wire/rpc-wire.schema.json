@@ -2306,7 +2306,10 @@
 				"create",
 				"resume",
 				"pause",
-				"drop"
+				"drop",
+				"set_checks",
+				"clear_checks",
+				"refreeze_checks"
 			],
 			"type": "string"
 		},
@@ -2317,6 +2320,18 @@
 				"budget-limited",
 				"complete",
 				"dropped"
+			],
+			"type": "string"
+		},
+		"GoalGateStage": {
+			"enum": [
+				"evidence",
+				"no-checks",
+				"tampered",
+				"checks",
+				"verifier",
+				"acceptance",
+				"changed"
 			],
 			"type": "string"
 		},
@@ -2466,6 +2481,199 @@
 				"description"
 			]
 		},
+		"GoalAcceptance": {
+			"type": "object",
+			"properties": {
+				"checks": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"source": {
+					"enum": [
+						"objective",
+						"user",
+						"agent"
+					],
+					"type": "string"
+				},
+				"scriptHashes": {
+					"type": "object",
+					"properties": {},
+					"additionalProperties": {
+						"type": "string"
+					}
+				},
+				"frozenAt": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"checks",
+				"source",
+				"scriptHashes",
+				"frozenAt"
+			]
+		},
+		"GoalCheckResult": {
+			"type": "object",
+			"properties": {
+				"command": {
+					"type": "string"
+				},
+				"exitCode": {
+					"anyOf": [
+						{
+							"type": "integer"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"timedOut": {
+					"type": "boolean"
+				},
+				"durationMs": {
+					"type": "number"
+				},
+				"outputTail": {
+					"type": "string"
+				}
+			},
+			"required": [
+				"command",
+				"exitCode",
+				"timedOut",
+				"durationMs",
+				"outputTail"
+			]
+		},
+		"GoalVerifierResult": {
+			"type": "object",
+			"properties": {
+				"verdict": {
+					"enum": [
+						"pass",
+						"fail",
+						"error",
+						"off"
+					],
+					"type": "string"
+				},
+				"model": {
+					"type": "string"
+				},
+				"summary": {
+					"type": "string"
+				},
+				"unmet": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"inadequateChecks": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				}
+			},
+			"required": [
+				"verdict"
+			]
+		},
+		"GoalCompletionSettings": {
+			"type": "object",
+			"properties": {
+				"requireChecks": {
+					"type": "boolean"
+				},
+				"verifier": {
+					"enum": [
+						"required",
+						"off"
+					],
+					"type": "string"
+				},
+				"userAcceptance": {
+					"enum": [
+						"interactive",
+						"always",
+						"off"
+					],
+					"type": "string"
+				}
+			},
+			"required": [
+				"requireChecks",
+				"verifier",
+				"userAcceptance"
+			]
+		},
+		"GoalCompletionAttempt": {
+			"type": "object",
+			"properties": {
+				"at": {
+					"type": "integer"
+				},
+				"acceptanceDigest": {
+					"type": "string"
+				},
+				"goalRevision": {
+					"type": "integer"
+				},
+				"outcome": {
+					"enum": [
+						"complete",
+						"refused"
+					],
+					"type": "string"
+				},
+				"checks": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/GoalCheckResult"
+					}
+				},
+				"settings": {
+					"$ref": "#/$defs/GoalCompletionSettings"
+				},
+				"refusedAt": {
+					"$ref": "#/$defs/GoalGateStage"
+				},
+				"reason": {
+					"type": "string"
+				},
+				"unfrozenScripts": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"verifier": {
+					"$ref": "#/$defs/GoalVerifierResult"
+				},
+				"acceptance": {
+					"enum": [
+						"accepted",
+						"rejected",
+						"off",
+						"no-ui"
+					],
+					"type": "string"
+				}
+			},
+			"required": [
+				"at",
+				"acceptanceDigest",
+				"goalRevision",
+				"outcome",
+				"checks"
+			]
+		},
 		"Goal": {
 			"type": "object",
 			"properties": {
@@ -2490,8 +2698,17 @@
 				"updatedAt": {
 					"type": "integer"
 				},
+				"revision": {
+					"type": "integer"
+				},
 				"tokenBudget": {
 					"type": "integer"
+				},
+				"acceptance": {
+					"$ref": "#/$defs/GoalAcceptance"
+				},
+				"lastCompletionAttempt": {
+					"$ref": "#/$defs/GoalCompletionAttempt"
 				}
 			},
 			"required": [
@@ -4246,6 +4463,45 @@
 				"type"
 			]
 		},
+		"AdvisorReviewEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "advisor_review"
+				},
+				"phase": {
+					"enum": [
+						"start",
+						"end"
+					],
+					"type": "string"
+				},
+				"outcome": {
+					"enum": [
+						"clean",
+						"continuing",
+						"notes",
+						"unchecked",
+						"revised_unchecked"
+					],
+					"type": "string",
+					"description": "Present on end. revised_unchecked has no start when the continuation's re-review limit is exhausted."
+				},
+				"reason": {
+					"type": "string",
+					"description": "Present for unchecked: why the review wait released without completion."
+				},
+				"revision": {
+					"type": "boolean",
+					"description": "True when this wait reviews an advisor-triggered revision."
+				}
+			},
+			"required": [
+				"type",
+				"phase"
+			],
+			"description": "Terminal-boundary advisor review status, separate from the streamed answer."
+		},
 		"TtsrTriggeredEvent": {
 			"type": "object",
 			"properties": {
@@ -4497,6 +4753,9 @@
 				},
 				{
 					"$ref": "#/$defs/AdvisorYieldedEvent"
+				},
+				{
+					"$ref": "#/$defs/AdvisorReviewEvent"
 				},
 				{
 					"$ref": "#/$defs/TtsrTriggeredEvent"
@@ -6330,6 +6589,12 @@
 				},
 				"token_budget": {
 					"type": "integer"
+				},
+				"checks": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
 				}
 			},
 			"required": [

@@ -15,7 +15,7 @@ import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 const events: Array<[string, string | null]> = [];
 let held: string | null = null;
-const start = spyOn(power, "startPowerAssertion").mockImplementation(options => {
+const start = spyOn(power, "startPowerAssertion").mockImplementation(async options => {
 	const mode = options.display ? "display" : "idle";
 	held = mode;
 	events.push(["acquire", mode]);

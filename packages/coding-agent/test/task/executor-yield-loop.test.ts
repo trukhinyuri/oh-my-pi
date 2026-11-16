@@ -402,7 +402,22 @@ describe("runSubprocess incremental yield loops", () => {
 		expect(result.abortReason).toMatch(/budget/i);
 	});
 
-	it("ends the run when the forced final yield comes back incremental", async () => {
+	it("accepts ordinary incremental sections followed by a valid terminal result", async () => {
+		const id = "CompleteSectionsScout";
+		const handle = createMockSession(({ emit, pushMessage }) => {
+			emitIncrementalYieldTurn(1, emit, pushMessage);
+			emitTerminalYieldTurn("COMPLETE", emit, pushMessage);
+		});
+		mockCreateAgentSession(handle.session);
+		registerRunning(id, handle.session);
+		const result = await drive(runSubprocess(baseOptions(id, 0)));
+		expect(handle.prompts).toHaveLength(1);
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toContain("COMPLETE");
+		expect(result.error).toBeUndefined();
+	});
+
+	it("retains forced incremental output as incomplete instead of terminal success", async () => {
 		const id = "PinnedScout";
 		// Budget disabled: only the forced-yield ladder can bound this run.
 		const handle = createMockSession(({ promptIndex, emit, pushMessage }) => {
@@ -431,10 +446,11 @@ describe("runSubprocess incremental yield loops", () => {
 		// The final reminder pins the model to `yield`.
 		expect(handle.prompts).toHaveLength(4);
 		expect(handle.prompts[3]?.options?.toolChoice).toEqual({ type: "tool", name: "yield" });
-		// The pinned yield ends the run with the section it submitted.
+		// The pinned yield ends the runaway ladder, but remains partial data.
 		expect(result.requests).toBeLessThan(YIELD_TURN_CAP);
 		expect(result.aborted).toBe(false);
-		expect(result.exitCode).toBe(0);
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toContain("outcome incomplete");
 		expect(JSON.parse(result.output)).toMatchObject({ progress: { section: "cleanup-1" } });
 	});
 

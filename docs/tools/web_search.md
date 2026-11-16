@@ -31,6 +31,7 @@
    - `packages/coding-agent/src/web/search/providers/jina.ts` — Jina Reader search adapter.
    - `packages/coding-agent/src/web/search/providers/kagi.ts` — Kagi provider wrapper.
    - `packages/coding-agent/src/web/search/providers/kimi.ts` — Kimi search adapter.
+   - `packages/coding-agent/src/web/search/providers/mistral.ts` — Mistral Conversations `web_search` grounding adapter.
    - `packages/coding-agent/src/web/search/providers/mojeek.ts` — Mojeek browser-backed scraper (independent index).
    - `packages/coding-agent/src/web/search/providers/parallel.ts` — Parallel provider wrapper.
    - `packages/coding-agent/src/web/search/providers/perplexity.ts` — Perplexity API / OAuth adapter.
@@ -100,7 +101,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
 2. `executeSearch()` builds the candidate pool with `roleCandidatePool("web", …)`: available models the `web` role accepts, i.e. `web/*` search-engine catalog models (kind `search`) and chat models that declare a `webSearch` grounding. It then orders candidates:
    - if `params.model` is set (not in the model-facing schema; `omp q --model <selector>` sets it), that selector resolves to at most one candidate, marked explicit;
    - otherwise `resolveRoleChain("web", …)` (`packages/coding-agent/src/config/model-resolver.ts`) yields the `web` role chain described under [Provider selection](#modes--variants).
-3. `web/hosted` expands to the active model's same-provider `webSearchModel` swap when available, then the active model itself, retaining only models with grounding. A failed swap falls through to the active model. An unexpandable placeholder is skipped automatically or fails explicitly. Each remaining candidate lazily loads its search engine or grounding backend (`gemini`, `anthropic`, `codex`, `openai`, `xai`, `openrouter`). Explicit candidates use `isExplicitlyAvailable()`, automatic ones use `isAvailable()`; unavailable explicit candidates record a failure while automatic ones are skipped.
+3. `web/hosted` expands to the active model's same-provider `webSearchModel` swap when available, then the active model itself, retaining only models with grounding. A failed swap falls through to the active model. An unexpandable placeholder is skipped automatically or fails explicitly. Each remaining candidate lazily loads its search engine or grounding backend (`gemini`, `anthropic`, `codex`, `openai`, `mistral`, `xai`, `openrouter`). Explicit candidates use `isExplicitlyAvailable()`, automatic ones use `isAvailable()`; unavailable explicit candidates record a failure while automatic ones are skipped.
    GPT-5+ models on OpenAI Responses and Codex Responses use `gpt-6-luna` as the same-provider hosted-search swap target.
    If the swap has the active model's provider and id, only the active model is attempted, preserving session-specific configuration even when it is a separate object from the catalog entry.
 4. If no candidate was available and none failed, `executeSearch()` returns `Error: No web search model configured.` (or `No web search model matches selector "<model>".` when `params.model` was given) with `details.response.provider = "none"`.
@@ -174,6 +175,14 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - `site:` hosts map to `filters.allowed_domains`; other directives are re-emitted in the query. `max_tokens` passes through as `max_output_tokens`. Ignores `recency` and `temperature`.
       - `num_search_results ?? limit` hard-caps parsed sources/citations locally (default `10`, max `100`); answer-cited URLs are collected first, so they survive the cap ahead of merely consulted sources. HTTP failures report OpenAI's structured `type`/`code`/`param`, never the free-form error message (which can echo a masked key).
       - Output may include `answer`, `sources`, `citations`, `searchQueries`, `usage`, `model`, `requestId`, `authMode: "api_key"`.
+   - **Mistral** — `packages/coding-agent/src/web/search/providers/mistral.ts`
+      - Availability: credentials for the selected model's provider (`mistral`, or a compatible host). The role candidate chooses the provider.
+      - Querying: sends a non-streaming JSON POST to `<model.baseUrl>/conversations` (default `https://api.mistral.ai/v1`) with `inputs: [{ role: "user", content }]`, `tools: [{ type: "web_search" }]`, `stream: false`, and the system prompt as `instructions`. No agent is created; the inline model plus tools is enough, and orgs that forbid agent creation still work.
+      - Model: first-party `mistral` rows declare this grounding. Directive handling is left to the central lenient post-filter; `recency`, `max_tokens`, and `temperature` are not used.
+      - Parses `message.output` `text` chunks into the answer and `tool_reference` chunks into sources (title, url, `description` as snippet, `source` as author, deduplicated by URL). `usage.connectors.web_search` becomes `usage.searchRequests`.
+      - A response whose `tool_reference` set is empty is rejected with status `204` (the model answered from its weights, not from a search).
+      - `num_search_results ?? limit` caps parsed sources locally (default `10`, max `100`). HTTP failures are classified by the shared quota/auth mapping, and no response body text is forwarded.
+      - Output may include `answer`, `sources`, `usage`, `model`.
    - **OpenRouter** — `packages/coding-agent/src/web/search/providers/openrouter.ts`
       - Availability: credentials for the selected model provider.
       - Querying: POST `<model.baseUrl>/chat/completions` with `plugins: [{ id: "web", max_results }]`. `num_search_results` sets `max_results` (default `5`); `limit`, `recency`, `max_tokens`, and `temperature` are not used.

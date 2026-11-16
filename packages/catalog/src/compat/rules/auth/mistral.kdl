@@ -1,5 +1,6 @@
-// Browser sign-in mirrors the Mistral Vibe CLI and mints a regular API key billed
-// against the plan's Vibe Code quota; the hook returns it as a plain API key.
+// Browser sign-in mirrors the stable Vibe PKCE flow and mints a regular API
+// key, not OAuth refresh tokens. Usage follows the organization's plan/PAYG
+// settings and the selected workspace's limits; see pi-ai's Mistral notes.
 auth "mistral" {
 	name "Mistral"
 	env "MISTRAL_API_KEY"

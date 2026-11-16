@@ -205,6 +205,8 @@ export interface ModelHubOptions {
 	initialProviderId?: string;
 	/** `provider/id` of the session's model, marked current in the native picker. */
 	currentSelector?: string;
+	/** Models auto-selection may use for unassigned roles; defaults to the browsed available list. */
+	autoCandidates?: () => ReadonlyArray<Model>;
 }
 
 interface SidebarEntry extends HubSidebarEntry<"recent" | "roles" | "all" | "separator" | "provider"> {
@@ -495,6 +497,7 @@ export class ModelHubComponent implements Component {
 	#nativeVersion = 0;
 	#nativeCache: { version: number; picker: boolean; node: NativeNode } | undefined;
 	#currentSelector: string | undefined;
+	#autoCandidates: (() => ReadonlyArray<Model>) | undefined;
 	/** The opening online catalog refresh is still in flight (an empty scope then shows as loading). */
 	#catalogRefreshing = false;
 	#kindTabsMemo: { candidates: readonly ModelBrowserItem[]; tabs: TspPickerProps["tabs"] } | undefined;
@@ -525,6 +528,7 @@ export class ModelHubComponent implements Component {
 		this.#scopedModels = scopedModels;
 		this.#callbacks = callbacks;
 		this.#currentSelector = options.currentSelector;
+		this.#autoCandidates = options.autoCandidates;
 
 		this.#browser = new ModelBrowser(settings, {
 			emptyText: () => this.#emptyStateMessage(),
@@ -636,7 +640,15 @@ export class ModelHubComponent implements Component {
 			}
 		}
 
-		this.#reloadRoles(availableModels);
+		let autoCandidates = availableModels;
+		if (this.#scopedModels.length === 0 && this.#autoCandidates) {
+			try {
+				autoCandidates = this.#autoCandidates();
+			} catch (error) {
+				this.#configError ??= error instanceof Error ? error.message : String(error);
+			}
+		}
+		this.#reloadRoles(autoCandidates);
 		this.#buildRolesRows();
 
 		const mruOrder = this.#settings.mruOrder;

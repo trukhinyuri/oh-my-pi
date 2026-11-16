@@ -70,7 +70,9 @@ function createHarness(opts: RecoveryHarnessOptions = {}): RecoveryHarness {
 		schedulePostPromptTask(task) {
 			tasks.push(task);
 		},
-		discardAssistantTurn() {},
+		async discardAssistantTurn() {
+			return { status: "absent" };
+		},
 	});
 	return { guard, state, aborts, appended, persisted, notices, tasks, continueCount: () => continueCount };
 }

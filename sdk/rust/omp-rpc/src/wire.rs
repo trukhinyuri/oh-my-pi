@@ -2787,6 +2787,12 @@ pub enum GoalOp {
 	Pause,
 	#[serde(rename = "drop")]
 	Drop,
+	#[serde(rename = "set_checks")]
+	SetChecks,
+	#[serde(rename = "clear_checks")]
+	ClearChecks,
+	#[serde(rename = "refreeze_checks")]
+	RefreezeChecks,
 }
 
 impl GoalOp {
@@ -2798,6 +2804,9 @@ impl GoalOp {
 			Self::Resume => "resume",
 			Self::Pause => "pause",
 			Self::Drop => "drop",
+			Self::SetChecks => "set_checks",
+			Self::ClearChecks => "clear_checks",
+			Self::RefreezeChecks => "refreeze_checks",
 		}
 	}
 }
@@ -2825,6 +2834,39 @@ impl GoalStatus {
 			Self::BudgetLimited => "budget-limited",
 			Self::Complete => "complete",
 			Self::Dropped => "dropped",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GoalGateStage {
+	#[serde(rename = "evidence")]
+	Evidence,
+	#[serde(rename = "no-checks")]
+	NoChecks,
+	#[serde(rename = "tampered")]
+	Tampered,
+	#[serde(rename = "checks")]
+	Checks,
+	#[serde(rename = "verifier")]
+	Verifier,
+	#[serde(rename = "acceptance")]
+	Acceptance,
+	#[serde(rename = "changed")]
+	Changed,
+}
+
+impl GoalGateStage {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Evidence => "evidence",
+			Self::NoChecks => "no-checks",
+			Self::Tampered => "tampered",
+			Self::Checks => "checks",
+			Self::Verifier => "verifier",
+			Self::Acceptance => "acceptance",
+			Self::Changed => "changed",
 		}
 	}
 }
@@ -2974,6 +3016,74 @@ pub struct ToolDescriptor {
 	pub examples: Option<Vec<Value>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoalAcceptance {
+	pub checks: Vec<String>,
+	pub source: GoalAcceptanceSource,
+	#[serde(rename = "scriptHashes")]
+	pub script_hashes: BTreeMap<String, String>,
+	#[serde(rename = "frozenAt")]
+	pub frozen_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoalCheckResult {
+	pub command: String,
+	#[serde(rename = "exitCode", deserialize_with = "Deserialize::deserialize")]
+	pub exit_code: Option<i64>,
+	#[serde(rename = "timedOut")]
+	pub timed_out: bool,
+	#[serde(rename = "durationMs")]
+	pub duration_ms: f64,
+	#[serde(rename = "outputTail")]
+	pub output_tail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoalVerifierResult {
+	pub verdict: GoalVerifierResultVerdict,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub model: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub summary: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub unmet: Option<Vec<String>>,
+	#[serde(rename = "inadequateChecks", default, skip_serializing_if = "Option::is_none")]
+	pub inadequate_checks: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoalCompletionSettings {
+	#[serde(rename = "requireChecks")]
+	pub require_checks: bool,
+	pub verifier: GoalCompletionSettingsVerifier,
+	#[serde(rename = "userAcceptance")]
+	pub user_acceptance: GoalCompletionSettingsUserAcceptance,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoalCompletionAttempt {
+	pub at: i64,
+	#[serde(rename = "acceptanceDigest")]
+	pub acceptance_digest: String,
+	#[serde(rename = "goalRevision")]
+	pub goal_revision: i64,
+	pub outcome: GoalCompletionAttemptOutcome,
+	pub checks: Vec<GoalCheckResult>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub settings: Option<GoalCompletionSettings>,
+	#[serde(rename = "refusedAt", default, skip_serializing_if = "Option::is_none")]
+	pub refused_at: Option<GoalGateStage>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<String>,
+	#[serde(rename = "unfrozenScripts", default, skip_serializing_if = "Option::is_none")]
+	pub unfrozen_scripts: Option<Vec<String>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub verifier: Option<GoalVerifierResult>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub acceptance: Option<GoalCompletionAttemptAcceptance>,
+}
+
 /// A tracked goal: its objective, lifecycle status, and resource accounting.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Goal {
@@ -2988,8 +3098,14 @@ pub struct Goal {
 	pub created_at: i64,
 	#[serde(rename = "updatedAt")]
 	pub updated_at: i64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub revision: Option<i64>,
 	#[serde(rename = "tokenBudget", default, skip_serializing_if = "Option::is_none")]
 	pub token_budget: Option<i64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub acceptance: Option<GoalAcceptance>,
+	#[serde(rename = "lastCompletionAttempt", default, skip_serializing_if = "Option::is_none")]
+	pub last_completion_attempt: Option<GoalCompletionAttempt>,
 }
 
 /// Session goal mode; `mode` is `"exiting"` while a completed goal unwinds.
@@ -3923,6 +4039,21 @@ pub struct AdvisorCostChangedEvent {}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdvisorYieldedEvent {}
 
+/// Terminal-boundary advisor review status, separate from the streamed answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdvisorReviewEvent {
+	pub phase: AdvisorReviewEventPhase,
+	/// Present on end. revised_unchecked has no start when the continuation's re-review limit is exhausted.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub outcome: Option<AdvisorReviewEventOutcome>,
+	/// Present for unchecked: why the review wait released without completion.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reason: Option<String>,
+	/// True when this wait reviews an advisor-triggered revision.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub revision: Option<bool>,
+}
+
 /// Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TtsrTriggeredEvent {
@@ -4018,6 +4149,8 @@ pub enum RpcAgentEvent {
 	ConfigWarningsChanged(ConfigWarningsChangedEvent),
 	AdvisorCostChanged(AdvisorCostChangedEvent),
 	AdvisorYielded(AdvisorYieldedEvent),
+	/// Terminal-boundary advisor review status, separate from the streamed answer.
+	AdvisorReview(AdvisorReviewEvent),
 	/// Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`.
 	TtsrTriggered(TtsrTriggeredEvent),
 	TodoReminder(TodoReminderEvent),
@@ -4061,6 +4194,7 @@ impl RpcAgentEvent {
 			Some("config_warnings_changed") => |value| serde_json::from_value(value).map(Self::ConfigWarningsChanged),
 			Some("advisor_cost_changed") => |value| serde_json::from_value(value).map(Self::AdvisorCostChanged),
 			Some("advisor_yielded") => |value| serde_json::from_value(value).map(Self::AdvisorYielded),
+			Some("advisor_review") => |value| serde_json::from_value(value).map(Self::AdvisorReview),
 			Some("ttsr_triggered") => |value| serde_json::from_value(value).map(Self::TtsrTriggered),
 			Some("todo_reminder") => |value| serde_json::from_value(value).map(Self::TodoReminder),
 			Some("todo_auto_clear") => |value| serde_json::from_value(value).map(Self::TodoAutoClear),
@@ -4105,6 +4239,7 @@ impl Serialize for RpcAgentEvent {
 			Self::ConfigWarningsChanged(member) => serialize_tagged(member, &[("type", "config_warnings_changed")], serializer),
 			Self::AdvisorCostChanged(member) => serialize_tagged(member, &[("type", "advisor_cost_changed")], serializer),
 			Self::AdvisorYielded(member) => serialize_tagged(member, &[("type", "advisor_yielded")], serializer),
+			Self::AdvisorReview(member) => serialize_tagged(member, &[("type", "advisor_review")], serializer),
 			Self::TtsrTriggered(member) => serialize_tagged(member, &[("type", "ttsr_triggered")], serializer),
 			Self::TodoReminder(member) => serialize_tagged(member, &[("type", "todo_reminder")], serializer),
 			Self::TodoAutoClear(member) => serialize_tagged(member, &[("type", "todo_auto_clear")], serializer),
@@ -5133,7 +5268,7 @@ impl RpcNotification {
 			Some("session_info_update") => |value| serde_json::from_value(value).map(Self::SessionInfoUpdate),
 			Some("config_update") => |value| serde_json::from_value(value).map(Self::ConfigUpdate),
 			Some("rpc_frame_error") => |value| serde_json::from_value(value).map(Self::RpcFrameError),
-			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
+			Some("agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_review" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcAgentEvent),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -5196,7 +5331,7 @@ impl RpcServerFrame {
 		let decode: fn(Value) -> Result<Self, serde_json::Error> = match value.get("type").and_then(Value::as_str) {
 			Some("response") => |value| serde_json::from_value(value).map(Self::Response),
 			Some("host_tool_call" | "host_tool_cancel" | "host_uri_request" | "host_uri_cancel") => |value| serde_json::from_value(value).map(Self::RpcHostRequest),
-			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
+			Some("ready" | "prompt_result" | "session_settled" | "extension_error" | "extension_ui_request" | "available_commands_update" | "subagent_lifecycle" | "subagent_progress" | "subagent_event" | "live_phase" | "live_levels" | "live_transcript" | "live_end" | "dictation_state" | "dictation_transcript" | "dictation_end" | "btw_delta" | "btw_record" | "command_output" | "session_info_update" | "config_update" | "rpc_frame_error" | "agent_start" | "agent_end" | "turn_start" | "turn_end" | "message_start" | "message_update" | "message_end" | "tool_execution_start" | "tool_execution_update" | "tool_stream_update" | "tool_execution_end" | "auto_compaction_start" | "auto_compaction_end" | "manual_compaction_start" | "manual_compaction_end" | "auto_retry_start" | "auto_retry_end" | "cache_warming_start" | "cache_warming_end" | "retry_fallback_applied" | "retry_fallback_succeeded" | "model_changed" | "config_warnings_changed" | "advisor_cost_changed" | "advisor_yielded" | "advisor_review" | "ttsr_triggered" | "todo_reminder" | "todo_auto_clear" | "irc_message" | "notice" | "thinking_level_changed" | "goal_updated" | "queue_update") => |value| serde_json::from_value(value).map(Self::RpcNotification),
 			_ => |value| Ok(Self::Unknown(value)),
 		};
 		decode(value)
@@ -5315,6 +5450,8 @@ pub struct GoalParams {
 	pub objective: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub token_budget: Option<i64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub checks: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5928,6 +6065,132 @@ impl AssistantErrorEventReason {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GoalAcceptanceSource {
+	#[serde(rename = "objective")]
+	Objective,
+	#[serde(rename = "user")]
+	User,
+	#[serde(rename = "agent")]
+	Agent,
+}
+
+impl GoalAcceptanceSource {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Objective => "objective",
+			Self::User => "user",
+			Self::Agent => "agent",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GoalVerifierResultVerdict {
+	#[serde(rename = "pass")]
+	Pass,
+	#[serde(rename = "fail")]
+	Fail,
+	#[serde(rename = "error")]
+	Error,
+	#[serde(rename = "off")]
+	Off,
+}
+
+impl GoalVerifierResultVerdict {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Pass => "pass",
+			Self::Fail => "fail",
+			Self::Error => "error",
+			Self::Off => "off",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GoalCompletionSettingsVerifier {
+	#[serde(rename = "required")]
+	Required,
+	#[serde(rename = "off")]
+	Off,
+}
+
+impl GoalCompletionSettingsVerifier {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Required => "required",
+			Self::Off => "off",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GoalCompletionSettingsUserAcceptance {
+	#[serde(rename = "interactive")]
+	Interactive,
+	#[serde(rename = "always")]
+	Always,
+	#[serde(rename = "off")]
+	Off,
+}
+
+impl GoalCompletionSettingsUserAcceptance {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Interactive => "interactive",
+			Self::Always => "always",
+			Self::Off => "off",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GoalCompletionAttemptOutcome {
+	#[serde(rename = "complete")]
+	Complete,
+	#[serde(rename = "refused")]
+	Refused,
+}
+
+impl GoalCompletionAttemptOutcome {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Complete => "complete",
+			Self::Refused => "refused",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GoalCompletionAttemptAcceptance {
+	#[serde(rename = "accepted")]
+	Accepted,
+	#[serde(rename = "rejected")]
+	Rejected,
+	#[serde(rename = "off")]
+	Off,
+	#[serde(rename = "no-ui")]
+	NoUi,
+}
+
+impl GoalCompletionAttemptAcceptance {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Accepted => "accepted",
+			Self::Rejected => "rejected",
+			Self::Off => "off",
+			Self::NoUi => "no-ui",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GoalModeStateMode {
 	#[serde(rename = "active")]
 	Active,
@@ -5980,6 +6243,51 @@ impl LogoutAccountType {
 		match self {
 			Self::ApiKey => "api_key",
 			Self::Oauth => "oauth",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AdvisorReviewEventPhase {
+	#[serde(rename = "start")]
+	Start,
+	#[serde(rename = "end")]
+	End,
+}
+
+impl AdvisorReviewEventPhase {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Start => "start",
+			Self::End => "end",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AdvisorReviewEventOutcome {
+	#[serde(rename = "clean")]
+	Clean,
+	#[serde(rename = "continuing")]
+	Continuing,
+	#[serde(rename = "notes")]
+	Notes,
+	#[serde(rename = "unchecked")]
+	Unchecked,
+	#[serde(rename = "revised_unchecked")]
+	RevisedUnchecked,
+}
+
+impl AdvisorReviewEventOutcome {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Clean => "clean",
+			Self::Continuing => "continuing",
+			Self::Notes => "notes",
+			Self::Unchecked => "unchecked",
+			Self::RevisedUnchecked => "revised_unchecked",
 		}
 	}
 }
@@ -6444,6 +6752,8 @@ pub struct GoalCommand {
 	pub objective: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub token_budget: Option<i64>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub checks: Option<Vec<String>>,
 }
 
 impl Command for GoalCommand {

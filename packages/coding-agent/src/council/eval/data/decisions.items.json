@@ -1,0 +1,632 @@
+[
+	{
+		"id": "D01",
+		"date": "2026-10-06",
+		"domain": "work",
+		"question": "Synthetic decision 1: which plan should the team pick for the lumef tetaz scenario?",
+		"options": [
+			"Plan A: gakik pamed mumas",
+			"Plan B: tisug manam peduv",
+			"Plan C: zarul gepuf belul",
+			"Plan D: pifil bipen namib"
+		],
+		"yuriOptionIndex": 2,
+		"knownAtDecision": "Known before deciding: ganek gamik gesop megob bulis modor.",
+		"proposer": "user"
+	},
+	{
+		"id": "D02",
+		"date": "2026-08-31",
+		"domain": "tech",
+		"question": "Synthetic decision 2: which plan should the team pick for the likov mikel scenario?",
+		"options": [
+			"Plan A: vadaz midof vefan",
+			"Plan B: ferun mugug badot",
+			"Plan C: nekez mikin namud",
+			"Plan D: fukim bobov tuleb",
+			"Plan E: zilik tutop mokam"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: sonib nivon lubol sakop kogil selik.",
+		"proposer": "user"
+	},
+	{
+		"id": "D03",
+		"date": "2026-09-21",
+		"domain": "tech",
+		"question": "Synthetic decision 3: which plan should the team pick for the kuvuk lagob scenario?",
+		"options": [
+			"Plan A: mekar nitek tadik",
+			"Plan B: serim luput danil",
+			"Plan C: ranig momet satev"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: benat razuk nepom vatav nuzit ladal.",
+		"proposer": "user"
+	},
+	{
+		"id": "D04",
+		"date": "2026-10-16",
+		"domain": "work",
+		"question": "Synthetic decision 4: which plan should the team pick for the befol gupus scenario?",
+		"options": [
+			"Plan A: mepiz gefas rasat",
+			"Plan B: vofok lemav lusog",
+			"Plan C: kulit nateb gitos"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: fozed rovar linen morom fesof nutok.",
+		"proposer": "user"
+	},
+	{
+		"id": "D05",
+		"date": "2026-10-28",
+		"domain": "tech",
+		"question": "Synthetic decision 5: which plan should the team pick for the nibep pifan scenario?",
+		"options": [
+			"Plan A: kenap punis mutop",
+			"Plan B: timem lefag delel"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: zamub dekur vodon zifir lufol povil.",
+		"proposer": "user"
+	},
+	{
+		"id": "D06",
+		"date": "2026-08-13",
+		"domain": "work",
+		"question": "Synthetic decision 6: which plan should the team pick for the sizum vanin scenario?",
+		"options": [
+			"Plan A: pirub tilal banad",
+			"Plan B: kasum bevus fonag"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: venut bapol fofin nukel tumif pegev.",
+		"proposer": "user"
+	},
+	{
+		"id": "D07",
+		"date": "2026-10-12",
+		"domain": "work",
+		"question": "Synthetic decision 7: which plan should the team pick for the rifel sipam scenario?",
+		"options": [
+			"Plan A: sibap sogub ponat",
+			"Plan B: poteg vebek gipib"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: zifot zepuk vupun gapit ropus sofut.",
+		"proposer": "user"
+	},
+	{
+		"id": "D08",
+		"date": "2026-10-27",
+		"domain": "personal",
+		"question": "Synthetic decision 8: which plan should the team pick for the nadom taden scenario?",
+		"options": [
+			"Plan A: fufin fofat purur",
+			"Plan B: gunuv fodos nutov"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: motif guzur filuf temem fabop nomop.",
+		"proposer": "user"
+	},
+	{
+		"id": "D09",
+		"date": "2026-09-20",
+		"domain": "tech",
+		"question": "Synthetic decision 9: which plan should the team pick for the kokak ridun scenario?",
+		"options": [
+			"Plan A: betur sonil sepus",
+			"Plan B: pifop poruv tofep"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: vefav vodag nagak butiz memef daruz.",
+		"proposer": "user"
+	},
+	{
+		"id": "D10",
+		"date": "2026-09-29",
+		"domain": "work",
+		"question": "Synthetic decision 10: which plan should the team pick for the dunud kevir scenario?",
+		"options": [
+			"Plan A: dufir tarim lineg",
+			"Plan B: tegef togeg mabof"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: bikup zusap volas foduf derep bupiv.",
+		"proposer": "user"
+	},
+	{
+		"id": "D11",
+		"date": "2026-08-31",
+		"domain": "personal",
+		"question": "Synthetic decision 11: which plan should the team pick for the lupoz pagoz scenario?",
+		"options": [
+			"Plan A: bapuz gedep miriv",
+			"Plan B: rutuf vafob reraf"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: nevaf naper kuzam sules tuniz ranoz.",
+		"proposer": "user"
+	},
+	{
+		"id": "D12",
+		"date": "2026-09-10",
+		"domain": "work",
+		"question": "Synthetic decision 12: which plan should the team pick for the vateb rafom scenario?",
+		"options": [
+			"Plan A: zabum lebar birik",
+			"Plan B: soted luseb sifeg"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: sorat fogel vitel ranir dogod sasiv.",
+		"proposer": "user"
+	},
+	{
+		"id": "D13",
+		"date": "2026-08-12",
+		"domain": "work",
+		"question": "Synthetic decision 13: which plan should the team pick for the soded tuzof scenario?",
+		"options": [
+			"Plan A: mukum somam lagov",
+			"Plan B: sorog rogol pegim",
+			"Plan C: sudez sopus riret"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: pesen nilum pinuf bemed bibup tepun.",
+		"proposer": "user"
+	},
+	{
+		"id": "D14",
+		"date": "2026-10-08",
+		"domain": "personal",
+		"question": "Synthetic decision 14: which plan should the team pick for the gefak lulud scenario?",
+		"options": [
+			"Plan A: buvif ranom derid",
+			"Plan B: kiban komap lareg",
+			"Plan C: libum nifog tidum"
+		],
+		"yuriOptionIndex": 2,
+		"knownAtDecision": "Known before deciding: subik saluk kevik kepel sekis paluk.",
+		"proposer": "user"
+	},
+	{
+		"id": "D15",
+		"date": "2026-09-25",
+		"domain": "tech",
+		"question": "Synthetic decision 15: which plan should the team pick for the bizek divus scenario?",
+		"options": [
+			"Plan A: zadub govif davul",
+			"Plan B: nenid tilim gefiz"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: bopir zumak gavob minep visak gober.",
+		"proposer": "user"
+	},
+	{
+		"id": "D16",
+		"date": "2026-10-02",
+		"domain": "tech",
+		"question": "Synthetic decision 16: which plan should the team pick for the mobim kelal scenario?",
+		"options": [
+			"Plan A: fegop fovev velus",
+			"Plan B: furin kufot kunun"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: dobaf fituv zibag zamef pofak zuvab.",
+		"proposer": "user"
+	},
+	{
+		"id": "D17",
+		"date": "2026-09-11",
+		"domain": "work",
+		"question": "Synthetic decision 17: which plan should the team pick for the fepub kubep scenario?",
+		"options": [
+			"Plan A: bevil pofaz nopan",
+			"Plan B: vanot vanup suged"
+		],
+		"yuriOptionIndex": 0,
+		"knownAtDecision": "Known before deciding: vedot ropot lumod palop zalup duvut.",
+		"proposer": "user"
+	},
+	{
+		"id": "D18",
+		"date": "2026-09-18",
+		"domain": "work",
+		"question": "Synthetic decision 18: which plan should the team pick for the sitap fupam scenario?",
+		"options": [
+			"Plan A: tefat duzop nifon",
+			"Plan B: zaleb fifal pumir"
+		],
+		"yuriOptionIndex": 0,
+		"knownAtDecision": "Known before deciding: guser nerul losuk sebep pasum guguk.",
+		"proposer": "user"
+	},
+	{
+		"id": "D19",
+		"date": "2026-09-21",
+		"domain": "work",
+		"question": "Synthetic decision 19: which plan should the team pick for the feduv kuzif scenario?",
+		"options": [
+			"Plan A: kulok detir sebov",
+			"Plan B: nonuk timib bukov"
+		],
+		"yuriOptionIndex": 0,
+		"knownAtDecision": "Known before deciding: bokam lesup gediz gagiz sarob fonop.",
+		"proposer": "user"
+	},
+	{
+		"id": "D20",
+		"date": "2026-09-08",
+		"domain": "work",
+		"question": "Synthetic decision 20: which plan should the team pick for the datas mefep scenario?",
+		"options": [
+			"Plan A: bugiv tozip titok",
+			"Plan B: visud ninof fepad"
+		],
+		"yuriOptionIndex": 0,
+		"knownAtDecision": "Known before deciding: gurig nipum dezof putod mitid gumes.",
+		"proposer": "user"
+	},
+	{
+		"id": "D21",
+		"date": "2026-06-19",
+		"domain": "work",
+		"question": "Synthetic decision 21: which plan should the team pick for the gupok ninan scenario?",
+		"options": [
+			"Plan A: rolov genen dimuz",
+			"Plan B: novut mufal runak"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: zevoz luteb nanoz kotiz tazod lezef.",
+		"proposer": "user"
+	},
+	{
+		"id": "D22",
+		"date": "2026-09-16",
+		"domain": "work",
+		"question": "Synthetic decision 22: which plan should the team pick for the parov konug scenario?",
+		"options": [
+			"Plan A: govig bekus rimib",
+			"Plan B: notop zasut putub"
+		],
+		"yuriOptionIndex": 0,
+		"knownAtDecision": "Known before deciding: lipur zigol desik zesit diver fuzur.",
+		"proposer": "user"
+	},
+	{
+		"id": "D23",
+		"date": "2026-09-21",
+		"domain": "work",
+		"question": "Synthetic decision 23: which plan should the team pick for the nubiv pasul scenario?",
+		"options": [
+			"Plan A: kabak diser dipap",
+			"Plan B: sugin babob tupal"
+		],
+		"yuriOptionIndex": 0,
+		"knownAtDecision": "Known before deciding: nupid kelap koded kiboz vipek vepul.",
+		"proposer": "user"
+	},
+	{
+		"id": "D24",
+		"date": "2026-09-30",
+		"domain": "work",
+		"question": "Synthetic decision 24: which plan should the team pick for the nizeb lufet scenario?",
+		"options": [
+			"Plan A: luren fumib dakod",
+			"Plan B: visor sopot nakim"
+		],
+		"yuriOptionIndex": 0,
+		"knownAtDecision": "Known before deciding: godiz pafad tuluf kipop barul fobat.",
+		"proposer": "user"
+	},
+	{
+		"id": "D25",
+		"date": "2026-10-08",
+		"domain": "work",
+		"question": "Synthetic decision 25: which plan should the team pick for the denev mumat scenario?",
+		"options": [
+			"Plan A: ragat gadag bofig",
+			"Plan B: lavaf bifat neran",
+			"Plan C: mikam pemim dunun",
+			"Plan D: mafof gafod mapav"
+		],
+		"yuriOptionIndex": 0,
+		"knownAtDecision": "Known before deciding: ferim zapif dupum simoz suzik tifed.",
+		"proposer": "user"
+	},
+	{
+		"id": "D26",
+		"date": "2026-10-21",
+		"domain": "tech",
+		"question": "Synthetic decision 26: which plan should the team pick for the ravus borir scenario?",
+		"options": [
+			"Plan A: tenaz dagam lamob",
+			"Plan B: bumev keret vatob",
+			"Plan C: gavam dupom gezal",
+			"Plan D: pulof pabor nezop"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: salit kosob tamit nedom pikez neles.",
+		"proposer": "user"
+	},
+	{
+		"id": "D27",
+		"date": "2026-10-28",
+		"domain": "tech",
+		"question": "Synthetic decision 27: which plan should the team pick for the katag vakik scenario?",
+		"options": [
+			"Plan A: kotud pafoz bipoz",
+			"Plan B: nezun sesal pizod"
+		],
+		"yuriOptionIndex": 0,
+		"knownAtDecision": "Known before deciding: lelez kamof rozob zined ronuk kibeg.",
+		"proposer": "user"
+	},
+	{
+		"id": "D28",
+		"date": "2026-10-30",
+		"domain": "tech",
+		"question": "Synthetic decision 28: which plan should the team pick for the vifur sudan scenario?",
+		"options": [
+			"Plan A: kudud finur lifim",
+			"Plan B: vedet rozom dalud",
+			"Plan C: sebam revot visos",
+			"Plan D: dofun nipip loguz",
+			"Plan E: dagar zonig deran"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: zuset nikev lamag pezob vefuf rozim.",
+		"proposer": "user"
+	},
+	{
+		"id": "D29",
+		"date": "2026-08-12",
+		"domain": "work",
+		"question": "Synthetic decision 29: which plan should the team pick for the gimud dokep scenario?",
+		"options": [
+			"Plan A: lopel galid siror",
+			"Plan B: finud semin kuzor"
+		],
+		"yuriOptionIndex": 0,
+		"knownAtDecision": "Known before deciding: nitam nedon puloz figov sobis lalib.",
+		"proposer": "user"
+	},
+	{
+		"id": "D30",
+		"date": "2026-08-13",
+		"domain": "work",
+		"question": "Synthetic decision 30: which plan should the team pick for the buzuf kovel scenario?",
+		"options": [
+			"Plan A: sodum pufep seful",
+			"Plan B: lanir gusus vonor",
+			"Plan C: rirar dezir pegam"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: tuzuz vulil nosev dofem gatil totum.",
+		"proposer": "user"
+	},
+	{
+		"id": "D31",
+		"date": "2026-10-27",
+		"domain": "tech",
+		"question": "Synthetic decision 31: which plan should the team pick for the linos nigen scenario?",
+		"options": [
+			"Plan A: lakil sukif dolub",
+			"Plan B: rasad saneb lutid",
+			"Plan C: dolik fedap vumet"
+		],
+		"yuriOptionIndex": 0,
+		"knownAtDecision": "Known before deciding: konom buzut dunim nozam dilis vativ.",
+		"proposer": "user"
+	},
+	{
+		"id": "D32",
+		"date": "2026-10-26",
+		"domain": "tech",
+		"question": "Synthetic decision 32: which plan should the team pick for the zoben gegap scenario?",
+		"options": [
+			"Plan A: falan padug tumes",
+			"Plan B: demof sokeg remes"
+		],
+		"yuriOptionIndex": 0,
+		"knownAtDecision": "Known before deciding: pesif pivis gipop befov lasin rukut.",
+		"proposer": "user"
+	},
+	{
+		"id": "D33",
+		"date": "2026-09-01",
+		"domain": "tech",
+		"question": "Synthetic decision 33: which plan should the team pick for the rimef kesig scenario?",
+		"options": [
+			"Plan A: burer fonok rogap",
+			"Plan B: kozun sopuv bunid"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: selip bodip kadav kazos mifip bopit.",
+		"proposer": "user"
+	},
+	{
+		"id": "D34",
+		"date": "2026-09-05",
+		"domain": "tech",
+		"question": "Synthetic decision 34: which plan should the team pick for the rulob taten scenario?",
+		"options": [
+			"Plan A: biref sutud safip",
+			"Plan B: murar suvof rimit"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: tasom salup tozaf goven migub kafel.",
+		"proposer": "user"
+	},
+	{
+		"id": "D35",
+		"date": "2026-10-02",
+		"domain": "tech",
+		"question": "Synthetic decision 35: which plan should the team pick for the golom kuzev scenario?",
+		"options": [
+			"Plan A: bisep favib busot",
+			"Plan B: veteb vamev furam"
+		],
+		"yuriOptionIndex": 0,
+		"knownAtDecision": "Known before deciding: vizig bosaf paseg polaf rolud kirav.",
+		"proposer": "user"
+	},
+	{
+		"id": "D36",
+		"date": "2026-10-09",
+		"domain": "tech",
+		"question": "Synthetic decision 36: which plan should the team pick for the bebid kamod scenario?",
+		"options": [
+			"Plan A: komul marid lepir",
+			"Plan B: vizef nokaz saseg"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: vozer sifel dobod roraf godif bemuf.",
+		"proposer": "user"
+	},
+	{
+		"id": "D37",
+		"date": "2026-10-09",
+		"domain": "tech",
+		"question": "Synthetic decision 37: which plan should the team pick for the gokut guten scenario?",
+		"options": [
+			"Plan A: sirim monug zakiv",
+			"Plan B: donen nedat gutid"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: bituz kakak pizom rusum bemin lozop.",
+		"proposer": "user"
+	},
+	{
+		"id": "D38",
+		"date": "2026-10-08",
+		"domain": "work",
+		"question": "Synthetic decision 38: which plan should the team pick for the makik runen scenario?",
+		"options": [
+			"Plan A: kufet vedus fuvup",
+			"Plan B: zamav muvit zebup"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: veran ponaf vovev temur mazav nodog.",
+		"proposer": "user"
+	},
+	{
+		"id": "D39",
+		"date": "2026-10-09",
+		"domain": "tech",
+		"question": "Synthetic decision 39: which plan should the team pick for the susub doduv scenario?",
+		"options": [
+			"Plan A: vavas gatif sopug",
+			"Plan B: gazon fufov mifam"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: zepis defen kukaf zosef pisad desit.",
+		"proposer": "user"
+	},
+	{
+		"id": "D40",
+		"date": "2026-10-12",
+		"domain": "personal",
+		"question": "Synthetic decision 40: which plan should the team pick for the fakil zomam scenario?",
+		"options": [
+			"Plan A: sopol zafez zasor",
+			"Plan B: ridev buluf lusak"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: mepas venen fovit kukam gurib vonud.",
+		"proposer": "user"
+	},
+	{
+		"id": "D41",
+		"date": "2026-09-29",
+		"domain": "personal",
+		"question": "Synthetic decision 41: which plan should the team pick for the tutit katig scenario?",
+		"options": [
+			"Plan A: visek kakal guduz",
+			"Plan B: bodet fepoz lugep"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: dizag melaz zobaf dosaz gasis segip.",
+		"proposer": "user"
+	},
+	{
+		"id": "D42",
+		"date": "2026-09-25",
+		"domain": "work",
+		"question": "Synthetic decision 42: which plan should the team pick for the zomab kutum scenario?",
+		"options": [
+			"Plan A: rapar puvug vakok",
+			"Plan B: belel rufes medap"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: tagiz manok gokul bosum tufad limal.",
+		"proposer": "user"
+	},
+	{
+		"id": "D43",
+		"date": "2026-10-01",
+		"domain": "work",
+		"question": "Synthetic decision 43: which plan should the team pick for the rikip makuz scenario?",
+		"options": [
+			"Plan A: muzob lozap peped",
+			"Plan B: zikem rubot gasak",
+			"Plan C: katon fepam rafob"
+		],
+		"yuriOptionIndex": 0,
+		"knownAtDecision": "Known before deciding: zugor dufep lonak tofur sigig deled.",
+		"proposer": "user"
+	},
+	{
+		"id": "D44",
+		"date": "2026-10-15",
+		"domain": "work",
+		"question": "Synthetic decision 44: which plan should the team pick for the tobuk pinam scenario?",
+		"options": [
+			"Plan A: minip didop mogel",
+			"Plan B: bakev kekas femak"
+		],
+		"yuriOptionIndex": 0,
+		"knownAtDecision": "Known before deciding: kibeb tatuk zekak tezod dezoz viget.",
+		"proposer": "user"
+	},
+	{
+		"id": "D45",
+		"date": "2026-10-12",
+		"domain": "work",
+		"question": "Synthetic decision 45: which plan should the team pick for the ralik ganog scenario?",
+		"options": [
+			"Plan A: pabem kesus rapet",
+			"Plan B: dades sofuv bupis"
+		],
+		"yuriOptionIndex": 0,
+		"knownAtDecision": "Known before deciding: nukap zuzer fufod leban rekuf geger.",
+		"proposer": "user"
+	},
+	{
+		"id": "D46",
+		"date": "2026-10-05",
+		"domain": "work",
+		"question": "Synthetic decision 46: which plan should the team pick for the sasuf panab scenario?",
+		"options": [
+			"Plan A: pilez zofot subar",
+			"Plan B: kodog nenas berog"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: futez nizul begem ripis kudod rituv.",
+		"proposer": "user"
+	},
+	{
+		"id": "D47",
+		"date": "2026-10-01",
+		"domain": "work",
+		"question": "Synthetic decision 47: which plan should the team pick for the zizel tasuf scenario?",
+		"options": [
+			"Plan A: zosuf zetik pofig",
+			"Plan B: zores ruler ketas"
+		],
+		"yuriOptionIndex": 1,
+		"knownAtDecision": "Known before deciding: lurop bines pumot tozis zalan ritis.",
+		"proposer": "user"
+	}
+]

@@ -47,7 +47,7 @@ function transcriptWith(messages: AgentMessage[]): SessionContext {
 		serviceTier: undefined,
 		models: {},
 		injectedTtsrRules: [],
-		mode: "none",
+		modes: { base: { id: "none" }, overlays: {} },
 	};
 }
 
@@ -61,6 +61,7 @@ function makeRenderCtx(transcript: SessionContext): { ctx: InteractiveModeContex
 		pendingBashComponents: [],
 		pendingPythonComponents: [],
 		transcriptMessageComponents: new WeakMap(),
+		advisorReviewStates: new WeakMap(),
 		pendingTools: new Map(),
 		statusLine: { invalidate: vi.fn() },
 		updateEditorBorderColor: vi.fn(),

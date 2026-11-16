@@ -26,6 +26,9 @@ import type {
 	AuthCredentialEntry,
 	AuthCredentialSnapshot,
 	AuthCredentialSnapshotEntry,
+	AuthDiscoveryBinding,
+	AuthDiscoveryPublication,
+	AuthDiscoveryResolution,
 	AuthPeekOptions,
 	AuthSource,
 	AuthSourceOptions,
@@ -35,10 +38,13 @@ import type {
 	Context,
 	ClientUsageReport,
 	ClientUsageSummary,
+	CredentialAvailability,
+	CredentialAvailabilityOptions,
 	CredentialDisabledEvent,
 	CredentialHealthResult,
 	CredentialRotation,
 	DisabledCredentialSummary,
+	HasSiblingCredentialOptions,
 	InvalidateCredentialMatchingOptions,
 	ListResetCreditsOptions,
 	MarkUsageLimitOptions,
@@ -72,6 +78,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import type { ModelRefreshStrategy } from "@oh-my-pi/pi-catalog/model-manager";
 import type {
+	ModelRegistryApiKeyOptions,
 	ModelRegistryMirrorBatch,
 	ModelRegistryMirrorChange,
 	ModelRegistryMirrorInputs,
@@ -111,6 +118,8 @@ export interface ProviderAuthAvailability {
 	readonly keyless: boolean;
 	/** Without a stored OAuth credential no session has an OAuth account (`oauth.identity`, `usage.ingestHeaders`). */
 	readonly oauth: boolean;
+	readonly discoveryBinding?: AuthDiscoveryBinding;
+	readonly discoveryPublication?: AuthDiscoveryPublication;
 }
 
 /** Provider → {@link ProviderAuthAvailability}, for every provider main reports at once. */
@@ -173,6 +182,15 @@ export type AuthStorageProtocol = {
 		ResolvedApiKey | undefined
 	>;
 	"keys.peek": RpcMethod<[provider: string, options?: AuthPeekOptions], string | undefined>;
+	"keys.peekWithBinding": RpcMethod<
+		[provider: string, options?: AuthPeekOptions],
+		AuthDiscoveryResolution | undefined
+	>;
+	"keys.getWithBinding": RpcMethod<
+		[provider: string, sessionId?: string, options?: AuthApiKeyOptions],
+		AuthDiscoveryResolution | undefined
+	>;
+	"keys.invalidateDiscovery": RpcMethod<[provider?: string, options?: { commandsOnly?: boolean }], void>;
 	/** `keys.source` with another than the default `env` mode (the availability table holds the default). */
 	"keys.source": RpcMethod<[provider: string, options?: AuthSourceOptions], AuthSource | undefined>;
 	/**
@@ -188,7 +206,14 @@ export type AuthStorageProtocol = {
 	"keys.setConfig": RpcMethod<[provider: string, apiKeyConfig: string, options?: { fallback?: boolean }], void>;
 	"keys.removeConfig": RpcMethod<[provider: string], void>;
 	"keys.clearConfig": RpcMethod<[], void>;
-	"keys.setResolver": RpcMethod<[resolver: (config: string) => Promise<string | undefined>], void>;
+	"keys.setResolver": RpcMethod<
+		[
+			resolver: (config: string) => Promise<string | undefined>,
+			invalidate?: (config: string) => void,
+			readResolvedCommand?: (config: string) => Promise<string | undefined>,
+		],
+		void
+	>;
 	"keys.resolver": RpcMethod<
 		[provider: string, options?: { sessionId?: string; baseUrl?: string; modelId?: string }],
 		ApiKeyResolver
@@ -252,7 +277,10 @@ export type AuthStorageProtocol = {
 
 	"health.model": RpcMethod<[provider: Provider, options: ModelUsageHealthOptions], ModelUsageHealth>;
 	"health.check": RpcMethod<[options?: WireCheckCredentialsOptions], CredentialHealthResult[]>;
-
+	"health.availability": RpcMethod<
+		[provider: Provider, options?: CredentialAvailabilityOptions],
+		CredentialAvailability
+	>;
 	"limits.markReached": RpcMethod<
 		[provider: string, sessionId: string | undefined, options?: MarkUsageLimitOptions],
 		UsageLimitMarkResult
@@ -263,6 +291,10 @@ export type AuthStorageProtocol = {
 	>;
 	"limits.invalidateMatching": RpcMethod<
 		[provider: string, apiKey: string, options?: InvalidateCredentialMatchingOptions],
+		boolean
+	>;
+	"limits.hasSibling": RpcMethod<
+		[provider: string, sessionId: string | undefined, options?: HasSiblingCredentialOptions],
 		boolean
 	>;
 
@@ -353,6 +385,8 @@ export interface WireMirrorBatch extends Omit<ModelRegistryMirrorBatch, "changes
 /** What a worker needs to build its mirror of a main-thread `ModelRegistry`. */
 export interface ModelRegistryMirrorWire extends ModelRegistryMirrorInputs {
 	readonly authStorage: AuthStorage;
+	/** Absent on older owners; model-bound key requests must then fail closed. */
+	readonly catalogAuthorityVersion?: number;
 	/** Main's runtime state at subscription; later batches go to the subscribed listener. */
 	readonly snapshot: WireMirrorBatch;
 }
@@ -362,6 +396,10 @@ export type ModelRegistryProtocol = {
 	/** Sync: subscribe `listener` to main's change batches (until the worker exits) and return the mirror's inputs. */
 	mirror: RpcMethod<[listener: (batch: WireMirrorBatch) => void], ModelRegistryMirrorWire>;
 	invalidateCommandConfigs: RpcMethod<[provider?: string], void>;
+	getApiKeyWithCredentialForProvider: RpcMethod<
+		[provider: string, sessionId?: string, options?: ModelRegistryApiKeyOptions],
+		ResolvedApiKey | undefined
+	>;
 	refresh: RpcMethod<[strategy: ModelRefreshStrategy, options?: ModelRegistryRefreshOptions], void>;
 	refreshProvider: RpcMethod<
 		[providerId: string, strategy: ModelRefreshStrategy, options?: ModelRegistryRefreshOptions],
@@ -377,6 +415,9 @@ export type ModelRegistryProtocol = {
 	awaitBackgroundRefresh: RpcMethod<[], void>;
 	refreshIfStale: RpcMethod<[], boolean>;
 	awaitInitialBackgroundRefresh: RpcMethod<[signal?: AbortSignal], void>;
+	suppressSelector: RpcMethod<[selector: string, untilMs: number], void>;
+	clearSuppressedSelector: RpcMethod<[selector: string], void>;
+	clearSuppressedSelectors: RpcMethod<[], void>;
 };
 
 /** Slow-mode hook options on the wire: `lowPriority()` is read by the caller at call time. */

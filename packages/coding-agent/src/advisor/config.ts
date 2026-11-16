@@ -57,6 +57,7 @@ export interface DiscoveredAdvisors {
 }
 
 const reviewIntervalSchema = type("1 <= number.integer <= 9007199254740991");
+const maxToolCallsSchema = type("1 <= number.integer <= 9007199254740991");
 const syncBacklogSchema = type.enumerated(...ADVISOR_SYNC_BACKLOG_MODES);
 const sessionScopeSchema = type.enumerated(...ADVISOR_SESSION_SCOPES);
 const syncBacklogEntrySchema = type.enumerated(...ADVISOR_SYNC_BACKLOG_MODES, 1, 3, 5);
@@ -80,6 +81,7 @@ const advisorEntrySchema = type({
 	"maxNotesPerUpdate?": "number",
 	"scope?": sessionScopeSchema,
 	"includeReasoning?": "boolean",
+	"maxToolCalls?": maxToolCallsSchema,
 });
 
 type AdvisorYamlEntry = typeof advisorEntrySchema.infer;
@@ -256,6 +258,7 @@ export async function discoverAdvisorConfigs(cwd: string, agentDir?: string): Pr
 				enabled: entry.enabled,
 				scope: entry.scope,
 				includeReasoning: entry.includeReasoning,
+				maxToolCalls: entry.maxToolCalls,
 				instructions: entryInstructions,
 			});
 		}
@@ -346,6 +349,7 @@ export async function loadWatchdogConfigFile(filePath: string): Promise<Watchdog
 		}
 		if (a.scope !== undefined) advisor.scope = a.scope;
 		if (a.includeReasoning !== undefined) advisor.includeReasoning = a.includeReasoning;
+		if (a.maxToolCalls !== undefined) advisor.maxToolCalls = a.maxToolCalls;
 		return advisor;
 	});
 	const doc: WatchdogConfigDoc = { advisors };
@@ -435,6 +439,10 @@ export function serializeWatchdogConfig(doc: WatchdogConfigDoc): string {
 			}
 			if (advisor.includeReasoning !== undefined) {
 				lines.push(`    includeReasoning: ${advisor.includeReasoning}`);
+			}
+			if (advisor.maxToolCalls !== undefined) {
+				maxToolCallsSchema.assert(advisor.maxToolCalls);
+				lines.push(`    maxToolCalls: ${advisor.maxToolCalls}`);
 			}
 		}
 	}

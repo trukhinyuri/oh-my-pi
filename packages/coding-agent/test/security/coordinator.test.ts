@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test, vi 
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { streamSimple } from "@oh-my-pi/pi-ai";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { type AuthCredentialStore, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import {
@@ -23,6 +24,7 @@ import {
 	SecurityStore,
 } from "../../src/security";
 import { SessionManager } from "../../src/session/session-manager";
+import * as settingsStream from "../../src/session/settings-stream-fn";
 
 const MOCK_SOURCE_ID = "security-coordinator-test";
 let temporaryRoot = "";
@@ -64,6 +66,33 @@ beforeAll(async () => {
 	const account = authStorage.oauth.accounts("openai-codex")[0];
 	if (!account) throw new Error("expected fixture OAuth account");
 	credentialId = account.credentialId;
+	// Requests are checked against the catalog authority, which refuses a selector the
+	// registry does not publish. Configure the scripted model's selector on the stored
+	// OAuth account so the scan session's prompt preflight sees a published model.
+	const mockShape = createMockModel({ id: "security-mock", provider: "openai-codex" });
+	await Bun.write(
+		path.join(registryRoot, "models.yml"),
+		JSON.stringify({
+			providers: {
+				"openai-codex": {
+					baseUrl: mockShape.baseUrl,
+					api: "openai-codex-responses",
+					auth: "oauth",
+					models: [
+						{
+							id: mockShape.id,
+							name: mockShape.name,
+							reasoning: mockShape.reasoning,
+							input: mockShape.input,
+							cost: mockShape.cost,
+							contextWindow: mockShape.contextWindow,
+							maxTokens: mockShape.maxTokens,
+						},
+					],
+				},
+			},
+		}),
+	);
 	modelRegistry = new ModelRegistry(authStorage, path.join(registryRoot, "models.yml"));
 });
 
@@ -120,6 +149,19 @@ function coordinatorWithMockSession(responses: MockResponseSource, handler?: Moc
 		responses,
 		handler,
 	});
+	// security-reviewer workers resolve the selector from the registry, which publishes a
+	// configured row rather than this instance; serve every request for it from the script.
+	const realSettingsStream = settingsStream.createSettingsAwareStreamFn;
+	vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockImplementation((streamSettings, base, slowMode) =>
+		realSettingsStream(
+			streamSettings,
+			(model, context, options) =>
+				model.provider === mock.provider && model.id === mock.id
+					? mock.stream(model, context, options)
+					: (base ?? streamSimple)(model, context, options),
+			slowMode,
+		),
+	);
 	const coordinator = new SecurityCoordinator(
 		{
 			cwd: repositoryRoot,

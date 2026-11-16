@@ -1,6 +1,6 @@
 import { rm } from "node:fs/promises";
 import * as path from "node:path";
-import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { type ApiKeyResolver, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { Mnemopi } from "@oh-my-pi/pi-mnemopi";
@@ -8,8 +8,10 @@ import type { MnemopiLlmCompleteOptions } from "@oh-my-pi/pi-mnemopi/core/runtim
 import type * as MnemopiDiagnoseNs from "@oh-my-pi/pi-mnemopi/diagnose";
 import type { DiagnosticSummary } from "@oh-my-pi/pi-mnemopi/diagnose";
 import { logger, prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { createPolicyCompletion } from "../auto-thinking/completion";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { getModelPresetExecutionScope, modelPresetRequestTier } from "../config/model-preset-execution";
 import { roleCandidatePool } from "../config/model-roles";
 import { resolveRoleChain } from "../config/model-resolver";
 import { type JudgmentUsageLedger, journalJudgmentUsage } from "../judgment";
@@ -105,10 +107,10 @@ async function installMnemopiState(
 	const previous = setMnemopiSessionState(session, state);
 	await previous?.dispose();
 	try {
-		state.attachSessionListeners();
 		// Promote age-eligible working memory to episodic before the session's
 		// first write can TTL-trim unconsolidated retain/learn rows (#10770).
-		state.promoteEligibleWorkingMemory();
+		await state.promoteEligibleWorkingMemory();
+		state.attachSessionListeners();
 		return state;
 	} catch (error) {
 		setMnemopiSessionState(session, undefined);
@@ -293,7 +295,12 @@ export const mnemopiBackend: MemoryBackend = {
 			return { backend: "mnemopi", query, count: 0, items: [], message: "Search aborted." };
 		}
 		const limit = clampLimit(options?.limit);
-		const results = (await primary.recallResultsScoped(query)).slice(0, limit);
+		const results = (
+			await primary.recallResultsScoped(query, options?.signal).catch(error => {
+				if (options?.signal?.aborted) return [];
+				throw error;
+			})
+		).slice(0, limit);
 		if (options?.signal?.aborted) {
 			return { backend: "mnemopi", query, count: 0, items: [], message: "Search aborted." };
 		}
@@ -321,7 +328,7 @@ export const mnemopiBackend: MemoryBackend = {
 		if (!content) return { backend: "mnemopi", stored: 0, message: "Memory content is empty." };
 		let id: string;
 		try {
-			id = primary.rememberScoped(content, {
+			id = await primary.rememberScoped(content, {
 				source: input.source || "coding-agent-memory-command",
 				importance: normalizeImportance(input.importance),
 				metadata: {
@@ -518,10 +525,18 @@ async function openrouterKeyResolver(
 	sessionId: string,
 	baseUrl: string | undefined,
 ): Promise<ApiKeyResolver | undefined> {
-	if (baseUrl !== undefined && !hostMatchesUrl(baseUrl, "openrouter")) return undefined;
-	const key = await modelRegistry.getApiKeyForProvider("openrouter", sessionId);
-	if (key === undefined || key === "") return undefined;
-	return modelRegistry.resolver("openrouter", { sessionId });
+	// Local ONNX embeddings have no OpenRouter credential. In particular, do not
+	// let an unrelated provider/model-preset policy abort backend startup.
+	if (baseUrl === undefined || !hostMatchesUrl(baseUrl, "openrouter")) return undefined;
+	try {
+		const key = await modelRegistry.getApiKeyForProvider("openrouter", sessionId);
+		if (key === undefined || key === "") return undefined;
+		return modelRegistry.resolver("openrouter", { sessionId });
+	} catch {
+		// Embeddings are best-effort; an unrelated auth/preset failure must not
+		// make the whole memory backend inert.
+		return undefined;
+	}
 }
 
 async function resolveMnemopiProviderOptions(
@@ -597,7 +612,10 @@ async function resolveMnemopiProviderOptions(
 					)
 				: [];
 		};
-		const primary = resolveCandidates()[0]?.model;
+		const scope = getModelPresetExecutionScope(settings);
+		const primary = resolveCandidates().find(
+			({ model }) => !scope?.active || scope.allowsModel(model, "memory"),
+		)?.model;
 		if (!primary) {
 			logger.warn("Mnemopi: llmMode=smol but no memory model resolved; continuing without LLM.");
 			return base;
@@ -615,11 +633,19 @@ async function resolveMnemopiProviderOptions(
 						? AbortSignal.timeout(opts.timeout)
 						: undefined,
 			};
+			let admitted = false;
 
 			for (const { model, thinkingLevel } of resolveCandidates()) {
 				if (signal?.aborted) return null;
 				if (cfgOffline.get(settings) && session.model?.provider !== model.provider) continue;
+				// A backend outlives preset switches; never attempt an old, now-denied
+				// candidate or warn about an expected policy exclusion on every recall.
+				const activeScope = getModelPresetExecutionScope(settings);
+				if (activeScope?.active && !activeScope.allowsModel(model, "memory")) continue;
+				admitted = true;
 				try {
+					// Throws when the active policy denies the model; a local candidate never reaches the chat admission below.
+					modelPresetRequestTier(modelRegistry, model);
 					if (model.api === "local-inference") {
 						// The tiny worker may download its runtime or model on first use.
 						if (cfgOffline.get(settings)) continue;
@@ -646,15 +672,27 @@ async function resolveMnemopiProviderOptions(
 						});
 						continue;
 					}
-					// `auto` has no per-request classifier here, so it sends no effort, like an omitted suffix.
+					// Without a policy `auto` has no classifier here and sends no effort, like an omitted suffix.
 					const level = concreteThinkingLevel(thinkingLevel);
+					const minTokens = model.reasoning ? 16384 : 4096;
+					const modelMaxTokens = model.maxTokens ?? 0;
+					const effectiveMaxTokens =
+						modelMaxTokens > 0
+							? Math.min(modelMaxTokens, Math.max(opts?.maxTokens ?? 0, minTokens))
+							: Math.max(opts?.maxTokens ?? 0, minTokens);
+					const completeAdmitted = createPolicyCompletion({
+						registry: modelRegistry,
+						settings,
+						role: "memory",
+						onUsage,
+					});
 					const message = await retryTransientCompletion(
 						() => {
 							if (cfgOffline.get(settings) && session.model?.provider !== model.provider) {
 								throw new Error("Memory model provider differs from the active session provider");
 							}
 							return withLoopPhase("mnemopi.extract", () =>
-								completeSimple(
+								completeAdmitted(
 									model,
 									{
 										...(request.systemPrompt ? { systemPrompt: [request.systemPrompt] } : {}),
@@ -663,7 +701,7 @@ async function resolveMnemopiProviderOptions(
 									{
 										apiKey: modelRegistry.resolver(model, sessionId),
 										sessionId,
-										maxTokens: opts?.maxTokens,
+										maxTokens: effectiveMaxTokens,
 										temperature: opts?.temperature,
 										reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
 										disableReasoning: shouldDisableReasoning(level) ? true : undefined,
@@ -694,7 +732,7 @@ async function resolveMnemopiProviderOptions(
 						});
 						continue;
 					}
-					return message.content
+					const text = message.content
 						.filter(
 							(block): block is Extract<(typeof message.content)[number], { type: "text" }> =>
 								block.type === "text",
@@ -702,6 +740,14 @@ async function resolveMnemopiProviderOptions(
 						.map(block => block.text)
 						.join("\n")
 						.trim();
+					if (message.stopReason === "length" && text.length === 0) {
+						logger.warn(
+							"Mnemopi: memory completion model hit output token limit with no text output; trying the next configured fallback.",
+							{ provider: model.provider, model: model.id },
+						);
+						continue;
+					}
+					return text;
 				} catch (error) {
 					if (signal?.aborted) return null;
 					logger.warn("Mnemopi: memory completion model threw; trying the next configured fallback.", {
@@ -710,6 +756,9 @@ async function resolveMnemopiProviderOptions(
 						error: error instanceof Error ? error.message : String(error),
 					});
 				}
+			}
+			if (!admitted) {
+				logger.warn("Mnemopi: no captured memory model is allowed by the active policy; continuing without LLM.");
 			}
 			return null;
 		};

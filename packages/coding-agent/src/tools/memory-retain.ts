@@ -5,6 +5,7 @@ import { prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config";
 import retainDescription from "../prompts/tools/retain.md" with { type: "text" };
 import type { ToolSession } from ".";
+import { getOrInitializeMnemopiSessionState } from "./mnemopi-state";
 
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -64,11 +65,11 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 	async execute(toolCallId: string, params: MemoryRetainParams): Promise<AgentToolResult<MemoryRetainDetails>> {
 		const backend = cfgMemoryBackend.get(this.session.settings);
 		if (backend === "mnemopi") {
-			const state = this.session.getMnemopiSessionState?.();
+			const state = await getOrInitializeMnemopiSessionState(this.session);
 			if (!state) {
 				throw new Error("Mnemopi backend is not initialised for this session.");
 			}
-			return withLoopPhase("mnemopi.retain", () => {
+			return withLoopPhase("mnemopi.retain", async () => {
 				// Resolve the global bank first, so an unsupported scoping mode rejects the batch before any item is stored.
 				const globalTarget = params.items.some(item => item.scope === "global")
 					? state.getGlobalRetainTarget()
@@ -81,7 +82,7 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 				for (const [index, item] of params.items.entries()) {
 					let id: string;
 					try {
-						id = state.rememberScoped(
+						id = await state.rememberScoped(
 							item.content,
 							{
 								source: "coding-agent-retain",

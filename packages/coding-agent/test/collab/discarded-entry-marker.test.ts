@@ -6,6 +6,7 @@ import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { assistantDiscardIdentity } from "@oh-my-pi/pi-coding-agent/session/assistant-discard";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 function makeHostContext(manager: SessionManager): InteractiveModeContext {
@@ -59,7 +60,16 @@ describe("discarded entry branch replication", () => {
 			stopReason: "stop",
 			timestamp: Date.now(),
 		});
-		await manager.discardEntryDurably(discardedId);
+		const failed = manager.getBranch().find(entry => entry.id === discardedId);
+		if (failed?.type !== "message" || failed.message.role !== "assistant") throw new Error("Expected failed turn");
+		expect(
+			await manager.appendAssistantDiscardBoundary({
+				entryId: discardedId,
+				identity: assistantDiscardIdentity(failed.message),
+				isCurrent: () => true,
+				canStage: () => true,
+			}),
+		).toBe(true);
 		const markerId = manager.getBranch().at(-1)?.id;
 		if (!markerId) throw new Error("Expected a durable branch marker");
 		const reminderId = manager.appendMessage({ role: "developer", content: "retry", timestamp: Date.now() });

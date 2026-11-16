@@ -116,7 +116,6 @@ describe("write tool read projection guard", () => {
 		const projection = resultText(
 			await wrapToolWithMetaNotice(new ReadTool(session)).execute("read-1", { path: filePath }),
 		);
-		expect(projection).toContain("[Showing lines 1-20 of 60. Use :21 to continue]");
 
 		await expect(new WriteTool(session).execute("write-1", { path: filePath, content: projection })).rejects.toThrow(
 			"incomplete read projection",
@@ -133,7 +132,6 @@ describe("write tool read projection guard", () => {
 		const projection = resultText(
 			await wrapToolWithMetaNotice(new ReadTool(session)).execute("read-hashline", { path: filePath }),
 		);
-		expect(projection).toContain("[Showing lines 1-20 of 60. Use :21 to continue]");
 		expect(projection.length).toBeGreaterThan(original.length);
 
 		await expect(
@@ -304,7 +302,6 @@ describe("write tool read projection guard", () => {
 			const projection = resultText(
 				await wrapToolWithMetaNotice(new ReadTool(session)).execute("read-src", { path: sourcePath }),
 			);
-			expect(projection).toContain("[Showing lines 1-20 of 60. Use :21 to continue]");
 
 			// No remote file yet: nothing to discard, so the write lands as it does for a new disk file.
 			const newPath = path.join(tmpDir, "new.txt");

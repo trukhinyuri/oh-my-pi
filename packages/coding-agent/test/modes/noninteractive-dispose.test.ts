@@ -46,6 +46,7 @@ describe("print mode disposes the session before terminating", () => {
 			// previous turn's outcome when every input was consumed locally.
 			prompt: async () => {},
 			state: { messages: [errorMsg] },
+			messages: [errorMsg],
 			getLastAssistantMessage: () => errorMsg,
 			disableStopTimeTodoReminders: () => {},
 			prepareForHeadlessAdvisorDrain: () => {},
@@ -129,6 +130,7 @@ describe("print mode disposes the session before terminating", () => {
 				onPersistenceError: () => () => {},
 				onPersistenceNotice: () => () => {},
 			},
+			messages: [abortedMsg],
 			getLastAssistantMessage: () => abortedMsg,
 			disableStopTimeTodoReminders: () => {},
 			prepareForHeadlessAdvisorDrain: () => {},

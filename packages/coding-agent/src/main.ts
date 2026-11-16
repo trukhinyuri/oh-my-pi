@@ -9,7 +9,7 @@ import * as os from "node:os";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
-import { ensureSqliteLockShim, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
+import { ensureSqliteLockShim, isEnoent, isEnotdir, withTimeout } from "@oh-my-pi/pi-utils";
 import {
 	APP_NAME,
 	directoryIsMissing,
@@ -99,7 +99,7 @@ import {
 } from "./modes/startup-composer";
 import { ensureTheme, initTheme, stopThemeWatcher } from "@oh-my-pi/pi-tui/theme";
 import type { SubmittedUserInput } from "./modes/types";
-import { createWarpEventBridgeExtension } from "./modes/warp-events";
+import { createWarpEventBridgeExtension, isWarpCliAgentProtocolActive } from "./modes/warp-events";
 import { AgentLifecycleManager } from "./registry/agent-lifecycle";
 import {
 	type CreateAgentSessionOptions,
@@ -200,7 +200,8 @@ import {
 	cfgSessionWarnCost,
 	cfgSessionWorktreeScope,
 } from "./session/settings";
-import { cfgDisabledProviders, cfgEnabledModels } from "./config/model-settings";
+import { cfgDisabledProviders, cfgEnabledModels, cfgModelPreset } from "./config/model-settings";
+import { getModelPreset } from "./config/model-presets";
 import { cfgTaskAgentIdleTtlMs } from "./task/settings";
 import { cfgSkillsIncludeSkills } from "./extensibility/settings";
 import { cfgWorkspaceAdditionalDirectories } from "./session/context-settings";
@@ -439,8 +440,9 @@ export async function submitInteractiveInput(
 		| "optimisticSkillMessagePending"
 		| "restoreDroppedPrompt"
 	> &
-		Partial<Pick<InteractiveMode, "loopPrompt" | "pauseLoop">>,
-	session: Pick<AgentSession, "buildUserSkillPrompt" | "prompt" | "promptCustomMessage" | "resume" | "isStreaming">,
+		Partial<Pick<InteractiveMode, "loopPrompt" | "pauseLoop" | "showWarning" | "isKnownSlashCommand">>,
+	session: Pick<AgentSession, "buildUserSkillPrompt" | "prompt" | "promptCustomMessage" | "resume" | "isStreaming"> &
+		Partial<Pick<AgentSession, "skillsSettings" | "promptTemplates">>,
 	input: SubmittedUserInput,
 ): Promise<void> {
 	if (input.cancelled) {
@@ -469,6 +471,9 @@ export async function submitInteractiveInput(
 			skillCommands: mode.skillCommands,
 			session,
 			showError: mode.showError.bind(mode),
+			showWarning: (message: string) => mode.showWarning?.(message),
+			// Without a command lookup no bare alias can prove it shadows nothing, so aliases stay off.
+			isKnownSlashCommand: (text: string) => mode.isKnownSlashCommand?.(text) ?? true,
 			renderOptimisticSkillMessage: mode.renderOptimisticSkillMessage.bind(mode),
 			clearOptimisticSkillMessage: mode.clearOptimisticSkillMessage.bind(mode),
 			restoreDroppedPrompt: mode.restoreDroppedPrompt.bind(mode),
@@ -871,6 +876,9 @@ async function runInteractiveMode(
 		}
 	}
 	mode.settleStartupRun();
+
+	// A resumed conversation that ended on a finished turn gets the prediction a live turn would have.
+	mode.eventController.composerPrediction.catchUp();
 
 	while (true) {
 		const input = await mode.getUserInput();
@@ -1524,6 +1532,8 @@ export async function buildSessionOptions(
 	// configured assignment so explicit prewalk role targets still resolve
 	// against the value that existed when the CLI was invoked.
 	const preModelOverrideDefaultRole = activeSettings.getModelRole("default");
+	const presetName = cfgModelPreset.get(activeSettings);
+	const startupPreset = presetName ? getModelPreset(activeSettings, presetName) : undefined;
 	// True when a configured `default` role was deliberately left unresolved for
 	// createAgentSession's post-extension re-resolution (issue #6694); the
 	// scoped thinking-level seed below must be deferred along with the model.
@@ -1589,6 +1599,16 @@ export async function buildSessionOptions(
 				options.thinkingLevel = resolved.thinkingLevel;
 			}
 		}
+	} else if (
+		!restoringSession &&
+		!sessionManager?.getBranch().length &&
+		!((parsed.models?.length ?? 0) > 0) &&
+		startupPreset?.kind === "found" &&
+		startupPreset.preset.modelRoles.default
+	) {
+		// Main's scope still reflects the previous global roles. Keep automatic selection
+		// automatic: the SDK captures the named preset before resolving its own default/fallback.
+		deferredDefaultRole = true;
 	} else if (scopedModels.length > 0 && !restoringSession) {
 		const remembered = activeSettings.getModelRole("default");
 		if (remembered) {
@@ -1825,6 +1845,13 @@ interface RunRootCommandDependencies {
 	forceSetupWizard?: boolean;
 }
 const DEFAULT_RUN_ROOT_DEPENDENCIES: RunRootCommandDependencies = {};
+
+/**
+ * Longest a print-mode exit waits for the model-catalog refresh the run started at its
+ * first model response. A run that exits first leaves the model cache unwritten, and the
+ * next run fetches the catalog again.
+ */
+const PRINT_MODE_MODEL_REFRESH_EXIT_WAIT_MS = 3_000;
 
 /**
  * Settle the session's dispose promise without letting a failure the caller has
@@ -2349,6 +2376,20 @@ export async function runRootCommand(
 			}
 		}
 
+		// `--restore` assumes the session's last process is gone and goes on with
+		// its cut-off turn. While another live omp process still writes the
+		// session, that turn may still be running there: going on with it here
+		// would run it a second time, in a sibling file, beside the live one.
+		// Refused before anything is written, as a session move is.
+		if (parsedArgs.restore && sessionManager?.isWrittenByAnotherProcess()) {
+			exitForSessionResolutionError(
+				new SessionResolutionError(
+					`Cannot restore session "${sessionManager.getSessionFile()}": another live omp process still writes it, so its turn may still be running there. Nothing was changed.`,
+					"Close the session in the other omp process, then run --restore again.",
+				),
+			);
+		}
+
 		for (const continuation of resumedContinuations) {
 			const notice = formatSessionContinuationNotice(continuation);
 			if (isInteractive) notifs.push({ kind: "warn", message: notice });
@@ -2407,6 +2448,10 @@ export async function runRootCommand(
 			options.authStorage = authStorage;
 			options.modelRegistry = modelRegistry;
 			options.hasUI = isInteractive || mode === "rpc-ui";
+			// Print and rpc sessions defer discovery like the TUI: their first turn waits for the
+			// whole discovery chain (print mode also takes its readiness barrier after it), so the
+			// turn's tool set is unchanged while startup no longer blocks on the MCP startup window.
+			options.deferMCPDiscovery = true;
 			options.allowSessionModelFallback = isInteractive;
 			options.settingsApproval = isInteractive;
 			options.tuiTranscript = isInteractive;
@@ -2460,13 +2505,16 @@ export async function runRootCommand(
 		}
 
 		const createAgentSessionImpl = deps.createAgentSession ?? createAgentSession;
+		// Print mode (`-p`, `--mode json`) is the single-shot runner below; RPC and ACP serve requests.
+		const isPrintMode = !isInteractive && (mode === "text" || mode === "json");
 		const createSession = async (options: CreateAgentSessionOptions): Promise<CreateAgentSessionResult> => {
 			const result = await logger.time("createAgentSession", createAgentSessionImpl, options);
 			// Kick off background model discovery only after createAgentSession finishes its parallel
 			// discovery arms; running these concurrently contends for the event loop and stretches
-			// every parallel arm by ~30ms. Interactive startup defers it further, behind the first
-			// frame (see `startDeferredStartupWork`), for the same reason.
-			if (!isInteractive) modelRegistry.refreshInBackground();
+			// every parallel arm by ~30ms. For the same reason interactive startup defers it behind
+			// the first frame (see `startDeferredStartupWork`) and print mode behind its first model
+			// request (`runPrintMode`).
+			if (!isInteractive && !isPrintMode) modelRegistry.refreshInBackground();
 			return result;
 		};
 
@@ -2510,7 +2558,8 @@ export async function runRootCommand(
 			// string-flag value such as `--target @notes.md` is the flag's value, not a
 			// file — and the same result is handed to createAgentSession via
 			// `preloadedExtensions` so the discovery work is not repeated.
-			if (isInteractive && !parsedArgs.trustedExtensions?.length) {
+			// An inactive bridge has no transport, so it is not installed at all.
+			if (isInteractive && !parsedArgs.trustedExtensions?.length && isWarpCliAgentProtocolActive()) {
 				// Top-level only: subagents, `/tan` forks, and worker threads never inherit the bridge.
 				startupTopLevelExtensions = sessionOptions.topLevelExtensions = [
 					...(sessionOptions.topLevelExtensions ?? []),
@@ -2647,7 +2696,10 @@ export async function runRootCommand(
 				subagentEventBus,
 				preloadedExtensions: extensionsResult,
 				deferredExtensionPaths: extensionsResult.deferredPaths,
-				// Validation waits for background refresh and the first interactive frame.
+				// Validated once the background refresh is in flight, so selectors it
+				// may still supply defer instead of warning; interactive mode also
+				// waits for the first frame (`startDeferredStartupWork`), print mode
+				// for its first model response.
 				deferRetryFallbackValidation: true,
 			};
 			let createdSession: CreateAgentSessionResult;
@@ -2680,7 +2732,7 @@ export async function runRootCommand(
 				mcpManager,
 				startBackgroundModelDiscovery,
 			} = createdSession;
-			if (!isInteractive) session.validateRetryFallbackChains();
+			if (!isInteractive && !isPrintMode) session.validateRetryFallbackChains();
 
 			const sessionToolNames = session.getAllToolNames();
 			try {
@@ -2774,6 +2826,15 @@ export async function runRootCommand(
 					);
 				}
 			};
+			// Non-interactive sessions started the background refresh in createSession.
+			// Re-resolve the scope once it settles so RPC hosts cycle the discovered
+			// models, and so selectors discovery never supplied are reported then
+			// (startup defers them while their provider's discovery is pending).
+			if (!isInteractive && configuredScope.length > 0) {
+				void rebuildScopedModelsAfterDiscovery(session, parsedArgs, modelRegistry, settingsInstance).catch(error =>
+					logger.warn("Scoped model rebuild after discovery failed", { error: String(error) }),
+				);
+			}
 			session.setScopedModelsRefresher(async () => {
 				await rebuildScopedModels(session, parsedArgs, modelRegistry, settingsInstance);
 			});
@@ -2781,18 +2842,17 @@ export async function runRootCommand(
 
 			if (modelFallbackMessage) {
 				notifs.push({ kind: "warn", message: modelFallbackMessage });
-				// Non-interactive runs have no notification surface: a model that still
-				// started in place of the requested one is reported on stderr, keeping
-				// structured stdout clean. A run with no model reports it below.
-				if (!isInteractive && session.model) {
-					process.stderr.write(`${chalk.yellow(`Warning: ${modelFallbackMessage}`)}\n`);
-				}
 			}
 
 			const modelRegistryError = modelRegistry.getError();
 			for (const warning of modelRegistry.drainConfigWarnings()) {
 				if (isInteractive) notifs.push({ kind: "warn", message: warning });
 				else process.stderr.write(`${chalk.yellow(`Warning: ${warning}`)}\n`);
+			}
+			// Headless modes have no startup notifications; without a model the
+			// message is reported as an error below.
+			if (!isInteractive && session.model && modelFallbackMessage) {
+				process.stderr.write(`${chalk.yellow(`Warning: ${modelFallbackMessage}`)}\n`);
 			}
 			if (modelRegistryError) {
 				notifs.push({ kind: "error", message: modelRegistryError.message });
@@ -2843,6 +2903,7 @@ export async function runRootCommand(
 			}
 
 			if (mode === "rpc" || mode === "rpc-ui" || isInteractive) {
+				session.enableWakesAfterTurn();
 				// Long-lived hosts apply on-disk config edits (config.yml, project
 				// settings, `--config` overlays) live. No-op unless this is the
 				// persisting process-global instance.
@@ -2932,7 +2993,24 @@ export async function runRootCommand(
 					planYolo: parsedArgs.planYolo,
 					mcpManager,
 					deadline: sessionOptions.deadline,
+					startDeferredStartupWork: () => {
+						modelRegistry.refreshInBackground();
+						session.validateRetryFallbackChains();
+					},
 				});
+				// A short run can end before that refresh has written the model cache. Wait for
+				// it, bounded, so a stalled discovery request cannot hold the exit.
+				await logger
+					.time("print:awaitModelRefresh", () =>
+						withTimeout(
+							modelRegistry.awaitBackgroundRefresh(),
+							PRINT_MODE_MODEL_REFRESH_EXIT_WAIT_MS,
+							"Timed out waiting for the model-catalog refresh",
+						),
+					)
+					.catch(error =>
+						logger.warn("Print mode exits before the model-catalog refresh settled", { error: String(error) }),
+					);
 				if ($env.PI_TIMING) {
 					logger.printTimings();
 				}

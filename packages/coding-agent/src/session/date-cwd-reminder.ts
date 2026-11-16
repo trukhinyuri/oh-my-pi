@@ -153,6 +153,22 @@ export function isDateCwdReminderControl(message: Message): boolean {
 	return reminderControls.has(message);
 }
 
+/**
+ * End of a source-message prefix in the injector's transformed message space.
+ * A reminder control belongs to the preceding source turn (its journal anchor),
+ * not the following turn: when compaction removes that anchor the injector
+ * stops replaying the control. Include every trailing anchored control in the
+ * summarized prefix, so the retained partition is exactly what replays later.
+ */
+export function findDateCwdReminderPrefixCut(messages: readonly Message[], sourcePrefixLength: number): number {
+	let cut = 0;
+	for (let counted = 0; cut < messages.length && counted < sourcePrefixLength; cut++) {
+		if (!isDateCwdReminderControl(messages[cut]!)) counted++;
+	}
+	while (cut < messages.length && isDateCwdReminderControl(messages[cut]!)) cut++;
+	return cut;
+}
+
 function createReminderControl(reminder: string): Message {
 	const control: Message = { role: "developer", content: reminder, synthetic: true, timestamp: Date.now() };
 	reminderControls.add(control);

@@ -70,12 +70,13 @@ export function shortenHashes(message: string): string {
 }
 
 /**
- * Middle-truncate cleaned text, preserving 2/3 of the available space from the
- * head and 1/3 from the tail. The omission marker counts toward the bound.
+ * Middle-truncate cleaned text to `maxChars`, preserving 2/3 of the available
+ * space from the head and 1/3 from the tail. The omission marker counts toward
+ * the bound.
  */
-export function truncateTinyMessage(message: string): string {
-	if (message.length <= MAX_TINY_MESSAGE_CHARS) return message;
-	let omitted = message.length - MAX_TINY_MESSAGE_CHARS;
+export function truncateTinyMessage(message: string, maxChars: number = MAX_TINY_MESSAGE_CHARS): string {
+	if (message.length <= maxChars) return message;
+	let omitted = message.length - maxChars;
 	let marker = "";
 	let headChars = 0;
 	let tailChars = 0;
@@ -83,7 +84,7 @@ export function truncateTinyMessage(message: string): string {
 	// only the decimal digit count can change.
 	for (let pass = 0; pass < 2; pass++) {
 		marker = `\n[… ${omitted} chars omitted …]\n`;
-		const keptChars = Math.max(0, MAX_TINY_MESSAGE_CHARS - marker.length);
+		const keptChars = Math.max(0, maxChars - marker.length);
 		headChars = Math.ceil((keptChars * 2) / 3);
 		tailChars = keptChars - headChars;
 		omitted = message.length - headChars - tailChars;
@@ -129,9 +130,9 @@ export function cleanTinyMessage(message: string): string {
 	return collapseWhitespace(shortenHashes(stripXmlBlocks(windowEdges(fenceStripped, CLEAN_WINDOW_EDGE_CHARS))));
 }
 
-/** Apply the shared tiny-model cleanup and middle-truncation policy. */
-export function preprocessTinyMessage(message: string): string {
-	return truncateTinyMessage(cleanTinyMessage(message));
+/** Apply the shared tiny-model cleanup and middle-truncation policy, bounded to `maxChars`. */
+export function preprocessTinyMessage(message: string, maxChars: number = MAX_TINY_MESSAGE_CHARS): string {
+	return truncateTinyMessage(cleanTinyMessage(message), maxChars);
 }
 
 /** Envelope produced by {@link formatTitleConversationContext}. Anchored to both

@@ -12,6 +12,7 @@ import { renderTerminalOutputIsolated } from "./terminal-output-worker-client";
 import type { ToolSession } from "../tools";
 import { resolveToCwd } from "../tools/path-utils";
 import { isSharedBrowserDaemonName } from "../tools/browser/shared-daemon";
+import { compileRegexWithInlineFlags } from "../utils/regex-inline-flags";
 
 import { cfgLaunchEnabled, cfgLaunchPersist } from "../tools/settings";
 
@@ -238,9 +239,11 @@ export async function startService(
 	if (ready && !ready.log && ready.port === undefined) throw new ToolError("ready requires log or port");
 	if (ready?.log) {
 		try {
-			new RegExp(ready.log, "u");
+			compileRegexWithInlineFlags(ready.log, "u");
 		} catch (error) {
-			throw new ToolError(`Invalid readiness regex: ${error instanceof Error ? error.message : String(error)}`);
+			throw new ToolError(
+				`Invalid readiness regex: ${error instanceof Error ? error.message : String(error)}\nready.log is a JavaScript RegExp (u flag); a leading (?i), (?m) or (?s) sets that flag.`,
+			);
 		}
 	}
 	const shell = session.settings.getShellConfig();

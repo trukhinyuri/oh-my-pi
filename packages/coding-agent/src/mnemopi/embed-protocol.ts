@@ -15,8 +15,12 @@ import type { SharedWorkerControl, SharedWorkerPong } from "../subprocess/shared
 export const MNEMOPI_EMBED_SOCKET_ENV = "OMP_MNEMOPI_EMBED_SOCKET";
 /** Env var naming the model the shared server serves (process title and logs). */
 export const MNEMOPI_EMBED_MODEL_ENV = "OMP_MNEMOPI_EMBED_MODEL";
+/** Env var carrying the canonical cache directory the shared server and its child use. */
+export const MNEMOPI_EMBED_CACHE_DIR_ENV = "OMP_MNEMOPI_EMBED_CACHE_DIR";
 /** Env var carrying the launch tag the server echoes in `pong`, so a server from another omp version is replaced. */
 export const MNEMOPI_EMBED_TAG_ENV = "OMP_MNEMOPI_EMBED_TAG";
+/** Wire-protocol identity for the shared embedding server; bump only on breaking wire changes so compatible builds reuse the live server. */
+export const MNEMOPI_EMBED_PROTOCOL_TAG = "mnemopi-embed-v1";
 /** Env var overriding the idle exit window (milliseconds); for tests. */
 export const MNEMOPI_EMBED_IDLE_MS_ENV = "OMP_MNEMOPI_EMBED_IDLE_MS";
 /** Idle window (nothing in flight, no request received) after which the server exits and the model's memory is freed. */

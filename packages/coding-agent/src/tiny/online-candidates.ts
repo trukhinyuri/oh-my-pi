@@ -9,7 +9,7 @@ import {
 	resolveRetryFallbackChainKey,
 } from "../session/retry-fallback-chains";
 
-import { cfgRetryFallbackChains, cfgRetryModelFallback } from "../session/settings";
+import { cfgRetryModelFallback } from "../session/settings";
 
 /** Role-resolved model used by online tiny tasks (auto-thinking, titles). */
 export interface OnlineTinyCandidate {
@@ -33,6 +33,7 @@ function createFallbackContext(
 ): RetryFallbackResolutionContext {
 	return {
 		chains,
+		fallbackTargetsOnly: settings.getRetryFallbackPolicy() !== undefined,
 		getModelRole: role => settings.getModelRole(role),
 		modelLookup: {
 			find: (provider, id) => availableModels.find(model => model.provider === provider && model.id === id),
@@ -141,7 +142,7 @@ export function collectOnlineTinyCandidates(
 	}
 	if (!fallbackEnabled) return out;
 
-	const configuredChains = cfgRetryFallbackChains.get(settings);
+	const configuredChains = settings.getRetryFallbackChains();
 	if (!configuredChains || typeof configuredChains !== "object") return out;
 
 	const context = createFallbackContext(
@@ -187,7 +188,7 @@ export function expandOnlineTinyModelFallbacks(
 	const out: OnlineTinyCandidate[] = [{ role: "current", model }];
 	if (cfgRetryModelFallback.get(settings) === false) return [model];
 
-	const configuredChains = cfgRetryFallbackChains.get(settings);
+	const configuredChains = settings.getRetryFallbackChains();
 	if (!configuredChains || typeof configuredChains !== "object") return [model];
 
 	const chains = role ? expandDefaultRetryFallbackChains(configuredChains, [role]) : configuredChains;

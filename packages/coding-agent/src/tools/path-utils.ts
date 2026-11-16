@@ -13,6 +13,7 @@ import {
 	isEnoent,
 	isEnotdir,
 	isRecord,
+	isUnboundedWalkRoot,
 	isWsl,
 	stripWindowsExtendedLengthPathPrefix,
 	windowsPathToWslMount,
@@ -1401,6 +1402,8 @@ async function findUniqueWorkspaceSuffixWithGlob(
 	signal: AbortSignal | undefined,
 	globImpl: typeof glob,
 ): Promise<{ absolutePath: string; displayPath: string } | null> {
+	if (isFilesystemSourcePath(rawPath) || rawPath.startsWith("~") || isUnboundedWalkRoot(cwd)) return null;
+
 	const normalized = rawPath.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/+$/, "");
 	if (!normalized) return null;
 

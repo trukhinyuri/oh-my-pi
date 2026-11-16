@@ -5,7 +5,6 @@ import {
 	factoryDroidRegistry,
 	resolveFactoryDroidRotation,
 } from "../compat/factory-droid";
-import { hasModelScopedEffortLadder, resolveModelPolicy } from "../compat/resolve";
 import { serverSideFallbackModels } from "../compat/server-side-fallback";
 import type { RequestPolicy } from "../compat/types";
 import { getBundledModel, isGeneratedProvider } from "../models";
@@ -319,13 +318,11 @@ export function buildFactoryDroidModel(
 			: {}),
 		...(options.apiProviders?.length ? { factoryDroidApiProviders: [...options.apiProviders] } : {}),
 	};
-	const resolved = resolveModelPolicy(model);
 	// Only a reviewed per-model ladder counts: the generic fallback ladder is
 	// not a native effort surface.
-	model.thinking =
-		resolved.thinking && hasModelScopedEffortLadder(model)
-			? buildFactoryDroidThinking(resolved.thinking, policy.wire, resolved.request.anthropicThinking)
-			: undefined;
+	model.thinking = policy.thinking
+		? buildFactoryDroidThinking(policy.thinking, policy.wire, policy.anthropicThinking)
+		: undefined;
 	model.reasoning = model.thinking !== undefined;
 	return model;
 }

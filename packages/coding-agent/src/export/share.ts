@@ -324,7 +324,7 @@ function redactShareEntry(
 		case "custom":
 			return { ...entry, data: undefined };
 		case "mode_change":
-			return { ...entry, data: undefined };
+			return { ...entry, data: undefined, modes: undefined };
 		case "session_init":
 			return {
 				...entry,

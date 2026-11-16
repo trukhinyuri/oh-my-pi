@@ -1557,8 +1557,8 @@ pub fn normalize_role_uia(native: &str) -> String {
 pub fn normalize_role_atspi(native: &str, multiline: bool) -> String {
 	match native.to_ascii_lowercase().as_str() {
 		"push button" | "toggle button" => "button".into(),
-		"entry" | "text" if multiline => "textarea".into(),
-		"entry" | "text" => "textfield".into(),
+		"entry" | "text" | "text box" if multiline => "textarea".into(),
+		"entry" | "text" | "text box" => "textfield".into(),
 		"label" => "statictext".into(),
 		"page tab" => "tab".into(),
 		"page tab list" => "tabgroup".into(),
@@ -3060,6 +3060,8 @@ mod tests {
 			("push button", false, "button"),
 			("toggle button", false, "button"),
 			("entry", false, "textfield"),
+			("text box", false, "textfield"),
+			("text box", true, "textarea"),
 			("text", true, "textarea"),
 			("label", false, "statictext"),
 			("page tab", false, "tab"),

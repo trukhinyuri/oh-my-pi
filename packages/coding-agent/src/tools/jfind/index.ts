@@ -206,6 +206,9 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		} else {
 			out.push(`${hits.length} hit(s) for "${query}"${where} (τ ${threshold.toFixed(2)}), strongest first`);
 		}
+		out.push(
+			"Ranked, non-exhaustive sample; an empty result does not prove absence. For exhaustive matches, use grep with the same pattern and paths.",
+		);
 		if (timeout) {
 			out.push(
 				`partial: timed out after ${formatDuration(FIND_TIMEOUT_MS)} with ${timeout.verified} of ${timeout.passages} passages verified; unverified files may still match. Narrow \`path\` for a complete search.`,

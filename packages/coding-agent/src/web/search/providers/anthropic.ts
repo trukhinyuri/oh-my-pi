@@ -30,7 +30,7 @@ import type { SearchCitation, SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatQuery, parseSearchQuery, type QuerySyntax, type StructuredQuery } from "../query";
 import type { SearchParams } from "./base";
-import { SearchProvider } from "./base";
+import { assertHostedSearchPreset, SearchProvider } from "./base";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
 const DEFAULT_MAX_TOKENS = 4096;
@@ -322,6 +322,7 @@ function parseResponse(response: AnthropicApiResponse): SearchResponse {
  * @throws {Error} If no Anthropic credentials are configured
  */
 export async function searchAnthropic(params: SearchParams): Promise<SearchResponse> {
+	assertHostedSearchPreset(params);
 	const registryResolver = params.modelRegistry.resolver(params.model, params.sessionId);
 	const searchApiKey = params.model.provider === "anthropic" ? $env.ANTHROPIC_SEARCH_API_KEY : undefined;
 	const keyOrResolver: ApiKey = searchApiKey

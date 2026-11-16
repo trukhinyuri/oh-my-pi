@@ -26,7 +26,13 @@
  * version's requests share that session's account pin.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
-import type { SessionRestrictionLease, SessionsApi } from "../auth/types";
+import { parseSessionRestrictionEntry } from "../auth/affinity";
+import {
+	SESSION_RESTRICTION_ALL,
+	SESSION_RESTRICTION_EXCLUDE_PREFIX,
+	type SessionRestrictionLease,
+	type SessionsApi,
+} from "../auth/types";
 import type { Api, Model } from "../types";
 
 /** One scoped client. */
@@ -37,7 +43,12 @@ export interface AuthGatewayClient {
 	tokenSha256: string;
 	/** `provider/id` or `provider/*` grants; absent allows every served model, `[]` none. */
 	models?: readonly string[];
-	/** Provider id → OAuth identity keys the client's requests to that provider may use. */
+	/**
+	 * Provider id → OAuth identity keys the client's requests to that provider
+	 * may use. Strictly an allow-list: the `*` wildcard and `!` exclusion
+	 * entries are rejected, since a remote client must never widen itself to
+	 * every stored account.
+	 */
 	accounts?: Readonly<Record<string, readonly string[]>>;
 }
 
@@ -188,8 +199,18 @@ class ClientScope implements AuthGatewayClientScope {
 			if (provider.length === 0 || provider.trim() !== provider) {
 				throw invalid(`${name}.accounts`, "a provider id must be non-empty with no surrounding whitespace");
 			}
-			if (!keys.every(key => key.length > 0 && key.trim() === key)) {
-				throw invalid(`${name}.accounts`, 'expected identity keys such as "email:you@example.com|org:<org-id>"');
+			for (const key of keys) {
+				if (key === SESSION_RESTRICTION_ALL || key.startsWith(SESSION_RESTRICTION_EXCLUDE_PREFIX)) {
+					throw invalid(
+						`${name}.accounts`,
+						`a client's accounts are an allow-list; "${SESSION_RESTRICTION_ALL}" and "${SESSION_RESTRICTION_EXCLUDE_PREFIX}" entries are not accepted`,
+					);
+				}
+				try {
+					parseSessionRestrictionEntry(key);
+				} catch {
+					throw invalid(`${name}.accounts`, 'expected identity keys such as "email:you@example.com|org:<org-id>"');
+				}
 			}
 			this.#accounts.set(provider, keys);
 		}

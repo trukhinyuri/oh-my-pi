@@ -2,6 +2,7 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import { isProxy } from "node:util/types";
 import {
 	type AgentMessage,
 	type AgentTool,
@@ -28,7 +29,7 @@ import {
 import { addKeyAliases, canonicalKeyId, type KeyId, type Keybinding } from "@oh-my-pi/pi-tui";
 import { KEYBINDINGS, KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import { appApproveKeys, appFollowUpKeys } from "@oh-my-pi/pi-tui/keybinding-matchers";
-import { logger } from "@oh-my-pi/pi-utils";
+import { cloneJsonTree, logger, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { refreshShellConfigCache } from "@oh-my-pi/pi-utils/procmgr";
 import { MAIN_AGENT_RULE_NAME } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
@@ -142,6 +143,7 @@ export interface ToolCallPreflight {
 		toolCallId: string,
 		result: AgentToolResult,
 		context?: AgentToolContext,
+		isError?: boolean,
 	) => Promise<AgentToolResult | undefined> | AgentToolResult | undefined;
 	cancel?: (toolCallId: string) => void;
 }
@@ -185,6 +187,101 @@ function handlerTimeoutForEvent(eventType: string): number {
 
 const EXTENSION_HANDLER_TIMEOUT = Symbol("extensionHandlerTimeout");
 const EXTENSION_HANDLER_ABORTED = Symbol("extensionHandlerAborted");
+
+/**
+ * Copy ordinary history containers without re-copying immutable text/image
+ * strings. Validate the entire graph before using cloneJsonTree: metadata may
+ * contain aliases, cycles, accessors or builtins whose native clone semantics
+ * it does not implement. In those cases clone the WHOLE graph natively, so a
+ * reference shared across messages or a builtin boundary stays shared.
+ */
+function cloneContextHistory(messages: AgentMessage[]): AgentMessage[] {
+	const seen = new WeakSet<object>();
+	const pending: unknown[] = [messages];
+	while (pending.length > 0) {
+		const value = pending.pop();
+		if (typeof value === "function" || typeof value === "symbol") return structuredClone(messages);
+		if (value === null || typeof value !== "object") continue;
+		if (isProxy(value) || seen.has(value)) return structuredClone(messages);
+		seen.add(value);
+		const array = Array.isArray(value);
+		const prototype = Object.getPrototypeOf(value);
+		if (array ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) {
+			return structuredClone(messages);
+		}
+		const keys = Object.keys(value);
+		// Keep sparse/decorated arrays native too: map visits non-enumerable
+		// or inherited indices, whereas structuredClone copies own enumerable keys.
+		if (array && (keys.length !== value.length || Object.getOwnPropertyNames(value).length !== keys.length + 1)) {
+			return structuredClone(messages);
+		}
+		for (const key of keys) {
+			if (
+				array &&
+				(String(Number(key)) !== key ||
+					!Number.isInteger(Number(key)) ||
+					Number(key) < 0 ||
+					Number(key) >= value.length)
+			) {
+				return structuredClone(messages);
+			}
+			const descriptor = Object.getOwnPropertyDescriptor(value, key)!;
+			if (!("value" in descriptor)) return structuredClone(messages);
+			pending.push(descriptor.value);
+		}
+	}
+	try {
+		return cloneJsonTree(messages);
+	} catch {
+		// A deeply nested tree may exceed the JS helper's stack before the
+		// native clone's limit. Do not route that case to shallow fallback.
+		return structuredClone(messages);
+	}
+}
+
+/**
+ * Non-strict `Bun.deepEquals` that ignores symbol-keyed properties and preserves
+ * array length. `structuredClone` drops symbols (stream bookkeeping and
+ * provenance the harness keeps on live messages and their blocks), so a
+ * `context` handler's untouched copy of history differs from the original only
+ * there. Arrays are compared by length and index so a trailing `undefined`
+ * (which JSON serializes as `null`) is never treated as absent; plain objects
+ * ignore `undefined`-valued properties as JSON and non-strict `Bun.deepEquals`
+ * do; any other object is left to `Bun.deepEquals`.
+ */
+function equalIgnoringSymbolKeys(a: unknown, b: unknown): boolean {
+	if (a === b) return true;
+	if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return Bun.deepEquals(a, b);
+	const isArray = Array.isArray(a);
+	if (isArray !== Array.isArray(b)) return false;
+	if (isArray) {
+		const right = b as unknown[];
+		if (a.length !== right.length) return false;
+		for (let index = 0; index < a.length; index++) {
+			if (!equalIgnoringSymbolKeys(a[index], right[index])) return false;
+		}
+		return true;
+	}
+	const prototype = Object.getPrototypeOf(a);
+	const plain = prototype === Object.prototype || prototype === null;
+	if (!plain || Object.getPrototypeOf(b) !== prototype) return Bun.deepEquals(a, b);
+	const left = a as Record<string, unknown>;
+	const right = b as Record<string, unknown>;
+	let definedCount = 0;
+	for (const key in left) {
+		if (!Object.hasOwn(left, key)) continue;
+		const leftValue = left[key];
+		if (leftValue === undefined) continue;
+		definedCount++;
+		const rightValue = right[key];
+		if (rightValue === undefined || !equalIgnoringSymbolKeys(leftValue, rightValue)) return false;
+	}
+	for (const key in right) {
+		if (!Object.hasOwn(right, key)) continue;
+		if (right[key] !== undefined && --definedCount < 0) return false;
+	}
+	return definedCount === 0;
+}
 
 /** Events after which the session file and id may differ from what child shells last saw. */
 const SESSION_IDENTITY_EVENTS: Record<string, true> = {
@@ -793,8 +890,9 @@ export class ExtensionRunner {
 		toolCallId: string,
 		result: AgentToolResult,
 		context?: AgentToolContext,
+		isError?: boolean,
 	): Promise<AgentToolResult | undefined> {
-		return this.#toolCallPreflight?.after?.(toolCallId, result, context);
+		return this.#toolCallPreflight?.after?.(toolCallId, result, context, isError);
 	}
 
 	cancelToolCallPreflight(toolCallId: string): void {
@@ -2493,7 +2591,8 @@ export class ExtensionRunner {
 
 		let currentMessages: AgentMessage[];
 		try {
-			currentMessages = structuredClone(messages);
+			// Share immutable strings, never mutable containers; retain native metadata semantics.
+			currentMessages = withLoopPhase("ext.context-clone", () => cloneContextHistory(messages));
 		} catch {
 			// Messages may contain non-cloneable objects (e.g. in ToolResultMessage.details
 			// or ProviderPayload). Fall back to a shallow array clone — extensions should
@@ -2530,34 +2629,38 @@ export class ExtensionRunner {
 						if (!previousMessage) continue;
 						const historyIndex = getContextHistoryIndex(previousMessage);
 						if (historyIndex === undefined) continue;
-						setContextHistoryIndex(message, historyIndex);
-						if (!Bun.deepEquals(message, previousMessage)) clearContextHistoryIndex(message);
+						if (equalIgnoringSymbolKeys(message, previousMessage)) {
+							setContextHistoryIndex(message, historyIndex);
+						}
 					}
 					currentMessages = nextMessages;
 				}
 			}
 		}
 
-		for (const message of currentMessages) {
+		// A history copy no handler changed goes back as the history object itself,
+		// exactly as with no `context` handler: downstream per-message memos keep
+		// their identity, and the copy is not mistaken for per-call context.
+		const result = currentMessages.map(message => {
 			const historyIndex = getContextHistoryIndex(message);
 			const historyMessage = historyIndex === undefined ? undefined : messages[historyIndex];
-			if (historyMessage && historyIndex !== undefined) setContextHistoryIndex(historyMessage, historyIndex);
-			const unchanged = historyMessage !== undefined && Bun.deepEquals(message, historyMessage);
+			const unchanged = historyMessage !== undefined && equalIgnoringSymbolKeys(message, historyMessage);
 			clearContextHistoryIndex(message);
 			if (historyMessage) clearContextHistoryIndex(historyMessage);
 			if (unchanged) {
 				this.#contextProjections.set(historyMessage, null);
-				continue;
+				return historyMessage;
 			}
 			if (!historyMessage || !this.#isRepeatedProjection(historyMessage, message)) {
 				markPerCallContextMessage(message);
 			}
-		}
+			return message;
+		});
 		for (const message of messages) clearContextHistoryIndex(message);
 		// An aborted handler is skipped and its input kept unchanged. Never hand that
 		// untransformed (possibly unredacted) context back to a caller as if every hook ran.
 		signal?.throwIfAborted();
-		return currentMessages;
+		return result;
 	}
 
 	/**

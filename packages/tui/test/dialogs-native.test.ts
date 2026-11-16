@@ -4,7 +4,7 @@ import { setKeybindings, type Component, type TerminalFrameProvider, type TUI } 
 import { stripVTControlCharacters } from "node:util";
 import { md } from "@oh-my-pi/pi-tui/native/describe";
 import type { DescribeContext, NativeChild, NativeNode, NativeSurfaceProvider } from "@oh-my-pi/pi-tui/native/node";
-import { AskDialogComponent, type ExtensionAskDialogQuestion } from "@oh-my-pi/pi-tui/overlays/ask-dialog";
+import { ASK_ARM_MS, AskDialogComponent, type ExtensionAskDialogQuestion } from "@oh-my-pi/pi-tui/overlays/ask-dialog";
 import { APPROVE_ARM_MS, ApprovalDialogComponent } from "@oh-my-pi/pi-tui/overlays/approval-dialog";
 import { LoginDialogComponent } from "@oh-my-pi/pi-tui/overlays/login-dialog";
 import { PlanReviewOverlay } from "@oh-my-pi/pi-tui/overlays/plan-review-overlay";
@@ -225,33 +225,44 @@ describe("dialogs under a native surface", () => {
 	});
 
 	it("ask: hidden while a draft owns input, Enter stays with the draft and only the hide key restores", () => {
-		let draft = "half-typed";
-		const routed: string[] = [];
-		const dialog = new AskDialogComponent(
-			QUESTIONS,
-			{ onSubmit: vi.fn(), onCancel: vi.fn(), onPrompt: async () => undefined },
-			{
-				inputGuard: {
-					isBlocked: () => draft.length > 0,
-					handleInput: key => routed.push(key),
-					hint: "typing edits your prompt",
+		// The dialog swallows Enter for ASK_ARM_MS after it mounts (an Enter typed
+		// for the composer must neither answer the card nor submit the draft);
+		// this pins the routing once that window has passed.
+		const now = vi.spyOn(performance, "now").mockReturnValue(1_000);
+		try {
+			let draft = "half-typed";
+			const routed: string[] = [];
+			const dialog = new AskDialogComponent(
+				QUESTIONS,
+				{ onSubmit: vi.fn(), onCancel: vi.fn(), onPrompt: async () => undefined },
+				{
+					inputGuard: {
+						isBlocked: () => draft.length > 0,
+						handleInput: key => routed.push(key),
+						hint: "typing edits your prompt",
+					},
 				},
-			},
-		);
-		const line = () => stripVTControlCharacters(dialog.render(200).join("\n"));
+			);
+			const line = () => stripVTControlCharacters(dialog.render(200).join("\n"));
 
-		dialog.handleInput("\x1bh");
-		// A Submit delivered after Hide is stale: it must not hand input to the question.
-		dialog.handleNativeEvent({ type: "action", key: "x", act: "submit", mods: [] });
-		expect(line()).not.toContain("/⏎ show");
-		dialog.handleInput(ENTER);
-		expect(routed).toEqual([ENTER]);
-		expect(dialog.render(200)).toHaveLength(1);
+			dialog.handleInput("\x1bh");
+			// A Submit delivered after Hide is stale: it must not hand input to the question.
+			dialog.handleNativeEvent({ type: "action", key: "x", act: "submit", mods: [] });
+			expect(line()).not.toContain("/⏎ show");
+			dialog.handleInput(ENTER);
+			expect(routed).toEqual([]);
+			now.mockReturnValue(1_000 + ASK_ARM_MS);
+			dialog.handleInput(ENTER);
+			expect(routed).toEqual([ENTER]);
+			expect(dialog.render(200)).toHaveLength(1);
 
-		draft = "";
-		expect(line()).toContain("/⏎ show");
-		dialog.handleInput("\x1bh");
-		expect(dialog.render(200).length).toBeGreaterThan(1);
+			draft = "";
+			expect(line()).toContain("/⏎ show");
+			dialog.handleInput("\x1bh");
+			expect(dialog.render(200).length).toBeGreaterThan(1);
+		} finally {
+			now.mockRestore();
+		}
 	});
 
 	it("approval: Enter and the follow-up chord are ignored until armed; then Enter takes the highlighted choice", () => {

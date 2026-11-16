@@ -12,7 +12,13 @@ import {
 	toolWeight,
 	unknownWeight,
 } from "../../config";
-import { hasCjk, matchesWordForm } from "../../util/regex";
+import { hasCjk, wordFormNeighbors } from "../../util/regex";
+import {
+	cachedEmbeddingVectors,
+	type EmbeddingStampRow,
+	embeddingStampColumns,
+	warmEmbeddingVectors,
+} from "../embedding-vector-cache";
 import { currentEmbeddingModel, embedQuery } from "../embeddings";
 import { mmrRerank } from "../mmr";
 import { type OrchestratedRecallResult, orchestrateRecall } from "../orchestrator";
@@ -304,12 +310,9 @@ function lexicalGroupRelevance(queryGroups: readonly (readonly string[])[], cont
 		if (group.some(token => contentTokens.has(token) || (hasCjk(token) && cjkContent?.includes(token)))) {
 			matched += 1;
 		} else if (
-			group.some(token => {
-				for (const contentToken of contentTokens) {
-					if (matchesWordForm(token, contentToken)) return true;
-				}
-				return false;
-			})
+			// Another form of a query word: a set lookup per form matchesWordForm would accept,
+			// not a matchesWordForm scan of every content token for every query word.
+			group.some(token => wordFormNeighbors(token).some(form => contentTokens.has(form)))
 		) {
 			partial += 1;
 		}
@@ -572,68 +575,235 @@ function normalizeRanks(rows: readonly Row[], key: string): Map<string | number,
 	return out;
 }
 
-function parseEmbedding(raw: unknown): number[] | null {
-	if (typeof raw !== "string") return null;
-	try {
-		const parsed = JSON.parse(raw) as unknown;
-		if (!Array.isArray(parsed)) return null;
-		// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
-		const vector = new Array<number>(parsed.length);
-		for (let i = 0; i < parsed.length; i += 1) {
-			const value = Number(parsed[i]);
-			if (!Number.isFinite(value)) return null;
-			vector[i] = value;
-		}
-		return vector;
-	} catch {
-		return null;
+/** A stored vector as `JSON.parse` returned it, validated: every element finite after `Number()`. */
+function embeddingFromParsed(parsed: unknown): number[] | null {
+	if (!Array.isArray(parsed)) return null;
+	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
+	const vector = new Array<number>(parsed.length);
+	for (let i = 0; i < parsed.length; i += 1) {
+		const value = Number(parsed[i]);
+		if (!Number.isFinite(value)) return null;
+		vector[i] = value;
 	}
+	return vector;
 }
 
-function vectorSimilarities(
+/** Budget of one lexical scoring slice in {@link recall} before it yields the event loop. */
+const SCORE_SLICE_MS = 6;
+/** Rows longer than this (≈2 ms to score) start a fresh scoring slice. */
+const SCORE_SLICE_LARGE_ROW_CHARS = 100_000;
+
+function candidateTextLength(candidate: MemoryCandidate | undefined): number {
+	if (candidate === undefined) return 0;
+	const { content, embed_text: embedText } = candidate.row as { content?: unknown; embed_text?: unknown };
+	return (typeof content === "string" ? content.length : 0) + (typeof embedText === "string" ? embedText.length : 0);
+}
+
+/** Stored vectors scored per step of {@link vectorSimilaritiesPaged}; decoded vectors come from the per-connection cache (embedding-vector-cache.ts). */
+const VECTOR_SIMILARITY_STEP_ROWS = 100;
+
+/**
+ * Dense similarity of each memory's stored vector (active model only: stale-model rows stay on
+ * disk for the rebuild but must not score), in steps with a yield between them: one stamp
+ * statement per 500-id chunk, then that chunk's rows decoded (from the cache) and scored
+ * {@link VECTOR_SIMILARITY_STEP_ROWS} at a time in statement order, so the map holds the same
+ * scores in the same insertion order.
+ */
+async function vectorSimilaritiesPaged(
 	beam: BeamMemoryState,
+	signal: AbortSignal | undefined,
 	memoryIds: readonly string[],
-	queryEmbedding: readonly number[] | null | undefined,
-): Map<string, number> {
+	queryEmbedding: readonly number[],
+): Promise<Map<string, number>> {
 	const out = new Map<string, number>();
-	if (
-		queryEmbedding == null ||
-		queryEmbedding.length === 0 ||
-		memoryIds.length === 0 ||
-		!tableExists(beam, "memory_embeddings")
-	) {
-		return out;
-	}
-	// Only vectors stamped with the active embedding model are comparable to the
-	// query embedding; stale-model rows stay on disk for the rebuild but must not score.
+	if (queryEmbedding.length === 0 || memoryIds.length === 0) return out;
+	if (!(await candidateStep(beam, signal, () => tableExists(beam, "memory_embeddings")))) return out;
 	const model = currentEmbeddingModel();
 	for (let offset = 0; offset < memoryIds.length; offset += 500) {
 		const chunk = memoryIds.slice(offset, offset + 500);
-		const rows = queryAll(
+		const stamps = await candidateStep(
 			beam,
-			`SELECT memory_id, embedding_json FROM memory_embeddings WHERE model IS ? AND memory_id IN (${placeholders(chunk.length)})`,
-			[model, ...chunk],
+			signal,
+			() =>
+				queryAll(
+					beam,
+					`SELECT memory_id, ${embeddingStampColumns("memory_embeddings")} FROM memory_embeddings WHERE model IS ? AND memory_id IN (${placeholders(chunk.length)})`,
+					[model, ...chunk],
+				) as unknown as EmbeddingStampRow[],
 		);
-		for (const row of rows) {
-			const vector = parseEmbedding(row.embedding_json);
-			const id = asString(row.memory_id);
-			if (vector !== null && id.length > 0) out.set(id, Math.max(0, cosineSimilarity(queryEmbedding, vector)));
+		for (let start = 0; start < stamps.length; start += VECTOR_SIMILARITY_STEP_ROWS) {
+			const part = stamps.slice(start, start + VECTOR_SIMILARITY_STEP_ROWS);
+			await candidateStep(beam, signal, () => {
+				const decoded = cachedEmbeddingVectors(beam.db, model, part);
+				for (const row of part) {
+					const vector = embeddingFromParsed(decoded.get(row.memory_id));
+					const id = asString(row.memory_id);
+					if (vector !== null && id.length > 0) out.set(id, Math.max(0, cosineSimilarity(queryEmbedding, vector)));
+				}
+			});
 		}
 	}
 	return out;
 }
 
-function allVisibleIds(
+/** Rows per visibility page of {@link allVisibleIdsPaged} (answered by the covering visibility index). */
+const VISIBLE_IDS_PAGE_ROWS = 256;
+/** Rows per step when {@link ftsWorkingRowsPaged} maps FTS rowids to memory ids. */
+const FTS_ID_PAGE_ROWS = 512;
+/**
+ * Every {@link fetchCandidates} row carries its full content (up to hundreds of KB on real banks),
+ * so the keys per statement adapt between these bounds to keep one step near the target.
+ */
+const CANDIDATE_PAGE_START = 16;
+const CANDIDATE_PAGE_MAX = 256;
+const CANDIDATE_STEP_TARGET_MS = 4;
+
+/**
+ * Ids of the newest {@link DEFAULT_LIMIT} visible rows of `table`, read in pages with a yield
+ * between them. The newest-first order comes from the timestamp index (ties newest rowid first,
+ * the order the one-statement scan of that index returns) and reads only each row's leading `id`;
+ * visibility is then checked a page of ids at a time against `idx_*_visibility`, without reading
+ * the rows' content.
+ */
+async function allVisibleIdsPaged(
 	beam: BeamMemoryState,
+	signal: AbortSignal | undefined,
 	table: "working_memory" | "episodic_memory",
 	options: RecallOptionsInternal,
-): string[] {
+): Promise<string[]> {
+	const order = await candidateStep(beam, signal, () =>
+		queryAll(beam, `SELECT id FROM ${table} ORDER BY timestamp DESC, rowid DESC`, []).map(row => asString(row.id)),
+	);
 	const { where, params } = buildWhere(beam, "", options);
-	const rows = queryAll(beam, `SELECT id FROM ${table} WHERE ${where} ORDER BY timestamp DESC LIMIT ?`, [
-		...params,
-		DEFAULT_LIMIT,
-	]);
-	return rows.map(row => asString(row.id)).filter(Boolean);
+	const ids: string[] = [];
+	for (let offset = 0; offset < order.length && ids.length < DEFAULT_LIMIT; offset += VISIBLE_IDS_PAGE_ROWS) {
+		const page = order.slice(offset, offset + VISIBLE_IDS_PAGE_ROWS).filter(Boolean);
+		if (page.length === 0) continue;
+		const visible = await candidateStep(
+			beam,
+			signal,
+			() =>
+				new Set(
+					queryAll(beam, `SELECT id FROM ${table} WHERE id IN (${placeholders(page.length)}) AND ${where}`, [
+						...page,
+						...params,
+					]).map(row => asString(row.id)),
+				),
+		);
+		for (const id of page) {
+			if (!visible.has(id)) continue;
+			ids.push(id);
+			if (ids.length >= DEFAULT_LIMIT) break;
+		}
+	}
+	return ids;
+}
+
+/**
+ * The working-tier lexical channel of {@link ftsRows}, split into short steps. One statement
+ * that orders matches by `f.rank, f.id` makes FTS5 load every matching row's whole content just
+ * to read its `id` (≈70 ms for a common term on a 2k-row, 63 MB live bank). Here the match and
+ * its bm25 rank come from the index alone, ids are read from the FTS content table's first
+ * column a page at a time, live rows come from the covering visibility index, and the same
+ * `ORDER BY f.rank, f.id LIMIT` is applied in memory, so the rows and their order are unchanged.
+ */
+async function ftsWorkingRowsPaged(
+	beam: BeamMemoryState,
+	signal: AbortSignal | undefined,
+	query: string,
+	limit: number,
+	useSynonyms: boolean,
+): Promise<Row[]> {
+	try {
+		const matches = await candidateStep(beam, signal, () =>
+			tableExists(beam, "fts_working_content")
+				? queryAll(beam, "SELECT f.rowid AS r, f.rank AS rank FROM fts_working f WHERE f.fts_working MATCH ?", [
+						ftsQuery(query, useSynonyms),
+					])
+				: null,
+		);
+		if (matches === null) {
+			return await candidateStep(beam, signal, () => ftsRows(beam, "fts_working", query, limit, useSynonyms));
+		}
+		if (matches.length === 0) return [];
+		const now = nowIso();
+		const live = await candidateStep(
+			beam,
+			signal,
+			() =>
+				new Set(
+					queryAll(
+						beam,
+						"SELECT id FROM working_memory WHERE superseded_by IS NULL AND (valid_until IS NULL OR valid_until > ?)",
+						[now],
+					).map(row => asString(row.id)),
+				),
+		);
+		const hits: Array<{ id: string; rank: number }> = [];
+		for (let offset = 0; offset < matches.length; offset += FTS_ID_PAGE_ROWS) {
+			const page = matches.slice(offset, offset + FTS_ID_PAGE_ROWS);
+			const idByRowid = await candidateStep(beam, signal, () => {
+				const found = new Map<number, unknown>();
+				for (const row of queryAll(
+					beam,
+					`SELECT rowid AS r, c0 AS id FROM fts_working_content WHERE rowid IN (${placeholders(page.length)})`,
+					page.map(match => match.r as DbValue),
+				)) {
+					found.set(asNumber(row.r), row.id);
+				}
+				return found;
+			});
+			for (const match of page) {
+				const id = idByRowid.get(asNumber(match.r));
+				if (typeof id === "string" && live.has(id)) hits.push({ id, rank: asNumber(match.rank) });
+			}
+		}
+		hits.sort((left, right) => left.rank - right.rank || compareSqliteKeys(left.id, right.id));
+		return hits.slice(0, limit).map(hit => ({ id: hit.id, rank: hit.rank }));
+	} catch {
+		return [];
+	}
+}
+
+/** SQLite's BINARY collation order (UTF-8 bytes) for TEXT keys, numeric order for rowids. */
+function compareSqliteKeys(left: string | number, right: string | number): number {
+	if (typeof left === "number" && typeof right === "number") return left - right;
+	return Buffer.compare(Buffer.from(String(left)), Buffer.from(String(right)));
+}
+
+/**
+ * {@link fetchCandidates} over pages of keys with a yield between them; the page size adapts
+ * so one statement stays near {@link CANDIDATE_STEP_TARGET_MS}. A key `IN (...)` list is walked
+ * in key order, so reading the sorted, de-duplicated keys page by page returns the rows in the
+ * order one statement over all keys returns them.
+ */
+async function fetchCandidatesPaged(
+	beam: BeamMemoryState,
+	signal: AbortSignal | undefined,
+	tierLabel: TierLabel,
+	idsOrRowids: readonly (string | number)[],
+	ftsScores: Map<string | number, number>,
+	vecScores: Map<string, number>,
+	options: RecallOptionsInternal,
+): Promise<MemoryCandidate[]> {
+	const keys = [...new Set(idsOrRowids)].sort(compareSqliteKeys);
+	const out: MemoryCandidate[] = [];
+	let pageSize = CANDIDATE_PAGE_START;
+	for (let offset = 0; offset < keys.length;) {
+		const page = keys.slice(offset, offset + pageSize);
+		offset += page.length;
+		const started = performance.now();
+		out.push(
+			...(await candidateStep(beam, signal, () =>
+				fetchCandidates(beam, tierLabel, page, ftsScores, vecScores, options),
+			)),
+		);
+		// The yield inside candidateStep is not part of the step; measure up to it.
+		const elapsed = performance.now() - started;
+		if (elapsed > CANDIDATE_STEP_TARGET_MS * 2) pageSize = Math.max(1, pageSize >> 1);
+		else if (elapsed < CANDIDATE_STEP_TARGET_MS / 2) pageSize = Math.min(CANDIDATE_PAGE_MAX, pageSize * 2);
+	}
+	return out;
 }
 
 function fetchCandidates(
@@ -880,16 +1050,31 @@ function updateRecallCounts(
 	}
 }
 
-function collectMemoryCandidates(
+/**
+ * Run one synchronous step of candidate collection under the recall loop phase, then yield a
+ * macrotask so input and rendering run between SQL steps. Inside a caller-owned transaction
+ * the steps run back to back: a yield there would let other work interleave with it.
+ */
+async function candidateStep<T>(beam: BeamMemoryState, signal: AbortSignal | undefined, fn: () => T): Promise<T> {
+	signal?.throwIfAborted();
+	const value = withLoopPhase("mnemopi.recall", fn);
+	if (!beam.db.inTransaction) await Bun.sleep(0);
+	return value;
+}
+
+async function collectMemoryCandidates(
 	beam: BeamMemoryState,
 	query: string,
 	topK: number,
 	options: RecallOptionsInternal,
-): MemoryCandidate[] {
+): Promise<MemoryCandidate[]> {
 	const limit = Math.max(topK * 3, 50);
 	const useSynonyms = options.useSynonyms !== false;
-	const wmFtsRows = options.includeWorking === false ? [] : ftsRows(beam, "fts_working", query, limit, useSynonyms);
-	const emFtsRows = ftsRows(beam, "fts_episodes", query, limit, useSynonyms);
+	const signal = options.signal;
+	const step = <T>(fn: () => T) => candidateStep(beam, signal, fn);
+	const wmFtsRows =
+		options.includeWorking === false ? [] : await ftsWorkingRowsPaged(beam, signal, query, limit, useSynonyms);
+	const emFtsRows = await step(() => ftsRows(beam, "fts_episodes", query, limit, useSynonyms));
 	const wmFts = normalizeRanks(wmFtsRows, "id");
 	const emFts = normalizeRanks(emFtsRows, "rowid");
 
@@ -899,10 +1084,11 @@ function collectMemoryCandidates(
 	let wmVec = new Map<string, number>();
 	let emVec = new Map<string, number>();
 	if (queryEmbedding !== null && queryEmbedding !== undefined) {
-		const allWmIds = options.includeWorking === false ? [] : allVisibleIds(beam, "working_memory", options);
-		const allEmIds = allVisibleIds(beam, "episodic_memory", options);
-		wmVec = vectorSimilarities(beam, allWmIds, queryEmbedding);
-		emVec = vectorSimilarities(beam, allEmIds, queryEmbedding);
+		const allWmIds =
+			options.includeWorking === false ? [] : await allVisibleIdsPaged(beam, signal, "working_memory", options);
+		const allEmIds = await allVisibleIdsPaged(beam, signal, "episodic_memory", options);
+		wmVec = await vectorSimilaritiesPaged(beam, signal, allWmIds, queryEmbedding);
+		emVec = await vectorSimilaritiesPaged(beam, signal, allEmIds, queryEmbedding);
 		wmIds = [
 			...new Set([
 				...wmIds,
@@ -917,22 +1103,21 @@ function collectMemoryCandidates(
 			.slice(0, limit)
 			.map(([id]) => id);
 		if (emIds.length > 0) {
-			const rows = queryAll(
-				beam,
-				`SELECT rowid, id FROM episodic_memory WHERE id IN (${placeholders(emIds.length)})`,
-				emIds,
+			const rows = await step(() =>
+				queryAll(beam, `SELECT rowid, id FROM episodic_memory WHERE id IN (${placeholders(emIds.length)})`, emIds),
 			);
 			emRowids = [...new Set([...emRowids, ...rows.map(row => asNumber(row.rowid)).filter(n => n > 0)])];
 		}
 	}
 
 	const candidates: MemoryCandidate[] = [];
-	if (wmIds.length > 0) candidates.push(...fetchCandidates(beam, "working", wmIds, wmFts, wmVec, options));
-	else if (options.includeWorking !== false) candidates.push(...fallbackCandidates(beam, "working", options));
-	if (emRowids.length > 0) candidates.push(...fetchCandidates(beam, "episodic", emRowids, emFts, emVec, options));
-	else candidates.push(...fallbackCandidates(beam, "episodic", options));
-	if (candidates.length === 0) return candidates;
-	void useSynonyms;
+	if (wmIds.length > 0)
+		candidates.push(...(await fetchCandidatesPaged(beam, signal, "working", wmIds, wmFts, wmVec, options)));
+	else if (options.includeWorking !== false)
+		candidates.push(...(await step(() => fallbackCandidates(beam, "working", options))));
+	if (emRowids.length > 0)
+		candidates.push(...(await fetchCandidatesPaged(beam, signal, "episodic", emRowids, emFts, emVec, options)));
+	else candidates.push(...(await step(() => fallbackCandidates(beam, "episodic", options))));
 	return candidates;
 }
 
@@ -942,6 +1127,7 @@ export async function recall(
 	topK = 40,
 	options: RecallOptionsInternal = {},
 ): Promise<RecallResult[]> {
+	options.signal?.throwIfAborted();
 	if (topK <= 0) return [];
 	const temporalOptions = inferTemporalOptions(query, options);
 	if (queryAsksCurrent(query)) {
@@ -954,10 +1140,21 @@ export async function recall(
 		// `embedQuery()` returns null when embeddings are disabled or no provider is configured,
 		// so this is a no-op when the user has not wired one up. Float32Array → number[]
 		// because RecallOptions exposes the narrower public shape.
-		const derived = query.length > 0 ? await embedQuery(query) : null;
+		const derived = query.length > 0 ? await embedQuery(query, options.signal) : null;
 		temporalOptions.queryEmbedding = derived === null ? null : Array.from(derived);
 	}
-	return withLoopPhase("mnemopi.recall", () => {
+	options.signal?.throwIfAborted();
+	// Decode stored vectors in short yielded slices first, so the synchronous candidate scan
+	// below (and the polyphonic vector voice after it) reads them from the cache.
+	if (temporalOptions.queryEmbedding != null) {
+		await warmEmbeddingVectors(beam.db, currentEmbeddingModel(), options.signal);
+		options.signal?.throwIfAborted();
+	}
+	// Collected in yielded steps: one synchronous block over every SQL phase held the loop for
+	// the whole candidate scan (≈170 ms on a 2.8k-vector bank).
+	const candidates = await collectMemoryCandidates(beam, query, topK, temporalOptions);
+	options.signal?.throwIfAborted();
+	const { weights, tokens, tokenGroups, trust } = withLoopPhase("mnemopi.recall", () => {
 		let weights = normalizedRecallWeights(
 			options.vecWeight ?? beam.config.vecWeight,
 			options.ftsWeight ?? beam.config.ftsWeight,
@@ -970,13 +1167,32 @@ export async function recall(
 		const useSynonyms = options.useSynonyms !== false;
 		const tokens = expandedTokens(query, useSynonyms);
 		const tokenGroups = expandedTokenGroups(query, useSynonyms);
-		const candidates = collectMemoryCandidates(beam, query, topK, temporalOptions);
 		const trust = resolveTrustWeights();
-		const scored: RecallResult[] = [];
-		for (const candidate of candidates) {
-			const result = scoreCandidate(candidate, tokens, tokenGroups, weights, trust, temporalOptions);
-			if (result !== null) scored.push(result);
-		}
+		return { weights, tokens, tokenGroups, trust };
+	});
+	const scored: RecallResult[] = [];
+	let offset = 0;
+	while (offset < candidates.length) {
+		options.signal?.throwIfAborted();
+		withLoopPhase("mnemopi.recall", () => {
+			const deadline = performance.now() + SCORE_SLICE_MS;
+			const sliceStart = offset;
+			do {
+				// Scoring tokenizes the whole row: a 450 KB memory alone takes ~9 ms. A large row
+				// starts its own slice instead of extending one that already used its budget.
+				if (offset > sliceStart && candidateTextLength(candidates[offset]) > SCORE_SLICE_LARGE_ROW_CHARS) break;
+				const result = scoreCandidate(candidates[offset++], tokens, tokenGroups, weights, trust, temporalOptions);
+				if (result !== null) scored.push(result);
+			} while (offset < candidates.length && performance.now() < deadline);
+		});
+		// All rows were materialized before yielding: no cursor or owned transaction
+		// crosses the async boundary. Keep caller-owned SQLite transactions synchronous.
+		// The phase is popped before input/timers run; await never owns a global label.
+		// The last slice yields too, so dedup, coverage and MMR start a slice of their own.
+		if (!beam.db.inTransaction) await Bun.sleep(0);
+	}
+	return withLoopPhase("mnemopi.recall", () => {
+		options.signal?.throwIfAborted();
 		scored.sort((left, right) => (right.score ?? 0) - (left.score ?? 0));
 		let finalResults = dedupCrossTierSummaryLinks(beam, dedupeResults(scored));
 		if (query.length > 0 && tokens.length >= 4 && finalResults.length > topK)
@@ -998,19 +1214,27 @@ function diversifyByCoverage(
 ): RecallResult[] {
 	const selected: RecallResult[] = [];
 	const covered = new Set<string>();
-	const pool = [...results];
 	const querySet = new Set(tokens);
+	// Tokenize each row once: only its query-token counts affect coverage, and re-tokenizing
+	// the whole pool on every pick made this loop O(topK × pool × content length).
+	const pool = results.map(row => {
+		const hits = new Map<string, number>();
+		for (const token of tokenize(row.content)) {
+			if (querySet.has(token)) hits.set(token, (hits.get(token) ?? 0) + 1);
+		}
+		return { row, hits };
+	});
 	while (pool.length > 0 && selected.length < topK) {
 		let bestIdx = 0;
 		let bestScore = Number.NEGATIVE_INFINITY;
 		for (let i = 0; i < pool.length; i += 1) {
-			const row = pool[i];
-			if (row === undefined) continue;
+			const entry = pool[i];
+			if (entry === undefined) continue;
 			let additions = 0;
-			for (const token of tokenize(row.content)) {
-				if (querySet.has(token) && !covered.has(token)) additions += 1;
+			for (const [token, count] of entry.hits) {
+				if (!covered.has(token)) additions += count;
 			}
-			const score = (row.score ?? 0) + 0.06 * additions;
+			const score = (entry.row.score ?? 0) + 0.06 * additions;
 			if (score > bestScore) {
 				bestScore = score;
 				bestIdx = i;
@@ -1018,8 +1242,8 @@ function diversifyByCoverage(
 		}
 		const picked = pool.splice(bestIdx, 1)[0];
 		if (picked === undefined) break;
-		selected.push(picked);
-		for (const token of tokenize(picked.content)) if (querySet.has(token)) covered.add(token);
+		selected.push(picked.row);
+		for (const token of picked.hits.keys()) covered.add(token);
 	}
 	return selected;
 }
@@ -1050,6 +1274,7 @@ export async function recallEnhanced(
 	topK = 40,
 	options: RecallEnhancedOptions & RecallOptionsInternal = {},
 ): Promise<RecallResult[]> {
+	options.signal?.throwIfAborted();
 	const polyphonic = polyphonicRecallEnabled(process.env, beam.config?.polyphonicRecall);
 	const cacheEnabled = isQueryCacheEnabled(options.useCache !== false, process.env, beam.config?.enhancedRecall);
 	if (!polyphonic && !cacheEnabled) return linearRecallEnhanced(beam, query, topK, options);
@@ -1058,9 +1283,10 @@ export async function recallEnhanced(
 	// ranking and the polyphonic vector voice. Same three-state contract as `recall()`.
 	let queryEmbedding = options.queryEmbedding;
 	if (queryEmbedding === undefined) {
-		const derived = query.length > 0 ? await embedQuery(query) : null;
+		const derived = query.length > 0 ? await embedQuery(query, options.signal) : null;
 		queryEmbedding = derived === null ? null : Array.from(derived);
 	}
+	options.signal?.throwIfAborted();
 	const runOptions: RecallEnhancedOptions & RecallOptionsInternal = {
 		...options,
 		queryEmbedding,
@@ -1102,6 +1328,7 @@ export async function recallEnhanced(
 		? await polyphonicRecallEnhanced(beam, query, topK, runOptions)
 		: await linearRecallEnhanced(beam, query, topK, runOptions);
 	return withLoopPhase("mnemopi.recall", () => {
+		options.signal?.throwIfAborted();
 		// A write committed while recall awaited may be missing from this ranking: skip the
 		// put and keep the stale token so the next lookup starts from an empty cache.
 		const cacheable = cache !== null && databaseWriteToken(beam) === token;
@@ -1128,7 +1355,11 @@ async function linearRecallEnhanced(
 		...enhancedOptions,
 		updateRecallCounts: false,
 	});
+	// recall() ends in a synchronous block (dedup, coverage, MMR); fact recall and the second
+	// MMR pass below get a slice of their own.
+	if (!beam.db.inTransaction) await Bun.sleep(0);
 	return withLoopPhase("mnemopi.recall", () => {
+		options.signal?.throwIfAborted();
 		if (options.includeFacts === true) {
 			const facts = factRecall(beam, query, factRecallLimit(topK));
 			results.push(...facts);
@@ -1156,6 +1387,7 @@ async function polyphonicRecallEnhanced(
 	// A wider pool than requested so filters applied below still leave `topK` rows.
 	const pool = Math.max(topK * 2, topK);
 	const baseline = await linearRecallEnhanced(beam, query, pool, options);
+	options.signal?.throwIfAborted();
 	const fused = await orchestrateRecall(beam, query, pool, {
 		...options,
 		includeFacts: options.includeFacts === true,
@@ -1164,6 +1396,7 @@ async function polyphonicRecallEnhanced(
 		// `recallEnhanced` promises `topK` rows, not a token budget.
 		contextBudget: Number.POSITIVE_INFINITY,
 	});
+	options.signal?.throwIfAborted();
 	const previewChars = options.contentPreviewChars ?? RECALL_CONTENT_PREVIEW_CHARS;
 	const results: RecallResult[] = [];
 	for (const result of fused) {
@@ -1294,38 +1527,62 @@ function factSearchableText(subject: string, predicate: string, object: string):
 	return [...structuralParts, objectText].join(" ").trim();
 }
 
-function factLine(result: RecallResult): string {
-	const content = clipRecallContent(result.content.trim(), 200).content;
+/** Describe the input record before clipping; role markers are evidence of origin, not authority. */
+function contextLine(result: RecallResult, unlimited = false): string {
+	const preview = clipRecallContent(unlimited ? result.content : result.content.trim(), unlimited ? 0 : 200);
+	const roles = [...new Set(Array.from(result.content.matchAll(/\[role: ([^\]\r\n]+)\]/g), match => match[1]))];
+	const provenance = [
+		"historical record; unverified by retrieval; not current authorization",
+		`origin: ${JSON.stringify(result.source ?? "unknown")}; id: ${JSON.stringify(result.id)}`,
+		`recorded role markers: ${roles.length > 0 ? roles.map(role => JSON.stringify(role)).join(", ") : "unknown"}`,
+		"speaker attribution unverified",
+	];
+	if (result.author_type) provenance.push(`stored author type: ${JSON.stringify(result.author_type)}`);
+	if (result.veracity) provenance.push(`stored veracity: ${JSON.stringify(result.veracity)}`);
+	if (result.tier === "fact" || result.tier_label === "fact") provenance.push("stored fact");
+	if (result.truncated || preview.truncated) provenance.push("clipped excerpt; roles may be incomplete");
 	const ts = typeof result.timestamp === "string" && result.timestamp.length > 0 ? result.timestamp.slice(0, 10) : "?";
-	const source = result.source ?? "unknown";
 	const score = result.score ?? result.importance ?? 0;
-	return `${content} (${ts}, ${source}, c:${score.toFixed(1)})`;
+	return `[${provenance.join("; ")}] ${preview.content} (${ts}, score:${score.toFixed(1)})`;
 }
 
-export function formatContext(beam: BeamMemoryState, results: readonly RecallResult[], format = "bullet"): string {
+export function formatContext(
+	beam: BeamMemoryState,
+	results: readonly RecallResult[],
+	format = "bullet",
+	previewChars?: number,
+): string {
 	void beam;
+	const unlimited = previewChars === 0;
 	const sandwich = sandwichOrder(results);
+	if (unlimited)
+		sandwich.closing.push(
+			...[...results]
+				.sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
+				.slice(sandwich.high.length + sandwich.medium.length + sandwich.closing.length),
+		);
 	if (format === "json") {
 		return JSON.stringify(
 			{
-				top_facts: sandwich.high.map(factLine),
-				supporting_context: sandwich.medium.map(factLine),
-				recent_memories: sandwich.closing.map(factLine),
+				// Keep the legacy JSON keys for callers; values describe records, not certified facts.
+				top_facts: sandwich.high.map(result => contextLine(result, unlimited)),
+				supporting_context: sandwich.medium.map(result => contextLine(result, unlimited)),
+				recent_memories: sandwich.closing.map(result => contextLine(result, unlimited)),
 				total_memories: sandwich.high.length + sandwich.medium.length + sandwich.closing.length,
 			},
 			null,
 			2,
 		);
 	}
-	const lines = ["## Top Facts"];
-	for (const result of sandwich.high) lines.push(`- ${factLine(result)}`);
+	const lines = ["## Top Memories"];
+	for (const result of sandwich.high) lines.push(`- ${contextLine(result, unlimited)}`);
 	if (sandwich.medium.length > 0) {
 		lines.push("", "## Supporting Context");
-		for (const result of sandwich.medium) lines.push(`- ${factLine(result)}`);
+		for (const result of sandwich.medium) lines.push(`- ${contextLine(result, unlimited)}`);
 	}
 	if (sandwich.closing.length > 0) {
 		lines.push("", "## Recent Signals");
-		for (const result of sandwich.closing) lines.push(`- ${factLine(result)}`);
+		for (const result of sandwich.closing) lines.push(`- ${contextLine(result, unlimited)}`);
 	}
 	lines.push(`\n_(${sandwich.high.length + sandwich.medium.length + sandwich.closing.length} memories retrieved)_`);
 	return lines.join("\n");

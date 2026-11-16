@@ -100,6 +100,12 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.completeHelp,
 	},
 	{
+		name: "council",
+		// Lazy: the council runtime (BM child, keys, verdict engine) loads only for `omp council …`.
+		load: () => import("./council/cli").then(m => m.default),
+		help: commandHelp.councilHelp,
+	},
+	{
 		name: "compress",
 		load: () => import("./commands/compress").then(m => m.default),
 		help: commandHelp.compressHelp,
@@ -143,6 +149,12 @@ export const commands: CommandEntry[] = [
 		name: "grievances",
 		load: () => import("./commands/grievances").then(m => m.default),
 		help: commandHelp.grievancesHelp,
+	},
+	{
+		name: "gui",
+		load: () => import("./commands/gui").then(m => m.default),
+		aliases: ["desktop"],
+		help: commandHelp.guiHelp,
 	},
 	{
 		name: "images",
@@ -265,6 +277,11 @@ export const commands: CommandEntry[] = [
 		help: commandHelp.sshHelp,
 	},
 	{
+		name: "remote",
+		load: () => import("./commands/remote").then(m => m.default),
+		help: commandHelp.remoteHelp,
+	},
+	{
 		name: "stats",
 		load: () => import("./commands/stats").then(m => m.default),
 		help: commandHelp.statsHelp,
@@ -309,6 +326,11 @@ export const commands: CommandEntry[] = [
 		load: () => import("./commands/worktree").then(m => m.default),
 		aliases: ["wt"],
 		help: commandHelp.worktreeHelp,
+	},
+	{
+		name: "worker",
+		load: () => import("./commands/worker").then(m => m.default),
+		help: commandHelp.workerHelp,
 	},
 	{
 		name: "search",

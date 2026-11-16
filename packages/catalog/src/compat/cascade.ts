@@ -361,6 +361,9 @@ export function resolveCascadeRules(cascade: CompiledCascade, target: ResolveTar
 	return cloneAxes(resolveOverIndex(buildRuleIndex(cascade), target));
 }
 
+/** {@link hasModelScopedEffortsRule} per target key: the bundled rules never change. */
+const effortsScopeCache = new LRUCache<string, boolean>({ max: 16384 });
+
 /**
  * Whether the effort ladder this target resolves to comes from a rule scoped
  * to the model's identity (a recognized class, family, revision, or an explicit
@@ -371,18 +374,22 @@ export function resolveCascadeRules(cascade: CompiledCascade, target: ResolveTar
  * catalog-published tiers can correct the latter and never the former.
  */
 export function hasModelScopedEffortsRule(target: ResolveTarget): boolean {
+	const key = targetKey(target);
+	const cached = effortsScopeCache.get(key);
+	if (cached !== undefined) return cached;
 	const winners: WinnerTable = {};
 	for (const { rule, rank } of rankRelevantRules(getRuleIndex(), prepareTarget(target))) {
 		contest(winners, rule.compiled.thinking, rank, rule, target);
 	}
 	const winner = winners.efforts?.rule.compiled;
-	if (winner === undefined) return false;
-	return (
-		(winner.class !== undefined && winner.class !== "unknown") ||
-		winner.family !== undefined ||
-		winner.revision !== undefined ||
-		winner.models !== undefined
-	);
+	const scoped =
+		winner !== undefined &&
+		((winner.class !== undefined && winner.class !== "unknown") ||
+			winner.family !== undefined ||
+			winner.revision !== undefined ||
+			winner.models !== undefined);
+	effortsScopeCache.set(key, scoped);
+	return scoped;
 }
 
 function resolveOverIndex(index: RuleIndex, target: ResolveTarget): ResolvedAxes {

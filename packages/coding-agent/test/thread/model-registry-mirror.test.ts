@@ -1,9 +1,13 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type AuthStorage, type Context, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { ModelRegistry, type ProviderConfigInput } from "../../src/config/model-registry";
 import { authService, prewarmModelRegistryMirror } from "../../src/thread/services/auth";
@@ -175,6 +179,7 @@ describe("worker model registry mirror", () => {
 	});
 
 	afterEach(async () => {
+		setUnpausedProviders([]);
 		await fixture.stop();
 		registry.clearSourceRegistrations([SOURCE, DYNAMIC_SOURCE]);
 		authStorage.close();
@@ -356,7 +361,9 @@ describe("worker model registry mirror", () => {
 	});
 
 	it("adopts main's in-memory discovery results, including refreshes the worker asks main for", async () => {
-		expect(await probe.providerModels(registry, DYNAMIC_PROVIDER)).toBe("[]");
+		// Touch multi-provider availability before any full catalog snapshot so the
+		// mirror populates #providerSetSnapshots, then verify discovery invalidates it.
+		expect(await probe.available(registry, DYNAMIC_PROVIDER, "dyn-a")).toBe(false);
 		let fetches = 0;
 		registry.registerProvider(
 			DYNAMIC_PROVIDER,
@@ -374,13 +381,15 @@ describe("worker model registry mirror", () => {
 		await registry.refreshRuntimeProviders("online");
 		await flushToMirrors();
 
-		const first = await probe.providerModels(registry, DYNAMIC_PROVIDER);
-		expect(JSON.parse(first)).toHaveLength(1);
-		expect(first).toBe(mainProviderModels(DYNAMIC_PROVIDER));
+		expect(await probe.available(registry, DYNAMIC_PROVIDER, "dyn-a")).toBe(true);
+		expect(await probe.available(registry, DYNAMIC_PROVIDER, "dyn-b")).toBe(false);
 
-		// The refresh runs on main; its result reaches the mirror before the call resolves.
+		// The refresh runs on main; its result reaches the mirror before the call resolves,
+		// while the mirror is still on the lazy multi-provider snapshot path.
 		await probe.refreshRuntimeProviders(registry);
 		expect(fetches).toBe(2);
+		expect(await probe.available(registry, DYNAMIC_PROVIDER, "dyn-b")).toBe(true);
+
 		const second = await probe.providerModels(registry, DYNAMIC_PROVIDER);
 		expect(JSON.parse(second)).toHaveLength(2);
 		expect(second).toBe(mainProviderModels(DYNAMIC_PROVIDER));
@@ -423,5 +432,174 @@ describe("worker model registry mirror", () => {
 		registry.registerProvider(PROVIDER, runtimeConfig({ apiKeys: [], aborted: false }), SOURCE);
 		await flushToMirrors();
 		expect(await probe.providerModels(registry, PROVIDER)).toBe(mainProviderModels(PROVIDER));
+	});
+
+	it("defers cold-cache special and standard provider scope warnings on a worker mirror until main's discovery settles", async () => {
+		authStorage.keys.setRuntime("openai-codex", "codex-mirror-token");
+		authStorage.keys.setRuntime("alibaba-token-plan", "sk-alibaba-mirror-token");
+		const template = registry.find("alibaba-token-plan", "qwen3.8-max");
+		expect(template).toBeDefined();
+		const discovered = buildModel({ ...template!, id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash" });
+		const patterns = [
+			"alibaba-token-plan/qwen3.8-max",
+			"alibaba-token-plan/deepseek-v4.1-flash-1017",
+			"alibaba-token-plan/no-such-model",
+		];
+
+		// Before main's initial refresh: both cold-cache providers are `idle` and pending on the mirror,
+		// even for `openai-codex` before any lookup on the mirror.
+		const codexBefore = await probe.discoveryPendingAndScope(registry, "openai-codex", [
+			"openai-codex/no-such-codex-model",
+		]);
+		expect(codexBefore).toEqual({ status: "idle", pending: true, ids: [], warnings: [] });
+		const alibabaBefore = await probe.discoveryPendingAndScope(registry, "alibaba-token-plan", patterns);
+		expect(alibabaBefore).toEqual({ status: "idle", pending: true, ids: ["qwen3.8-max"], warnings: [] });
+
+		// A separate same-account registry writes an authenticated cache, without
+		// publishing a result to the worker's existing main registry.
+		const seedAuth = createInMemoryAuthStorage();
+		try {
+			seedAuth.keys.setRuntime("alibaba-token-plan", "sk-alibaba-mirror-token");
+			const writer = new ModelRegistry(seedAuth, path.join(dir, "models.yml"), {
+				cacheDbPath: path.join(dir, "models.db"),
+				fetch: async input => {
+					const url = String(input);
+					if (url === "https://catalog.stencil.so/models.json.zstd") return Response.json({});
+					if (url.endsWith("/models"))
+						return Response.json({ data: [template!, discovered].map(model => ({ id: model.id })) });
+					throw new Error(`Unexpected fixture URL: ${url}`);
+				},
+			});
+			await writer.refreshProvider("alibaba-token-plan", "online");
+			expect(writer.find("alibaba-token-plan", discovered.id)?.id).toBe(discovered.id);
+		} finally {
+			seedAuth.close();
+		}
+		registry.refreshInBackground("offline");
+		await registry.awaitInitialBackgroundRefresh();
+		await flushToMirrors();
+
+		const alibabaAfter = await probe.discoveryPendingAndScope(registry, "alibaba-token-plan", patterns);
+		expect(alibabaAfter).toEqual({
+			status: "cached",
+			pending: false,
+			ids: ["qwen3.8-max", "deepseek-v4.1-flash-1017"],
+			warnings: ['No models match pattern "alibaba-token-plan/no-such-model"'],
+		});
+	});
+
+	it("ends idle discovery pending on a worker mirror once a failed background refresh settles on main", async () => {
+		authStorage.keys.setRuntime("alibaba-token-plan", "alibaba-mirror-fail-token");
+		const patterns = ["alibaba-token-plan/qwen3.8-max", "alibaba-token-plan/genuine-typo"];
+
+		const before = await probe.discoveryPendingAndScope(registry, "alibaba-token-plan", patterns);
+		expect(before).toEqual({ status: "idle", pending: true, ids: ["qwen3.8-max"], warnings: [] });
+
+		// Main's initial background refresh fails before any discovery pass updates states;
+		// `initialRefreshSettled` must still flush to the mirror so the typo is reported.
+		const spy = vi.spyOn(registry, "refresh").mockRejectedValueOnce(new Error("discovery offline"));
+		try {
+			registry.refreshInBackground();
+			await registry.awaitInitialBackgroundRefresh();
+			await flushToMirrors();
+		} finally {
+			spy.mockRestore();
+		}
+
+		const after = await probe.discoveryPendingAndScope(registry, "alibaba-token-plan", patterns);
+		expect(after).toEqual({
+			status: "idle",
+			pending: false,
+			ids: ["qwen3.8-max"],
+			warnings: ['No models match pattern "alibaba-token-plan/genuine-typo"'],
+		});
+	});
+
+	it("treats a cached provider as discovery-pending on a worker mirror while main's initial background refresh is in flight", async () => {
+		authStorage.keys.setRuntime("github-copilot", "ghp_mirror_cached_token");
+		const { headers: _headers, ...templateWithoutHeaders } = registry.find("github-copilot", "gpt-5.6-terra")!;
+		const template = registry.find("github-copilot", "gpt-5.6-terra")!;
+		const cachedExtra = buildModel({ ...templateWithoutHeaders, id: "cached-extra", name: "Cached Extra" });
+		writeModelCache(
+			resolveModelCacheProviderId("github-copilot", { apiKey: "ghp_mirror_cached_token" }),
+			Date.now(),
+			[template, cachedExtra],
+			true,
+			"",
+			path.join(dir, "models.db"),
+		);
+		const cachedRegistry = new ModelRegistry(authStorage, path.join(dir, "models.yml"), {
+			cacheDbPath: path.join(dir, "models.db"),
+		});
+		await cachedRegistry.hydrateCredentialScopedModelCaches();
+		await flushToMirrors();
+		const patterns = ["github-copilot/gpt-5.6-terra", "github-copilot/online-only-model"];
+
+		// With no background refresh running on main, `cached` is final (embedder contract).
+		const beforeRefresh = await probe.discoveryPendingAndScope(cachedRegistry, "github-copilot", patterns);
+		expect(beforeRefresh).toEqual({
+			status: "cached",
+			pending: false,
+			ids: ["gpt-5.6-terra"],
+			warnings: ['No models match pattern "github-copilot/online-only-model"'],
+		});
+
+		// Start main's initial background refresh and hold it in flight: the mirror asks main via
+		// `isBackgroundRefreshPending()`, so `cached` counts as pending until the refresh settles.
+		const hold = Promise.withResolvers<void>();
+		const spy = vi.spyOn(cachedRegistry, "refresh").mockImplementationOnce(() => hold.promise);
+		try {
+			cachedRegistry.refreshInBackground("offline");
+			const inFlight = await probe.discoveryPendingAndScope(cachedRegistry, "github-copilot", patterns);
+			expect(inFlight).toEqual({ status: "cached", pending: true, ids: ["gpt-5.6-terra"], warnings: [] });
+
+			hold.resolve();
+			await cachedRegistry.awaitInitialBackgroundRefresh();
+			await flushToMirrors();
+		} finally {
+			spy.mockRestore();
+		}
+
+		const afterSettle = await probe.discoveryPendingAndScope(cachedRegistry, "github-copilot", patterns);
+		expect(afterSettle).toEqual({
+			status: "cached",
+			pending: false,
+			ids: ["gpt-5.6-terra"],
+			warnings: ['No models match pattern "github-copilot/online-only-model"'],
+		});
+	});
+
+	it("synchronizes selector suppressions, catalogRevision, and routeModels scope cache across discovery layer flushes", async () => {
+		// Upstream pauses google-antigravity (#18341); this fixture models the user who turned it back on.
+		setUnpausedProviders(["google-antigravity"]);
+		authStorage.keys.setRuntime("anthropic", "k-anth");
+		authStorage.keys.setRuntime("google-antigravity", "k-ag");
+		const rev0 = await probe.catalogRevision(registry);
+
+		// 1) Suppressing a selector on main flushes to the worker mirror and bumps its catalogRevision.
+		registry.suppressSelector("anthropic/claude-opus-5-5:high", Date.now() + 60_000);
+		await flushToMirrors();
+		expect(await probe.isSelectorSuppressed(registry, "anthropic/claude-opus-5-5")).toBe(true);
+		const rev1 = await probe.catalogRevision(registry);
+		expect(rev1).toBeGreaterThan(rev0);
+
+		// Worker routeModels sees the suppression on anthropic and routes to google-antigravity.
+		const routedSuppressed = await probe.routeInWorker(registry, ["anthropic/claude-opus-5-5:high"]);
+		expect(routedSuppressed.patterns[0]).toBe("google-antigravity/claude-opus-5-5:high");
+
+		// 2) Clearing the suppression on main flushes to the worker mirror.
+		registry.clearSuppressedSelector("anthropic/claude-opus-5-5:high");
+		await flushToMirrors();
+		expect(await probe.isSelectorSuppressed(registry, "anthropic/claude-opus-5-5")).toBe(false);
+
+		// 3) Suppressing a selector from inside the worker mirror updates both the mirror and main.
+		await probe.suppressSelector(registry, "google-antigravity/claude-opus-5-5:high", Date.now() + 60_000);
+		await flushToMirrors();
+		expect(registry.isSelectorSuppressed("google-antigravity/claude-opus-5-5")).toBe(true);
+		expect(await probe.isSelectorSuppressed(registry, "google-antigravity/claude-opus-5-5")).toBe(true);
+
+		await probe.clearSuppressedSelector(registry, "google-antigravity/claude-opus-5-5");
+		await flushToMirrors();
+		expect(registry.isSelectorSuppressed("google-antigravity/claude-opus-5-5")).toBe(false);
 	});
 });

@@ -189,7 +189,7 @@ export function validateGoalStartup(
 	args: Args,
 	goalEnabled: boolean,
 	pipedInput?: string,
-	planStartsOnStartup = false,
+	_planStartsOnStartup = false,
 ): void {
 	if (args.goal === undefined) return;
 	if (args.messages.length > 0 || args.fileArgs.length > 0 || pipedInput !== undefined) {
@@ -197,9 +197,6 @@ export function validateGoalStartup(
 	}
 	if (args.planYolo || args.noTools) {
 		throw new CliUsageError("--goal cannot be combined with --plan-yolo or --no-tools.");
-	}
-	if (planStartsOnStartup) {
-		throw new CliUsageError("--goal cannot be combined with plan.defaultOnStartup; disable startup plan mode first.");
 	}
 	if (!goalEnabled) {
 		throw new CliUsageError("--goal requires goal.enabled to be enabled.");

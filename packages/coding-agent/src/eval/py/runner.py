@@ -2416,6 +2416,9 @@ _install_builtins(_STATE.user_ns)
 
 
 _TLA_FLAG = getattr(ast, "PyCF_ALLOW_TOP_LEVEL_AWAIT", 0x2000)
+# The host executes omp's prelude code under this filename (kernel.ts), so
+# prelude frames do not pose as `<cell>` lines in a cell's traceback.
+_PRELUDE_FILENAME = "<omp-prelude>"
 
 
 def _await_sync(coro) -> Any:
@@ -3018,19 +3021,37 @@ async def _handle_request_async(req: dict) -> None:
             _end_exec_sigint()
 
 
+def _omit_internal_frames(formatted: traceback.TracebackException) -> None:
+    """Drop runner and prelude frames from every exception in a traceback.
+
+    Magics execute between the cell and loaded script, so internal frames go
+    throughout that chain, not just before the first user frame. Causes,
+    contexts and exception-group members are filtered too: a cell that catches
+    a prelude error shows it as context. An exception whose frames are all
+    internal keeps them for diagnosis.
+    """
+    pending: list[traceback.TracebackException | None] = [formatted]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        user_frames = [frame for frame in current.stack if frame.filename not in (__file__, _PRELUDE_FILENAME)]
+        if user_frames:
+            current.stack = traceback.StackSummary.from_list(user_frames)
+        pending.extend((current.__cause__, current.__context__))
+        pending.extend(getattr(current, "exceptions", None) or ())
+
+
 def _emit_error(rid: str, exc: BaseException, source_filename: str | None = None) -> None:
     if isinstance(exc, SyntaxError) and source_filename is not None and exc.filename == source_filename:
         # Syntax error in the executed source itself: every stack frame is
         # runner machinery, so emit only the caret display, like a REPL.
         tb_lines = traceback.format_exception_only(type(exc), exc)
     else:
-        # Magics execute between the cell and loaded script. Omit runner
-        # frames throughout that chain, not just before the first user frame.
-        # Internal-only failures retain their full traceback for diagnosis.
         formatted = traceback.TracebackException.from_exception(exc)
-        user_frames = [frame for frame in formatted.stack if frame.filename != __file__]
-        if user_frames:
-            formatted.stack = traceback.StackSummary.from_list(user_frames)
+        _omit_internal_frames(formatted)
         tb_lines = list(formatted.format())
     if isinstance(exc, ModuleNotFoundError) and exc.name:
         tb_lines.append(
@@ -3129,6 +3150,10 @@ def _read_stdin(loop: asyncio.AbstractEventLoop, queue: asyncio.Queue, stdin) ->
         if req.get("type") not in ("exit", "shadow_snapshot", "shadow_plan"):
             _STATE.executing_tasks[str(req.get("id"))] = None
         loop.call_soon_threadsafe(queue.put_nowait, req)
+        if req.get("type") == "exit":
+            # The consumer may close its loop as soon as this request arrives.
+            # Do not keep reading or enqueue a second exit on the following EOF.
+            return
     loop.call_soon_threadsafe(queue.put_nowait, {"type": "exit"})
 
 

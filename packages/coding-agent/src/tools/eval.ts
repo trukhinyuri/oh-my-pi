@@ -60,13 +60,14 @@ import { ToolAbortError, throwIfAborted } from "./tool-errors";
 import { hasWaitTool } from "./wait";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { toolResult } from "./tool-result";
-import { clampTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
+import { clampTimeout, resolveEvalTimeout, TOOL_TIMEOUTS } from "./tool-timeouts";
 import { docTopicsReadable } from "./xdev";
 
 import {
 	cfgEvalAutoBackgroundEnabled,
 	cfgEvalAutoBackgroundThresholdMs,
 	cfgEvalAutoProvision,
+	cfgEvalDefaultTimeout,
 	cfgEvalToolsEnabled,
 } from "../eval/settings";
 import { cfgTaskMaxRecursionDepth, perCallModelEnabled } from "../task/settings";
@@ -121,14 +122,16 @@ const evalCellCommonFields = {
 	"reset?": type("boolean").describe("Wipe only this kernel."),
 };
 
-function evalTimeoutSchema(maxTimeout?: number) {
+function evalTimeoutSchema(maxTimeout?: number, defaultTimeout: number = TOOL_TIMEOUTS.eval.default) {
 	const { min, max } = TOOL_TIMEOUTS.eval;
 	const configured =
 		maxTimeout !== undefined && maxTimeout > 0
 			? ` Configured tools.maxTimeout: ${maxTimeout}s (effective ceiling ${clampTimeout("eval", max, maxTimeout)}s).`
 			: "";
+	const resolvedDefault = resolveEvalTimeout(undefined, defaultTimeout, maxTimeout);
+	const fallback = resolvedDefault === 0 ? "none" : `${resolvedDefault}s`;
 	return type("number").describe(
-		`Cell deadline in seconds; nonzero values clamp to ${min}–${max}; 0 disables it.${configured}`,
+		`Cell deadline in seconds (default ${fallback}); nonzero values clamp to ${min}–${max}; 0 disables it.${configured}`,
 	);
 }
 
@@ -153,11 +156,15 @@ export type EvalCellInput = EvalToolParams;
  * tool description stay in lockstep with {@link resolveAdvertisedEvalBackends}. The static
  * {@link evalSchema} (full union) remains the type-level source of truth.
  */
-function buildEvalSchema(langs: readonly EvalLanguageToken[], maxTimeout?: number): typeof evalSchema {
+function buildEvalSchema(
+	langs: readonly EvalLanguageToken[],
+	maxTimeout?: number,
+	defaultTimeout?: number,
+): typeof evalSchema {
 	const schema = type({
 		language: type.enumerated(...langs).describe(describeLanguageField(langs)),
 		...evalCellCommonFields,
-		"timeout?": evalTimeoutSchema(maxTimeout),
+		"timeout?": evalTimeoutSchema(maxTimeout, defaultTimeout),
 	});
 	return schema;
 }
@@ -207,6 +214,10 @@ export interface EvalToolDescriptionOptions {
 	perCallModelAdvertisement?: PerCallModelAdvertisement;
 	/** Canonical and wire names currently accepted by the session tool bridge. */
 	toolNames?: readonly string[];
+	/** Configured global ceiling for nonzero cell deadlines. */
+	maxTimeout?: number;
+	/** Deadline applied to a cell that passes no `timeout` (`eval.defaultTimeout`); `0` means none. */
+	defaultTimeout?: number;
 }
 
 function evalTemplateContext(options: EvalToolDescriptionOptions) {
@@ -224,6 +235,15 @@ function evalTemplateContext(options: EvalToolDescriptionOptions) {
 		autoProvision: options.autoProvision ?? true,
 		perCallModel: options.perCallModel ?? false,
 		perCallModelAdvertisement: options.perCallModelAdvertisement,
+		timeoutMin: TOOL_TIMEOUTS.eval.min,
+		timeoutMax: TOOL_TIMEOUTS.eval.max,
+		configuredMaxTimeout: options.maxTimeout !== undefined && options.maxTimeout > 0 ? options.maxTimeout : undefined,
+		timeoutCeiling: clampTimeout("eval", TOOL_TIMEOUTS.eval.max, options.maxTimeout),
+		defaultTimeout: resolveEvalTimeout(
+			undefined,
+			options.defaultTimeout ?? TOOL_TIMEOUTS.eval.default,
+			options.maxTimeout,
+		),
 	};
 }
 
@@ -407,6 +427,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			perCallModel,
 			perCallModelAdvertisement,
 			toolNames: session.getAdvertisedEvalToolNames?.(),
+			maxTimeout: cfgToolsMaxTimeout.get(session.settings),
+			defaultTimeout: cfgEvalDefaultTimeout.get(session.settings),
 		};
 	}
 
@@ -429,10 +451,12 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 	get parameters(): typeof evalSchema {
 		const langs = this.#enabledLanguages();
 		const maxTimeout = this.session ? cfgToolsMaxTimeout.get(this.session.settings) : undefined;
-		if (langs.length === EVAL_LANGUAGE_ORDER.length && !maxTimeout) return evalSchema;
-		const key = `${langs.join(",")}:${maxTimeout ?? 0}`;
+		const defaultTimeout = this.session ? cfgEvalDefaultTimeout.get(this.session.settings) : undefined;
+		const customDefault = defaultTimeout !== undefined && defaultTimeout !== TOOL_TIMEOUTS.eval.default;
+		if (langs.length === EVAL_LANGUAGE_ORDER.length && !maxTimeout && !customDefault) return evalSchema;
+		const key = `${langs.join(",")}:${maxTimeout ?? 0}:${defaultTimeout ?? TOOL_TIMEOUTS.eval.default}`;
 		if (this.#paramsKey !== key) {
-			this.#cachedParams = buildEvalSchema(langs, maxTimeout);
+			this.#cachedParams = buildEvalSchema(langs, maxTimeout, defaultTimeout);
 			this.#paramsKey = key;
 		}
 		return this.#cachedParams ?? evalSchema;
@@ -542,8 +566,11 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		// Bound backend discovery by the eval cell's own timeout and abort signal:
 		// the cell IdleTimeout is armed only later in #runCells, so a hung runtime
 		// probe would otherwise wedge the whole turn (issue #9466).
-		const cellTimeoutSec =
-			params.timeout === 0 ? 0 : clampTimeout("eval", params.timeout, cfgToolsMaxTimeout.get(session.settings));
+		const cellTimeoutSec = resolveEvalTimeout(
+			params.timeout,
+			cfgEvalDefaultTimeout.get(session.settings),
+			cfgToolsMaxTimeout.get(session.settings),
+		);
 		const cellTimeoutMs = cellTimeoutSec * 1000;
 		const timeoutNotice =
 			params.timeout !== undefined && params.timeout !== cellTimeoutSec
@@ -847,6 +874,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 			const tailBuffer = new TailBuffer(DEFAULT_MAX_BYTES * 2);
 			const images: ImageContent[] = [];
 			const replies: string[] = [];
+			let blocker: unknown;
 
 			const cellResults: EvalCellResult[] = cells.map(cell => ({
 				index: cell.index,
@@ -870,6 +898,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				const details: EvalToolDetails = {
 					language: languages[0],
 					languages,
+					...(blocker ? { blocker } : {}),
 					cells: cellResults.map(cell => ({
 						...cell,
 						statusEvents: cell.statusEvents ? [...cell.statusEvents] : undefined,
@@ -997,6 +1026,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 								idle?.resume();
 								return;
 							}
+							blocker ??= event.blocker;
 							recordStatusEvent(cellResult, {
 								...event,
 								resolvedThinkingLevel: parseConfiguredThinkingLevel(
@@ -1059,6 +1089,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 									: undefined,
 							),
 						};
+						blocker ??= event.blocker;
 						// Kept on the cell only: a call-level copy doubled every persisted event.
 						recordStatusEvent(cellStatus, event);
 					}
@@ -1101,6 +1132,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						cells: cellResults,
 						replies: replies.length > 0 ? replies : undefined,
 						isError: true,
+						...(blocker ? { blocker } : {}),
 					};
 					if (notice) details.notice = notice;
 
@@ -1130,6 +1162,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				languages,
 				cells: cellResults,
 				replies: replies.length > 0 ? replies : undefined,
+				...(blocker ? { blocker } : {}),
 			};
 			if (notice) details.notice = notice;
 

@@ -15,7 +15,7 @@ import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
 import { ACP_TERMINAL_AUTH_FLAG, prepareAcpTerminalAuthArgs } from "@oh-my-pi/pi-coding-agent/modes/acp/terminal-auth";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { getConfigRootDir, setAgentDir, VERSION } from "@oh-my-pi/pi-utils";
+import { PRODUCT_NAME, VERSION, getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import type { AgentSideConnection, InitializeRequest } from "@oh-my-pi/pi-utils/acp";
 import { expectAcpStructure } from "./helpers/acp-schema";
 
@@ -122,6 +122,12 @@ class FakeAgentSession {
 		return undefined;
 	}
 	setPlanModeState(): void {}
+	getMultitaskModeState(): undefined {
+		return undefined;
+	}
+	getPsiModeState(): undefined {
+		return undefined;
+	}
 	async sendCustomMessage(): Promise<void> {}
 	async sendUserMessage(): Promise<void> {}
 	async compact(): Promise<void> {}
@@ -236,7 +242,9 @@ describe("ACP initialize conformance", () => {
 		const pkg = (await Bun.file(pkgPath).json()) as { version: string };
 		expect(response.agentInfo).toEqual(
 			expect.objectContaining({
-				title: "omp",
+				// omp-ng: the product title is the fork's name; `name` stays "omp" for client compatibility.
+				name: "omp",
+				title: PRODUCT_NAME,
 				version: VERSION,
 			}),
 		);
@@ -269,6 +277,22 @@ describe("ACP initialize conformance", () => {
 		// Top-level `_meta` (sibling of `agentCapabilities`) is the
 		// claude-agent-acp / codex-acp advertisement that gates clients'
 		// `_session/steering` calls (agent-shell, spec proposal `session/inject`).
-		expect(response._meta).toEqual({ steering: { supported: true } });
+		expect(response._meta).toEqual(expect.objectContaining({ steering: { supported: true } }));
+	});
+
+	it("negotiates independent fork and queue semantics without guessing from the agent version", async () => {
+		const agent = await createAgent();
+		const response = await agent.initialize(buildInitializeRequest());
+		expectAcpStructure(arkInitializeResponse, response);
+		expect(response._meta?.omp).toEqual({
+			protocolVersion: 1,
+			independentFork: true,
+			preparedQueueTransfer: true,
+			followUpQueue: true,
+			promptErrorMeta: true,
+			typedToolOutputMeta: true,
+			artifactRead: true,
+			artifactRef: true,
+		});
 	});
 });

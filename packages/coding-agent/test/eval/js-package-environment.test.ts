@@ -8,6 +8,7 @@ import { disposeAllVmContexts } from "../../src/eval/js/context-manager";
 import { executeJs } from "../../src/eval/js/executor";
 import type { JsExecutorOptions } from "../../src/eval/js/executor";
 import { resolveJsPackageEnvironment } from "../../src/eval/js/package-installer";
+import { JsRuntime, type RuntimeHooks } from "../../src/eval/js/shared/runtime";
 import type { ToolSession } from "../../src/tools";
 import { beginSettingsTest, restoreSettingsTestState } from "../helpers/settings-test-state";
 
@@ -153,4 +154,59 @@ describe("persistent JavaScript package environments", () => {
 			restoreSettingsTestState(settingsState);
 		}
 	});
+
+	for (const mode of ["project", "managed", "no-fallback"] as const) {
+		it(`imports newly installed ${mode} packages after a miss without resetting retained state`, async () => {
+			// Exercise runtime-selected imports, not this test file's dependency graph.
+			using workspace = TempDir.createSync("@omp-js-resolution-recovery-");
+			const cwd = workspace.join("project");
+			const managed = workspace.join("managed");
+			await fs.mkdir(cwd);
+			await fs.mkdir(managed);
+			const runtime = new JsRuntime({
+				initialCwd: cwd,
+				sessionId: `resolution-recovery:${crypto.randomUUID()}`,
+				packageRoot: mode === "no-fallback" ? undefined : managed,
+			});
+			const hooks: RuntimeHooks = { onText: () => {}, onDisplay: () => {}, callTool: async () => undefined };
+			const run = (code: string) => runtime.run(code, undefined, hooks);
+			try {
+				await run("var recoveryState = { value: 73 }; var recoveryAlias = recoveryState");
+				await expect(run("await import('@omp-recovery/late')")).rejects.toBeDefined();
+				await expect(run("require('@omp-recovery/late')")).rejects.toBeDefined();
+				await expect(run("require.resolve('@omp-recovery/late')")).rejects.toBeDefined();
+				await fs.writeFile(path.join(cwd, "local.js"), "export { marker } from '@omp-recovery/late';");
+				await expect(run("await import('./local.js')")).rejects.toBeDefined();
+				const pkg = path.join(mode === "managed" ? managed : cwd, "node_modules", "@omp-recovery", "late");
+				await fs.mkdir(pkg, { recursive: true });
+				await fs.writeFile(
+					path.join(pkg, "package.json"),
+					JSON.stringify({
+						name: "@omp-recovery/late",
+						type: "module",
+						exports: { ".": { import: "./esm.js", require: "./cjs.cjs" }, "./blocked": null },
+					}),
+				);
+				await fs.writeFile(path.join(pkg, "esm.js"), "export const marker = 91; export const identity = {};");
+				await fs.writeFile(path.join(pkg, "cjs.cjs"), "exports.marker = 92; exports.identity = {};");
+				await fs.writeFile(path.join(pkg, "blocked.js"), "throw new Error('blocked target must not execute');");
+				expect(await run("(await import('@omp-recovery/late')).marker")).toBe(91);
+				expect(await run("require('@omp-recovery/late').marker")).toBe(92);
+				expect(await run("require.resolve('@omp-recovery/late')")).toBe(path.join(pkg, "cjs.cjs"));
+				expect(await run("(await import('./local.js')).marker")).toBe(91);
+				await run(
+					"var recoveryImport = await import('@omp-recovery/late'); var recoveryRequire = require('@omp-recovery/late')",
+				);
+				expect(
+					await run(
+						"(await import('@omp-recovery/late')) === recoveryImport && require('@omp-recovery/late') === recoveryRequire && recoveryState === recoveryAlias && recoveryState.value === 73",
+					),
+				).toBe(true);
+				await expect(run("await import('@omp-recovery/late/blocked')")).rejects.toBeDefined();
+				await expect(run("require('@omp-recovery/late/blocked')")).rejects.toBeDefined();
+			} finally {
+				runtime.dispose();
+			}
+		});
+	}
 });

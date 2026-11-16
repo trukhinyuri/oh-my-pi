@@ -46,6 +46,7 @@ import {
 } from "../run-scope";
 import { ToolAbortError, throwIfAborted } from "../tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { COUNCIL_GUI_WINDOW_CLASS } from "../../council/perception/policy";
 import { unknownOptionsMessage } from "./option-errors";
 import {
 	type ComputerEscapeScope,
@@ -147,7 +148,10 @@ const MAX_LISTED_WINDOWS = 48;
  * than four times this keeps a quarter of its timeout instead.
  */
 const CONTROL_ANSWER_RESERVE_MS = 5_000;
-type InputOptions = { takeover?: boolean };
+/** Default delay before restoring the user's clipboard after Ctrl+V/Cmd+V so X11/Wayland apps read the pasted text first. */
+const DEFAULT_PASTE_RESTORE_DELAY_MS = 250;
+type InputOptions = { takeover?: boolean; settleMs?: number };
+type TypeOptions = InputOptions & { verify?: boolean };
 type ScreenshotOptions = { silent?: boolean };
 type ScreenshotResult = Pick<
 	ComputerScreenshot,
@@ -156,30 +160,61 @@ type ScreenshotResult = Pick<
 type MenuOptions = { menu?: string[] };
 type ClickOptions = InputOptions & MenuOptions & { button?: string; count?: number; modifiers?: string[] };
 type DragOptions = InputOptions & { button?: string; modifiers?: string[]; keys?: string[] };
-type ScrollOptions = InputOptions & { dx?: number; dy?: number };
-type AxOptions = Pick<AxSnapshotOptions, "all" | "maxDepth">;
-type HoldOptions = Pick<NativeHoldOptions, "duration" | "takeover">;
-type HoldMouseOptions = Pick<NativeHoldOptions, "duration" | "button" | "keys" | "takeover">;
+type ScrollDirection = "up" | "down" | "left" | "right" | "u" | "d" | "l" | "r";
+type ScrollOptions = InputOptions & {
+	dx?: number;
+	dy?: number;
+	direction?: ScrollDirection;
+	pages?: number;
+	pixels?: number;
+};
+type PasteOptions = InputOptions & { restoreClipboard?: boolean; verify?: boolean };
+type AxOptions = Pick<AxSnapshotOptions, "all" | "maxDepth"> & { diff?: boolean; condense?: boolean };
+type HoldOptions = Pick<NativeHoldOptions, "duration" | "takeover"> & { settleMs?: number };
+type HoldMouseOptions = Pick<NativeHoldOptions, "duration" | "button" | "keys" | "takeover"> & { settleMs?: number };
 type ControlAcquireOptions = { reason: string };
-const inputOptionsKeys: Record<keyof InputOptions, true> = { takeover: true };
+const inputOptionsKeys: Record<keyof InputOptions, true> = { takeover: true, settleMs: true };
+const typeOptionsKeys: Record<keyof TypeOptions, true> = { takeover: true, settleMs: true, verify: true };
+const pasteOptionsKeys: Record<keyof PasteOptions, true> = {
+	takeover: true,
+	settleMs: true,
+	restoreClipboard: true,
+	verify: true,
+};
 const screenshotOptionsKeys: Record<keyof ScreenshotOptions, true> = { silent: true };
 const menuOptionsKeys: Record<keyof MenuOptions, true> = { menu: true };
 const clickOptionsKeys: Record<keyof ClickOptions, true> = {
 	takeover: true,
+	settleMs: true,
 	menu: true,
 	button: true,
 	count: true,
 	modifiers: true,
 };
-const dragOptionsKeys: Record<keyof DragOptions, true> = { takeover: true, button: true, modifiers: true, keys: true };
-const scrollOptionsKeys: Record<keyof ScrollOptions, true> = { takeover: true, dx: true, dy: true };
-const axOptionsKeys: Record<keyof AxOptions, true> = { all: true, maxDepth: true };
-const holdOptionsKeys: Record<keyof HoldOptions, true> = { duration: true, takeover: true };
+const dragOptionsKeys: Record<keyof DragOptions, true> = {
+	takeover: true,
+	settleMs: true,
+	button: true,
+	modifiers: true,
+	keys: true,
+};
+const scrollOptionsKeys: Record<keyof ScrollOptions, true> = {
+	takeover: true,
+	settleMs: true,
+	dx: true,
+	dy: true,
+	direction: true,
+	pages: true,
+	pixels: true,
+};
+const axOptionsKeys: Record<keyof AxOptions, true> = { all: true, maxDepth: true, diff: true, condense: true };
+const holdOptionsKeys: Record<keyof HoldOptions, true> = { duration: true, takeover: true, settleMs: true };
 const holdMouseOptionsKeys: Record<keyof HoldMouseOptions, true> = {
 	duration: true,
 	button: true,
 	keys: true,
 	takeover: true,
+	settleMs: true,
 };
 const windowFilterKeys: Record<keyof WindowFilter, true> = { id: true, app: true, title: true, wait: true };
 const windowListFilterKeys: Record<keyof Omit<WindowFilter, "wait">, true> = { id: true, app: true, title: true };
@@ -193,16 +228,39 @@ const axQueryKeys: Record<keyof AxQuery, true> = { role: true, title: true, valu
 const axSelectTextOptionsKeys: Record<keyof AxSelectTextOptions, true> = { prefix: true, suffix: true, select: true };
 const doubleClickKeys: Record<keyof Omit<ClickOptions, "count">, true> = {
 	takeover: true,
+	settleMs: true,
 	menu: true,
 	button: true,
 	modifiers: true,
 };
-const observeKeys: Record<keyof (ScreenshotOptions & AxOptions), true> = { silent: true, all: true, maxDepth: true };
+const observeKeys: Record<keyof (ScreenshotOptions & AxOptions), true> = {
+	silent: true,
+	all: true,
+	maxDepth: true,
+	diff: true,
+	condense: true,
+};
 const waitPredicateOptionsKeys: Record<keyof WaitPredicateOptions, true> = { timeout: true, interval: true };
 const controlAcquireOptionsKeys: Record<keyof ControlAcquireOptions, true> = { reason: true };
 
-type ObservationResult = ScreenshotResult & { ax: string; nodeCount: number; truncated: boolean };
+type ObservationResult = ScreenshotResult & {
+	ax: string;
+	axDiff?: string;
+	nodeCount: number;
+	truncated: boolean;
+};
 
+interface ActiveDragState {
+	points: Array<[number, number]>;
+	options?: DragOptions;
+}
+
+interface WorkerServices {
+	axSnapshots: Map<string, string>;
+	activeDrags: Map<string, ActiveDragState>;
+	readClipboard(signal: AbortSignal): Promise<string>;
+	writeClipboard(context: ComputerRunContext, text: string, method?: string): Promise<void>;
+}
 type PendingTool = { resolve(value: unknown): void; reject(reason?: unknown): void };
 interface ActiveRun {
 	id: string;
@@ -338,6 +396,192 @@ function validateString(value: unknown, call: string, options?: { nonEmpty?: boo
 	throw new ToolError(
 		`${call} requires ${options?.nonEmpty ? "a non-empty string" : "a string"}, got ${describeArgument(value)}`,
 	);
+}
+
+/** A coordinate as an error shows it: a number as written, so NaN and Infinity read as themselves. */
+function describeCoordinate(value: unknown): string {
+	return typeof value === "number" ? String(value) : describeArgument(value);
+}
+
+/**
+ * Checks pointer coordinates before any native call, as `validateString` checks text: a non-number fails the
+ * addon's `f64` conversion, whose error names neither the call nor the argument, and NaN or Infinity pass it.
+ */
+function validatePoint(x: unknown, y: unknown, call: string): void {
+	if (Number.isFinite(x) && Number.isFinite(y)) return;
+	throw new ToolError(
+		`${call} requires x and y as finite numbers, got ${describeCoordinate(x)} and ${describeCoordinate(y)}`,
+	);
+}
+
+/** `drag`'s points, each an `[x, y]` pair held to `validatePoint`'s rule. */
+function validatePath(points: unknown): void {
+	let got = describeArgument(points);
+	if (Array.isArray(points)) {
+		const list: unknown[] = points;
+		const index = list.findIndex(
+			point => !Array.isArray(point) || !Number.isFinite(point[0]) || !Number.isFinite(point[1]),
+		);
+		if (index === -1) return;
+		const point = list[index];
+		const shown = Array.isArray(point) ? `[${point.map(describeCoordinate).join(", ")}]` : describeCoordinate(point);
+		got = `${shown} at points[${index}]`;
+	}
+	throw new ToolError(`drag(points) requires an array of [x, y] pairs of finite numbers, got ${got}`);
+}
+
+function validateSettleMs(settleMs: unknown): number | undefined {
+	if (settleMs === undefined) return undefined;
+	if (typeof settleMs !== "number" || !Number.isFinite(settleMs) || settleMs < 0 || settleMs > 10_000) {
+		throw new ToolError("settleMs must be a finite number of milliseconds in the range 0..10000");
+	}
+	return settleMs;
+}
+
+function resolveScrollOffsets(
+	optionsOrDirection?: ScrollOptions | string,
+	pagesArg?: number,
+): { dx: number; dy: number; opts: ScrollOptions } {
+	const opts: ScrollOptions =
+		typeof optionsOrDirection === "string"
+			? {
+					direction: optionsOrDirection as ScrollDirection,
+					...(pagesArg !== undefined ? { pages: pagesArg } : {}),
+				}
+			: {
+					...optionsOrDirection,
+					...(pagesArg !== undefined && optionsOrDirection?.pages === undefined ? { pages: pagesArg } : {}),
+				};
+	if (opts.settleMs !== undefined) validateSettleMs(opts.settleMs);
+	if (opts.direction !== undefined) {
+		const dir = typeof opts.direction === "string" ? opts.direction.trim().toLowerCase() : "";
+		if (!["up", "down", "left", "right", "u", "d", "l", "r"].includes(dir)) {
+			throw new ToolError('scroll direction must be "up", "down", "left", or "right"');
+		}
+		let detents = 3;
+		if (opts.pages !== undefined) {
+			if (typeof opts.pages !== "number" || !Number.isFinite(opts.pages) || opts.pages <= 0) {
+				throw new ToolError("scroll pages must be a positive finite number");
+			}
+			detents = Math.max(1, Math.round(opts.pages * 5));
+		} else if (opts.pixels !== undefined) {
+			if (typeof opts.pixels !== "number" || !Number.isFinite(opts.pixels) || opts.pixels <= 0) {
+				throw new ToolError("scroll pixels must be a positive finite number");
+			}
+			detents = Math.max(1, Math.round(opts.pixels / 100));
+		}
+		if (dir === "up" || dir === "u") return { dx: 0, dy: -detents, opts };
+		if (dir === "down" || dir === "d") return { dx: 0, dy: detents, opts };
+		if (dir === "left" || dir === "l") return { dx: -detents, dy: 0, opts };
+		return { dx: detents, dy: 0, opts };
+	}
+	return { dx: opts.dx ?? 0, dy: opts.dy ?? 0, opts };
+}
+
+export function diffAxTrees(previous: string, current: string): string {
+	if (previous === current) return "[no accessibility changes since previous snapshot]";
+	const prevLines = previous ? previous.split("\n") : [];
+	const currLines = current ? current.split("\n") : [];
+	let start = 0;
+	while (start < prevLines.length && start < currLines.length && prevLines[start] === currLines[start]) {
+		start++;
+	}
+	let prevEnd = prevLines.length;
+	let currEnd = currLines.length;
+	while (prevEnd > start && currEnd > start && prevLines[prevEnd - 1] === currLines[currEnd - 1]) {
+		prevEnd--;
+		currEnd--;
+	}
+	let unchanged = start + (prevLines.length - prevEnd);
+	let added = 0;
+	let removed = 0;
+	const diffLines: string[] = [];
+	const m = prevEnd - start;
+	const n = currEnd - start;
+	if (m * n <= 250_000) {
+		const dp = new Int32Array((m + 1) * (n + 1));
+		const width = n + 1;
+		for (let i = m - 1; i >= 0; i--) {
+			const pLine = prevLines[start + i];
+			for (let j = n - 1; j >= 0; j--) {
+				if (pLine === currLines[start + j]) {
+					dp[i * width + j] = dp[(i + 1) * width + (j + 1)]! + 1;
+				} else {
+					const down = dp[(i + 1) * width + j]!;
+					const right = dp[i * width + (j + 1)]!;
+					dp[i * width + j] = down >= right ? down : right;
+				}
+			}
+		}
+		let i = 0;
+		let j = 0;
+		while (i < m && j < n) {
+			if (prevLines[start + i] === currLines[start + j]) {
+				unchanged++;
+				i++;
+				j++;
+			} else if (dp[(i + 1) * width + j]! >= dp[i * width + (j + 1)]!) {
+				diffLines.push(`- ${prevLines[start + i]!}`);
+				removed++;
+				i++;
+			} else {
+				diffLines.push(`+ ${currLines[start + j]!}`);
+				added++;
+				j++;
+			}
+		}
+		while (i < m) {
+			diffLines.push(`- ${prevLines[start + i]!}`);
+			removed++;
+			i++;
+		}
+		while (j < n) {
+			diffLines.push(`+ ${currLines[start + j]!}`);
+			added++;
+			j++;
+		}
+	} else {
+		for (let i = start; i < prevEnd; i++) {
+			diffLines.push(`- ${prevLines[i]!}`);
+			removed++;
+		}
+		for (let j = start; j < currEnd; j++) {
+			diffLines.push(`+ ${currLines[j]!}`);
+			added++;
+		}
+	}
+	return [`[ax diff: +${added} -${removed} (~${unchanged} unchanged)]`, ...diffLines].join("\n");
+}
+
+const STATIC_TEXT_LINE = /^(\s*)- statictext "((?:\\.|[^"\\])*)" \[ref=(e\d+)\]$/;
+
+/** Coalesces contiguous sibling `statictext` leaf lines at the same indent depth. */
+export function condenseAxTree(tree: string): string {
+	if (!tree) return tree;
+	const lines = tree.split("\n");
+	const out: string[] = [];
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i]!;
+		const match = STATIC_TEXT_LINE.exec(line);
+		if (!match) {
+			out.push(line);
+			continue;
+		}
+		const indent = match[1]!;
+		const firstRef = match[3]!;
+		const parts = [match[2]!];
+		while (i + 1 < lines.length) {
+			const nextLine = lines[i + 1]!;
+			const nextMatch = STATIC_TEXT_LINE.exec(nextLine);
+			if (!nextMatch || nextMatch[1] !== indent) break;
+			// Do not merge if the current statictext line has children indented below it.
+			if (i + 2 < lines.length && lines[i + 2]!.startsWith(`${indent}  `)) break;
+			parts.push(nextMatch[2]!);
+			i++;
+		}
+		out.push(parts.length === 1 ? line : `${indent}- statictext "${parts.join(" ")}" [ref=${firstRef}]`);
+	}
+	return out.join("\n");
 }
 
 /** A menu path is one title, an array of titles, or the titles as separate arguments. */
@@ -610,6 +854,7 @@ async function sendType(
 	takeover: boolean | undefined,
 	send: (fallback?: Fallback) => TypeCall,
 	target?: number,
+	settleMs?: unknown,
 ): Promise<void> {
 	let unconfirmed: string | undefined;
 	await sendInput(
@@ -623,6 +868,7 @@ async function sendType(
 			return result?.focusReturn;
 		},
 		target,
+		settleMs,
 		() => !unconfirmed,
 	);
 	if (unconfirmed)
@@ -650,8 +896,10 @@ async function sendInput(
 	takeover: boolean | undefined,
 	send: (fallback?: Fallback) => InputCall,
 	target?: number,
+	settleMs?: unknown,
 	confirmed: () => boolean = () => true,
 ): Promise<void> {
+	const validatedSettleMs = validateSettleMs(settleMs);
 	if (takeover === true) {
 		refuseForeground(
 			context,
@@ -662,7 +910,6 @@ async function sendInput(
 	}
 	try {
 		await nativeCall(context.signal, () => send());
-		return;
 	} catch (error) {
 		if (!(error instanceof ToolError) || !error.message.startsWith(BACKGROUND_UNAVAILABLE)) throw error;
 		const refuse = context.snapshot.backgroundFallback === "refuse";
@@ -705,6 +952,9 @@ async function sendInput(
 			type: "text",
 			text: `${method} ran in takeover because ${why}; the input was ${confirmed() ? "delivered" : "sent"}, and ${focus}`,
 		});
+	}
+	if (validatedSettleMs !== undefined && validatedSettleMs > 0) {
+		await waitForRun(validatedSettleMs, context.signal);
 	}
 }
 
@@ -782,10 +1032,23 @@ class El {
 	readonly childCount: number;
 	readonly #session: NativeDesktopSession;
 	readonly #getContext: RunContextAccessor;
+	readonly #services?: WorkerServices;
+	readonly #windowId?: string;
+	readonly #windowPid?: number;
 
-	constructor(session: NativeDesktopSession, getContext: RunContextAccessor, node: AxNode) {
+	constructor(
+		session: NativeDesktopSession,
+		getContext: RunContextAccessor,
+		node: AxNode,
+		services?: WorkerServices,
+		windowId?: string,
+		windowPid?: number,
+	) {
 		this.#session = session;
 		this.#getContext = getContext;
+		this.#services = services;
+		this.#windowId = windowId;
+		this.#windowPid = windowPid;
 		this.ref = node.ref;
 		this.role = node.role;
 		this.nativeRole = node.nativeRole;
@@ -795,7 +1058,6 @@ class El {
 		this.focused = node.focused;
 		this.childCount = node.childCount;
 	}
-
 	async value(): Promise<string | undefined> {
 		const { signal } = this.#getContext();
 		return (await nativeCall(signal, () => this.#session.axNode(this.ref))).value;
@@ -911,19 +1173,147 @@ class El {
 		}
 		const keys = chordKeys(chord);
 		const native = pointerOptions(options);
-		await sendInput(this.#session, context, "press", native.takeover, fallback =>
-			this.#session.axKeyChord(this.ref, keys, { ...native, ...fallback }),
+		await sendInput(
+			this.#session,
+			context,
+			"press",
+			native.takeover,
+			fallback => this.#session.axKeyChord(this.ref, keys, { ...native, ...fallback }),
+			this.#windowPid,
+			options?.settleMs,
 		);
 	}
 
-	async type(text: string, options?: InputOptions): Promise<void> {
-		strictOptions(options, inputOptionsKeys, "type");
+	async type(text: string, options?: TypeOptions): Promise<void> {
+		strictOptions(options, typeOptionsKeys, "type");
 		const context = this.#getContext();
 		guardRun(context, "type");
 		validateString(text, "type(text)");
+		const before = options?.verify === true ? await this.value() : undefined;
 		const native = pointerOptions(options);
-		await sendType(this.#session, context, native.takeover, fallback =>
-			this.#session.axType(this.ref, text, { ...native, ...fallback }),
+		await sendType(
+			this.#session,
+			context,
+			native.takeover,
+			fallback => this.#session.axType(this.ref, text, { ...native, ...fallback }),
+			this.#windowPid,
+			options?.settleMs,
+		);
+		if (options?.verify === true) {
+			let after = await this.value();
+			if (after === before && text.length > 0) {
+				try {
+					await this.setValue(`${before ?? ""}${text}`);
+					after = await this.value();
+				} catch {
+					// Keep original `after` for the verification error below.
+				}
+			}
+			if (after === undefined || (!after.includes(text) && after !== text)) {
+				throw new ToolError(
+					`type verification failed on ${this.ref}: expected text containing ${JSON.stringify(text)}, got ${JSON.stringify(after)}`,
+				);
+			}
+		}
+	}
+
+	async paste(text: string, options?: PasteOptions): Promise<void> {
+		strictOptions(options, pasteOptionsKeys, "paste");
+		const context = this.#getContext();
+		guardRun(context, "paste");
+		validateString(text, "paste(text)");
+		const settleMs = validateSettleMs(options?.settleMs);
+		let setByValue = false;
+		try {
+			await this.setValue(text);
+			setByValue = true;
+		} catch (error) {
+			if (
+				error instanceof ToolAbortError ||
+				(error instanceof ToolError && error.message.startsWith(BACKGROUND_UNAVAILABLE)) ||
+				!this.#services
+			) {
+				throw error;
+			}
+			const native = pointerOptions(options);
+			if (native.takeover === true) {
+				refuseForeground(
+					context,
+					"paste with takeover: true",
+					"bring its application to the front and take the user's keyboard and pointer",
+					"Call it without takeover: window input runs in the background.",
+				);
+			}
+			const shouldRestore = options?.restoreClipboard !== false;
+			const previous = shouldRestore ? await this.#services.readClipboard(context.signal) : undefined;
+			await this.#services.writeClipboard(context, text, "paste");
+			const keys = this.#session.capabilities.backend === "quartz" ? ["cmd", "v"] : ["ctrl", "v"];
+			const pasteSettleMs = settleMs ?? (shouldRestore ? DEFAULT_PASTE_RESTORE_DELAY_MS : undefined);
+			let restoreError: unknown;
+			try {
+				await sendInput(
+					this.#session,
+					context,
+					"paste",
+					native.takeover,
+					fallback => this.#session.axKeyChord(this.ref, keys, { ...native, ...fallback }),
+					this.#windowPid,
+					pasteSettleMs,
+				);
+			} finally {
+				if (shouldRestore && previous !== undefined) {
+					try {
+						await this.#services.writeClipboard(context, previous, "paste");
+					} catch (error) {
+						restoreError = error;
+					}
+				}
+			}
+			if (restoreError instanceof ToolAbortError) throw restoreError;
+		}
+		if (setByValue && settleMs !== undefined && settleMs > 0) {
+			await waitForRun(settleMs, context.signal);
+		}
+		if (options?.verify === true) {
+			const after = await this.value();
+			if (after !== text) {
+				throw new ToolError(
+					`paste verification failed on ${this.ref}: expected ${JSON.stringify(text)}, got ${JSON.stringify(after)}`,
+				);
+			}
+		}
+	}
+
+	async scroll(optionsOrDirection?: ScrollOptions | string, pages?: number): Promise<void> {
+		if (typeof optionsOrDirection !== "string") strictOptions(optionsOrDirection, scrollOptionsKeys, "scroll");
+		const context = this.#getContext();
+		guardRun(context, "scroll");
+		const { dx, dy, opts } = resolveScrollOffsets(optionsOrDirection, pages);
+		const node = await nativeCall(context.signal, () => this.#session.axNode(this.ref));
+		if (
+			typeof node.x !== "number" ||
+			!Number.isFinite(node.x) ||
+			typeof node.y !== "number" ||
+			!Number.isFinite(node.y) ||
+			typeof node.width !== "number" ||
+			!Number.isFinite(node.width) ||
+			typeof node.height !== "number" ||
+			!Number.isFinite(node.height)
+		) {
+			throw new ToolError(`element ${this.ref} has no bounds for scroll()`);
+		}
+		const cx = node.x + node.width / 2;
+		const cy = node.y + node.height / 2;
+		const native = pointerOptions(opts);
+		const target = this.#windowId ?? "desktop";
+		await sendInput(
+			this.#session,
+			context,
+			"scroll",
+			native.takeover,
+			fallback => this.#session.scroll(target, cx, cy, dx, dy, { ...native, ...fallback }),
+			this.#windowPid,
+			opts.settleMs,
 		);
 	}
 
@@ -934,8 +1324,14 @@ class El {
 		const native = pointerOptions(options);
 		refusePointerMenu(this.#session, context, "click", native, `element ${this.ref}`, this.nativeRole);
 		refuseMenuPress(this.#session, context, native);
-		await sendInput(this.#session, context, "click", native.takeover, fallback =>
-			this.#session.axClick(this.ref, { ...native, ...fallback }),
+		await sendInput(
+			this.#session,
+			context,
+			"click",
+			native.takeover,
+			fallback => this.#session.axClick(this.ref, { ...native, ...fallback }),
+			this.#windowPid,
+			options?.settleMs,
 		);
 	}
 
@@ -946,8 +1342,14 @@ class El {
 		const native = { ...pointerOptions(options), count: 2 };
 		refusePointerMenu(this.#session, context, "doubleClick", native, `element ${this.ref}`, this.nativeRole);
 		refuseMenuPress(this.#session, context, native);
-		await sendInput(this.#session, context, "doubleClick", native.takeover, fallback =>
-			this.#session.axClick(this.ref, { ...native, ...fallback }),
+		await sendInput(
+			this.#session,
+			context,
+			"doubleClick",
+			native.takeover,
+			fallback => this.#session.axClick(this.ref, { ...native, ...fallback }),
+			this.#windowPid,
+			options?.settleMs,
 		);
 	}
 
@@ -971,13 +1373,15 @@ class El {
 	async parent(): Promise<El | null> {
 		const { signal } = this.#getContext();
 		const node = await nativeCall(signal, () => this.#session.axParent(this.ref));
-		return node ? new El(this.#session, this.#getContext, node) : null;
+		return node
+			? new El(this.#session, this.#getContext, node, this.#services, this.#windowId, this.#windowPid)
+			: null;
 	}
 
 	async children(): Promise<El[]> {
 		const { signal } = this.#getContext();
 		return (await nativeCall(signal, () => this.#session.axChildren(this.ref))).map(
-			node => new El(this.#session, this.#getContext, node),
+			node => new El(this.#session, this.#getContext, node, this.#services, this.#windowId, this.#windowPid),
 		);
 	}
 }
@@ -1087,11 +1491,24 @@ class ElRef implements PromiseLike<El> {
 		await (await this.#resolve()).press(chord, options);
 	}
 
-	async type(text: string, options?: InputOptions): Promise<void> {
-		strictOptions(options, inputOptionsKeys, "type");
+	async type(text: string, options?: TypeOptions): Promise<void> {
+		strictOptions(options, typeOptionsKeys, "type");
 		guardRun(this.#getContext(), "type");
 		validateString(text, "type(text)");
 		await (await this.#resolve()).type(text, options);
+	}
+
+	async paste(text: string, options?: PasteOptions): Promise<void> {
+		guardRun(this.#getContext(), "paste");
+		validateString(text, "paste(text)");
+		if (options?.settleMs !== undefined) validateSettleMs(options.settleMs);
+		await (await this.#resolve()).paste(text, options);
+	}
+
+	async scroll(optionsOrDirection?: ScrollOptions | string, pages?: number): Promise<void> {
+		guardRun(this.#getContext(), "scroll");
+		resolveScrollOffsets(optionsOrDirection, pages);
+		await (await this.#resolve()).scroll(optionsOrDirection, pages);
 	}
 
 	async click(options?: ClickOptions): Promise<void> {
@@ -1117,6 +1534,42 @@ class ElRef implements PromiseLike<El> {
 	}
 }
 
+function extractElementTarget(
+	value: unknown,
+	secondArg: unknown,
+	allowStringSecondArg = false,
+): El | ElRef | string | null {
+	if (value instanceof El || value instanceof ElRef) return value;
+	const validSecond =
+		secondArg === undefined ||
+		(typeof secondArg === "object" && secondArg !== null && !Array.isArray(secondArg)) ||
+		(allowStringSecondArg && typeof secondArg === "string");
+	if (!validSecond) return null;
+	if (typeof value === "string" && /^e\d+$/.test(value)) return value;
+	if (typeof value === "object" && value !== null && !Array.isArray(value) && "ref" in value) {
+		const candidate = value.ref;
+		if (typeof candidate === "string" && /^e\d+$/.test(candidate)) {
+			return candidate;
+		}
+	}
+	return null;
+}
+
+function isCoordinateTuple(
+	value: unknown,
+	secondArg: unknown,
+	allowStringSecondArg = false,
+): value is [number, number] {
+	if (!Array.isArray(value) || value.length !== 2 || !Number.isFinite(value[0]) || !Number.isFinite(value[1])) {
+		return false;
+	}
+	return (
+		secondArg === undefined ||
+		(typeof secondArg === "object" && secondArg !== null && !Array.isArray(secondArg)) ||
+		(allowStringSecondArg && typeof secondArg === "string")
+	);
+}
+
 class Win {
 	readonly id: string;
 	readonly app: string;
@@ -1126,10 +1579,17 @@ class Win {
 	readonly focused: boolean;
 	readonly #session: NativeDesktopSession;
 	readonly #getContext: RunContextAccessor;
+	readonly #services?: WorkerServices;
 
-	constructor(session: NativeDesktopSession, getContext: RunContextAccessor, window: DesktopWindow) {
+	constructor(
+		session: NativeDesktopSession,
+		getContext: RunContextAccessor,
+		window: DesktopWindow,
+		services?: WorkerServices,
+	) {
 		this.#session = session;
 		this.#getContext = getContext;
+		this.#services = services;
 		this.id = window.id;
 		this.app = window.app;
 		this.title = window.title;
@@ -1157,6 +1617,9 @@ class Win {
 	#guardInput(method: string): ComputerRunContext {
 		const context = this.#getContext();
 		guardRun(context, method);
+		if (this.app === COUNCIL_GUI_WINDOW_CLASS) {
+			throw new ToolError(`${method}: input to the council window ("${this.app}") is denied (A12)`);
+		}
 		if (this.id === "desktop" || this.id.startsWith("display:")) {
 			refuseForeground(
 				context,
@@ -1168,10 +1631,32 @@ class Win {
 		return context;
 	}
 
-	async click(x: number, y: number, options?: ClickOptions): Promise<void> {
-		strictOptions(options, clickOptionsKeys, "click");
+	async click(
+		x: number | [number, number] | El | ElRef | string,
+		y?: number | ClickOptions,
+		options?: ClickOptions,
+	): Promise<void> {
+		const elTarget = extractElementTarget(x, y);
+		if (elTarget !== null) {
+			const target = typeof elTarget === "string" ? this.ref(elTarget) : elTarget;
+			await target.click(y as ClickOptions | undefined);
+			return;
+		}
 		const context = this.#guardInput("click");
-		const native = pointerOptions(options);
+		let px: number;
+		let py: number;
+		let opts: ClickOptions | undefined;
+		if (isCoordinateTuple(x, y)) {
+			[px, py] = x;
+			opts = y as ClickOptions | undefined;
+		} else {
+			validatePoint(x, y, "click(x, y)");
+			px = x as number;
+			py = y as number;
+			opts = options;
+		}
+		strictOptions(opts, clickOptionsKeys, "click");
+		const native = pointerOptions(opts);
 		refusePointerMenu(this.#session, context, "click", native, `window ${this.id}`);
 		refuseMenuPress(this.#session, context, native);
 		await sendInput(
@@ -1179,15 +1664,38 @@ class Win {
 			context,
 			"click",
 			native.takeover,
-			fallback => this.#session.click(this.id, x, y, { ...native, ...fallback }),
+			fallback => this.#session.click(this.id, px, py, { ...native, ...fallback }),
 			this.pid,
+			opts?.settleMs,
 		);
 	}
 
-	async doubleClick(x: number, y: number, options?: Omit<ClickOptions, "count">): Promise<void> {
-		strictOptions(options, doubleClickKeys, "doubleClick");
+	async doubleClick(
+		x: number | [number, number] | El | ElRef | string,
+		y?: number | Omit<ClickOptions, "count">,
+		options?: Omit<ClickOptions, "count">,
+	): Promise<void> {
+		const elTarget = extractElementTarget(x, y);
+		if (elTarget !== null) {
+			const target = typeof elTarget === "string" ? this.ref(elTarget) : elTarget;
+			await target.doubleClick(y as Omit<ClickOptions, "count"> | undefined);
+			return;
+		}
 		const context = this.#guardInput("doubleClick");
-		const native = { ...pointerOptions(options), count: 2 };
+		let px: number;
+		let py: number;
+		let opts: Omit<ClickOptions, "count"> | undefined;
+		if (isCoordinateTuple(x, y)) {
+			[px, py] = x;
+			opts = y as Omit<ClickOptions, "count"> | undefined;
+		} else {
+			validatePoint(x, y, "doubleClick(x, y)");
+			px = x as number;
+			py = y as number;
+			opts = options;
+		}
+		strictOptions(opts, doubleClickKeys, "doubleClick");
+		const native = { ...pointerOptions(opts), count: 2 };
 		refusePointerMenu(this.#session, context, "doubleClick", native, `window ${this.id}`);
 		refuseMenuPress(this.#session, context, native);
 		await sendInput(
@@ -1195,14 +1703,21 @@ class Win {
 			context,
 			"doubleClick",
 			native.takeover,
-			fallback => this.#session.click(this.id, x, y, { ...native, ...fallback }),
+			fallback => this.#session.click(this.id, px, py, { ...native, ...fallback }),
 			this.pid,
+			opts?.settleMs,
 		);
 	}
 
 	async move(x: number, y: number, options?: InputOptions): Promise<void> {
 		strictOptions(options, inputOptionsKeys, "move");
+		await this.#movePointer(x, y, options);
+	}
+
+	/** Moves the pointer; a streamed drag passes its drag options so the move keeps its button and modifiers. */
+	async #movePointer(x: number, y: number, options?: InputOptions | DragOptions): Promise<void> {
 		const context = this.#guardInput("move");
+		validatePoint(x, y, "move(x, y)");
 		const native = pointerOptions(options);
 		await sendInput(
 			this.#session,
@@ -1211,12 +1726,14 @@ class Win {
 			native.takeover,
 			fallback => this.#session.moveMouse(this.id, x, y, { ...native, ...fallback }),
 			this.pid,
+			options?.settleMs,
 		);
 	}
 
 	async drag(points: Array<[number, number]>, options?: DragOptions): Promise<AxTextSelection | undefined> {
 		strictOptions(options, dragOptionsKeys, "drag");
 		const context = this.#guardInput("drag");
+		validatePath(points);
 		const native = pointerOptions(options);
 		refusePointerMenu(this.#session, context, "drag", native, `window ${this.id}`);
 		refuseMenuPress(this.#session, context, native);
@@ -1236,6 +1753,7 @@ class Win {
 				return result?.focusReturn;
 			},
 			this.pid,
+			options?.settleMs,
 		);
 		if (!selection) return undefined;
 		// The returned selection keeps the whole text; the output line quotes its start.
@@ -1247,19 +1765,110 @@ class Win {
 		return selection;
 	}
 
-	async scroll(x: number, y: number, options: ScrollOptions = {}): Promise<void> {
-		strictOptions(options, scrollOptionsKeys, "scroll");
+	async dragStart(
+		x: number,
+		y: number,
+		options?: DragOptions,
+	): Promise<{ active: true; points: Array<[number, number]> }> {
+		strictOptions(options, dragOptionsKeys, "dragStart");
+		this.#guardInput("dragStart");
+		validatePoint(x, y, "dragStart(x, y)");
+		await this.#movePointer(x, y, options);
+		this.#services?.activeDrags.set(this.id, { points: [[x, y]], options });
+		return { active: true, points: [[x, y]] };
+	}
+
+	async dragMove(x: number, y: number): Promise<{ active: true; points: Array<[number, number]> }> {
+		this.#guardInput("dragMove");
+		validatePoint(x, y, "dragMove(x, y)");
+		const state = this.#services?.activeDrags.get(this.id);
+		if (!state) {
+			throw new ToolError(
+				"dragMove(x, y) requires an active drag started with dragStart(x, y) or dragHandle().start(x, y)",
+			);
+		}
+		state.points.push([x, y]);
+		await this.#movePointer(x, y, state.options);
+		return { active: true, points: [...state.points] };
+	}
+
+	async dragEnd(x?: number, y?: number): Promise<void> {
+		this.#guardInput("dragEnd");
+		const state = this.#services?.activeDrags.get(this.id);
+		if (!state) {
+			throw new ToolError(
+				"dragEnd() requires an active drag started with dragStart(x, y) or dragHandle().start(x, y)",
+			);
+		}
+		if (x !== undefined || y !== undefined) {
+			validatePoint(x, y, "dragEnd(x, y)");
+			state.points.push([x as number, y as number]);
+		}
+		this.#services?.activeDrags.delete(this.id);
+		const path: Array<[number, number]> =
+			state.points.length >= 2 ? state.points : [state.points[0]!, state.points[0]!];
+		await this.drag(path, state.options);
+	}
+
+	dragHandle(defaultOptions?: DragOptions) {
+		const self = this;
+		const activeDrags = this.#services?.activeDrags;
+		return {
+			get active(): boolean {
+				return Boolean(activeDrags?.has(self.id));
+			},
+			get points(): Array<[number, number]> {
+				return [...(activeDrags?.get(self.id)?.points ?? [])];
+			},
+			start: async (x: number, y: number, opts?: DragOptions) => await self.dragStart(x, y, opts ?? defaultOptions),
+			moveTo: async (x: number, y: number) => await self.dragMove(x, y),
+			move: async (x: number, y: number) => await self.dragMove(x, y),
+			end: async (x?: number, y?: number) => await self.dragEnd(x, y),
+			cancel: (): void => {
+				activeDrags?.delete(self.id);
+			},
+		};
+	}
+
+	async scroll(
+		x: number | [number, number] | El | ElRef | string,
+		y?: number | ScrollOptions | string,
+		optionsOrDirection?: ScrollOptions | string | number,
+		pagesArg?: number,
+	): Promise<void> {
+		const elTarget = extractElementTarget(x, y, true);
+		if (elTarget !== null) {
+			const target = typeof elTarget === "string" ? this.ref(elTarget) : elTarget;
+			await target.scroll(y as ScrollOptions | string | undefined, optionsOrDirection as number | undefined);
+			return;
+		}
 		const context = this.#guardInput("scroll");
-		const dx = options.dx ?? 0;
-		const dy = options.dy ?? 0;
-		const native = pointerOptions(options);
+		let px: number;
+		let py: number;
+		let scrollOpts: ScrollOptions | string | undefined;
+		let scrollPages: number | undefined;
+		if (isCoordinateTuple(x, y, true)) {
+			[px, py] = x;
+			scrollOpts = y as ScrollOptions | string | undefined;
+			scrollPages = optionsOrDirection as number | undefined;
+		} else {
+			validatePoint(x, y, "scroll(x, y)");
+			px = x as number;
+			py = y as number;
+			scrollOpts = optionsOrDirection as ScrollOptions | string | undefined;
+			scrollPages = pagesArg;
+		}
+		if (typeof scrollOpts !== "string") strictOptions(scrollOpts, scrollOptionsKeys, "scroll");
+		const { dx, dy, opts } = resolveScrollOffsets(scrollOpts, scrollPages);
+		const native = pointerOptions(opts);
 		await sendInput(
 			this.#session,
 			context,
 			"scroll",
 			native.takeover,
-			fallback => this.#session.scroll(this.id, x, y, dx, dy, { ...native, ...fallback }),
+			fallback => this.#session.scroll(this.id, px, py, dx, dy, { ...native, ...fallback }),
 			this.pid,
+			opts.settleMs,
 		);
 	}
 
@@ -1274,7 +1883,51 @@ class Win {
 			native.takeover,
 			fallback => this.#session.typeText(this.id, text, { ...native, ...fallback }),
 			this.pid,
+			options?.settleMs,
 		);
+	}
+
+	async paste(text: string, options?: PasteOptions): Promise<void> {
+		const context = this.#guardInput("paste");
+		validateString(text, "paste(text)");
+		const settleMs = validateSettleMs(options?.settleMs);
+		const native = pointerOptions(options);
+		if (native.takeover === true) {
+			refuseForeground(
+				context,
+				"paste with takeover: true",
+				"bring its application to the front and take the user's keyboard and pointer",
+				"Call it without takeover: window input runs in the background.",
+			);
+		}
+		const shouldRestore = options?.restoreClipboard !== false && Boolean(this.#services);
+		const previous = shouldRestore ? await this.#services!.readClipboard(context.signal) : undefined;
+		if (this.#services) {
+			await this.#services.writeClipboard(context, text, "paste");
+		}
+		const keys = this.#session.capabilities.backend === "quartz" ? ["cmd", "v"] : ["ctrl", "v"];
+		const pasteSettleMs = settleMs ?? (shouldRestore ? DEFAULT_PASTE_RESTORE_DELAY_MS : undefined);
+		let restoreError: unknown;
+		try {
+			await sendInput(
+				this.#session,
+				context,
+				"paste",
+				native.takeover,
+				fallback => this.#session.keyChord(this.id, keys, { ...native, ...fallback }),
+				this.pid,
+				pasteSettleMs,
+			);
+		} finally {
+			if (shouldRestore && previous !== undefined) {
+				try {
+					await this.#services!.writeClipboard(context, previous, "paste");
+				} catch (error) {
+					restoreError = error;
+				}
+			}
+		}
+		if (restoreError instanceof ToolAbortError) throw restoreError;
 	}
 
 	async press(chord: string | string[], options?: InputOptions): Promise<void> {
@@ -1289,6 +1942,7 @@ class Win {
 			native.takeover,
 			fallback => this.#session.keyChord(this.id, keys, { ...native, ...fallback }),
 			this.pid,
+			options?.settleMs,
 		);
 	}
 
@@ -1296,7 +1950,7 @@ class Win {
 		strictOptions(options, holdOptionsKeys, "holdKeys");
 		const context = this.#guardInput("holdKeys");
 		// One read of each option, so the `refuse` check and the native call agree.
-		const { duration, takeover } = { ...options };
+		const { duration, takeover, settleMs } = { ...options };
 		validateHold({ duration, takeover });
 		validateKeys(keys, "keys");
 		await sendInput(
@@ -1306,13 +1960,15 @@ class Win {
 			takeover,
 			fallback => this.#session.holdKeys(this.id, keys, { duration, takeover, ...fallback }),
 			this.pid,
+			settleMs,
 		);
 	}
 
 	async holdMouse(x: number, y: number, options: HoldMouseOptions): Promise<void> {
 		strictOptions(options, holdMouseOptionsKeys, "holdMouse");
 		const context = this.#guardInput("holdMouse");
-		const { duration, button, keys, takeover } = { ...options };
+		validatePoint(x, y, "holdMouse(x, y)");
+		const { duration, button, keys, takeover, settleMs } = { ...options };
 		validateHold({ duration, takeover });
 		if (keys !== undefined) validateKeys(keys, "keys");
 		refusePointerMenu(this.#session, context, "holdMouse", { button, keys }, `window ${this.id}`);
@@ -1325,6 +1981,7 @@ class Win {
 			takeover,
 			fallback => this.#session.holdMouse(this.id, x, y, { ...native, ...fallback }),
 			this.pid,
+			settleMs,
 		);
 	}
 
@@ -1341,11 +1998,16 @@ class Win {
 				options && { all: options.all, maxDepth: options.maxDepth },
 			),
 		);
+		const rawAx = options?.condense === true ? condenseAxTree(result.accessibility.text) : result.accessibility.text;
+		const prev = this.#services?.axSnapshots.get(this.id);
+		this.#services?.axSnapshots.set(this.id, rawAx);
+		const axDiff = options?.diff === true ? (prev !== undefined ? diffAxTrees(prev, rawAx) : rawAx) : undefined;
 		const screenshot = await emitScreenshot(context, result.capture, options);
-		if (!options?.silent) context.output.push({ type: "text", text: result.accessibility.text });
+		if (!options?.silent) context.output.push({ type: "text", text: rawAx });
 		return {
 			...screenshot,
-			ax: result.accessibility.text,
+			ax: rawAx,
+			...(axDiff !== undefined ? { axDiff } : {}),
 			nodeCount: result.accessibility.nodeCount,
 			truncated: result.accessibility.truncated,
 		};
@@ -1395,7 +2057,23 @@ class Win {
 	async ax(options?: AxOptions): Promise<string> {
 		strictOptions(options, axOptionsKeys, "ax");
 		const { signal } = this.#getContext();
-		return (await nativeCall(signal, () => this.#session.axSnapshot(this.id, options))).text;
+		const snapshotOpts =
+			options === undefined
+				? undefined
+				: options.diff !== undefined || options.condense !== undefined
+					? {
+							...(options.all !== undefined ? { all: options.all } : {}),
+							...(options.maxDepth !== undefined ? { maxDepth: options.maxDepth } : {}),
+						}
+					: options;
+		const raw = (await nativeCall(signal, () => this.#session.axSnapshot(this.id, snapshotOpts))).text;
+		const formatted = options?.condense === true ? condenseAxTree(raw) : raw;
+		const prev = this.#services?.axSnapshots.get(this.id);
+		this.#services?.axSnapshots.set(this.id, formatted);
+		if (options?.diff === true && prev !== undefined) {
+			return diffAxTrees(prev, formatted);
+		}
+		return formatted;
 	}
 
 	async find(query: AxQuery): Promise<El[]> {
@@ -1403,7 +2081,7 @@ class Win {
 		const { signal } = this.#getContext();
 		return foundElements(
 			(await nativeCall(signal, () => this.#session.axQuery(this.id, query))).map(
-				node => new El(this.#session, this.#getContext, node),
+				node => new El(this.#session, this.#getContext, node, this.#services, this.id, this.pid),
 			),
 		);
 	}
@@ -1412,7 +2090,14 @@ class Win {
 		validateString(ref, "ref(ref)", { nonEmpty: true });
 		return new ElRef(ref, this.#getContext, async () => {
 			const { signal } = this.#getContext();
-			return new El(this.#session, this.#getContext, await nativeCall(signal, () => this.#session.axNode(ref)));
+			return new El(
+				this.#session,
+				this.#getContext,
+				await nativeCall(signal, () => this.#session.axNode(ref)),
+				this.#services,
+				this.id,
+				this.pid,
+			);
 		});
 	}
 }
@@ -1431,6 +2116,10 @@ export class ComputerWorkerCore {
 	#guarded?: NativeDesktopSession;
 	/** Settles when this worker's latest `clipboard.write` finished. */
 	#clipboardWrite: Promise<void> = Promise.resolve();
+	readonly #axSnapshots = new Map<string, string>();
+	readonly #activeDrags = new Map<string, ActiveDragState>();
+	readonly #clipboardSnapshots = new Map<string, string>();
+	#nextClipboardSnapshotId = 0;
 	/**
 	 * Per-run context, carried through AsyncLocalStorage so async work leaked
 	 * from an ended run (timers, dangling promises) keeps that run's aborted
@@ -1657,6 +2346,7 @@ export class ComputerWorkerCore {
 			signal.removeEventListener("abort", onNativeCancel);
 			if (failure === undefined && !signal.aborted) this.#session?.retire();
 			else if (!nativeCancelled) this.#session?.cancel();
+			if (failure !== undefined || signal.aborted) this.#activeDrags.clear();
 			runAc.abort(postmortem.markExpectedCleanupError(new ToolAbortError("Computer run ended")));
 			if (this.#active?.id === message.id) this.#active = null;
 		}
@@ -1832,10 +2522,46 @@ export class ComputerWorkerCore {
 		return context;
 	};
 
+	async #readClipboard(signal: AbortSignal): Promise<string> {
+		throwIfAborted(signal);
+		// Clipboard access is part of the native desktop surface and remains
+		// outside the worker's readiness-only import graph.
+		const { readTextFromClipboard } = await import("../../utils/clipboard");
+		const text = await readTextFromClipboard();
+		throwIfAborted(signal);
+		return text;
+	}
+
+	async #writeClipboard(context: ComputerRunContext, text: string, method = "clipboard.write"): Promise<void> {
+		guardRun(context, method);
+		// Clipboard access is part of the native desktop surface and remains
+		// outside the worker's readiness-only import graph.
+		const { copyToClipboard } = await import("../../utils/clipboard");
+		// `copyToClipboard` queues behind the previous write; wait out this worker's own writes
+		// first, so the Escape check below is the last step before this one starts.
+		const previous = this.#clipboardWrite;
+		const { promise, resolve } = Promise.withResolvers<void>();
+		this.#clipboardWrite = promise;
+		try {
+			await previous;
+			guardRun(this.#currentRunContext(), method);
+			await copyToClipboard(text);
+		} finally {
+			resolve();
+		}
+		throwIfAborted(context.signal);
+	}
+
 	#createDesktopScope(session: NativeDesktopSession): object {
 		const getContext = this.#currentRunContext;
-		const makeWin = (window: DesktopWindow): Win => new Win(session, getContext, window);
-		const el = (node: AxNode): El => new El(session, getContext, node);
+		const services: WorkerServices = {
+			axSnapshots: this.#axSnapshots,
+			activeDrags: this.#activeDrags,
+			readClipboard: signal => this.#readClipboard(signal),
+			writeClipboard: (context, text, method) => this.#writeClipboard(context, text, method),
+		};
+		const makeWin = (window: DesktopWindow): Win => new Win(session, getContext, window, services);
+		const el = (node: AxNode): El => new El(session, getContext, node, services);
 		const listWindows = async (filter: WindowFilter | undefined, signal: AbortSignal) => {
 			const windows = await nativeCall(signal, () => session.listWindows());
 			let appPids: Set<number> | undefined;
@@ -1874,16 +2600,21 @@ export class ComputerWorkerCore {
 				}),
 			};
 		};
-		const desktopTarget = new Win(session, getContext, {
-			id: "desktop",
-			app: "desktop",
-			title: "desktop",
-			x: 0,
-			y: 0,
-			width: 0,
-			height: 0,
-			focused: false,
-		});
+		const desktopTarget = new Win(
+			session,
+			getContext,
+			{
+				id: "desktop",
+				app: "desktop",
+				title: "desktop",
+				x: 0,
+				y: 0,
+				width: 0,
+				height: 0,
+				focused: false,
+			},
+			services,
+		);
 		return {
 			capabilities: (): DesktopCapabilities => {
 				const { signal } = getContext();
@@ -1907,16 +2638,21 @@ export class ComputerWorkerCore {
 					if (!displays.some(display => display.id === selector))
 						throw new ToolError(`Unknown display: ${selector}`);
 				}
-				const target = new Win(session, getContext, {
-					id: `display:${selector}`,
-					app: "",
-					title: "",
-					x: 0,
-					y: 0,
-					width: 0,
-					height: 0,
-					focused: false,
-				});
+				const target = new Win(
+					session,
+					getContext,
+					{
+						id: `display:${selector}`,
+						app: "",
+						title: "",
+						x: 0,
+						y: 0,
+						width: 0,
+						height: 0,
+						focused: false,
+					},
+					services,
+				);
 				return {
 					id: selector,
 					screenshot: target.screenshot.bind(target),
@@ -1925,8 +2661,13 @@ export class ComputerWorkerCore {
 					doubleClick: target.doubleClick.bind(target),
 					move: target.move.bind(target),
 					drag: target.drag.bind(target),
+					dragStart: target.dragStart.bind(target),
+					dragMove: target.dragMove.bind(target),
+					dragEnd: target.dragEnd.bind(target),
+					dragHandle: target.dragHandle.bind(target),
 					scroll: target.scroll.bind(target),
 					type: target.type.bind(target),
+					paste: target.paste.bind(target),
 					press: target.press.bind(target),
 					holdKeys: target.holdKeys.bind(target),
 					holdMouse: target.holdMouse.bind(target),
@@ -2072,13 +2813,19 @@ export class ComputerWorkerCore {
 			doubleClick: desktopTarget.doubleClick.bind(desktopTarget),
 			move: desktopTarget.move.bind(desktopTarget),
 			drag: desktopTarget.drag.bind(desktopTarget),
+			dragStart: desktopTarget.dragStart.bind(desktopTarget),
+			dragMove: desktopTarget.dragMove.bind(desktopTarget),
+			dragEnd: desktopTarget.dragEnd.bind(desktopTarget),
+			dragHandle: desktopTarget.dragHandle.bind(desktopTarget),
 			scroll: desktopTarget.scroll.bind(desktopTarget),
 			type: desktopTarget.type.bind(desktopTarget),
+			paste: desktopTarget.paste.bind(desktopTarget),
 			press: desktopTarget.press.bind(desktopTarget),
 			holdKeys: desktopTarget.holdKeys.bind(desktopTarget),
 			holdMouse: desktopTarget.holdMouse.bind(desktopTarget),
 			elementAt: async (x: number, y: number): Promise<El | null> => {
 				const { signal } = getContext();
+				validatePoint(x, y, "elementAt(x, y)");
 				const node = await nativeCall(signal, () => session.axElementAt("desktop", x, y));
 				return node ? el(node) : null;
 			},
@@ -2097,34 +2844,49 @@ export class ComputerWorkerCore {
 			clipboard: {
 				read: async (): Promise<string> => {
 					const { signal } = getContext();
-					throwIfAborted(signal);
-					// Clipboard access is part of the native desktop surface and remains
-					// outside the worker's readiness-only import graph.
-					const { readTextFromClipboard } = await import("../../utils/clipboard");
-					const text = await readTextFromClipboard();
-					throwIfAborted(signal);
-					return text;
+					return await this.#readClipboard(signal);
 				},
 				write: async (text: string): Promise<void> => {
 					const context = getContext();
 					guardRun(context, "clipboard.write");
 					validateString(text, "clipboard.write(text)");
-					// Clipboard access is part of the native desktop surface and remains
-					// outside the worker's readiness-only import graph.
-					const { copyToClipboard } = await import("../../utils/clipboard");
-					// `copyToClipboard` queues behind the previous write; wait out this worker's own writes
-					// first, so the Escape check below is the last step before this one starts.
-					const previous = this.#clipboardWrite;
-					const { promise, resolve } = Promise.withResolvers<void>();
-					this.#clipboardWrite = promise;
-					try {
-						await previous;
-						guardRun(getContext(), "clipboard.write");
-						await copyToClipboard(text);
-					} finally {
-						resolve();
+					await this.#writeClipboard(context, text, "clipboard.write");
+				},
+				snapshot: async (): Promise<{ id: string; length: number }> => {
+					const { signal } = getContext();
+					const text = await this.#readClipboard(signal);
+					const id = `clip_${++this.#nextClipboardSnapshotId}`;
+					this.#clipboardSnapshots.set(id, text);
+					return { id, length: text.length };
+				},
+				restore: async (handleOrId: string | { id: string }): Promise<void> => {
+					const context = getContext();
+					guardRun(context, "clipboard.restore");
+					const id =
+						typeof handleOrId === "string"
+							? handleOrId
+							: handleOrId && typeof handleOrId === "object" && "id" in handleOrId
+								? handleOrId.id
+								: undefined;
+					validateString(id, "clipboard.restore(handleOrId)", { nonEmpty: true });
+					const saved = this.#clipboardSnapshots.get(id);
+					if (saved === undefined) {
+						throw new ToolError(`Unknown or released clipboard snapshot: ${id}`);
 					}
-					throwIfAborted(context.signal);
+					await this.#writeClipboard(context, saved, "clipboard.restore");
+				},
+				release: async (handleOrId: string | { id: string }): Promise<{ released: boolean }> => {
+					const { signal } = getContext();
+					throwIfAborted(signal);
+					const id =
+						typeof handleOrId === "string"
+							? handleOrId
+							: handleOrId && typeof handleOrId === "object" && "id" in handleOrId
+								? handleOrId.id
+								: undefined;
+					validateString(id, "clipboard.release(handleOrId)", { nonEmpty: true });
+					const released = this.#clipboardSnapshots.delete(id);
+					return { released };
 				},
 			},
 		};

@@ -2,10 +2,13 @@ import { escapeXmlText, prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import goalBudgetLimitPrompt from "../prompts/goals/goal-budget-limit.md" with { type: "text" };
 import goalContinuationPrompt from "../prompts/goals/goal-continuation.md" with { type: "text" };
 import goalModeActivePrompt from "../prompts/goals/goal-mode-active.md" with { type: "text" };
-import type { Goal } from "@oh-my-pi/pi-tui/tools/goal";
+import type { Goal, GoalCompletionAttempt } from "@oh-my-pi/pi-tui/tools/goal";
+import { acceptanceDigest, freezeAcceptance, parseAcceptanceBlocks } from "./acceptance";
+import { consumeGateAuthorization, isPassingAttempt } from "./completion-gate";
 import type { GoalBudgetSteering, GoalModeState, GoalRuntimeEvent, GoalTokenUsage } from "./state";
 
 export interface GoalRuntimeHost {
+	getCwd(): string;
 	getState(): GoalModeState | undefined;
 	setState(state: GoalModeState | undefined): void;
 	getCurrentUsage(): GoalTokenUsage;
@@ -39,7 +42,7 @@ export interface GoalRuntimeSnapshot {
 export type GoalPromptKind = "active" | "continuation" | "budget-limit";
 
 function cloneGoal(goal: Goal): Goal {
-	return { ...goal };
+	return structuredClone(goal);
 }
 
 function cloneState(state: GoalModeState): GoalModeState {
@@ -89,6 +92,13 @@ export function renderGoalPrompt(kind: GoalPromptKind, goal: Goal): string {
 		tokensUsed: String(goal.tokensUsed),
 		tokenBudget: budgetValue(goal),
 		remainingTokens: remainingValue(goal),
+		acceptance: goal.acceptance
+			? {
+					source: goal.acceptance.source,
+					checks: goal.acceptance.checks.map(escapeXmlText),
+					scripts: Object.keys(goal.acceptance.scriptHashes).map(escapeXmlText),
+				}
+			: undefined,
 		timeUsedSeconds: String(goal.timeUsedSeconds),
 	});
 }
@@ -121,6 +131,15 @@ export class GoalRuntime {
 	#wallClock: GoalWallClockSnapshot;
 	#budgetReportedFor: string | undefined;
 	#accountingTail: Promise<void> = Promise.resolve();
+	readonly #completionAttempts = new Set<string>();
+
+	beginCompletionAttempt(goalId: string): () => void {
+		if (this.#completionAttempts.has(goalId)) throw new Error("a completion attempt is already running");
+		this.#completionAttempts.add(goalId);
+		return () => {
+			this.#completionAttempts.delete(goalId);
+		};
+	}
 
 	constructor(host: GoalRuntimeHost) {
 		this.#host = host;
@@ -257,6 +276,7 @@ export class GoalRuntime {
 			if (!cloned?.enabled || cloned.goal.status !== "active") return;
 			cloned.enabled = false;
 			cloned.goal.status = "paused";
+			cloned.goal.revision = (cloned.goal.revision ?? 0) + 1;
 			cloned.goal.updatedAt = this.#now();
 			this.#clearActiveAccounting();
 			this.#budgetReportedFor = undefined;
@@ -275,6 +295,7 @@ export class GoalRuntime {
 		if (state.goal.status === "active") {
 			state.enabled = false;
 			state.goal.status = "paused";
+			state.goal.revision = (state.goal.revision ?? 0) + 1;
 			state.goal.updatedAt = this.#now();
 			this.#clearActiveAccounting();
 			this.#budgetReportedFor = undefined;
@@ -381,6 +402,7 @@ export class GoalRuntime {
 			id: String(Snowflake.next()),
 			objective,
 			status: "active",
+			revision: 0,
 			tokenBudget,
 			tokensUsed: 0,
 			timeUsedSeconds: 0,
@@ -400,6 +422,9 @@ export class GoalRuntime {
 				throw new Error("cannot create a new goal because this session already has a goal");
 			}
 			const state = this.#createGoalState(objective, input.tokenBudget);
+			const checks = parseAcceptanceBlocks(objective);
+			if (checks.length)
+				state.goal.acceptance = await freezeAcceptance(checks, "objective", this.#host.getCwd(), this.#now());
 			this.#budgetReportedFor = undefined;
 			this.#markActiveAccounting(state.goal);
 			await this.#commitState(state, { persist: "goal" });
@@ -418,6 +443,10 @@ export class GoalRuntime {
 			}
 			await this.#flushUsageLocked("suppressed");
 			const state = this.#createGoalState(objective, input.tokenBudget);
+			state.goal.revision = (existing.goal.revision ?? 0) + 1;
+			const checks = parseAcceptanceBlocks(objective);
+			if (checks.length)
+				state.goal.acceptance = await freezeAcceptance(checks, "objective", this.#host.getCwd(), this.#now());
 			this.#budgetReportedFor = undefined;
 			this.#markActiveAccounting(state.goal);
 			await this.#commitState(state, { persist: "goal" });
@@ -434,6 +463,7 @@ export class GoalRuntime {
 			state.mode = "active";
 			state.reason = undefined;
 			state.goal.status = "active";
+			state.goal.revision = (state.goal.revision ?? 0) + 1;
 			state.goal.updatedAt = this.#now();
 			this.#budgetReportedFor = undefined;
 			this.#markActiveAccounting(state.goal);
@@ -453,6 +483,7 @@ export class GoalRuntime {
 			if (state.goal.status === "active" || state.goal.status === "budget-limited") {
 				state.goal.status = "paused";
 			}
+			state.goal.revision = (state.goal.revision ?? 0) + 1;
 			state.goal.updatedAt = this.#now();
 			this.#clearActiveAccounting();
 			this.#budgetReportedFor = undefined;
@@ -466,7 +497,12 @@ export class GoalRuntime {
 			await this.#flushUsageLocked("suppressed");
 			const state = this.#getStateClone();
 			if (!state?.goal) return undefined;
-			const dropped = { ...state.goal, status: "dropped" as const, updatedAt: this.#now() };
+			const dropped = {
+				...state.goal,
+				status: "dropped" as const,
+				revision: (state.goal.revision ?? 0) + 1,
+				updatedAt: this.#now(),
+			};
 			this.#clearActiveAccounting();
 			this.#budgetReportedFor = undefined;
 			await this.#host.emit({
@@ -479,19 +515,116 @@ export class GoalRuntime {
 		});
 	}
 
-	async completeGoalFromTool(): Promise<Goal> {
+	async setAcceptanceChecks(checks: string[], source: "agent" | "user"): Promise<void> {
+		await this.#withAccounting(async () => {
+			const state = this.#getStateClone();
+			if (!state || state.goal.status === "complete" || state.goal.status === "dropped")
+				throw new Error("No mutable goal.");
+			if (source === "agent" && state.goal.acceptance)
+				throw new Error(
+					`acceptance checks are frozen (source: ${state.goal.acceptance.source}); only the user can change them with /goal checks`,
+				);
+			state.goal.acceptance = await freezeAcceptance(checks, source, this.#host.getCwd(), this.#now());
+			state.goal.revision = (state.goal.revision ?? 0) + 1;
+			state.goal.updatedAt = this.#now();
+			await this.#commitState(state, { persist: state.enabled ? "goal" : "goal_paused" });
+		});
+	}
+
+	async clearAcceptanceChecks(): Promise<void> {
+		await this.#withAccounting(async () => {
+			const state = this.#getStateClone();
+			if (!state || state.goal.status === "complete" || state.goal.status === "dropped")
+				throw new Error("No mutable goal.");
+			delete state.goal.acceptance;
+			state.goal.revision = (state.goal.revision ?? 0) + 1;
+			state.goal.updatedAt = this.#now();
+			await this.#commitState(state, { persist: state.enabled ? "goal" : "goal_paused" });
+		});
+	}
+
+	async refreezeAcceptance(): Promise<void> {
+		await this.#withAccounting(async () => {
+			const state = this.#getStateClone();
+			if (!state?.goal.acceptance || state.goal.status === "complete" || state.goal.status === "dropped")
+				throw new Error("No mutable acceptance checks.");
+			state.goal.acceptance = await freezeAcceptance(
+				state.goal.acceptance.checks,
+				"user",
+				this.#host.getCwd(),
+				this.#now(),
+			);
+			state.goal.revision = (state.goal.revision ?? 0) + 1;
+			state.goal.updatedAt = this.#now();
+			await this.#commitState(state, { persist: state.enabled ? "goal" : "goal_paused" });
+		});
+	}
+
+	async recordCompletionAttempt(attempt: GoalCompletionAttempt, expectedGoalId: string): Promise<void> {
+		await this.#withAccounting(async () => {
+			const state = this.#getStateClone();
+			if (
+				!state ||
+				state.goal.id !== expectedGoalId ||
+				state.goal.status === "complete" ||
+				state.goal.status === "dropped"
+			)
+				throw new Error("goal changed during verification");
+			state.goal.lastCompletionAttempt = structuredClone(attempt);
+			if (
+				attempt.goalRevision !== (state.goal.revision ?? 0) ||
+				attempt.acceptanceDigest !== acceptanceDigest(state.goal.acceptance)
+			) {
+				state.goal.lastCompletionAttempt.outcome = "refused";
+				state.goal.lastCompletionAttempt.refusedAt = "changed";
+				state.goal.lastCompletionAttempt.reason =
+					`the goal or its acceptance checks changed during the attempt (original stage: ${attempt.refusedAt ?? attempt.outcome})` +
+					(attempt.reason ? `: ${attempt.reason}` : "");
+			}
+			state.goal.updatedAt = this.#now();
+			await this.#commitState(state, { persist: state.enabled ? "goal" : "goal_paused" });
+		});
+	}
+
+	async completeGoalFromTool(
+		attempt: GoalCompletionAttempt,
+		expectedGoalId: string,
+		signal?: AbortSignal,
+	): Promise<Goal> {
+		if (!attempt || attempt.outcome !== "complete") throw new Error("completion requires a successful gate attempt");
 		return await this.#withAccounting(async () => {
 			await this.#flushUsageLocked("suppressed");
 			const state = this.#getStateClone();
-			if (!state?.goal) {
-				throw new Error("cannot complete goal because no goal is active");
+			signal?.throwIfAborted();
+			if (
+				!state?.goal ||
+				state.goal.id !== expectedGoalId ||
+				state.goal.status === "complete" ||
+				state.goal.status === "dropped"
+			) {
+				throw new Error("goal changed during verification");
 			}
-			if (state.goal.status === "complete") {
-				throw new Error("goal is already complete");
+			if (!consumeGateAuthorization(attempt, state.goal.id))
+				throw new Error("completion requires a successful gate attempt");
+			if (
+				!state.enabled ||
+				!isAccountingStatus(state.goal) ||
+				(state.goal.revision ?? 0) !== attempt.goalRevision ||
+				acceptanceDigest(state.goal.acceptance) !== attempt.acceptanceDigest
+			) {
+				state.goal.lastCompletionAttempt = {
+					...structuredClone(attempt),
+					outcome: "refused",
+					refusedAt: "changed",
+					reason: "goal changed during verification",
+				};
+				state.goal.updatedAt = this.#now();
+				await this.#commitState(state, { persist: state.enabled ? "goal" : "goal_paused" });
+				throw new Error("goal changed during verification");
 			}
-			if (state.goal.status === "dropped") {
-				throw new Error("cannot complete a dropped goal");
-			}
+			if (!isPassingAttempt(attempt, state.goal.acceptance))
+				throw new Error("completion requires a successful gate attempt matching the frozen acceptance checks");
+			state.goal.lastCompletionAttempt = structuredClone(attempt);
 			state.enabled = false;
 			state.goal.status = "complete";
 			state.goal.updatedAt = this.#now();

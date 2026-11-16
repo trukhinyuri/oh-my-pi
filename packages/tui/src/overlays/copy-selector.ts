@@ -54,6 +54,8 @@ import { code, compact, md, node, row, span, text } from "../native/describe";
 import type { DescribeContext, NativeChild, NativeNode, NativeUiEvent } from "../native/node";
 import { actionHint, hintsRow, type NativeHint, overlayCard } from "../native/overlay";
 import { CLOSE_ACTION, type PickerEvent, picker, pickerAction, pickerEvent } from "../native/picker";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import { formatOutputNotice, type OutputMeta } from "../tools/output-meta";
 
 /** Key of the leading list item that replays the history older than the startup tail. */
 const EARLIER_TURNS_KEY = "earlier";
@@ -257,8 +259,9 @@ function previewSection(
 	content: string,
 	focused: boolean,
 	href?: string,
+	remote = false,
 ): NativeNode {
-	const whole = content.split("\n").length <= PREVIEW_BLOCK_LINES;
+	const whole = !remote && content.split("\n").length <= PREVIEW_BLOCK_LINES;
 	return node(
 		"section",
 		{
@@ -296,6 +299,10 @@ export interface CopySelectorDeps {
 	onPick: (content: string, label: string, source: CopyPickSource) => void;
 	/** `o` on a link block — open `href` with the system opener. Absent: `o` is ignored. */
 	onOpen?: (href: string, label: string) => void;
+	/** Resolve only a numeric artifact id through the owning session's artifact store. */
+	readArtifact?: (id: string) => Promise<string>;
+	onOpenArtifact?: (id: string) => Promise<void>;
+	onArtifactError?: (message: string) => void;
 	onCancel: () => void;
 }
 
@@ -320,6 +327,8 @@ export interface CopyBlock {
 	language?: string;
 	/** Set for link blocks: the URL `o` opens. `content` is the same URL. */
 	href?: string;
+	/** Lazily copied from the session store, never from the preview `content`. */
+	artifactId?: string;
 }
 
 /** Preview rows shown per block in the descended view; copy always takes the full text. */
@@ -363,6 +372,8 @@ export class CopySelectorComponent implements Component {
 	#blockCache = new Map<string, CopyBlock[]>();
 	/** Click targets of the last render, keyed by composed-column line index. */
 	#controls = new Map<number, ControlRegion[]>();
+	#artifactError: string | undefined;
+	#artifactBusy = false;
 
 	/** Whole branch; the picker may currently replay only its tail. */
 	#entries: TranscriptEntry[];
@@ -540,7 +551,7 @@ export class CopySelectorComponent implements Component {
 	#pickOutlined(): void {
 		if (this.#blocks) {
 			const block = this.#blocks[this.#blockSelected];
-			if (block) this.deps.onPick(block.content, block.label, { entry: block.entry, block });
+			if (block) this.#pickBlock(block);
 			return;
 		}
 		const target = this.#targets[this.#selected];
@@ -549,9 +560,41 @@ export class CopySelectorComponent implements Component {
 		this.deps.onPick(item.content, item.label, { entry: target.entries[0]! });
 	}
 
+	#reportArtifactError(error: unknown): void {
+		this.#artifactError = `Artifact action failed: ${error instanceof Error ? error.message : String(error)}`;
+		this.#native = this.#picker = undefined;
+		this.deps.onArtifactError?.(this.#artifactError);
+		this.deps.requestRender();
+	}
+
+	#pickBlock(block: CopyBlock): void {
+		if (!block.artifactId) {
+			this.deps.onPick(block.content, block.label, { entry: block.entry, block });
+			return;
+		}
+		if (this.#artifactBusy) return;
+		this.#artifactBusy = true;
+		void resolveCopyBlockContent(block, this.deps.readArtifact)
+			.then(content => this.deps.onPick(content, block.label, { entry: block.entry, block }))
+			.catch(error => this.#reportArtifactError(error))
+			.finally(() => {
+				this.#artifactBusy = false;
+			});
+	}
+
+	#canOpen(block: CopyBlock | undefined): boolean {
+		return Boolean(block && (block.artifactId ? this.deps.onOpenArtifact : block.href && this.deps.onOpen));
+	}
+
 	#openSelectedBlock(): void {
 		const block = this.#blocks?.[this.#blockSelected];
-		if (block?.href && this.deps.onOpen) this.deps.onOpen(block.href, block.label);
+		if (block?.artifactId) {
+			if (!this.deps.onOpenArtifact) {
+				this.#reportArtifactError(new Error("Artifact opening is unavailable in this host"));
+				return;
+			}
+			void this.deps.onOpenArtifact(block.artifactId).catch(error => this.#reportArtifactError(error));
+		} else if (block?.href && this.deps.onOpen) this.deps.onOpen(block.href, block.label);
 	}
 
 	#ascend(): void {
@@ -574,10 +617,10 @@ export class CopySelectorComponent implements Component {
 		if (!block) return;
 		this.#blockSelected = hit.blockIndex;
 		if (hit.action === "open") {
-			if (block.href && this.deps.onOpen) this.deps.onOpen(block.href, block.label);
+			this.#openSelectedBlock();
 			return;
 		}
-		this.deps.onPick(block.content, block.label, { entry: block.entry, block });
+		this.#pickBlock(block);
 	}
 
 	#moveVertical(delta: -1 | 1): void {
@@ -698,7 +741,7 @@ export class CopySelectorComponent implements Component {
 			return;
 		}
 		const block = key.startsWith("b") ? blocks[Number(key.slice(1))] : undefined;
-		if (block) this.deps.onPick(block.content, block.label, { entry: block.entry, block });
+		if (block) this.#pickBlock(block);
 	}
 
 	describe(cx: DescribeContext): NativeNode {
@@ -740,12 +783,13 @@ export class CopySelectorComponent implements Component {
 			actions: compact([
 				pickerAction("pick", `${action[0]!.toUpperCase()}${action.slice(1)}`, "enter", { primary: true }),
 				!descended && blocks.length > 0 ? pickerAction("blocks", "Blocks", "right") : undefined,
-				focused?.href && this.deps.onOpen ? pickerAction("open-link", "Open link", "o") : undefined,
+				this.#canOpen(focused) ? pickerAction("open-link", "Open captured output", "o") : undefined,
 				!descended && this.#truncated ? pickerAction("earlier", "Earlier turns", "a") : undefined,
 				descended ? { ...CLOSE_ACTION, label: "Back" } : CLOSE_ACTION,
 			]),
 		};
 		const preview: NativeNode[] = [];
+		if (this.#artifactError) preview.push(text([span(this.#artifactError, "error")], { wrap: "char" }));
 		if (target) {
 			const whole = targetCopy(target, blocks);
 			if (whole.content.trim()) {
@@ -762,6 +806,7 @@ export class CopySelectorComponent implements Component {
 						block.content,
 						descended && index === this.#blockSelected,
 						block.href,
+						block.artifactId !== undefined,
 					),
 				);
 			});
@@ -782,6 +827,7 @@ export class CopySelectorComponent implements Component {
 		const upDown = actionHint(["tui.select.up", "tui.select.down"], this.#blocks ? "block" : "step");
 		const cancel = actionHint("tui.select.cancel", this.#blocks ? "back" : "close");
 		const children: NativeChild[] = [];
+		if (this.#artifactError) children.push(text([span(this.#artifactError, "error")], { wrap: "char" }));
 		let hints: (NativeHint | undefined)[];
 		if (this.#blocks && target) {
 			const block = this.#blocks[this.#blockSelected];
@@ -868,7 +914,7 @@ export class CopySelectorComponent implements Component {
 		const controls: NativeChild[] = [
 			text([span(`${theme.cmd.copy} ${action}`, "accent")], { actions: { click: "copy" } }),
 		];
-		if (block.href && this.deps.onOpen) {
+		if (this.#canOpen(block)) {
 			controls.push(text([span(`${theme.cmd.share} open`, "accent")], { actions: { click: "open" } }));
 		}
 		return node("section", { head: [span(block.label, "strong")] }, [body, row(controls, { gap: "md" })], "preview");
@@ -933,7 +979,7 @@ export class CopySelectorComponent implements Component {
 		}
 
 		const selectedBlock = this.#blocks?.[this.#blockSelected];
-		const openHint = selectedBlock?.href && this.deps.onOpen ? `  ${formatKeyHint("o")} open` : "";
+		const openHint = this.#canOpen(selectedBlock) ? `  ${formatKeyHint("o")} open` : "";
 		const action = this.deps.actionLabel ?? "copy";
 		const upDown = editorKeys("tui.select.up", "tui.select.down");
 		const enter = formatKeyHint("enter");
@@ -959,7 +1005,7 @@ export class CopySelectorComponent implements Component {
 						? { id: anchorId, start: composed.selStart, end: composed.selEnd }
 						: undefined,
 			},
-			footer: [theme.fg("dim", hint)],
+			footer: [...(this.#artifactError ? [theme.fg("error", this.#artifactError)] : []), theme.fg("dim", hint)],
 		};
 	}
 
@@ -983,7 +1029,7 @@ export class CopySelectorComponent implements Component {
 			const controls: Array<{ action: ControlRegion["action"]; text: string }> = [
 				{ action: "copy", text: `${theme.cmd.copy} ${this.deps.actionLabel ?? "copy"}` },
 			];
-			if (block.href && this.deps.onOpen) controls.push({ action: "open", text: `${theme.cmd.share} open` });
+			if (this.#canOpen(block)) controls.push({ action: "open", text: `${theme.cmd.share} open` });
 			const controlsWidth = controls.reduce((sum, control) => sum + visibleWidth(control.text) + 2, 0);
 			const summary = truncateToWidth(
 				`${index + 1}/${blocks.length}${theme.sep.dot}${block.label}${theme.sep.dot}${lineCount} line${lineCount === 1 ? "" : "s"}`,
@@ -1066,6 +1112,36 @@ function toolResultText(message: Extract<SessionMessageEntry["message"], { role:
 		.trim();
 }
 
+/** Load explicit artifact-copy bytes; preview text is never a fallback on failure. */
+export async function resolveCopyBlockContent(
+	block: CopyBlock,
+	readArtifact?: (id: string) => Promise<string>,
+): Promise<string> {
+	if (!block.artifactId) return block.content;
+	if (!/^\d+$/.test(block.artifactId)) throw new Error("Invalid artifact id");
+	if (!readArtifact) throw new Error("Artifact copying is unavailable in this host");
+	return readArtifact(block.artifactId);
+}
+
+function toolOutputMeta(
+	message: Extract<SessionMessageEntry["message"], { role: "toolResult" }>,
+): OutputMeta | undefined {
+	return isRecord(message.details) && isRecord(message.details.meta)
+		? (message.details.meta as OutputMeta)
+		: undefined;
+}
+
+function toolResultCopyLabel(message: Extract<SessionMessageEntry["message"], { role: "toolResult" }>): string {
+	const meta = toolOutputMeta(message);
+	const kind =
+		meta?.pagedSource || meta?.sourceCoverage?.complete === false
+			? "captured page"
+			: meta?.truncation
+				? "preview"
+				: "result";
+	return `${message.toolName} ${kind}`;
+}
+
 function pushMarkdownBlocks(blocks: CopyBlock[], text: string, entry: TranscriptEntry): void {
 	for (const block of extractBlocks(text)) {
 		if (block.kind === "code") {
@@ -1121,7 +1197,18 @@ export function collectBlocks(entries: readonly TranscriptEntry[]): CopyBlock[] 
 			}
 			case "toolResult": {
 				const text = toolResultText(message);
-				if (text) blocks.push({ label: `${message.toolName} result`, content: text, entry });
+				const meta = toolOutputMeta(message);
+				if (text) blocks.push({ label: toolResultCopyLabel(message), content: text, entry });
+				const artifactId = meta?.truncation?.artifactId;
+				if (typeof artifactId === "string" && /^\d+$/.test(artifactId) && !meta?.artifactError) {
+					const sample = (meta?.truncation?.artifactElidedBytes ?? 0) > 0;
+					blocks.push({
+						label: `${message.toolName} ${sample ? "saved head/tail sample" : meta?.pagedSource || meta?.sourceCoverage?.complete === false ? "full captured page" : "full captured output"}`,
+						content: `artifact://${artifactId}\n${formatOutputNotice(meta).trim()}`,
+						artifactId,
+						entry,
+					});
+				}
 				break;
 			}
 			case "bashExecution":
@@ -1153,7 +1240,7 @@ export function targetCopy(target: OutlineTarget, blocks: readonly CopyBlock[]):
 		}
 		case "toolResult": {
 			const text = toolResultText(message);
-			if (text) return { content: text, label: `${message.toolName} result` };
+			if (text) return { content: text, label: toolResultCopyLabel(message) };
 			break;
 		}
 		case "bashExecution":

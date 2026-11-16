@@ -17,6 +17,7 @@ import { performance } from "node:perf_hooks";
 import { getDebugLogPath } from "@oh-my-pi/pi-utils/dirs";
 import { $flag } from "@oh-my-pi/pi-utils/env";
 import * as logger from "@oh-my-pi/pi-utils/logger";
+import { withLoopPhase } from "@oh-my-pi/pi-utils/loop-phase";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import type { TspFrame, TspNode, TspText } from "@oh-my-pi/pi-wire";
 import { DEFAULT_MAX_INLINE_IMAGES, ImageBudget } from "./components/image";
@@ -191,6 +192,8 @@ export interface HistoryBatch {
 export interface TerminalFramePlan {
 	readonly history?: HistoryBatch;
 	readonly viewport: readonly string[];
+	/** Preparation is incomplete: keep the physical frame and reset latches, then schedule another slice. */
+	readonly deferred?: boolean;
 }
 
 /** Produces bounded terminal frames and retires acknowledged history batches. */
@@ -960,6 +963,7 @@ export class TUI extends Container {
 	#renderTimer: RenderTimer | undefined;
 	#renderScheduler: RenderScheduler;
 	#lastRenderAt = 0;
+	#framePreparationDeferred = false;
 	/**
 	 * Wall-clock cost of the most recent `#doRender()` call. Used by
 	 * `#scheduleRender` to inflate the next render delay proportionally so a
@@ -2852,9 +2856,12 @@ export class TUI extends Container {
 		this.#prepareForcedRender(options?.clearScrollback === true);
 		this.#renderRequested = false;
 		const start = this.#renderScheduler.now();
+		const lastPaintAt = this.#lastRenderAt;
+		this.#framePreparationDeferred = false;
 		this.#lastRenderAt = start;
-		this.#doRender();
-		this.#lastFrameCostMs = this.#renderScheduler.now() - start;
+		withLoopPhase("ui.render", () => this.#doRender());
+		if (this.#framePreparationDeferred) this.#lastRenderAt = lastPaintAt;
+		else this.#lastFrameCostMs = this.#renderScheduler.now() - start;
 	}
 
 	/**
@@ -2966,9 +2973,13 @@ export class TUI extends Container {
 		if (this.#deferRenderForOutputBacklog()) return;
 		this.#inputRenderPending = false;
 		const start = this.#renderScheduler.now();
+		const lastPaintAt = this.#lastRenderAt;
+		this.#framePreparationDeferred = false;
 		this.#lastRenderAt = start;
-		this.#doRender();
-		this.#lastFrameCostMs = this.#renderScheduler.now() - start;
+		// Labeled so a slow frame is reported as `ui.render` instead of `unknown` by the loop watchdog.
+		withLoopPhase("ui.render", () => this.#doRender());
+		if (this.#framePreparationDeferred) this.#lastRenderAt = lastPaintAt;
+		else this.#lastFrameCostMs = this.#renderScheduler.now() - start;
 	}
 	/**
 	 * True when the frame was deferred because the terminal's output backlog
@@ -3528,6 +3539,16 @@ export class TUI extends Container {
 		do {
 			this.#imageBudget.beginPass();
 			plan = provider.renderFrame({ columns: width, rows: height });
+			if (plan.deferred) {
+				this.#framePreparationDeferred = true;
+				// Discard the incomplete image pass: endPass would commit a
+				// partial display order before any physical frame was written.
+				// This was preparation, not a paint. Yield to input/timers without
+				// charging every slice the animation-frame cadence.
+				this.#renderRequested = true;
+				this.#renderTimer ??= this.#renderScheduler.scheduleRender(this.#runScheduledRender, 0);
+				return;
+			}
 			viewport = Array.from(plan.viewport);
 			if (viewport.length > height) {
 				const message = `Frame provider returned ${viewport.length} rows for a ${height}-row viewport`;

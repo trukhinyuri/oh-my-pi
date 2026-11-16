@@ -446,6 +446,14 @@ Remote rows can supply current limits, pricing, modalities, and capability flags
 
 Fresh cached snapshots avoid a network request. If refresh fails, OMP keeps the last usable cached snapshot and marks it stale; without a cache, it falls back to the bundled catalog. Provider discovery state records `source` (`bundled`, `models.dev`, `provider`, or `cache`) and `fetchedAt` so callers can distinguish current remote data from an offline fallback.
 
+Credential-scoped rows remain available while the same effective account refreshes, even without a models config file. A changed winning key, logout, or transport configuration invalidates the old catalog's authorization; changes to shadowed credential sources do not. Older in-flight discoveries cannot republish an obsolete catalog. Ordinary OAuth renewal retains the stable account-set binding and normal account-selection policy. Authenticated configured discovery and extension dynamic rosters use stable credential-bound cache namespaces across registry instances rather than reusing another account's cached rows.
+
+Before credential-scoped hydration, bundled models can carry an opaque provisional auth publication. Their first request binds it through the normal, session-restricted credential selection; merely listing models executes no command or network call. A changed source or invalidated in-flight resolution cannot revive an old publication.
+
+Legacy unscoped caches for authenticated configured discovery are quarantined before composition; they cannot introduce account-only rows or overwrite bundled metadata under a new key. The startup hydration pass reads only the current identity-bound namespace asynchronously. Explicit `auth: none` discovery caches retain configuration authority and remain usable without credentials.
+
+Worker pickers use cached, nonblocking auth availability. Supported auth mutations notify them. An unannounced direct change to the owner's `process.env` can temporarily leave a worker picker stale until the next normal owner operation or refresh. Actual model-key requests are validated on the owner and reject obsolete model/endpoint authority with a terminal error, rather than returning `undefined` that could activate a provider/environment fallback. Older owners without the required authority capability fail closed; the capability travels in the existing mirror bootstrap, with no extra warm-picker RPC.
+
 ## Provider and model identity
 
 The registry retains concrete `provider` + `id` identities. Use an exact
@@ -749,6 +757,7 @@ When `OMP_AUTH_BROKER_URL` (or `auth.broker.url`) is set, the local SQLite crede
 - `getAll()` returns chat models by default; `getAll("all")` includes every catalog kind.
 - `getAvailable()` is also chat-only by default; a kind or `"all"` includes the corresponding runners.
 - Availability excludes `disabledProviders` and requires a keyless provider or configured credential source. It does not execute secret commands or refresh OAuth tokens.
+- Account-discovered rows also require a current catalog binding. Explicitly configured model definitions retain their own configuration authority; they are not treated as account-discovered entitlements.
 
 A model can exist in the registry without being available, and a configured credential can still
 fail when resolved for a request. `enabledProviders` controls foreign configuration-source discovery,
@@ -833,13 +842,15 @@ If a role points at another role, the target model still inherits normally and a
 
 ### Model presets
 
-A model preset is a named snapshot of every role assignment plus `defaultThinkingLevel`, so you can swap a whole setup at once:
+A model preset is a named snapshot of every role assignment, `defaultThinkingLevel`, the `tier.*` service tiers, and an optional bounded execution policy, so you can swap a whole setup at once:
 
 ```text
-/modelpreset save cheap      # save the current roles and thinking level
+/modelpreset save cheap      # save the current roles, thinking level and service tiers
 /modelpreset switch deep     # apply a saved preset
 /modelpreset                 # pick one from a list (interactive)
 /modelpreset list | delete <name>
+/modelpreset show            # effective session policy, actual model, tiers and assignments
+/modelpreset show deep       # inspect a saved profile, including unavailability reasons
 ```
 
 In `/models`, press `s` in the Roles view to save the current setup under a name. Presets live under `modelPresets` in `config.yml`:
@@ -851,13 +862,256 @@ modelPresets:
          default: anthropic/claude-opus-4-5:high
          smol: anthropic/claude-sonnet-4-5
       defaultThinkingLevel: high
+   rush:
+      modelRoles:
+         default: openai-codex/gpt-6.1-sol:medium
+      serviceTiers:
+         openai: ultrafast   # tier.openai
+         subagent: inherit   # tier.subagent: subagents follow the main session's tiers
 ```
 
-Switching writes roles the way the model picker does: into the scope chosen by `modelRoleStorage`, clearing roles the preset leaves out and replacing `--model`/`--smol` session overrides. The preset's `defaultThinkingLevel` is written to the global config. It then switches the active model to the resulting `default` (an automatic provider-default selection when the preset has none) and sets the session's thinking level from the `:level` suffix on that selector, or else the preset's `defaultThinkingLevel`; a `:inherit` suffix leaves the level the model switch set. When a preset's `default` model is unavailable, nothing is changed. Roles that another layer still decides — a `--config` file, a project config in `global` storage, or the global config in `project` storage — are listed in the switch message with the layer that wins, instead of being reported as switched. The same goes for a `defaultThinkingLevel` set by a project config or `--config` file: the session still switches to the preset's level, but the message names that layer, whose level returns on the next start.
+Switching writes roles the way the model picker does: into the scope chosen by `modelRoleStorage`, clearing roles the preset leaves out and replacing `--model`/`--smol` session overrides. The preset's `defaultThinkingLevel` and `serviceTiers` are written to the global config. `serviceTiers` keys are the `tier.*` settings without the prefix — `openai`, `anthropic`, `google`, `subagent`, `advisor` — each taking that setting's values; a key the preset leaves out keeps its setting, and a value the setting does not accept (such as `anthropic: ultrafast`) makes the preset malformed. It then switches the active model to the resulting `default` (an automatic provider-default selection when the preset has none), sets the session's per-family service tiers from `serviceTiers`, and sets the session's thinking level from the `:level` suffix on that selector, or else the preset's `defaultThinkingLevel`; a `:inherit` suffix leaves the level the model switch set. When a preset's `default` model is unavailable, nothing is changed. Roles that another layer still decides — a `--config` file, a project config in `global` storage, or the global config in `project` storage — are listed in the switch message with the layer that wins, instead of being reported as switched. The same goes for a `defaultThinkingLevel` or `tier.*` setting set by a project config or `--config` file: the session still switches to the preset's level and family tiers, but the message names that layer, whose value returns on the next start (and keeps deciding subagent and advisor tiers).
 
 When several config layers define a preset of the same name, the highest layer (command line, then `--config` file, then project config, then global config) wins whole: entries are never merged across layers, so a project `deep` that only sets `default` applies without the global `deep`'s other roles. A `null` entry in a `--config` file (or a command-line override) hides the preset from lists and switches; a `null` entry in a project config is ignored, so the global preset of that name still applies. Saving always writes the named entry to the global config and reports when a higher layer still takes precedence for that name.
 
-Saving captures the effective assignments — including any `--model` session override — and the configured `defaultThinkingLevel`, not the session's live thinking level.
+Saving captures the effective assignments — including any `--model` session override — the configured `defaultThinkingLevel` and the configured `tier.*` settings, not the session's live thinking level or a session-only `/fast` toggle. A preset is shown as active only while the recorded thinking level and tiers still match the configuration.
+
+#### Execution policies (Teams)
+
+`modelPreset: deep` selects the default for **new** sessions. `/modelpreset switch deep`
+changes the current session and that default. Existing sessions keep their captured policy;
+changing the global setting or editing the saved preset does not silently switch them.
+The policy and role snapshot are journaled in the session, inherited by children (including
+parked/revived children), and retained across resume, forks, new conversations and tree branches.
+Concurrent SDK sessions must have distinct `Settings` instances.
+
+```yaml
+modelPreset: deep
+modelPresets:
+   deep:
+      modelRoles:
+         default: anthropic/claude-opus-4-5:high
+         slow: anthropic/claude-opus-4-5:max
+         smol: anthropic/claude-sonnet-4-5
+      defaultThinkingLevel: high
+      execution:
+         policy:
+            allowedModels:
+               - anthropic/claude-opus-4-5
+               - anthropic/claude-sonnet-4-5
+            allowedProviders: [anthropic] # optional additional restriction
+         fallbackChains:
+            default: []
+            slow: []
+            smol: []
+         serviceTiers:
+            anthropic: none
+         agentServiceTiers:
+            worker:
+               anthropic: none
+```
+
+`allowedModels` contains exact catalog `provider/id` identities, not role aliases,
+wildcards, country metadata, price-based guesses or effort suffixes. Colons and slash
+namespaces inside model IDs are literal. The list applies to main/manual selections,
+native retries, children and auxiliary inference (including title, memory, judgments,
+image and speech). A dedicated search engine's `web/<engine>` identity is also checked;
+its non-model service credentials are not treated as a hosted inference model.
+This is an inference-routing boundary, not an extension-code or arbitrary-network sandbox.
+Extensions cannot rewrite a selected spawn model or provider request model/tier under a
+captured execution policy. Explicit caller-selected models are still allowed within the policy.
+
+An execution profile requires an explicit `default` role. Its role models and tiers are
+validated before switching. Missing `fallbackChains` means **no fallback**, not inheritance
+from global retry chains. An omitted agent tier inherits the profile rather than global
+per-agent settings. Family tier values use the normal `tier.*` enums, including OpenAI
+`ultrafast`; unsupported chat model/transport tiers fail instead of being silently dropped.
+Family tier knobs apply to chat inference, not typed image/speech/dictation runners that
+have no serving-tier parameter. Those runners still require an allowed exact identity.
+Anthropic fast-mode refusal does not retry at standard speed under a required profile tier.
+Native compaction routes that cannot honor a required tier reject; conventional compaction
+uses the session's guarded transport.
+Hosted-model web-search adapters likewise reject required non-auto tiers they cannot
+carry on their raw HTTP transports. Explicitly allowed non-model search engines remain available.
+The check runs after hosted-model/X-query expansion and before provider construction,
+so `site:x.com` or `from:` cannot introduce a paid xAI route into a strict-free profile.
+
+For strict free operation, set `policy.freeOnly: true` and explicitly list every permitted
+selector in **both** `allowedModels` and `vettedFreeModels`. A zero catalog price, unknown
+billing, trial or subscription name does not establish free entitlement. No fallback can
+leave that vetted list. Entitlement vetting is an operator responsibility, not a live
+billing guarantee. `blockedRoles: [vision]` can mark an unsupported role explicitly;
+do not assign that role a fake text-only model. Strict profiles reject image evidence
+on text-only models instead of discarding it.
+
+#### Exact Artificial Analysis eligibility
+
+`modelAAEligibility` holds the global exact AA contract. It is captured into
+`execution.policy.aaIntelligence` for sessions, presets and children. The same gate
+applies to initial `omp models` listing, explicit model selection and final SDK
+dispatch with no selected preset. Existing presets without their own AA contract
+inherit the global one; an explicit/captured contract keeps its pinned receipt.
+An empty global mapping leaves installations without this policy unchanged.
+
+Standalone commands that infer under configured roles follow the same contract. `omp commit`
+(the agentic flow and `--legacy`) and the git view's message generation bind the configured
+`modelPreset` before a model is chosen, as session startup does: the `commit`/`smol` models
+resolve from the preset's roles and the policy's inventory, and every message, map/reduce and
+changelog request is admitted like a session's auxiliary request. A fixed preset sends exactly
+its effort, an `auto` preset makes one Jev decision per request, and a reasoning effort named by
+`--model provider/id:<effort>` is sent as given or refused. Council eval raters and training
+requests (`omp council eval`, ingest extraction, style neutralisation) are admitted under the
+`default` role of the council's settings. Like the council daemon's stages, council commands
+bind no `modelPreset`, so the global `modelAAEligibility` contract governs them: an effort named
+by the rater selector (`provider/id:high`) is sent as given or refused, and a request without
+one keeps its built-in Low (or the level the `default` role selector names for that model),
+refused when it does not qualify. Settings that carry a thinking mode replace that Low without
+a classifier call: fixed sends its effort, `auto` clamps Low into its permitted efforts. A
+refused rater is skipped like an unavailable one and the next candidate is tried.
+
+Credential checks are exempt. `omp auth-gateway check --strict` sends a 32-token "ping" to the
+cheapest bundled chat models of each provider until one answers, and API-key validation at
+login sends a minimal chat (or model-list) request to the provider. Both prove that a
+credential authenticates; they are not role-routed inference, read no model policy, and keep
+working for providers none of whose models qualify, so adding or checking a credential never
+depends on AA evidence.
+
+An AA-only captured execution omits `policy.allowedModels`: inventory, providers,
+credentials and restore identity remain available, while selectable/requestable
+models still require an exact qualifying binding or explicit specialist
+exception. Legacy preset identity whitelists remain additional restrictions.
+Lazy global admission is not a selected preset and does not suppress the
+configured default preset. Clearing a preset does not clear the global AA gate.
+
+This contract is separate from provider capability metadata, `enabledModels`,
+the scalar catalog `int` display value, and `routing.qualityOverrides`. It applies
+even when capacity routing is disabled. A score override never satisfies it.
+
+The contract contains:
+
+| Field | Meaning |
+| --- | --- |
+| `version: 1` | Eligibility-policy schema version. |
+| `minimumExclusive: 50` | Only a finite, unrounded AA intelligence score strictly above 50 qualifies. |
+| `snapshot` | Exact source receipt: `id`, acquisition `fetchedAt`, AA HTTPS `sourceUrl`, `rawSha256`, retained `rawArtifact`, `methodology`, and a visible `referenceLabel`. |
+| `models` | Exact `provider/model` identities, each mapping concrete local efforts to evidence bindings. |
+| `specialists` | Optional exact `selector`, non-chat `kind`, and permitted `roles`; no provider-wide exemption. |
+| `cyberException` | Optional user-approved unscored chat exception for role `cyber` only, with exact selector, concrete efforts, `approvalSource`, `accessSource`, and `accessVerifiedAt`. |
+
+An effort binding records `aaModelId`, `aaSlug`, `aaEffort`, and the exact
+`intelligenceIndex`. Optional `wireModelId`, `wireEffort`, and `thinkingBudget`
+constrain the final normalized request. A local effort alias with a different AA
+effort requires an explicit wire-effort binding. Source metrics may include
+`outputTokensPerSecond`, `timeToFirstTokenSeconds`,
+`intelligenceIndexTimePerTaskSeconds`, `intelligenceIndexCostPerTaskUsd`,
+`inputUsdPerMillion`, and `outputUsdPerMillion`; missing measurements stay
+missing. AA time per task is reference benchmark decode time, not a guarantee
+of wall-clock task completion. The observed AA per-task API cost includes the
+reference workload's token usage; per-million prices are not a substitute for
+that measurement, and neither is a subscription marginal charge.
+`snapshot.configurationMismatchLabel` may disclose a difference such as AA
+Default Fallback versus runtime fallback disabled. The label is preserved in
+CLI metadata and effort metrics; it does not exclude an otherwise qualifying
+exact model-and-effort pair. The request policy still forbids server-side fallback.
+
+
+The evidence list does not remove provider support or narrow a model's real
+`thinking.efforts`. Unknown models and unmeasured efforts remain in the inventory,
+but are unavailable for new selection or dispatch. Each role and explicit retry
+target is checked before a strict preset is applied. Saved identities remain
+resolvable under the existing provider/identity restrictions; their historical
+presence does not authorize another request at an excluded effort.
+
+`execution.thinking` records `mode: fixed` or `mode: auto`, with optional
+`objective: quality|balanced|speed` and auto-only `autoMinEffort` / `autoMaxEffort`.
+Fixed mode requires a singleton qualifying effort per model and rejects `auto`; it is not
+merely an auto controller whose current choice happens to be fixed. Auto
+classification uses the intersection of supported, qualified and permitted
+concrete efforts. See [auto thinking policy](auto-thinking-policy.md).
+
+Specialist exceptions do not assign a fabricated intelligence score. A Jev judge
+exception cannot admit TypeSafe chat models, another Jev identity, or another
+role. An approved cyber exception likewise has no AA score and cannot be used as
+the default or advisor. Publish it only after actual access is observed; it does
+not create a catalog row or bypass provider/auth ownership.
+
+Before access is confirmed, retain the requested `modelRoles.cyber` selector and
+mark `execution.unavailableRoles.cyber` with the exact reason. This is a disabled
+optional role, not an AA exception or an alternative model. Only explicitly
+unavailable optional roles are skipped during preset preflight; `default` cannot
+be marked unavailable. Direct use, nested aliases, child/advisor calls and retry
+paths must preserve the role identity and reject dispatch with that reason.
+Other roles remain usable. Publishing a later access-backed policy is explicit;
+discovery does not activate the exception automatically.
+
+The existing `ArtificialAnalysisClient` supports explicit full-source import via
+`importCompleteSnapshot(rawModelsPayload, receipt)`. It retains a compact version-2
+index in the existing `cache/artificial-analysis.json`; the acquisition owner
+retains all raw benchmarks, endpoint records and other populations in the receipt's
+archive. The importer preserves exact variant/effort identity and raw JSON
+pointers, including unknown scores. Source `headline` fields supply current
+performance metrics. Endpoint observations must be joined by exact model UUID,
+not by a release-family slug.
+
+A version-2 import is readable without an AA API key and is refreshed by another
+explicit complete import, not overwritten by the narrower free-API refresh.
+Its acquisition timestamp is preserved. This is pinned reference evidence, not
+an assertion of perpetual freshness or validated subscription-route performance.
+The ordinary free-API cache path still refreshes, but incomplete pagination never
+replaces its last complete result.
+
+Subscription-only teams additionally set `execution.policy.authKind: oauth`.
+This checks the actual resolved chat credential's OAuth provenance and durable
+credential identity after catalog ownership validation, including every account
+rotation. Provider names and the presence of a saved OAuth login are insufficient:
+runtime/config API-key overrides, bare environment keys and unprovenanced
+resolvers fail closed. Existing refusal/cancellation retry-stop signals are
+preserved. Non-chat roles, including the exact native Jev controller exception,
+keep their own authentication scheme; this does not exempt chat from AA admission.
+
+`omp models` respects the configured preset without changing it. JSON retains the
+provider's supported `thinking` ladder and reports separate `eligibility` metadata:
+permitted efforts, snapshot ID and reference label, plus `role: cyber` for an
+exception-only identity. The provider inventory and auth/discovery cache remain
+unchanged.
+
+
+Unavailable candidates may retain their assignments with
+`availability: { status: unavailable, reason: "..." }`; switching refuses them and reports
+the reason. `save` captures the effective execution policy as well as roles/thinking.
+Switching to a legacy preset with no `execution` clears the prior restriction, profile
+fallbacks and tiers, restoring the pre-profile legacy settings. Legacy presets otherwise
+retain their original role/thinking behavior. `/modelpreset show` is the shared TUI/ACP
+effective-profile readback.
+
+A preset may also record `fallbackChains`, using the same role, model-selector and provider-wildcard keys as `retry.fallbackChains`. This is a **complete policy**, not an overlay: while the selected preset still matches its effective roles, default thinking level and recorded tiers, no global role, exact-model or wildcard chain is consulted, including after a fallback hop. An empty mapping disables configured fallbacks. An absent field preserves the original retry policy.
+
+```yaml
+activeModelPreset: fast
+modelPresets:
+   fast:
+      modelRoles:
+         default: openai-codex/gpt-6.1-sol:auto
+         slow: openai-codex/gpt-6.1-terra:auto
+         smol: openai-codex/gpt-6.1-luna:auto
+         judge: typesafe/jev-1.14.0
+      serviceTiers:
+         openai: priority
+         subagent: inherit
+      fallbackChains:
+         default:
+            - openai-codex/gpt-6.1-sol:auto
+            - openai-codex/gpt-6.1-terra:auto
+         judge: [] # explicit: never fall back from the native judge to a chat model
+```
+
+Preset policy entries are fallback **targets**, in configured order: the current model is skipped even if its thinking suffix differs, and a role's primary is never implicitly added as a target. In the example, Sol falls back to Terra, Terra to Sol, and Luna can be a primary but never a fallback. Both fallbacks keep the session's OpenAI priority tier. A custom chat role without its own chain inherits `default`; model-kind roles do not.
+
+`/modelpreset switch` and `/modelpreset save` record `activeModelPreset` separately from the role assignments, so presets with identical roles can select different policies. Cold startup reads that named selection; a missing, malformed, deleted or diverged preset uses the original retry chains. Saving captures an effective preset policy only when one is active, never the global chains. Neither switching nor saving writes temporary policy into `retry.fallbackChains`. The model hub's fallback editor still edits the original global chains; edit a saved preset's policy in `modelPresets` instead.
+
+The `/model` hub and quick picker browse every connected provider's models under an active execution policy; unassigned roles still auto-select from what the policy admits. Picking a model the policy denies there (assigning a role, switching the session or the Task model) records it in `modelPresetManualModels`; the policy then admits that exact selector for explicit use in every session and subagent, without AA effort limits, the subscription-only rule or the preset's serving tier. Failover, declared fallback chains and automatic preset defaults never use these admissions.
+
+Child tasks snapshot both the presence and absence of a preset policy at spawn. Their synthetic roles, model lists and credential-fallback paths cannot expand an active policy's target set. The snapshot and inherited family tiers survive warm revival; `session_init.retryFallback.policy` carries the complete policy (or `null` for the original retry policy) through cold revival. Existing session files without that optional field retain their previous revival behavior. The internal `retry.fallbackPolicy` runtime override carries child snapshots; it is not a global retry-chain setting.
 
 Related settings:
 

@@ -1,4 +1,4 @@
-import { providerPauseReason } from "../registry/oauth";
+import { normalizeOAuthCredentialExpiry, providerPauseReason } from "../registry/oauth";
 import type { Provider } from "../types";
 import { isWithinUsageReserve, resolveUsedFraction } from "../usage";
 import type {
@@ -6,6 +6,7 @@ import type {
 	UsageCredential,
 	UsageFetchContext,
 	UsageFetchParams,
+	UsageLimit,
 	UsageReport,
 } from "../usage";
 import type { RankingStrategyResolver } from "../usage/registry";
@@ -16,11 +17,13 @@ import type { CredentialBlocks } from "./blocks";
 import type { KeyCascade, KeyOverrides } from "./cascade";
 import type { AccountPolicies } from "./policy";
 import type { CredentialPool, StoredCredential } from "./pool";
-import type { OAuthRefresher } from "./refresh";
+import { OAUTH_REFRESH_SKEW_MS, type OAuthRefresher } from "./refresh";
 import type { AuthCredentialStore } from "./store";
 import type {
 	CheckCredentialsOptions,
 	CompletionProbeCredential,
+	CredentialAvailability,
+	CredentialAvailabilityOptions,
 	CredentialHealthResult,
 	HealthApi,
 	ModelUsageAccountHealth,
@@ -29,10 +32,15 @@ import type {
 } from "./types";
 import { buildRefreshableOauthCredential, mergeRefreshedUsageCredential } from "./usage";
 import type { UsageService } from "./usage";
-import { REMOTE_REFRESH_SENTINEL } from "./types";
+import { oauthAccountKey, oauthAccountListExclusive, REMOTE_REFRESH_SENTINEL } from "./types";
 import { oauthUsageRequest, usageCacheIdentity, usageRequest } from "./usage-cache";
 import type { UsageRequestDescriptor } from "./usage-cache";
-import { isUsageLimitExhausted, reserveUsageLimits, usageReportMetadataValue } from "./usage-report";
+import {
+	isUsageLimitExhausted,
+	reserveUsageLimits,
+	usageReportMetadataValue,
+	windowDrainUrgency,
+} from "./usage-report";
 
 /** Dependencies for model pool health and stored credential probes. */
 export interface CredentialHealthDeps {
@@ -215,18 +223,42 @@ export class CredentialHealth implements HealthApi {
 					};
 				}
 
-				const usedFractions = currentLimits
-					.map(resolveUsedFraction)
-					.filter((fraction): fraction is number => fraction !== undefined);
-				if (usedFractions.length === 0) {
+				// The binding limit is the active one with the least quota left: it
+				// decides the state, so it is also the window whose reset matters.
+				let bindingLimit: UsageLimit | undefined;
+				let bindingUsedFraction = 0;
+				for (const limit of currentLimits) {
+					const usedFraction = resolveUsedFraction(limit);
+					if (usedFraction === undefined) continue;
+					if (bindingLimit === undefined || usedFraction > bindingUsedFraction) {
+						bindingLimit = limit;
+						bindingUsedFraction = usedFraction;
+					}
+				}
+				if (bindingLimit === undefined) {
 					return { credentialId: entry.id, credentialType, state: "unknown" };
 				}
-				const remainingFraction = Math.max(0, 1 - Math.max(...usedFractions));
+				const remainingFraction = Math.max(0, 1 - bindingUsedFraction);
+				let drainUrgency: number | undefined;
+				for (const limit of currentLimits) {
+					const urgent = windowDrainUrgency(limit, nowMs);
+					if (urgent && (drainUrgency === undefined || urgent.urgency > drainUrgency)) {
+						drainUrgency = urgent.urgency;
+					}
+				}
+				const accountReserveFraction = resolveReserveFraction(entry);
+				const bindingResetsAt = bindingLimit.window?.resetsAt;
 				return {
 					credentialId: entry.id,
 					credentialType,
-					state: isWithinUsageReserve(remainingFraction, resolveReserveFraction(entry)) ? "reserve" : "healthy",
+					state: isWithinUsageReserve(remainingFraction, accountReserveFraction) ? "reserve" : "healthy",
 					remainingFraction,
+					effectiveReservePct: Math.round(accountReserveFraction * 100),
+					bindingWindowId: bindingLimit.id,
+					...(bindingResetsAt !== undefined && Number.isFinite(bindingResetsAt) && bindingResetsAt > nowMs
+						? { resetsAt: bindingResetsAt }
+						: {}),
+					...(drainUrgency !== undefined ? { drainUrgency } : {}),
 				};
 			}),
 		);
@@ -243,6 +275,65 @@ export class CredentialHealth implements HealthApi {
 		if (accounts.some(account => account.state === "reserve")) return { state: "reserve", accounts };
 		return { state: "depleted", accounts };
 	}
+
+	/**
+	 * Synchronous, network-free availability of the OAuth pool for one model:
+	 * `exhausted` only when every account some selector pass could serve is
+	 * blocked for the request's scopes and no source past OAuth can take the
+	 * request instead. See {@link HealthApi.availability}.
+	 */
+	availability(provider: Provider, options: CredentialAvailabilityOptions = {}): CredentialAvailability {
+		if (this.#deps.keys.source(provider)?.kind !== "oauth") return "unknown";
+		const accountIds = options.accountIds?.length ? new Set(options.accountIds) : undefined;
+		const nowMs = Date.now();
+		const allowed: number[] = [];
+		const entitled: number[] = [];
+		let resolvesLocally = false;
+		let entitledResolvesLocally = false;
+		for (const { id, credential } of this.#deps.pool.entries(provider)) {
+			if (credential.type !== "oauth") continue;
+			if (!this.#deps.affinity.allows(provider, options.sessionId, credential)) continue;
+			allowed.push(id);
+			// The refresher's own freshness test: such a token is served without an exchange.
+			const fresh = nowMs + OAUTH_REFRESH_SKEW_MS < normalizeOAuthCredentialExpiry(provider, credential).expires;
+			if (fresh) resolvesLocally = true;
+			const accountKey = accountIds ? oauthAccountKey(credential, provider) : undefined;
+			if (accountKey === undefined || !accountIds?.has(accountKey)) continue;
+			entitled.push(id);
+			if (fresh) entitledResolvesLocally = true;
+		}
+		if (allowed.length === 0) return "unknown";
+		// Selection serves entitled accounts, blocked or not, before its relaxed
+		// pass serves any other account. That pass runs once every entitled
+		// account fails to resolve, which a token exchange can do (invalid_grant);
+		// only an entitled token needing no exchange keeps the others unreachable.
+		// An exclusive list has no relaxed pass: the others are never reachable.
+		const exclusive = entitled.length > 0 && oauthAccountListExclusive(provider);
+		const reachable = exclusive || entitledResolvesLocally ? entitled : allowed;
+		const strategy = this.#deps.strategies(provider);
+		const rankingContext: CredentialRankingContext = { modelId: options.modelId };
+		const blockScopes = credentialBlockScopesForRequest(
+			strategy,
+			rankingContext,
+			strategy?.blockScope?.(rankingContext),
+		);
+		if (this.#deps.blocks.anyUnblocked(reachable, providerTypeKey(provider, "oauth"), blockScopes)) {
+			return "available";
+		}
+		// Every reachable account is blocked, and selection serves one of them
+		// unless each allowed account needs an exchange that can fail. When all
+		// fail, an unrestricted session falls through to the cascade's API-key,
+		// config-fallback and env sources, whose capacity is not judged here.
+		if (
+			!(exclusive ? entitledResolvesLocally : resolvesLocally) &&
+			!this.#deps.affinity.isRestricted(provider, options.sessionId) &&
+			this.#deps.keys.hasSourceBelowOAuth(provider)
+		) {
+			return "unknown";
+		}
+		return "exhausted";
+	}
+
 	/**
 	 * Probe each stored credential against its provider's auth-verifying usage
 	 * endpoint and report per-credential auth health.

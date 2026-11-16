@@ -72,11 +72,13 @@ const effectiveVariant = localAddon.x64Variant;
 const variantSuffix = effectiveVariant ? `-${effectiveVariant}` : "";
 
 // Pin Rust target-cpu so x64 baseline/modern variants get a reproducible ISA floor
-// instead of inheriting the host CPU when RUSTFLAGS is unset. Non-x64 builds keep
-// the target's default CPU features: `-C target-cpu=native` would bake the build
-// host's CPU features into the addon and trips ring 0.17's aarch64-apple
-// const assertion (CAPS_STATIC == MIN_STATIC_FEATURES). Shipping Windows addons
-// also link the MSVC CRT statically so clean systems need no VC++ Redistributable.
+// instead of inheriting the host CPU when RUSTFLAGS is unset. Linux arm64 defaults
+// to a portable ARMv8.2-A + FP16 + DotProd baseline and only enables
+// `-C target-cpu=native` on explicit `OMP_NATIVE_CPU=1` opt-in (when
+// `OMP_PORTABLE_BUILD !== "1"`), while darwin-arm64 keeps the target default so
+// ring 0.17's aarch64-apple const assertion (CAPS_STATIC == MIN_STATIC_FEATURES)
+// is not tripped. Shipping Windows addons also link the MSVC CRT statically so
+// clean systems need no VC++ Redistributable.
 if (!Bun.env.RUSTFLAGS) {
 	const rustFlags: string[] = [];
 	if (process.platform === "win32") {
@@ -86,6 +88,12 @@ if (!Bun.env.RUSTFLAGS) {
 		rustFlags.push("-C", "target-cpu=x86-64-v3");
 	} else if (effectiveVariant === "baseline") {
 		rustFlags.push("-C", "target-cpu=x86-64-v2");
+	} else if (process.platform === "linux" && process.arch === "arm64" && Bun.env.OMP_PORTABLE_BUILD !== "1") {
+		if (Bun.env.OMP_NATIVE_CPU === "1") {
+			rustFlags.push("-C", "target-cpu=native");
+		} else {
+			rustFlags.push("-C", "target-feature=+v8.2a,+fp16,+dotprod");
+		}
 	}
 	if (rustFlags.length > 0) {
 		Bun.env.RUSTFLAGS = rustFlags.join(" ");

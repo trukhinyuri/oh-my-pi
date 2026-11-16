@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Queue per-profile relay updates until clients and cleanup drain, and report the running worker payload digest for same-version rebuilds.
+- Serialize extension connection attempts and bind asynchronous messages to their socket; unrelated storage changes no longer reconnect the relay.
+- Keep a user-browser tab and its session ownership when Chrome refuses worker recovery because a foreign extension frame is open; retry only on the next explicit use.
 ## [18.18.2] - 2026-11-08
 
 ### Added

@@ -3,8 +3,8 @@
  * model that produced it. When the configured embedding model changes the vector
  * dimension changes too, so on store open `reconcileEmbeddingModel` (wired into
  * the `Mnemopi` constructor) probes the new model, then embeds the whole corpus with it.
- * Only when every batch returns does it swap the stale vectors for the new ones in one
- * transaction. A provider that fails any request leaves the stale vectors in place.
+ * Only when every batch returns does it swap the stale vectors for the new ones, one batch
+ * per transaction. A provider that fails any request leaves the stale vectors in place.
  * A matching model is a no-op.
  */
 
@@ -77,6 +77,54 @@ describe("reconcileEmbeddingModel on store open", () => {
 		}
 	});
 
+	it("writes a corpus-wide rebuild in short slices instead of one bank-sized transaction", async () => {
+		// A model change re-stamps every memory; on a live 2.8k-row bank that is ≈62 MB of vector JSON.
+		// Written in one transaction it held the event loop for the whole bank.
+		const { db } = seedDb(OLD_MODEL);
+		const ts = new Date().toISOString();
+		const insert = db.prepare(
+			"INSERT INTO working_memory (id, content, source, timestamp, session_id) VALUES (?, ?, 'test', ?, 'default')",
+		);
+		db.transaction(() => {
+			for (let i = 0; i < 2000; i++) insert.run(`bulk-${i}`, `bulk memory ${i}`, ts);
+		})();
+		const wide = Array.from({ length: 1024 }, (_, i) => Math.sin(i + 0.5) / 7);
+		const memory = new Mnemopi({
+			db,
+			embeddings: {
+				model: NEW_MODEL,
+				provider: async function* (texts: readonly string[]) {
+					yield texts.map(() => wide);
+				},
+			},
+		});
+		try {
+			let last = performance.now();
+			let maxGap = 0;
+			const timer = setInterval(() => {
+				const now = performance.now();
+				maxGap = Math.max(maxGap, now - last);
+				last = now;
+			}, 1);
+			last = performance.now();
+			await memory.flushExtractions();
+			maxGap = Math.max(maxGap, performance.now() - last);
+			clearInterval(timer);
+			const stamped = memory.conn
+				.query("SELECT COUNT(*) AS n FROM memory_embeddings WHERE model = ?")
+				.get(NEW_MODEL) as { n: number };
+			expect(stamped.n).toBe(2002);
+			expect(countEmbeddings(memory)).toBe(2002);
+			console.log(`rebuild max loop gap (ms): ${maxGap.toFixed(1)}`);
+			// One bank-sized write measured 668 ms here; batched writes 20-30 ms on a moderately
+			// loaded host and up to ~110 ms when the host is overloaded (load > 80).
+			expect(maxGap).toBeLessThan(Number(process.env.MNEMOPI_REBUILD_GAP_BOUND_MS ?? 150));
+		} finally {
+			memory.close();
+			db.close();
+		}
+	}, 60_000);
+
 	it("preserves updated embeddings and skips deleted memories when a rebuild commits", async () => {
 		const { db } = seedDb(OLD_MODEL);
 		const ts = new Date().toISOString();
@@ -109,11 +157,16 @@ describe("reconcileEmbeddingModel on store open", () => {
 		try {
 			await rebuildStarted.promise;
 			const pendingBeforeUpdate = new Set(memory.beam.pendingExtractions);
-			expect(memory.update("wm-1", updatedContent)).toBe(true);
-			expect(memory.forget("wm-deleted")).toBe(true);
-			const updateEmbedding = [...memory.beam.pendingExtractions].find(task => !pendingBeforeUpdate.has(task));
-			expect(updateEmbedding).toBeDefined();
-			await updateEmbedding;
+			expect(await memory.update("wm-1", updatedContent)).toBe(true);
+			expect(await memory.forget("wm-deleted")).toBe(true);
+			// The async facade may already have drained the update's embedding task; wait for any
+			// still pending, then require its vector to be stored before the rebuild commits.
+			await Promise.all([...memory.beam.pendingExtractions].filter(task => !pendingBeforeUpdate.has(task)));
+			const stored = memory.conn
+				.query("SELECT embedding_json, model FROM memory_embeddings WHERE memory_id = 'wm-1'")
+				.get() as { embedding_json: string; model: string } | null;
+			expect(stored?.model).toBe(NEW_MODEL);
+			expect(JSON.parse(stored?.embedding_json ?? "null")).toEqual(updatedVector);
 
 			releaseRebuild.resolve();
 			await memory.flushExtractions();

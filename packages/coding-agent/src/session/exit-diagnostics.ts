@@ -247,6 +247,46 @@ export function sessionExitFollowsLastMessage(entries: readonly SessionEntry[]):
 	return false;
 }
 
+/**
+ * Whether a recorded process exit cut off the tool calls of the assistant entry
+ * `assistantEntryId`: a `session_exit` lies between that entry and one of its
+ * results on the branch, so the process ended while that call still ran, and the
+ * result is what the dying process, or exit recovery after it, wrote.
+ */
+export function processExitCutOffToolCalls(entries: readonly SessionEntry[], assistantEntryId: string): boolean {
+	let start = entries.length - 1;
+	while (start >= 0 && entries[start]!.id !== assistantEntryId) start--;
+	if (start < 0) return false;
+	let exited = false;
+	for (let index = start + 1; index < entries.length; index++) {
+		const entry = entries[index]!;
+		if (readSessionExit(entry)) {
+			exited = true;
+		} else if (entry.type === "message") {
+			if (entry.message.role !== "toolResult") return false;
+			if (exited) return true;
+		}
+	}
+	return false;
+}
+
+/** Result text for a call that was still running when its process exited. */
+const PROCESS_EXIT_UNKNOWN_OUTCOME = "Previous OMP process exited before this tool returned; its outcome is unknown.";
+/** Result text for a call a fork's parent session may still be running. */
+const FORK_UNKNOWN_OUTCOME = "The parent session may still be running this tool; its outcome is unknown.";
+
+/**
+ * Whether `message` is the result {@link createInterruptedToolResults} pairs a
+ * cut-off call with: the call may have finished, run in part, or still run elsewhere.
+ */
+export function isOutcomeUnknownToolResult(message: AgentMessage): boolean {
+	if (message.role !== "toolResult" || message.content.length !== 1) return false;
+	const [block] = message.content;
+	return (
+		block?.type === "text" && (block.text === PROCESS_EXIT_UNKNOWN_OUTCOME || block.text === FORK_UNKNOWN_OUTCOME)
+	);
+}
+
 /** Pairs unresolved calls at the end of an interrupted turn with result messages. */
 export function createInterruptedToolResults(
 	entries: readonly SessionEntry[],
@@ -282,15 +322,7 @@ export function createInterruptedToolResults(
 			role: "toolResult",
 			toolCallId: call.id,
 			toolName: call.name,
-			content: [
-				{
-					type: "text",
-					text:
-						context === "fork"
-							? "The parent session may still be running this tool; its outcome is unknown."
-							: "Previous OMP process exited before this tool returned; its outcome is unknown.",
-				},
-			],
+			content: [{ type: "text", text: context === "fork" ? FORK_UNKNOWN_OUTCOME : PROCESS_EXIT_UNKNOWN_OUTCOME }],
 			isError: true,
 			timestamp: Date.now(),
 		});

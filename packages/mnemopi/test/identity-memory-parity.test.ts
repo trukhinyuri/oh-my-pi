@@ -31,7 +31,7 @@ afterEach(() => {
 });
 
 describe("identity memory parity", () => {
-	it("stores author and channel identity on remember and defaults channel to session", () => {
+	it("stores author and channel identity on remember and defaults channel to session", async () => {
 		const dbPath = tempDb();
 		const identified = new Mnemopi({
 			dbPath,
@@ -42,8 +42,8 @@ describe("identity memory parity", () => {
 		});
 		const anonymous = new Mnemopi({ dbPath, sessionId: "session-b" });
 		try {
-			const identifiedId = identified.remember("Dark mode preference", { importance: 0.9 });
-			const anonymousId = anonymous.remember("Anonymous session memory");
+			const identifiedId = await identified.remember("Dark mode preference", { importance: 0.9 });
+			const anonymousId = await anonymous.remember("Anonymous session memory");
 
 			const identifiedRow = identified.conn
 				.query("SELECT author_id, author_type, channel_id FROM working_memory WHERE id = ?")
@@ -90,9 +90,9 @@ describe("identity memory parity", () => {
 			channelId: "team-b",
 		});
 		try {
-			abdias.remember("Dark mode is preferred", { scope: "channel" });
-			sarah.remember("Launch is Friday", { scope: "channel" });
-			ci.remember("Deploy succeeded", { scope: "channel" });
+			await abdias.remember("Dark mode is preferred", { scope: "channel" });
+			await sarah.remember("Launch is Friday", { scope: "channel" });
+			await ci.remember("Deploy succeeded", { scope: "channel" });
 
 			expect((await abdias.recall("dark", 5, { authorId: "abdias" }))[0]?.author_id).toBe("abdias");
 			expect(await abdias.recall("dark", 5, { authorId: "sarah" })).toHaveLength(0);
@@ -109,14 +109,14 @@ describe("identity memory parity", () => {
 		}
 	});
 
-	it("reports working stats through identity filters", () => {
+	it("reports working stats through identity filters", async () => {
 		const dbPath = tempDb();
 		const a = new Mnemopi({ dbPath, sessionId: "a1", authorId: "abdias", channelId: "team" });
 		const b = new Mnemopi({ dbPath, sessionId: "b1", authorId: "sarah", channelId: "team" });
 		try {
-			a.remember("Memory one");
-			a.remember("Memory two");
-			b.remember("Memory three");
+			await a.remember("Memory one");
+			await a.remember("Memory two");
+			await b.remember("Memory three");
 
 			expect(a.beam.getWorkingStats("abdias").total).toBe(2);
 			expect(a.beam.getWorkingStats("nobody").total).toBe(0);

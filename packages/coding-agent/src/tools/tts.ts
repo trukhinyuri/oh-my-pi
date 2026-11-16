@@ -4,12 +4,19 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
-import { DEFAULT_XAI_VOICE_ID, synthesizeSpeech, XAI_MAX_TEXT_LENGTH } from "@oh-my-pi/pi-ai/speech";
+import { MissingApiKeyError, ProviderHttpError, ValidationError } from "@oh-my-pi/pi-ai/error";
+import {
+	DEFAULT_XAI_VOICE_ID,
+	isSpeechApi,
+	type SpeechApi,
+	synthesizeSpeech,
+	XAI_MAX_TEXT_LENGTH,
+} from "@oh-my-pi/pi-ai/speech";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { getModelPresetExecutionScope } from "../config/model-preset-execution";
 import { resolveRoleChain, type RoleChainCandidate } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { settings, type Settings } from "../config/settings";
@@ -30,13 +37,13 @@ const formatVoiceList = (): string =>
 	XAI_BUILTIN_VOICES.map(v => (v === DEFAULT_XAI_VOICE_ID ? `${v} (default)` : v)).join(", ");
 
 type TtsCodec = "mp3" | "wav";
-type TtsBackend = "local-inference" | "xai-tts" | "openai-speech";
+type TtsBackend = "local-inference" | SpeechApi;
 
 const ttsSchema = type({
 	text: "1 <= string <= 15000",
 	// Optional (no schema default) so an explicit "eve" stays distinguishable
 	// from an omitted voice: xAI applies its own default, DeepInfra forwards
-	// the voice only when the caller actually set one.
+	// the voice only when the caller actually set one, and Mistral requires one.
 	"voice_id?": "string",
 	"language?": "string",
 	output_path: "string",
@@ -97,6 +104,7 @@ function readLocalVoice(settingsInstance: Settings): string {
 
 async function synthesizeCloud(
 	model: Model,
+	backend: SpeechApi,
 	params: TtsSchemaType,
 	ctx: CustomToolContext,
 	outputPath: string,
@@ -112,8 +120,8 @@ async function synthesizeCloud(
 			format: codec,
 			...(params.voice_id !== undefined ? { voice: params.voice_id } : {}),
 			...(params.language !== undefined ? { language: params.language } : {}),
-			...(model.api === "xai-tts" && params.sample_rate !== undefined ? { sampleRate: params.sample_rate } : {}),
-			...(model.api === "xai-tts" && params.bit_rate !== undefined ? { bitRate: params.bit_rate } : {}),
+			...(params.sample_rate !== undefined ? { sampleRate: params.sample_rate } : {}),
+			...(params.bit_rate !== undefined ? { bitRate: params.bit_rate } : {}),
 		},
 		{
 			apiKey: ctx.modelRegistry.resolver(model, sessionId),
@@ -124,8 +132,7 @@ async function synthesizeCloud(
 	// Overwriting a live SQLite database or `-shm` destroys it (issue #15586).
 	assertNotHeldOpen(outputPath);
 	await Bun.write(outputPath, result.audio);
-	const voiceId = params.voice_id ?? (model.api === "xai-tts" ? DEFAULT_XAI_VOICE_ID : "default");
-	const backend: Exclude<TtsBackend, "local-inference"> = model.api === "xai-tts" ? "xai-tts" : "openai-speech";
+	const voiceId = params.voice_id ?? (backend === "xai-tts" ? DEFAULT_XAI_VOICE_ID : "default");
 	return {
 		content: [
 			{
@@ -218,16 +225,25 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 				continue;
 			}
 			try {
-				if (model.api === "local-inference") {
+				const tier = getModelPresetExecutionScope(settingsInstance)?.tier(model);
+				if (tier && tier !== "auto") throw new Error(`Speech API does not support preset service tier ${tier}`);
+				const api = model.api;
+				if (api === "local-inference") {
 					return await synthesizeLocal(model, params, settingsInstance, cwd, outputPath, signal);
 				}
-				if (model.api === "xai-tts" || model.api === "openai-speech") {
-					return await synthesizeCloud(model, params, ctx, outputPath, displayPath, codec, signal);
+				if (isSpeechApi(api)) {
+					return await synthesizeCloud(model, api, params, ctx, outputPath, displayPath, codec, signal);
 				}
-				throw new Error(`Unsupported speech model API: ${model.api}`);
+				throw new Error(`Unsupported speech model API: ${api}`);
 			} catch (error) {
 				if (signal?.aborted) throw error;
-				if (error instanceof MissingApiKeyError || error instanceof ProviderHttpError) {
+				// A candidate that cannot serve this request (Mistral without voice_id
+				// or with language) is skipped like an unconfigured one.
+				if (
+					error instanceof MissingApiKeyError ||
+					error instanceof ProviderHttpError ||
+					error instanceof ValidationError
+				) {
 					failures.push(`${model.provider}/${model.id}: ${error.message}`);
 					continue;
 				}

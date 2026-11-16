@@ -112,6 +112,46 @@ export interface HtmlFormDialogOptions {
 	cwd?: string;
 	onSubmit(data: HtmlFormData, notes: OptionNote[]): void;
 	onCancel(): void;
+	/**
+	 * Fork (ask Back/Defer stack): Alt+← (`back`, with `canGoBack`) or Alt+D (`defer`, with `allowDefer`)
+	 * leaves the form with its values as they stand. Without this callback neither key does anything.
+	 */
+	onNavigate?(navigation: HtmlFormNavigation, data: HtmlFormData): void;
+	/** A previous ask this session can be revisited with Back. */
+	canGoBack?: boolean;
+	/** The previous ask's question, shown beside the Back hint. */
+	previousStepLabel?: string;
+	/** Defer is offered. */
+	allowDefer?: boolean;
+	/** Questions already deferred this session, shown in the title. */
+	deferredCount?: number;
+	/** Operator decision time (ms) on earlier asks this session; with it the title shows the operator's clock. */
+	priorOperatorElapsedMs?: number;
+	/** Epoch ms the current stage started; with it the title shows the stage clock. */
+	stageStartedAtMs?: number;
+	/** Clock for the operator timer (tests). */
+	now?: () => number;
+}
+
+/** How the user left an {@link HtmlFormDialog} without submitting it. */
+export type HtmlFormNavigation = { kind: "back" } | { kind: "defer" };
+
+/** Alt+← in its encodings: CSI modifier form and the ESC-prefixed arrows of terminals without it. */
+function isBackKey(data: string): boolean {
+	return matchesKey(data, "alt+left") || data === "\x1b\x1b[D" || data === "\x1b\x1bOD";
+}
+
+function isDeferKey(data: string): boolean {
+	return matchesKey(data, "alt+d") || data === "\x1bd" || data === "\x1bD";
+}
+
+/** `mm:ss`, or `h:mm:ss` from an hour on. */
+function formatElapsedClock(totalSeconds: number): string {
+	const clamped = Math.max(0, Math.floor(totalSeconds));
+	const hours = Math.floor(clamped / 3600);
+	const mm = String(Math.floor((clamped % 3600) / 60)).padStart(2, "0");
+	const ss = String(clamped % 60).padStart(2, "0");
+	return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`;
 }
 
 /** Fraction of the terminal the panel may occupy, as the ask dialog. */
@@ -362,10 +402,28 @@ export class HtmlFormDialog implements Component, Focusable {
 	readonly #leftTabs = new Set<number>();
 	/** Collapsed to one row (`app.ask.hide` / Hide) while the form stays pending. */
 	#hidden = false;
+	readonly #now: () => number;
+	readonly #mountedAtMs: number;
+	/** Whether the caller asked for the operator timer (any timer option given). */
+	readonly #tracksOperatorElapsed: boolean;
+	#elapsedTick: NodeJS.Timeout | undefined;
 
 	constructor(form: HtmlForm, options: HtmlFormDialogOptions) {
 		this.#form = form;
 		this.#options = options;
+		this.#now = options.now ?? Date.now;
+		this.#mountedAtMs = this.#now();
+		this.#tracksOperatorElapsed =
+			options.priorOperatorElapsedMs !== undefined ||
+			options.stageStartedAtMs !== undefined ||
+			options.now !== undefined;
+		if (this.#tracksOperatorElapsed && options.tui) {
+			this.#elapsedTick = setInterval(() => {
+				this.#changed();
+				this.#options.tui?.requestRender();
+			}, 1000);
+			this.#elapsedTick.unref?.();
+		}
 		form.fields.forEach((field, index) => this.#fieldIndex.set(field, index));
 		this.#questions = fieldQuestions(form);
 		this.#tabs = buildTabs(form, this.#questions);
@@ -424,6 +482,11 @@ export class HtmlFormDialog implements Component, Focusable {
 		for (const input of this.#inputs.values()) input.setUseTerminalCursor(useTerminalCursor);
 		for (const input of this.#others.values()) input.setUseTerminalCursor(useTerminalCursor);
 		for (const editor of this.#editors.values()) editor.setUseTerminalCursor(useTerminalCursor);
+	}
+
+	/** Operator decision time on this form (ms) when the caller asked for the timer; undefined otherwise. */
+	operatorElapsedMs(): number | undefined {
+		return this.#tracksOperatorElapsed ? Math.max(0, this.#now() - this.#mountedAtMs) : undefined;
 	}
 
 	/** Current answers, as submission would report them (without validating). */
@@ -515,6 +578,17 @@ export class HtmlFormDialog implements Component, Focusable {
 			if (getKeybindings().matches(data, "tui.select.confirm")) this.#setHidden(false);
 			return;
 		}
+		// Text inputs keep Alt+←/Alt+D for word motion and deletion.
+		if (!this.#typingStop()) {
+			if (isBackKey(data) && this.#canNavigate("back")) {
+				this.#navigate("back");
+				return;
+			}
+			if (isDeferKey(data) && this.#canNavigate("defer")) {
+				this.#navigate("defer");
+				return;
+			}
+		}
 		if (matchesSelectPageDown(data) || matchesSelectPageUp(data)) {
 			this.#turnPage(matchesSelectPageDown(data) ? 1 : -1);
 			return;
@@ -596,6 +670,8 @@ export class HtmlFormDialog implements Component, Focusable {
 				// A pointer action on the dialog is an explicit hand-off from the draft.
 				this.#releaseGuardForPointer();
 				if (event.act === "submit") this.#submit();
+				else if ((event.act === "back" || event.act === "defer") && this.#canNavigate(event.act))
+					this.#navigate(event.act);
 				else if (event.act === "next") this.#showTab(this.#tab + 1);
 				else if (event.act === "note") this.#noteFromPointer(event.key);
 				else if (event.act.startsWith(EDIT_ACT)) {
@@ -914,6 +990,49 @@ export class HtmlFormDialog implements Component, Focusable {
 		this.#options.onCancel();
 	}
 
+	// ── Back / Defer (fork: ask navigation stack) ────────────────────────────
+
+	#canNavigate(kind: HtmlFormNavigation["kind"]): boolean {
+		if (!this.#options.onNavigate) return false;
+		return kind === "back" ? this.#options.canGoBack === true : this.#options.allowDefer === true;
+	}
+
+	#navigate(kind: HtmlFormNavigation["kind"]): void {
+		this.#stopCountdown();
+		if (this.#noteEditor) this.#saveNote();
+		this.#options.onNavigate?.({ kind }, this.data());
+	}
+
+	/** Focus sits in a text input, which owns Alt+← and Alt+D. */
+	#typingStop(): boolean {
+		const kind = this.#stops[this.#focus]?.kind;
+		return kind === "text" || kind === "other";
+	}
+
+	/** Back/Defer hints for the footer; empty when neither applies or the focused input owns the keys. */
+	#navigationHint(): string {
+		if (this.#typingStop()) return "";
+		const parts: string[] = [];
+		if (this.#canNavigate("back")) {
+			const previous = this.#options.previousStepLabel?.replace(/\s+/g, " ").trim();
+			const suffix = previous ? ` (${truncateToWidth(sanitize(previous), 14, Ellipsis.Unicode)})` : "";
+			parts.push(`Alt+← Назад${suffix}`);
+		}
+		if (this.#canNavigate("defer")) parts.push("Alt+D Отложить");
+		return parts.join(" · ");
+	}
+
+	/** Operator and stage clocks plus the deferred count, when the caller asked for the timer. */
+	#timerBadge(): string | undefined {
+		const elapsed = this.operatorElapsedMs();
+		if (elapsed === undefined) return undefined;
+		const operator = formatElapsedClock(((this.#options.priorOperatorElapsedMs ?? 0) + elapsed) / 1000);
+		const stageStart = this.#options.stageStartedAtMs ?? this.#mountedAtMs;
+		const stage = formatElapsedClock((this.#now() - stageStart) / 1000);
+		const deferred = this.#options.deferredCount ?? 0;
+		return `${deferred > 0 ? `отложено: ${deferred} · ` : ""}⏱ твоё ${operator} · этап ${stage}`;
+	}
+
 	// ── Countdown ────────────────────────────────────────────────────────────
 
 	#startCountdown(): void {
@@ -948,6 +1067,8 @@ export class HtmlFormDialog implements Component, Focusable {
 		clearInterval(this.#tick);
 		this.#tick = undefined;
 		this.#remaining = undefined;
+		clearInterval(this.#elapsedTick);
+		this.#elapsedTick = undefined;
 	}
 
 	// ── Keys ─────────────────────────────────────────────────────────────────
@@ -1299,8 +1420,10 @@ export class HtmlFormDialog implements Component, Focusable {
 	// ── Rows ─────────────────────────────────────────────────────────────────
 
 	#titleText(): string {
-		const title = this.#options.title ?? DEFAULT_TITLE;
-		return this.#remaining === undefined ? title : `${title} (${this.#remaining}s)`;
+		const base = this.#options.title ?? DEFAULT_TITLE;
+		const title = this.#remaining === undefined ? base : `${base} (${this.#remaining}s)`;
+		const badge = this.#timerBadge();
+		return badge ? `${title} · ${badge}` : title;
 	}
 
 	/**
@@ -1445,6 +1568,8 @@ export class HtmlFormDialog implements Component, Focusable {
 		else action = `${enter} choose`;
 		if (stop.kind === "option" || stop.kind === "select") action += noteHint;
 		const hints = [action, `${upDown} move`, `${formatKeyHint("tab")} next field`, cancel];
+		const navigation = this.#navigationHint();
+		if (navigation) hints.push(navigation);
 		if (this.#pages.length > 1) {
 			const keys =
 				stop.kind === "text" || stop.kind === "select"
@@ -1875,6 +2000,8 @@ export class HtmlFormDialog implements Component, Focusable {
 			lead ? text([span(lead, "muted")], { truncate: "end", role: "omp.ask.summary" }) : null,
 			...(lead ? [null] : []),
 			actionButton("Cancel", "cancel", { keys: "escape" }),
+			...(this.#canNavigate("back") ? [actionButton("← Назад", "back", { keys: "alt+left" })] : []),
+			...(this.#canNavigate("defer") ? [actionButton("Отложить", "defer", { keys: "alt+d" })] : []),
 			...(next ? [actionButton("Next", "next", submit ? {} : { tone: "accent" })] : []),
 			...(!blocked && ["option", "select"].includes(this.#stops[this.#focus]!.kind)
 				? [

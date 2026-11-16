@@ -503,16 +503,23 @@ export async function importExtensionModule(extensionPath: string, cwd: string):
 		if (typeof factory !== "function") {
 			return {
 				path: extensionPath,
+				source: "module",
 				factory: null,
 				resolvedPath,
 				error: `Extension does not export a valid factory function: ${extensionPath}`,
 			};
 		}
 
-		return { path: extensionPath, factory, resolvedPath, error: null };
+		return { path: extensionPath, source: "module", factory, resolvedPath, error: null };
 	} catch (err) {
 		const message = err instanceof Error ? err.message : String(err);
-		return { path: extensionPath, factory: null, resolvedPath, error: `Failed to load extension: ${message}` };
+		return {
+			path: extensionPath,
+			source: "module",
+			factory: null,
+			resolvedPath,
+			error: `Failed to load extension: ${message}`,
+		};
 	}
 }
 

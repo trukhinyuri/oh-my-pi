@@ -15,11 +15,13 @@
  *   a worker-side one reaches main as a snapshot of its current values.
  * - **Prepared extensions** (`"prepared-extension"`): a module-backed `PreparedExtension` crosses as
  *   its module path; the receiver re-imports the module on first bind, so the factory runs in the
- *   receiving thread against that thread's `ExtensionAPI`. An inline factory has no module to import
- *   (its `<inline-N>` path is only a source id): it crosses without a factory, and the sender warns
- *   once per extension that worker-thread subagents run without it. Model providers such factories
- *   register in a worker are dropped by the worker's model-registry mirror: the parent bound the same
- *   prepared extensions to main's registry, which the mirror follows (see `./auth`).
+ *   receiving thread against that thread's `ExtensionAPI`. In-memory factories keep their sessions on
+ *   the owning thread (`./executor-routing` places such sessions there); exporting one is an error,
+ *   not an attempt to import its display name. A factory whose source id is no module file (an
+ *   `<inline-N>` path) crosses without a factory, and the sender warns once per extension that
+ *   worker-thread subagents run without it. Model providers such factories register in a worker are
+ *   dropped by the worker's model-registry mirror: the parent bound the same prepared extensions to
+ *   main's registry, which the mirror follows (see `./auth`).
  *
  * Main-side values that are plain functions (no type to match a codec on) are converted by
  * {@link bridgeIntegrationOptions} before an `ExecutorOptions` object crosses a link.
@@ -130,7 +132,7 @@ export function toWorkerCustomTool<TParams extends TSchema, TDetails>(
  * `perCallModelGrants` crosses intact (its `settings` becomes the worker's live mirror).
  */
 export function bridgeIntegrationOptions(options: ExecutorOptions): ExecutorOptions {
-	const bridged: ExecutorOptions = { ...options };
+	const bridged: ExecutorOptions = { ...options, onRoutingPlacementEnd: undefined };
 	const extensionRoots = options.extensionRoots;
 	if (extensionRoots) bridged.extensionRoots = rpcSync(() => extensionRoots());
 	const seance = options.preparedSession;
@@ -211,6 +213,11 @@ const localProtocolOptionsCodec: RpcCodec<LocalProtocolOptions> = {
 // Prepared extensions
 // ─────────────────────────────────────────────────────────────────────────────
 
+/** A live factory without module provenance must stay with its lexical environment and synchronous API. */
+export function isInMemoryPreparedExtension(prepared: PreparedExtension): boolean {
+	return prepared.factory !== null && prepared.source !== "module";
+}
+
 interface WirePreparedExtension {
 	readonly path: string;
 	readonly resolvedPath: string;
@@ -278,6 +285,11 @@ const preparedExtensionCodec: RpcCodec<PreparedExtension> = {
 	kind: PREPARED_EXTENSION_KIND,
 	is: isPreparedExtension,
 	encode: prepared => {
+		if (isInMemoryPreparedExtension(prepared)) {
+			throw new Error(
+				`Cannot transfer in-memory extension ${prepared.path} across threads; keep its session on the factory owning thread`,
+			);
+		}
 		// Only a module path can be re-imported by the receiver; an `<inline-N>` source id never can.
 		const loadable = prepared.factory !== null && isFilesystemSourcePath(prepared.resolvedPath);
 		if (prepared.factory !== null && !loadable) reportInlineTransfer(prepared);
@@ -288,6 +300,7 @@ const preparedExtensionCodec: RpcCodec<PreparedExtension> = {
 		return {
 			path: data.path,
 			resolvedPath: data.resolvedPath,
+			source: "module",
 			error: data.error,
 			factory: data.loadable ? threadLocalFactory(data.resolvedPath) : null,
 		};

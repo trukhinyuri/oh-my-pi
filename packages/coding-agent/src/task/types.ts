@@ -26,10 +26,10 @@ const parseNumber = (value: string | undefined, defaultValue: number): number =>
 };
 
 /** Maximum output bytes per agent */
-export const MAX_OUTPUT_BYTES = parseNumber($env.PI_TASK_MAX_OUTPUT_BYTES, 500_000);
+export const MAX_OUTPUT_BYTES = parseNumber($env.PI_TASK_MAX_OUTPUT_BYTES, 67_108_864);
 
 /** Maximum output lines per agent */
-export const MAX_OUTPUT_LINES = parseNumber($env.PI_TASK_MAX_OUTPUT_LINES, 5000);
+export const MAX_OUTPUT_LINES = parseNumber($env.PI_TASK_MAX_OUTPUT_LINES, 1_000_000);
 
 /** EventBus channel for raw subagent events */
 export const TASK_SUBAGENT_EVENT_CHANNEL = "task:subagent:event";
@@ -47,11 +47,12 @@ const effortRule = '"lo" | "med" | "hi"' as const;
 
 // Per-spawn fields the schema declares only conditionally: `sourceSession`
 // while seance is advertised, `model` while seance is advertised or per-call
-// model is enabled for task calls. Typed against SeanceTaskSchemaFields so a
-// field added there fails to compile until it is listed here too; a missed key
-// would be dropped on batch items.
+// model is enabled for task calls, `isolated` and `host` while isolation is
+// enabled. Typed against SeanceTaskSchemaFields so a field added there fails to
+// compile until it is listed here too; a missed key would be dropped on batch
+// items.
 const GATED_ITEM_KEY_SET = { sourceSession: true, model: true } as const satisfies Record<SeanceItemKey, true>;
-const GATED_ITEM_KEYS = Object.keys(GATED_ITEM_KEY_SET);
+const GATED_ITEM_KEYS = [...Object.keys(GATED_ITEM_KEY_SET), "isolated", "host"];
 
 /**
  * Keep a batch item's gated keys through undeclared-key deletion: argument
@@ -80,6 +81,8 @@ export const taskItemSchema = type({
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
+	"dependsOn?": "string[]",
+	"dependsOnMode?": '"all" | "any"',
 	"+": "delete",
 });
 const taskItemSchemaIsolated = type({
@@ -91,6 +94,9 @@ const taskItemSchemaIsolated = type({
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
 	"isolated?": "boolean",
+	"dependsOn?": "string[]",
+	"dependsOnMode?": '"all" | "any"',
+	"host?": "string",
 	"+": "delete",
 });
 
@@ -103,6 +109,7 @@ export const taskSchema = type({
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
 	"isolated?": "boolean",
+	"host?": "string",
 	"+": "delete",
 });
 const taskSchemaNoIsolation = type({
@@ -204,6 +211,9 @@ function createTaskSchema(options: {
 				...toolsField,
 				...gatedFields,
 				"isolated?": "boolean",
+				"dependsOn?": "string[]",
+				"dependsOnMode?": '"all" | "any"',
+				"host?": "string",
 				"+": "delete",
 			});
 			return guardBatchAgent(
@@ -223,6 +233,8 @@ function createTaskSchema(options: {
 			...schemaFields,
 			...toolsField,
 			...gatedFields,
+			"dependsOn?": "string[]",
+			"dependsOnMode?": '"all" | "any"',
 			"+": "delete",
 		});
 		return guardBatchAgent(
@@ -244,6 +256,7 @@ function createTaskSchema(options: {
 			...toolsField,
 			...gatedFields,
 			"isolated?": "boolean",
+			"host?": "string",
 			"+": "delete",
 		});
 	}

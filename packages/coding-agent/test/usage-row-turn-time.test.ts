@@ -276,6 +276,7 @@ describe("UiHelpers.renderSessionContext turn elapsed", () => {
 		const ctx = {
 			chatContainer: new Container(),
 			transcriptMessageComponents: new WeakMap(),
+			advisorReviewStates: new WeakMap(),
 			pendingTools: new Map(),
 			ui: { requestRender: vi.fn() },
 			statusLine: { invalidate: vi.fn() },

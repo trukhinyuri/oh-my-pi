@@ -1,7 +1,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
-import type { Component, Container, EditorTheme, KeyId, Loader, TUI } from "@oh-my-pi/pi-tui";
+import type { AutocompleteProvider, Component, Container, EditorTheme, KeyId, Loader, TUI } from "@oh-my-pi/pi-tui";
 import type { TspText } from "@oh-my-pi/pi-wire";
 import type { StatusNotice, StatusNoticeAction } from "@oh-my-pi/pi-tui/chrome/status-notice";
 import type { CollabController } from "../collab/controller";
@@ -53,6 +53,7 @@ import type { BashExecutionComponent } from "@oh-my-pi/pi-tui/chat/bash-executio
 import type { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import type { EvalExecutionComponent } from "@oh-my-pi/pi-tui/chat/eval-execution";
 import type { HookEditorComponent } from "@oh-my-pi/pi-tui/overlays/hook-editor";
+import type { AskDialogPromptValue } from "@oh-my-pi/pi-tui/overlays/ask-dialog";
 import type { PresentedBlock } from "@oh-my-pi/pi-tui/chat/transcript-presentation";
 import type { HookInputComponent } from "@oh-my-pi/pi-tui/overlays/hook-input";
 import type { HookSelectorComponent, HookSelectorOptions } from "@oh-my-pi/pi-tui/overlays/hook-selector";
@@ -61,12 +62,14 @@ import type { StatusLineComponent } from "@oh-my-pi/pi-tui/status-line";
 import type { ToolExecutionHandle } from "@oh-my-pi/pi-tui/chat/tool-execution";
 import type { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
 import type { EventController } from "./controllers/event-controller";
+import type { AdvisorReviewEvent } from "./utils/advisor-review-status";
 import type { LoopConditionConfig, LoopLimitRuntime } from "@oh-my-pi/pi-tui/status-line/loop";
 import type { ContextUsage } from "@oh-my-pi/pi-tui/status-line/types";
 import type { OAuthManualInputManager } from "./oauth-manual-input";
 import type { ConversationPosition } from "./utils/conversation-position";
 import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import type { TodoItem, TodoPhase } from "@oh-my-pi/pi-tui/tools/todo";
+import type { PsiForesightReport } from "../task/psi-foresight-engine";
 
 export type CompactionQueuedMessage = {
 	text: string;
@@ -186,6 +189,9 @@ export interface InteractiveModeContext {
 	pendingShellContainer: Container;
 	pendingMessagesContainer: Container;
 	statusContainer: Container;
+	activeQuestionContainer?: Container;
+	updateActiveQuestionBanner?(activePrompt?: string, isStreaming?: boolean): void;
+	navigateQuestionHistory?(direction: -1 | 1): string | undefined;
 	/** Whether the status/working row rendered lines in the latest frame; the band composer's editor top gap collapses only then. */
 	readonly statusRowOccupied: boolean;
 	todoContainer: Container;
@@ -326,7 +332,12 @@ export interface InteractiveModeContext {
 	hideToolActivity: boolean;
 	todoExpanded: boolean;
 	planModeEnabled: boolean;
+	planModePaused: boolean;
 	vibeModeEnabled: boolean;
+	multitaskModeEnabled: boolean;
+	multitaskModeSuspended: boolean;
+	psiModeEnabled: boolean;
+	psiModeSuspended: boolean;
 	goalModeEnabled: boolean;
 	goalModePaused: boolean;
 	loopModeEnabled: boolean;
@@ -360,6 +371,8 @@ export interface InteractiveModeContext {
 	compactionQueueOrigin: ConversationPosition | undefined;
 	/** Settled user/assistant components reusable across post-compaction transcript rebuilds. */
 	transcriptMessageComponents: WeakMap<AgentMessage, Component>;
+	/** Review outcomes belong to messages, not transient transcript components. */
+	advisorReviewStates: WeakMap<AssistantMessage, AdvisorReviewEvent>;
 	pendingTools: Map<string, ToolExecutionHandle>;
 	pendingBashComponents: PresentedBlock<BashExecutionComponent>[];
 	bashComponent: BashExecutionComponent | undefined;
@@ -427,6 +440,8 @@ export interface InteractiveModeContext {
 	initializeHookRunner(uiContext: ExtensionUIContext, hasUI: boolean): void;
 	/** Stack extension autocomplete behavior on top of the built-in editor provider. */
 	addAutocompleteProvider(factory: AutocompleteProviderFactory): void;
+	/** Active autocomplete provider (built-in + extension wrappers) for overlay editors. */
+	getAutocompleteProvider?(): AutocompleteProvider | undefined;
 	setEditorComponent(
 		factory: ((tui: TUI, theme: EditorTheme, keybindings: KeybindingsManager) => CustomEditor) | undefined,
 	): void;
@@ -692,6 +707,7 @@ export interface InteractiveModeContext {
 	): Promise<void>;
 	/** `title` heads the side question instead of its text, e.g. a side file command's `/sitrep the migration`. */
 	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean>;
+	/** True only after the background fork was registered; false leaves draft recovery to the caller. */
 	handleTanCommand(work: string, images?: ImageContent[]): Promise<boolean>;
 	hasActiveBtw(): boolean;
 	handleBtwEscape(): boolean;
@@ -742,6 +758,16 @@ export interface InteractiveModeContext {
 		initialPrompt?: string,
 		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
 	): Promise<boolean>;
+	handleMultitaskModeCommand(
+		initialPrompt?: string,
+		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+	): Promise<boolean>;
+	setModeOverlay(overlay: "multitask" | "psi", enabled: boolean, options?: { silent?: boolean }): Promise<boolean>;
+	handlePsiModeCommand(
+		initialPrompt?: string,
+		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+	): Promise<boolean>;
+	openPsiScenarioOverlay(report?: PsiForesightReport): Promise<void>;
 	handleGoalModeCommand(rest?: string, input?: Pick<SubmittedUserInput, "images" | "imageLinks">): Promise<boolean>;
 	handleGuidedGoalCommand(rest?: string, input?: Pick<SubmittedUserInput, "images" | "imageLinks">): Promise<boolean>;
 	/** True while `/guided-goal` is interviewing the user and no goal record exists yet. */
@@ -787,8 +813,14 @@ export interface InteractiveModeContext {
 		title: string,
 		prefill?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
-		editorOptions?: { promptStyle?: boolean },
+		editorOptions?: { promptStyle?: boolean; acceptImages?: boolean; question?: string },
 	): Promise<string | undefined>;
+	showHookEditorWithImages?(
+		title: string,
+		prefill?: AskDialogPromptValue,
+		dialogOptions?: ExtensionUIDialogOptions,
+		editorOptions?: { promptStyle?: boolean; acceptImages?: boolean; question?: string },
+	): Promise<AskDialogPromptValue | undefined>;
 	hideHookEditor(): void;
 	showHookNotify(message: string, type?: "info" | "warning" | "error"): void;
 	showHookCustom<T>(

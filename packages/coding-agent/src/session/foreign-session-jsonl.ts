@@ -6,11 +6,17 @@ export interface ForeignJsonRecord {
 	readonly line: number;
 }
 
+/** Transcript bytes; a `.zst` file is zstd-compressed JSONL, the form Codex stores cold rollouts in. */
+function transcriptBytes(filePath: string): ReadableStream<Uint8Array> {
+	const stream = Bun.file(filePath).stream();
+	return filePath.endsWith(".zst") ? stream.pipeThrough(new DecompressionStream("zstd")) : stream;
+}
+
 /** Stream valid object records while tolerating malformed or truncated lines. */
 export async function* readForeignJsonRecords(filePath: string): AsyncGenerator<ForeignJsonRecord> {
 	const decoder = new TextDecoder();
 	let line = 0;
-	for await (const bytes of readLines(Bun.file(filePath).stream())) {
+	for await (const bytes of readLines(transcriptBytes(filePath))) {
 		line += 1;
 		try {
 			const value: unknown = JSON.parse(decoder.decode(bytes));

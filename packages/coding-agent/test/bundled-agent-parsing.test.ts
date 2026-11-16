@@ -17,7 +17,7 @@ describe("bundled agent parsing", () => {
 
 		expect(task).toBeDefined();
 		expect(task?.model).toEqual(["@task"]);
-		expect(task?.thinkingLevel).toBe(AUTO_THINKING);
+		expect(task?.thinkingLevel).toBe(Effort.High);
 	});
 
 	it("accepts security-reviewer findings with optional remediation metadata", () => {
@@ -69,7 +69,7 @@ describe("bundled agent parsing", () => {
 		const registry = { getAvailable: () => [gpt55] } as Parameters<typeof resolveModelOverride>[1];
 
 		const agent = getBundledAgent("reviewer");
-		expect(agent?.thinkingLevel).toBeUndefined();
+		expect(agent?.thinkingLevel).toBe(Effort.High);
 		const patterns = resolveAgentModelPatterns({ agentModel: agent?.model, settings });
 		const resolved = resolveModelOverride(patterns, registry, settings);
 		expect(resolved.model?.provider).toBe("openai-codex");

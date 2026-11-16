@@ -17,9 +17,37 @@
 import type { AgentTool } from "./types";
 import type { Context, Message, Tool } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
+import {
+	isCarriedReasoning,
+	isConversationalUser,
+	isCursorExecResolved,
+	isDemotedThinking,
+	isPerCallContextMessage,
+	isSyntheticUser,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { cloneJsonTree } from "@oh-my-pi/pi-utils";
 import { normalizeTools } from "./agent-loop";
 import { messageEstimateVersion } from "./compaction/message-cache";
 import type { AgentContext, AgentMessage } from "./types";
+
+/** Semantic symbol controls consumed by provider converters, not stream bookkeeping. */
+function providerReplayControls(value: unknown): number {
+	if (value === null || typeof value !== "object") return 0;
+	return (
+		Number(isPerCallContextMessage(value)) |
+		(Number(isSyntheticUser(value)) << 1) |
+		(Number(isConversationalUser(value)) << 2) |
+		(Number(isCursorExecResolved(value)) << 3) |
+		(Number(isDemotedThinking(value)) << 4) |
+		(Number(isCarriedReasoning(value)) << 5)
+	);
+}
+
+interface ProviderMessageSnapshot {
+	data: unknown;
+	controls: number;
+	blocks: number[] | undefined;
+}
 
 // ---------------------------------------------------------------------------
 // StablePrefix (formerly ImmutablePrefix)
@@ -306,33 +334,32 @@ export class AppendOnlyContextManager {
 	/** How many normalized messages were synced into the log as of the last sync. */
 	#lastSyncCount = 0;
 	/**
-	 * Per-message digests of the synced log. Lets a deep or tail rewrite
+	 * Per-message snapshots of the synced log. Lets a deep or tail rewrite
 	 * (per-turn pruning, image strip, transformContext re-render) preserve
 	 * the byte-stable prefix instead of re-sending the entire conversation
 	 * — keeps the provider's prompt-cache hit rate up to the divergence
 	 * point on every subsequent turn.
 	 */
-	#messageDigests: number[] = [];
+	#messageSnapshots: unknown[] = [];
 	/**
-	 * Digests memoized by message object identity, validated by the message's
-	 * estimate version ({@link messageEstimateVersion}). Synced message objects
-	 * are stable between calls: converted fragments are cached per session
-	 * message identity and handed back unchanged on every call, so an unchanged
-	 * history re-hits this memo instead of re-serializing every previously-
-	 * synced message on each LLM call.
+	 * Exact snapshots memoized by message identity and estimate version.
+	 * The JSON-tree copy shares immutable text/image strings, not containers,
+	 * avoiding a serialized copy of every image merely to compare history.
+	 * No fingerprint can establish equality: collisions must not retain stale
+	 * content or request controls.
 	 *
 	 * Owner-side rewrites (prune/shake/strip-images) mutate messages IN PLACE
 	 * under stable identity — for assistant pass-through fragments the log
 	 * aliases the very object being mutated — so a bare identity memo would
 	 * serve pre-mutation bytes forever. Those owners MUST call
 	 * `invalidateMessageCache`, which bumps the symbol-keyed version tag
-	 * this memo validates before every hit; a version mismatch recomputes from
-	 * actual bytes and the sync diverges exactly as if a fresh object had
+	 * this memo validates before every hit; a version mismatch snapshots the
+	 * current fields and the sync diverges exactly as if a fresh object had
 	 * arrived. Mutating a synced message without that bump violates the
 	 * cache-coherence contract shared with the tokenizer and convert caches
 	 * (see `compaction/message-cache.ts`) and is unsupported.
 	 */
-	#digestMemo = new WeakMap<object, { version: number; digest: number }>();
+	#snapshotMemo = new WeakMap<object, { version: number; snapshot: ProviderMessageSnapshot }>();
 
 	build(context: AgentContext, options: BuildOptions): Context {
 		this.prefix.build(context, options);
@@ -364,7 +391,7 @@ export class AppendOnlyContextManager {
 		if (normalizedMessages.length < this.#lastSyncCount) {
 			this.log.clear();
 			this.#lastSyncCount = 0;
-			this.#messageDigests = [];
+			this.#messageSnapshots = [];
 		}
 
 		// In-place rewrite: trim the log down to the longest byte-stable prefix
@@ -377,7 +404,7 @@ export class AppendOnlyContextManager {
 			if (stableCount < this.#lastSyncCount) {
 				this.log.truncate(stableCount);
 				this.#lastSyncCount = stableCount;
-				this.#messageDigests.length = stableCount;
+				this.#messageSnapshots.length = stableCount;
 			}
 		}
 
@@ -385,7 +412,7 @@ export class AppendOnlyContextManager {
 		for (let i = this.#lastSyncCount; i < normalizedMessages.length; i++) {
 			const msg = normalizedMessages[i];
 			this.log.append(msg);
-			this.#messageDigests.push(this.#messageDigest(msg));
+			this.#messageSnapshots.push(this.#messageSnapshot(msg));
 		}
 		this.#lastSyncCount = normalizedMessages.length;
 	}
@@ -395,14 +422,14 @@ export class AppendOnlyContextManager {
 		this.prefix.invalidate();
 		this.log.clear();
 		this.#lastSyncCount = 0;
-		this.#messageDigests = [];
+		this.#messageSnapshots = [];
 	}
 
 	/** Reset the sync cursor AND clear the log. */
 	resetSyncCursor(): void {
 		this.log.clear();
 		this.#lastSyncCount = 0;
-		this.#messageDigests = [];
+		this.#messageSnapshots = [];
 	}
 
 	appendMessage(message: any): void {
@@ -421,7 +448,7 @@ export class AppendOnlyContextManager {
 		this.prefix.invalidate();
 		this.log.clear();
 		this.#lastSyncCount = 0;
-		this.#messageDigests = [];
+		this.#messageSnapshots = [];
 		this.prefix.build(context, options);
 	}
 
@@ -431,41 +458,58 @@ export class AppendOnlyContextManager {
 	#longestStablePrefix(normalizedMessages: readonly unknown[]): number {
 		const bound = Math.min(this.#lastSyncCount, normalizedMessages.length);
 		for (let i = 0; i < bound; i++) {
-			if (this.#messageDigest(normalizedMessages[i]) !== this.#messageDigests[i]) {
+			if (!Bun.deepEquals(this.#messageSnapshot(normalizedMessages[i]), this.#messageSnapshots[i], true)) {
 				return i;
 			}
 		}
 		return bound;
 	}
 
-	/** Deterministic digest over every field the provider may serialize — role,
-	 * content, provider-native replay payloads, tool calls (both `toolCalls` and
-	 * OpenAI-wire `tool_calls`), tool-result ids/names/error flags (both internal
-	 * camelCase and wire snake_case), and assistant `id` — so an in-place rewrite
-	 * of *any* of these fields is visible to {@link #longestStablePrefix}. */
-	#messageDigest(msg: unknown): number {
-		if (!msg || typeof msg !== "object") return 0;
+	/**
+	 * Snapshot every provider-message field, not an allowlist that can miss a
+	 * new control. ToolResult.details is excluded from historical prefix
+	 * identity, but remains on the emitted message for UI/live-result consumers.
+	 * Semantic block symbols are not JSON fields, yet affect provider replay,
+	 * so record their values alongside the string-keyed snapshot.
+	 */
+	#messageSnapshot(msg: unknown): unknown {
+		if (!msg || typeof msg !== "object") return msg;
 		const m = msg as Record<string, unknown>;
 		const version = messageEstimateVersion(msg as AgentMessage);
-		const cached = this.#digestMemo.get(m);
-		if (cached !== undefined && cached.version === version) return cached.digest;
-		const payload = JSON.stringify({
-			r: m.role ?? null,
-			c: m.content ?? null,
-			pp: m.providerPayload ?? null,
-			tc: m.toolCalls ?? m.tool_calls ?? null,
-			tcid: m.toolCallId ?? m.tool_call_id ?? null,
-			tn: m.toolName ?? m.name ?? null,
-			err: m.isError ?? null,
-			id: m.id ?? null,
-		});
-		let hash = 0;
-		for (let j = 0; j < payload.length; j++) {
-			hash = ((hash << 5) - hash + payload.charCodeAt(j)) | 0;
+		const cached = this.#snapshotMemo.get(m);
+		const controls = providerReplayControls(m);
+		const content = Array.isArray(m.content) ? m.content : undefined;
+		if (
+			cached !== undefined &&
+			cached.version === version &&
+			cached.snapshot.controls === controls &&
+			(content === undefined
+				? cached.snapshot.blocks === undefined
+				: cached.snapshot.blocks?.length === content.length &&
+					content.every((block, index) => providerReplayControls(block) === cached.snapshot.blocks![index]))
+		)
+			return cached.snapshot;
+		let payload = m;
+		if (m.role === "toolResult") {
+			payload = Object.create(null) as Record<string, unknown>;
+			for (const key of Object.keys(m)) {
+				// Excluded details may be an accessor: skip it before reading.
+				if (key !== "details") payload[key] = m[key];
+			}
 		}
-		const hash32 = hash >>> 0;
-		this.#digestMemo.set(m, { version, digest: hash32 });
-		return hash32;
+		let data: unknown;
+		try {
+			data = cloneJsonTree(payload);
+		} catch {
+			data = structuredClone(payload);
+		}
+		const snapshot: ProviderMessageSnapshot = {
+			data,
+			controls,
+			blocks: content?.map(providerReplayControls),
+		};
+		this.#snapshotMemo.set(m, { version, snapshot });
+		return snapshot;
 	}
 }
 

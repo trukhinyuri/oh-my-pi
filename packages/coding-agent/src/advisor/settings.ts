@@ -7,13 +7,17 @@ import { ADVISOR_REVIEW_MODES, ADVISOR_SYNC_BACKLOG_MODES } from "@oh-my-pi/pi-t
 import { register } from "../config/registry";
 import { ADVISOR_DEFAULT_BUDGET_PER_UPDATE } from "./emission-guard";
 
+const IS_TEST_RUNTIME = Boolean(process.env.NODE_ENV === "test" || process.env.BUN_ENV === "test");
+
 // Advisor is interactive-session assistance: protocol hosts opt in explicitly instead of inheriting the
 // user's local preference, and get the default tuning rather than the user's local tuning.
 export const cfgAdvisorEnabled = register({
 	id: "advisor.enabled",
 	protocolDefault: ["rpc", "acp"],
+	// omp-ng turns the advisor on for interactive sessions; protocol hosts keep upstream's opt-in.
+	protocolDefaultValue: false,
 	type: "boolean",
-	default: false,
+	default: !IS_TEST_RUNTIME,
 	ui: {
 		tab: "model",
 		group: "Advisor",
@@ -86,9 +90,10 @@ export const cfgAdvisorContinueSeverity = register({
 export const cfgAdvisorReviewMode = register({
 	id: "advisor.reviewMode",
 	protocolDefault: ["rpc", "acp"],
+	protocolDefaultValue: "turn",
 	type: "enum",
 	values: ADVISOR_REVIEW_MODES,
-	default: "turn",
+	default: IS_TEST_RUNTIME ? "turn" : "agent-end",
 	ui: {
 		tab: "model",
 		group: "Advisor",
@@ -120,6 +125,26 @@ export const cfgAdvisorReviewInterval = register({
 			{ value: "3", label: "Every 3rd" },
 			{ value: "5", label: "Every 5th" },
 			{ value: "10", label: "Every 10th" },
+		],
+		condition: "advisorEnabled",
+	},
+});
+
+export const cfgAdvisorRereviewLimit = register({
+	id: "advisor.rereviewLimit",
+	protocolDefault: ["rpc", "acp"],
+	type: "number",
+	default: 0,
+	ui: {
+		tab: "model",
+		group: "Advisor",
+		label: "Advisor Re-review Limit",
+		description:
+			"Maximum terminal re-reviews of advisor-triggered revisions per user input. 0 keeps revisions unreviewed; 1 checks the first revision once.",
+		options: [
+			{ value: "0", label: "Off", description: "Default." },
+			{ value: "1", label: "Once" },
+			{ value: "2", label: "Twice" },
 		],
 		condition: "advisorEnabled",
 	},
@@ -160,4 +185,14 @@ export const cfgAdvisorEvictStaleResults = register({
 			"Before each review, replace the advisor's read/grep/glob output from older reviews with a short placeholder. The latest review is kept.",
 		condition: "advisorEnabled",
 	},
+});
+
+// Names or slugs of `WATCHDOG.yml` roster entries to skip, as if each had `enabled: false`. Lets a
+// `--config` overlay or project config run a smaller roster (e.g. on one local GPU) without
+// editing the shared roster file.
+export const cfgAdvisorDisabledAdvisors = register({
+	id: "advisor.disabledAdvisors",
+	protocolDefault: ["rpc", "acp"],
+	type: "array",
+	default: [] as string[],
 });

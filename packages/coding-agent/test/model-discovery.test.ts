@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
+import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { createNativeJudge } from "@oh-my-pi/pi-ai/judgment";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
@@ -416,51 +417,43 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(refreshCalls).toEqual([]);
 		expect(authStorage.credentials.getOAuth("anthropic")?.access).toBe("sk-ant-oat-expired-anthropic");
 	});
-	test("online-if-uncached refreshes expired OAuth when the discovery cache is stale for the model manager", async () => {
-		const { refreshCalls } = await useAuthStorageWithRefreshTracker();
-		await authStorage.credentials.set("anthropic", {
-			type: "oauth",
-			access: "sk-ant-oat-expired-anthropic",
-			refresh: "refresh-anthropic",
-			expires: Date.now() - 60_000,
+	for (const cacheState of ["fresh", "stale"] as const) {
+		test(`online-if-uncached checks its ${cacheState} account cache before renewing expired OAuth`, async () => {
+			const { refreshCalls } = await useAuthStorageWithRefreshTracker();
+			const originalNow = Date.now;
+			let now = originalNow();
+			Date.now = () => now;
+			try {
+				await authStorage.credentials.set("anthropic", {
+					type: "oauth",
+					access: "sk-ant-oat-fixture-original",
+					refresh: "refresh-anthropic",
+					expires: now + 60_000,
+				});
+				const capture: AnthropicDiscoveryCapture = { modelListCalls: 0 };
+				const options = { cacheDbPath, fetch: mockAnthropicModelsDiscovery(capture) };
+				const writer = new ModelRegistry(authStorage, modelsJsonPath, options);
+				await writer.refreshProvider("anthropic", "online");
+				expect(refreshCalls).toEqual([]);
+				expect(capture.modelListCalls).toBe(1);
+
+				// Populate through the real writer, then expire the token while retaining
+				// either a fresh or expired account/config-bound discovery snapshot.
+				now += cacheState === "fresh" ? 120_000 : 3 * 60 * 60 * 1000;
+				const reader = new ModelRegistry(authStorage, modelsJsonPath, options);
+				await reader.refreshProvider("anthropic", "online-if-uncached");
+
+				expect(refreshCalls).toEqual(cacheState === "fresh" ? [] : ["anthropic"]);
+				expect(capture.modelListCalls).toBe(cacheState === "fresh" ? 1 : 2);
+				expect(authStorage.credentials.getOAuth("anthropic")?.access).toBe(
+					cacheState === "fresh" ? "sk-ant-oat-fixture-original" : "sk-ant-oat-fresh-anthropic",
+				);
+				expect(reader.find("anthropic", "claude-regression-4893")?.id).toBe("claude-regression-4893");
+			} finally {
+				Date.now = originalNow;
+			}
 		});
-		// Older than the model manager's 2h default TTL: the manager WILL fetch,
-		// so the preflight must mint a fresh bearer first.
-		writeModelCache("anthropic", Date.now() - 3 * 60 * 60 * 1000, [], true, "", cacheDbPath);
-		const capture: AnthropicDiscoveryCapture = { modelListCalls: 0 };
-		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
-			fetch: mockAnthropicModelsDiscovery(capture),
-		});
-
-		await registry.refreshProvider("anthropic", "online-if-uncached");
-
-		expect(refreshCalls).toEqual(["anthropic"]);
-		expect(capture.modelListCalls).toBe(1);
-		expect(capture.modelListAuthorization).toBe("Bearer sk-ant-oat-fresh-anthropic");
-	});
-
-	test("online-if-uncached leaves expired OAuth untouched when the discovery cache is fresh", async () => {
-		const { refreshCalls } = await useAuthStorageWithRefreshTracker();
-		await authStorage.credentials.set("anthropic", {
-			type: "oauth",
-			access: "sk-ant-oat-expired-anthropic",
-			refresh: "refresh-anthropic",
-			expires: Date.now() - 60_000,
-		});
-		// Fresh authoritative cache: the manager will not fetch, so opening a
-		// cached model selector must not rotate (or risk disabling) credentials.
-		writeModelCache("anthropic", Date.now() - 60_000, [], true, "", cacheDbPath);
-		const capture: AnthropicDiscoveryCapture = { modelListCalls: 0 };
-		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
-			fetch: mockAnthropicModelsDiscovery(capture),
-		});
-
-		await registry.refreshProvider("anthropic", "online-if-uncached");
-
-		expect(refreshCalls).toEqual([]);
-		expect(capture.modelListCalls).toBe(0);
-		expect(authStorage.credentials.getOAuth("anthropic")?.access).toBe("sk-ant-oat-expired-anthropic");
-	});
+	}
 
 	test("online-if-uncached refreshes expired OAuth for authoritative providers even when the cache is fresh", async () => {
 		// Regression for #5364: openai-codex is authoritative, so its bundled
@@ -799,6 +792,195 @@ describe("ModelRegistry runtime discovery", () => {
 		if (!accountA || !opus) throw new Error("expected account A and Claude Opus 5.5");
 		expect(authStorage.sessions.pin("google-antigravity", sessionId, accountA.credentialId)).toBe(true);
 		expect(await registry.getApiKey(opus, sessionId)).toContain('"token":"token-b"');
+	});
+
+	/**
+	 * Two stored logins of one person in two organizations: they share the
+	 * account uuid and email, and only the second organization's subscription
+	 * lists the bundled Claude Opus 5.5 (as Claude Mythos is gated in practice).
+	 */
+	async function storeAnthropicLoginsWithOneGatedModel() {
+		authStorage.close();
+		// Usage ranking would probe the live usage API for each account.
+		authStorage = await AuthStorage.create(":memory:", { usageProviderResolver: () => undefined });
+		const login = (org: string) => ({
+			type: "oauth" as const,
+			access: `sk-ant-oat01-fixture-${org}`,
+			refresh: `refresh-${org}`,
+			expires: Date.now() + 3_600_000,
+			accountId: "account-uuid",
+			email: "person@example.com",
+			orgId: `org-${org}`,
+		});
+		const first = login("a");
+		const second = login("b");
+		await authStorage.credentials.set("anthropic", [first, second]);
+		const rosters: Record<string, readonly string[]> = {
+			[`Bearer ${first.access}`]: ["claude-fixture-common"],
+			[`Bearer ${second.access}`]: ["claude-fixture-common", "claude-opus-5-5"],
+		};
+		let modelsDevStatus = 200;
+		const fetchMock: FetchImpl = async (input, init) => {
+			const url = new URL(String(input));
+			if (url.href === "https://catalog.stencil.so/models.json.zstd") {
+				return modelsDevStatus === 200
+					? Response.json({})
+					: new Response("unavailable", { status: modelsDevStatus });
+			}
+			if (url.origin === "https://api.anthropic.com" && url.pathname === "/v1/models") {
+				const roster = rosters[new Headers(init?.headers).get("authorization") ?? ""];
+				return roster
+					? Response.json({ data: roster.map(id => ({ type: "model", id, display_name: id })), has_more: false })
+					: new Response("Unauthorized", { status: 401 });
+			}
+			throw new Error(`Unexpected URL: ${url.href}`);
+		};
+		return {
+			first,
+			second,
+			fetchMock,
+			/** Changes the roster the API returns to `login` from the next discovery on. */
+			setRoster(login: { access: string }, roster: readonly string[]) {
+				rosters[`Bearer ${login.access}`] = roster;
+			},
+			setModelsDevStatus(status: number) {
+				modelsDevStatus = status;
+			},
+		};
+	}
+
+	test("Anthropic discovery unions every account's roster and routes a gated model to an account serving it", async () => {
+		const { first, second, fetchMock } = await storeAnthropicLoginsWithOneGatedModel();
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+
+		await registry.refreshProvider("anthropic", "online");
+
+		const common = registry.find("anthropic", "claude-fixture-common");
+		const gated = registry.find("anthropic", "claude-opus-5-5");
+		if (!common || !gated) throw new Error("expected both discovered Anthropic models");
+		// A model every login serves keeps ordinary rotation across all of them.
+		expect(common.accountAccess).toBeUndefined();
+		// The logins share an account uuid, yet only the second organization is listed.
+		expect(Object.keys(gated.accountAccess ?? {})).toHaveLength(1);
+
+		// A session pinned to the first login keeps it for a model both serve
+		// and moves to the second for the model only the second serves.
+		const sessionId = "anthropic-gated-session";
+		const firstAccount = authStorage.oauth.accounts("anthropic")[0];
+		if (!firstAccount) throw new Error("expected the first stored Anthropic login");
+		expect(authStorage.sessions.pin("anthropic", sessionId, firstAccount.credentialId)).toBe(true);
+		expect(await registry.getApiKey(common, sessionId)).toBe(first.access);
+		expect(await registry.getApiKey(gated, sessionId)).toBe(second.access);
+	});
+
+	test("a gated Anthropic model stays on its serving account while that account is rate-limited", async () => {
+		const { first, second, fetchMock } = await storeAnthropicLoginsWithOneGatedModel();
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
+		await registry.refreshProvider("anthropic", "online");
+		const common = registry.find("anthropic", "claude-fixture-common");
+		const gated = registry.find("anthropic", "claude-opus-5-5");
+		if (!common || !gated) throw new Error("expected both discovered Anthropic models");
+		const sessionId = "anthropic-gated-limit-session";
+		const accountIds = registry.getModelAccountIds("anthropic", gated.id);
+		expect(await registry.getApiKey(gated, sessionId)).toBe(second.access);
+
+		// Anthropic's answer to an account whose allowance is spent.
+		const rotation = await authStorage.limits.rotate("anthropic", sessionId, {
+			error: new ProviderHttpError(
+				"This request would exceed your account's rate limit. Please try again later. retry-after-ms=13724000",
+				429,
+			),
+			apiKey: second.access,
+			modelId: gated.id,
+			accountIds,
+			waitForSibling: false,
+		});
+
+		// The first login answers 404 for the model, so it is no sibling to switch to.
+		expect(rotation.switched).toBe(false);
+		expect(authStorage.health.availability("anthropic", { modelId: gated.id, accountIds, sessionId })).toBe(
+			"exhausted",
+		);
+		expect(await registry.getApiKey(gated, sessionId)).toBe(second.access);
+		// A model both logins serve moves to the one that still has allowance.
+		expect(await registry.getApiKey(common, sessionId)).toBe(first.access);
+	});
+
+	test("a model every Anthropic account comes to serve drops its account list even from a cached catalog", async () => {
+		const { first, fetchMock, setRoster, setModelsDevStatus } = await storeAnthropicLoginsWithOneGatedModel();
+		await new ModelRegistry(authStorage, modelsJsonPath, { cacheDbPath, fetch: fetchMock }).refreshProvider(
+			"anthropic",
+			"online",
+		);
+		// The first organization gains the model; the shared catalog is down, so
+		// the cached rows are the base the new rosters are merged over.
+		setRoster(first, ["claude-fixture-common", "claude-opus-5-5"]);
+		setModelsDevStatus(503);
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, { cacheDbPath, fetch: fetchMock });
+
+		await registry.refreshProvider("anthropic", "online");
+
+		const gated = registry.find("anthropic", "claude-opus-5-5");
+		if (!gated) throw new Error("expected the formerly gated Anthropic model");
+		expect(gated.accountAccess).toBeUndefined();
+		const sessionId = "anthropic-ungated-session";
+		const firstAccount = authStorage.oauth.accounts("anthropic")[0];
+		if (!firstAccount) throw new Error("expected the first stored Anthropic login");
+		expect(authStorage.sessions.pin("anthropic", sessionId, firstAccount.credentialId)).toBe(true);
+		expect(await registry.getApiKey(gated, sessionId)).toBe(first.access);
+	});
+
+	test("Anthropic account routing survives a models config override and a cache reload", async () => {
+		writeRawModelsJson({ anthropic: { modelOverrides: { "claude-opus-5-5": { name: "Gated Fixture" } } } });
+		const { second, fetchMock } = await storeAnthropicLoginsWithOneGatedModel();
+		const writer = new ModelRegistry(authStorage, modelsJsonPath, { cacheDbPath, fetch: fetchMock });
+		await writer.refreshProvider("anthropic", "online");
+
+		// A later process starts from the discovery cache alone.
+		const reader = new ModelRegistry(authStorage, modelsJsonPath, {
+			cacheDbPath,
+			fetch: async input => {
+				throw new Error(`Cached discovery should not fetch ${String(input)}`);
+			},
+		});
+		await reader.refreshProvider("anthropic", "offline");
+
+		for (const registry of [writer, reader]) {
+			const gated = registry.find("anthropic", "claude-opus-5-5");
+			if (!gated) throw new Error("expected the gated Anthropic model");
+			expect(gated.name).toBe("Gated Fixture");
+			const sessionId = "anthropic-gated-reload-session";
+			const firstAccount = authStorage.oauth.accounts("anthropic")[0];
+			if (!firstAccount) throw new Error("expected the first stored Anthropic login");
+			expect(authStorage.sessions.pin("anthropic", sessionId, firstAccount.credentialId)).toBe(true);
+			expect(await registry.getApiKey(gated, sessionId)).toBe(second.access);
+		}
+	});
+
+	test("Anthropic discovery through a custom endpoint reads only the credential it sends", async () => {
+		// A relay sees one token and may list models by its own rules; the other
+		// stored login must not be sent to it, and nothing is recorded per account.
+		writeRawModelsJson({ anthropic: { baseUrl: "https://anthropic-relay.example" } });
+		const { fetchMock: _official } = await storeAnthropicLoginsWithOneGatedModel();
+		const authorizations: (string | null)[] = [];
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async (input, init) => {
+				const url = String(input);
+				if (url === "https://catalog.stencil.so/models.json.zstd") return Response.json({});
+				if (url === "https://anthropic-relay.example/v1/models") {
+					authorizations.push(new Headers(init?.headers).get("authorization"));
+					return Response.json({ data: [{ type: "model", id: "claude-fixture-relay", display_name: "Relay" }] });
+				}
+				throw new Error(`Unexpected URL: ${url}`);
+			},
+		});
+
+		await registry.refreshProvider("anthropic", "online");
+
+		expect(authorizations).toHaveLength(1);
+		const relayed = registry.find("anthropic", "claude-fixture-relay");
+		if (!relayed) throw new Error("expected the relay's model");
+		expect(relayed.accountAccess).toBeUndefined();
 	});
 
 	test("Gemini CLI discovery forwards a stored OAuth project id to the quota fallback", async () => {
@@ -1468,7 +1650,7 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(state?.error).toContain("connection refused");
 	});
 
-	test("reports unauthenticated discoverable providers without discarding cached models", async () => {
+	test("reports unauthenticated discovery before any transport call", async () => {
 		writeRawModelsJson({
 			"custom-local": {
 				baseUrl: "http://127.0.0.1:11434/v1",
@@ -1476,44 +1658,18 @@ describe("ModelRegistry runtime discovery", () => {
 				discovery: { type: "ollama" },
 			},
 		});
-		authStorage.keys.setRuntime("custom-local", "test-key");
-
-		{
-			const fetchMock: FetchImpl = async input => {
-				const url = String(input);
-				if (url === "http://127.0.0.1:11434/api/tags") {
-					return new Response(JSON.stringify({ models: [{ name: "local-coder" }] }), {
-						status: 200,
-						headers: { "Content-Type": "application/json" },
-					});
-				}
-				if (url === "http://127.0.0.1:11434/api/show") {
-					return new Response(JSON.stringify({ capabilities: ["completion"] }), {
-						status: 200,
-						headers: { "Content-Type": "application/json" },
-					});
-				}
-				throw new Error(`Unexpected URL: ${url}`);
-			};
-			const primedRegistry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: fetchMock });
-			await primedRegistry.refreshProvider("custom-local");
-		}
-
 		authStorage.keys.setRuntime("custom-local", "");
-		// Empty credentials must short-circuit discovery to "unauthenticated" *before*
-		// any transport call; this guard fetch keeps the path provably network-free
-		// (no real socket, no connect timeout) and makes a future regression that
-		// reached the wire fail fast and loud instead of silently hanging.
-		const noNetwork: FetchImpl = input => {
-			throw new Error(`Unexpected network call during unauthenticated discovery: ${String(input)}`);
-		};
-		const cachedRegistry = new ModelRegistry(authStorage, modelsJsonPath, { fetch: noNetwork });
-		await cachedRegistry.refreshProvider("custom-local");
-
-		expect(getModelsForProvider(cachedRegistry, "custom-local").some(model => model.id === "local-coder")).toBe(true);
-		const state = cachedRegistry.getProviderDiscoveryState("custom-local");
-		expect(state?.status).toBe("unauthenticated");
-		expect(state?.models).toContain("local-coder");
+		let transportCalls = 0;
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: input => {
+				transportCalls++;
+				throw new Error(`Unexpected unauthenticated discovery request: ${String(input)}`);
+			},
+		});
+		await registry.refreshProvider("custom-local");
+		expect(transportCalls).toBe(0);
+		expect(registry.getProviderDiscoveryState("custom-local")?.status).toBe("unauthenticated");
+		expect(registry.getAvailable().some(model => model.provider === "custom-local")).toBe(false);
 	});
 	test("llama.cpp discovery honors configured API key", async () => {
 		authStorage.keys.setRuntime("llama.cpp", "test-llama-key");
@@ -4683,5 +4839,56 @@ describe("ModelRegistry runtime discovery", () => {
 
 		expect(registry.find("github-copilot", cachedAlias.id)).toBeUndefined();
 		expect(registry.find("github-copilot", bundledBase.id)?.headers).toEqual(bundledBase.headers);
+	});
+
+	test("keeps hydrated credential-scoped models visible during refresh without a models config", async () => {
+		authStorage.keys.setRuntime("github-copilot", "ghp_refresh_fixture");
+		const model = buildModel({
+			id: "cached-only-refresh-model",
+			name: "Cached only",
+			provider: "github-copilot",
+			api: "openai-completions",
+			baseUrl: "https://fixture.invalid/v1",
+			reasoning: false,
+			input: ["text"],
+			contextWindow: 32_768,
+			maxTokens: 4_096,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		});
+		writeModelCache(
+			resolveModelCacheProviderId("github-copilot", { apiKey: "ghp_refresh_fixture" }),
+			Date.now(),
+			[model],
+			true,
+			"",
+			cacheDbPath,
+		);
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const registry = new ModelRegistry(authStorage, modelsJsonPath, {
+			cacheDbPath,
+			fetch: async () => {
+				started.resolve();
+				await release.promise;
+				throw new Error("scripted discovery offline");
+			},
+		});
+		await registry.hydrateCredentialScopedModelCaches();
+		expect(registry.find("github-copilot", model.id)).toBeDefined();
+		registry.refreshInBackground("online");
+		try {
+			await started.promise;
+			expect(registry.find("github-copilot", model.id)).toBeDefined();
+			expect(
+				registry
+					.getAvailable()
+					.some(candidate => candidate.provider === "github-copilot" && candidate.id === model.id),
+			).toBe(true);
+			expect(registry.isProviderDiscoveryPending("github-copilot")).toBe(true);
+		} finally {
+			release.resolve();
+			await registry.awaitInitialBackgroundRefresh();
+		}
+		expect(registry.find("github-copilot", model.id)).toBeDefined();
 	});
 });

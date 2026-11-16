@@ -10,6 +10,9 @@
 import type {
 	AnthropicCompactionFiles,
 	AnthropicCompactionPayload,
+	AnthropicOutputEffort,
+	AnthropicRetainedControls,
+	AnthropicToolChange,
 	ApiKey,
 	Context,
 	Effort,
@@ -18,6 +21,7 @@ import type {
 	Usage,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { anthropicControlOf, resolveAnthropicCompactionEffort } from "@oh-my-pi/pi-ai/providers/anthropic-controls";
 import {
 	supportsAnthropicCompaction,
 	supportsBedrockConverseCompaction,
@@ -45,6 +49,8 @@ export interface AnthropicCompactionPreserveData {
 	retainedFiles?: AnthropicCompactionFiles[];
 	/** The retained tail replays unchanged (see `AnthropicCompactionPayload.exactTail`). */
 	exactTail?: true;
+	/** Controls live requests sent inside the retained tail (see `AnthropicCompactionPayload.retainedControls`). */
+	retainedControls?: AnthropicRetainedControls;
 	/** Model that wrote the summary. */
 	model?: string;
 	/** Prompt tokens the compaction request processed, for display. */
@@ -77,6 +83,51 @@ export function shouldUseAnthropicNativeCompaction(
 
 type AnthropicNativeCompactionModel = Model<"anthropic-messages" | "bedrock-converse-stream">;
 
+const ANTHROPIC_OUTPUT_EFFORTS: Record<AnthropicOutputEffort, true> = {
+	low: true,
+	medium: true,
+	high: true,
+	xhigh: true,
+	max: true,
+};
+
+/**
+ * Retained-tail controls read back from disk. Malformed state replays none
+ * rather than a partial set, which would place controls live requests never
+ * sent; the tail's thinking then fails its prefix check instead of the request.
+ */
+function readRetainedControls(value: unknown): AnthropicRetainedControls | undefined {
+	if (!isRecord(value) || !Number.isInteger(value.length) || !Array.isArray(value.inserts)) return undefined;
+	const length = value.length as number;
+	if (length < 1) return undefined;
+	const inserts: AnthropicRetainedControls["inserts"] = [];
+	for (const insert of value.inserts) {
+		if (!isRecord(insert) || !Number.isInteger(insert.offset) || !Array.isArray(insert.toolChanges)) return undefined;
+		const offset = insert.offset as number;
+		if (offset < 1 || offset > length) return undefined;
+		const toolChanges: AnthropicToolChange[] = [];
+		for (const change of insert.toolChanges) {
+			if (!isRecord(change) || typeof change.name !== "string") return undefined;
+			if (change.type !== "tool_addition" && change.type !== "tool_removal") return undefined;
+			toolChanges.push({ type: change.type, name: change.name });
+		}
+		const effort = insert.effort;
+		if (effort !== undefined && !(typeof effort === "string" && Object.hasOwn(ANTHROPIC_OUTPUT_EFFORTS, effort))) {
+			return undefined;
+		}
+		inserts.push({
+			offset,
+			toolChanges,
+			...(effort !== undefined ? { effort: effort as AnthropicOutputEffort } : {}),
+		});
+	}
+	const active = value.active;
+	if (active !== undefined && !(Array.isArray(active) && active.every(name => typeof name === "string"))) {
+		return undefined;
+	}
+	return { length, inserts, ...(active !== undefined ? { active: active as string[] } : {}) };
+}
+
 export function getPreservedAnthropicCompactionData(
 	preserveData: Record<string, unknown> | undefined,
 ): AnthropicCompactionPreserveData | undefined {
@@ -87,6 +138,7 @@ export function getPreservedAnthropicCompactionData(
 	const toolChanges = candidate.toolChanges;
 	// The signature covers `tool_changes`: a block missing or mangling them cannot replay.
 	if (toolChanges !== undefined && (!Array.isArray(toolChanges) || !toolChanges.every(isRecord))) return undefined;
+	const retainedControls = readRetainedControls(candidate.retainedControls);
 	return {
 		provider: candidate.provider,
 		content: candidate.content,
@@ -109,6 +161,7 @@ export function getPreservedAnthropicCompactionData(
 			: {}),
 		...(toolChanges !== undefined ? { toolChanges } : {}),
 		...(candidate.exactTail === true ? { exactTail: true as const } : {}),
+		...(retainedControls ? { retainedControls } : {}),
 		...(typeof candidate.model === "string" ? { model: candidate.model } : {}),
 		...(typeof candidate.usedTokens === "number" ? { usedTokens: candidate.usedTokens } : {}),
 	};
@@ -145,6 +198,7 @@ export function getAnthropicCompactionPayload(
 		...(preserved.toolChanges ? { toolChanges: preserved.toolChanges } : {}),
 		...(preserved.retainedFiles?.length ? { retainedFiles: preserved.retainedFiles } : {}),
 		...(preserved.exactTail ? { exactTail: true as const } : {}),
+		...(preserved.retainedControls ? { retainedControls: preserved.retainedControls } : {}),
 	};
 }
 
@@ -152,6 +206,13 @@ export function getAnthropicCompactionPayload(
  * Move the existing keep-tail boundary forward until the summary/tail boundary
  * alternates wire roles and no tool call is separated from its result. If no
  * boundary is safe, the request summarizes the entire snapshot (empty tail).
+ *
+ * A tail never begins at a system or developer message: Anthropic merges a
+ * kept head `system` message into the summarized range. Request-control
+ * markers serialize as bare `system` controls of the turn before them, so the
+ * role boundary looks through markers ending the summarized range. A marker
+ * carrying tool changes is not looked through when a user-side turn follows:
+ * the serializer moves it to the next assistant turn, which lies in the tail.
  */
 export function findAnthropicCompactionCut(
 	messages: readonly (AgentMessage | { role: "system"; content: string; timestamp: number })[],
@@ -177,12 +238,20 @@ export function findAnthropicCompactionCut(
 	}
 	let protectedThrough = -1;
 	for (let i = 0; i < initialCut; i++) protectedThrough = Math.max(protectedThrough, lastResult?.[i] ?? -1);
-	for (let cut = initialCut; cut < messages.length; cut++) {
+	cuts: for (let cut = initialCut; cut < messages.length; cut++) {
 		protectedThrough = Math.max(protectedThrough, lastResult?.[cut - 1] ?? -1);
 		if (cut <= protectedThrough) continue;
 		const first = messages[cut];
 		if (first.role === "system" || first.role === "developer") continue;
-		const previous = messages[cut - 1];
+		let previousIndex = cut - 1;
+		for (; previousIndex >= 0; previousIndex--) {
+			const previous = messages[previousIndex];
+			if (previous.role !== "developer") break;
+			const control = anthropicControlOf(previous);
+			if (!control) break;
+			if (first.role !== "assistant" && control.toolChanges.length > 0) continue cuts;
+		}
+		const previous = messages[previousIndex];
 		if (!previous) continue;
 		if ((previous.role === "assistant") !== (first.role === "assistant")) return cut;
 	}
@@ -250,14 +319,11 @@ export async function requestAnthropicNativeCompaction(
 	signal: AbortSignal | undefined,
 	options: AnthropicNativeCompactionOptions,
 ): Promise<AnthropicNativeCompactionResponse> {
-	// Pure compaction policy checks must not load the provider; only an actual request needs it.
+	signal?.throwIfAborted();
 	const reasoning = isAnthropicMessagesModel(model)
-		? (await import("@oh-my-pi/pi-ai/providers/anthropic")).resolveAnthropicCompactionEffort(
-				model,
-				request.context.messages,
-				request.reasoning,
-			)
+		? resolveAnthropicCompactionEffort(model, request.context, request.reasoning)
 		: request.reasoning;
+	signal?.throwIfAborted();
 	const response = await instrumentedCompleteSimple(
 		model,
 		request.context,
@@ -285,11 +351,15 @@ export async function requestAnthropicNativeCompaction(
 	if (response.stopReason === "aborted") {
 		throw new AIError.AbortError("Anthropic compaction aborted", { cause: signal?.reason });
 	}
+	signal?.throwIfAborted();
 	if (response.stopReason === "error") {
 		const message = `Anthropic compaction failed: ${response.errorMessage ?? "unknown error"}`;
+		// Finalized display text can omit the provider's classification evidence.
+		// Carry only the classified flags, not the response/history, into recovery.
+		const cause = { errorId: AIError.classifyMessage(response) };
 		throw response.errorStatus === undefined
-			? new Error(message)
-			: new AIError.ProviderHttpError(message, response.errorStatus);
+			? new Error(message, { cause })
+			: new AIError.ProviderHttpError(message, response.errorStatus, { cause });
 	}
 	const payload = response.providerPayload;
 	if (
@@ -302,6 +372,9 @@ export async function requestAnthropicNativeCompaction(
 			response.stopDetails?.type === "compaction"
 				? "Anthropic compaction returned no signed summary"
 				: `Anthropic compaction response carried no compaction block (stop reason: ${response.stopDetails?.type ?? response.stopReason})`,
+			response.stopDetails?.type === "context_window"
+				? { cause: { errorId: AIError.create(AIError.Flag.ContextOverflow) } }
+				: undefined,
 		);
 	}
 	return {

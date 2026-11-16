@@ -506,8 +506,10 @@ a revived agent's turn the lifecycle teardown disposes.
    none) is first closed the way exit recovery closes one whose exit was recorded:
    unfinished tool calls get "outcome unknown" results and an interrupted-turn
    abort ends it. That turn is then retried as `/retry` does: a batch whose every
-   call was cut off runs again; otherwise the model answers from where the
-   transcript stops.
+   call was cut off runs again only when every call in it is read-only (`read`
+   approval tier, such as `wait` and `ask`); otherwise the model answers from
+   where the transcript stops, so it sees the unknown outcome. `/retry` and F5
+   treat any batch a process exit cut off the same way.
 
 Nothing is continued when the last turn finished, failed, or the user interrupted
 it, or when a normal exit was recorded after it (the user quit with it

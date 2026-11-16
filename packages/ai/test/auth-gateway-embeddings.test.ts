@@ -50,12 +50,15 @@ async function boot(trustProxyHeaders = false): Promise<Harness> {
 	const storage = await AuthStorage.create(path.join(dir, "auth.db"));
 	storage.keys.setRuntime("openai", "openai-secret");
 	storage.keys.setRuntime("openrouter", "openrouter-secret");
+	storage.keys.setRuntime("mistral", "mistral-secret");
 	const direct = embeddingModel("openai", "text-embedding-3-small");
 	const routed = embeddingModel("openrouter", "qwen/qwen3-embedding-8b");
 	const wrongApi = embeddingModel("openai", "gpt-5.5", "openai-responses");
+	const mistral = embeddingModel("mistral", "codestral-embed", "mistral-embeddings", "https://api.mistral.ai/v1");
 	const upstream: UpstreamRequest[] = [];
 	const fetchImpl: FetchImpl = async (input, init) => {
 		const body: unknown = JSON.parse(String(init?.body));
+		const model = body && typeof body === "object" ? Reflect.get(body, "model") : undefined;
 		upstream.push({
 			url: String(input),
 			authorization: new Headers(init?.headers).get("authorization"),
@@ -65,14 +68,14 @@ async function boot(trustProxyHeaders = false): Promise<Harness> {
 			return Response.json({
 				object: "list",
 				data: [{ object: "embedding", index: 0, embedding: "AACAPwAAAEA=" }],
-				model: "qwen/qwen3-embedding-8b",
+				model,
 				usage: { prompt_tokens: 4, total_tokens: 4, cost: 0.00000004 },
 			});
 		}
 		return Response.json({
 			object: "list",
 			data: [{ object: "embedding", index: 0, embedding: [0.125, -0.25, 0.5] }],
-			model: "text-embedding-3-small",
+			model,
 			usage: { prompt_tokens: 5, total_tokens: 5 },
 		});
 	};
@@ -85,6 +88,7 @@ async function boot(trustProxyHeaders = false): Promise<Harness> {
 			if (id === direct.id || id === `openai/${direct.id}`) return direct;
 			if (id === routed.id || id === `openrouter/${routed.id}`) return routed;
 			if (id === wrongApi.id || id === `openai/${wrongApi.id}`) return wrongApi;
+			if (id === `mistral/${mistral.id}`) return mistral;
 			return undefined;
 		},
 		version: "test",
@@ -204,6 +208,48 @@ describe("auth-gateway POST /v1/embeddings", () => {
 		expect(wrongApi.status).toBe(400);
 		expect(await wrongApi.json()).toMatchObject({ error: { code: 400, type: "invalid_request_error" } });
 		expect(harness.upstream).toHaveLength(0);
+	});
+
+	it("sends Mistral's output_dimension and rejects inputs its schema forbids before dispatch", async () => {
+		harness = await boot();
+		const response = await fetch(`${harness.url}/v1/embeddings`, {
+			method: "POST",
+			headers: HEADERS,
+			body: JSON.stringify({ model: "mistral/codestral-embed", input: ["fn main() {}"], dimensions: 3 }),
+		});
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({
+			object: "list",
+			data: [{ object: "embedding", index: 0, embedding: [0.125, -0.25, 0.5] }],
+			model: "mistral/codestral-embed",
+			usage: { prompt_tokens: 5, total_tokens: 5 },
+		});
+		expect(harness.upstream).toEqual([
+			{
+				url: "https://api.mistral.ai/v1/embeddings",
+				authorization: "Bearer mistral-secret",
+				body: {
+					model: "codestral-embed",
+					input: ["fn main() {}"],
+					encoding_format: "float",
+					output_dimension: 3,
+				},
+			},
+		]);
+
+		for (const body of [
+			{ model: "mistral/codestral-embed", input: [[101, 202]] },
+			{ model: "mistral/codestral-embed", input: "hello", user: "test-user" },
+		]) {
+			const rejected = await fetch(`${harness.url}/v1/embeddings`, {
+				method: "POST",
+				headers: HEADERS,
+				body: JSON.stringify(body),
+			});
+			expect(rejected.status).toBe(400);
+			expect(await rejected.json()).toMatchObject({ error: { code: 400, type: "invalid_request_error" } });
+		}
+		expect(harness.upstream).toHaveLength(1);
 	});
 
 	it("confines the gateway bearer after authorization and before provider dispatch", async () => {

@@ -4,8 +4,8 @@ import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import type { HookSelectorSlider } from "@oh-my-pi/pi-tui/overlays/hook-selector";
 import { PlanReviewOverlay } from "@oh-my-pi/pi-tui/overlays/plan-review-overlay";
 import { getThemeByName, setThemeInstance, theme } from "@oh-my-pi/pi-tui/theme";
-import { setKeybindings } from "@oh-my-pi/pi-tui";
-
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { type AutocompleteProvider, setKeybindings } from "@oh-my-pi/pi-tui";
 const UP = "\x1b[A";
 const DOWN = "\x1b[B";
 const LEFT = "\x1b[D";
@@ -1100,5 +1100,131 @@ describe("PlanReviewOverlay", () => {
 		render(overlay);
 		expect(hoverRow(overlay, "Approve and keep context")).toBe(true);
 		expect(optionLineRaw(overlay, "Approve and keep context")).not.toContain(selectedBg);
+	});
+
+	it("supports /skill: and @ autocomplete in annotations without premature submit or overlay cancel", async () => {
+		const onPick = vi.fn();
+		const onCancel = vi.fn();
+		const onFeedbackChange = vi.fn();
+		const flush = async () => {
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+		};
+		const provider: AutocompleteProvider = {
+			async getSuggestions(lines, cursorLine, cursorCol) {
+				const before = (lines[cursorLine] ?? "").slice(0, cursorCol);
+				const atIdx = before.lastIndexOf("@");
+				if (atIdx >= 0) {
+					return {
+						items: [
+							{ value: "@src/alpha.ts", label: "alpha.ts" },
+							{ value: "@src/beta.ts", label: "beta.ts" },
+						],
+						prefix: before.slice(atIdx),
+					};
+				}
+				if (before.startsWith("/") && !before.includes(" ")) {
+					return {
+						items: [
+							{ value: "skill:review-a", label: "skill:review-a" },
+							{ value: "skill:review-b", label: "skill:review-b" },
+						],
+						prefix: before,
+					};
+				}
+				return null;
+			},
+			applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+				const line = lines[cursorLine] ?? "";
+				const before = line.slice(0, cursorCol - prefix.length);
+				const after = line.slice(cursorCol);
+				const inserted = item.value.startsWith("@") ? `${item.value} ` : `/${item.value} `;
+				const next = [...lines];
+				next[cursorLine] = `${before}${inserted}${after}`;
+				return { lines: next, cursorLine, cursorCol: before.length + inserted.length };
+			},
+		};
+
+		const overlay = new PlanReviewOverlay(
+			"# Plan\n\n## Section 1\nStep 1\n\n## Section 2\nStep 2",
+			{ promptTitle: "next", options: APPROVAL_OPTIONS, autocompleteProvider: provider },
+			{ onPick, onCancel, onFeedbackChange },
+		);
+		render(overlay);
+		overlay.handleInput(TAB); // -> toc
+		overlay.handleInput("a"); // start annotating Section 1
+
+		overlay.handleInput("/");
+		await flush();
+		for (const ch of "skill:") overlay.handleInput(ch);
+		await flush();
+		expect(render(overlay)).toContain("skill:review-a");
+
+		// Down + Enter applies completion WITHOUT submitting the annotation!
+		overlay.handleInput(DOWN);
+		overlay.handleInput(ENTER);
+		expect(onFeedbackChange).not.toHaveBeenCalled();
+		expect(render(overlay)).toContain("Annotate");
+		expect(render(overlay)).toContain("/skill:review-b ");
+
+		// @ opens file popup; Escape closes popup WITHOUT exiting annotation mode or cancelling overlay!
+		overlay.handleInput("@");
+		await flush();
+		expect(render(overlay)).toContain("alpha.ts");
+		overlay.handleInput("\x1b");
+		expect(onCancel).not.toHaveBeenCalled();
+		expect(render(overlay)).toContain("Annotate");
+		expect(render(overlay)).not.toContain("alpha.ts");
+
+		// Narrow @b, Down + Tab inserts @src/beta.ts, then Enter saves the annotation
+		overlay.handleInput("b");
+		await flush();
+		overlay.handleInput(DOWN);
+		overlay.handleInput(TAB);
+		expect(onFeedbackChange).not.toHaveBeenCalled();
+		overlay.handleInput(ENTER);
+
+		expect(onFeedbackChange).toHaveBeenCalledTimes(1);
+		expect(onFeedbackChange.mock.calls[0]?.[0]).toContain("/skill:review-b @src/beta.ts");
+	});
+
+	it("attaches images via PasteTarget in annotations and delivers PlanReviewResult.images on selection", () => {
+		const image: ImageContent = { type: "image", data: "cGxhbi1pbWFnZQ==", mimeType: "image/png" };
+		const onPick = vi.fn();
+		const onResult = vi.fn();
+		const onFeedbackChange = vi.fn();
+		const overlay = new PlanReviewOverlay(
+			"# Plan\n\n## Section 1\nBody\n\n## Section 2\nBody 2",
+			{ promptTitle: "next", options: APPROVAL_OPTIONS },
+			{ onPick, onResult, onCancel: vi.fn(), onFeedbackChange },
+		);
+		expect(overlay.acceptsImages).toBe(true);
+		render(overlay);
+		overlay.handleInput(TAB); // -> toc
+		overlay.handleInput("a"); // annotate
+
+		const finish = overlay.beginPaste();
+		const marker = overlay.attachImage(image, { width: 800, height: 600 });
+		expect(marker).toBe("[Image #1, 800x600]");
+		finish(marker);
+		for (const ch of " fix alignment") overlay.handleInput(ch);
+		expect(render(overlay)).toContain("[Image #1, 800x600]");
+		overlay.handleInput(ENTER);
+
+		// Tab back to actions ("Refine plan" at index 3) and confirm
+		overlay.handleInput(TAB); // -> body
+		overlay.handleInput(TAB); // -> actions
+		overlay.selectOption("Refine plan");
+
+		expect(onPick).toHaveBeenCalledWith("Refine plan");
+		expect(onResult).toHaveBeenCalledWith({
+			choice: "Refine plan",
+			images: [image],
+		});
+		expect(overlay.getResult()).toEqual({
+			choice: "Refine plan",
+			images: [image],
+		});
 	});
 });

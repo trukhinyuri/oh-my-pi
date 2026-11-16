@@ -27,6 +27,37 @@
 - Metadata: `strict = true`, `loadMode = "essential"`. Approval normally uses the internal scheme's read tier; PDF page screenshots require `"exec"`.
 - The model-facing prompt renders hashline guidance from the live display mode; it names the special sources and links `xd://read/sources` for their selectors, which lists executable views only when IDA is available.
 
+## Content authority
+
+When the client advertises ACP `fs.readTextFile`, its full text is acquired before
+local content or header reads. Refusals and runtime unsupported-method errors
+propagate; an advertised capability without its implementation is an error, not
+permission to fall back. One acquired source supplies JSON queries (including
+extensionless JSON), notebooks, profiler rendering, summaries, line/tail ranges,
+and edit snapshots. `conflict://` reacquires its underlying source on each access,
+so a previously registered block does not outlive permission changes.
+
+File-backed internal resources retain their protocol owner's authority for every
+selector, including bare code summaries. Conflict reads from those resources
+revalidate the owning URL before accessing its backing file. Missing/false client
+capabilities keep local filesystem behavior, including local permission errors;
+the standalone `omp read` command intentionally creates a local-only session.
+
+[ACP's filesystem contract](https://raw.githubusercontent.com/agentclientprotocol/agent-client-protocol/main/docs/protocol/v1/file-system.mdx)
+provides **text**, not binary bytes or permission to reopen a local file. In an
+ACP text-authoritative session, archive/SQLite containers, IDA views, document and
+video conversion, and image rasterization fail explicitly rather than reading
+local bodies. Generic files (including names disguising binary content) go to the
+text client before sniffing; raw and JSON-query selectors do not disable that
+authority. Recognizable raster signatures survive lossy UTF-8 or single-byte
+decoding only as an explicit binary-transport refusal, never as a local reopen
+or a garbage text result. Clean client text remains readable even with an image
+filename. There is no binary transport in this change. Use a client-provided
+binary tool or a separately authorized local read session. Native formats remain
+available in local-only sessions and protocol-owned internal resources. Path existence/type
+metadata, directory listings, remote URLs, write operations, and other tools are
+outside this text-acquisition boundary; this is not a process filesystem sandbox.
+
 ## Inputs
 
 | Field  | Type     | Required | Description                                                                                              |

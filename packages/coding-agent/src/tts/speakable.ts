@@ -24,6 +24,8 @@
  * session lifecycle, so this class stays trivially unit-testable.
  */
 
+import { isPartialScopeDirectiveLine } from "@oh-my-pi/pi-tui/chat/partial-scope";
+
 /** Minimum length before the very first segment may cut at a sentence boundary. */
 const FIRST_SEGMENT_MIN = 12;
 /** Buffer length past which the first segment may cut at a clause boundary instead. */
@@ -163,11 +165,17 @@ type PrefixDecision =
 
 function classifyPrefix(prefix: string): PrefixDecision {
 	if (prefix === "|") return { kind: "swallow" };
+	if (/^ {0,3}(?:(?:[-+*]|\d{1,3}[.)])[ \t]+)?`?\[partial-scope:/.test(prefix)) return { kind: "swallow" };
 	if (/^(?:`{3}|~{3})/.test(prefix)) return { kind: "fence", fence: prefix.slice(0, 3) };
+	if (/^ {0,3}$/.test(prefix) || /^ {0,3}(?:[-*+]|\d{1,3}[.)])[ \t]+$/.test(prefix)) {
+		return { kind: "undecided" };
+	}
+	if (isPartialScopeDirectiveLine(prefix, true)) return { kind: "undecided" };
 	if (/^#{1,6}[ \t]/.test(prefix)) return { kind: "marker", spoken: "" };
-	if (/^[-*+][ \t]/.test(prefix)) return { kind: "marker", spoken: "" };
-	const numbered = /^(\d{1,3})[.)][ \t]/.exec(prefix);
-	if (numbered) return { kind: "marker", spoken: `${numbered[1]}, ` };
+	const bullet = /^ {0,3}[-*+][ \t]+([\s\S]+)$/.exec(prefix);
+	if (bullet) return { kind: "marker", spoken: bullet[1]! };
+	const numbered = /^ {0,3}(\d{1,3})[.)][ \t]+([\s\S]+)$/.exec(prefix);
+	if (numbered) return { kind: "marker", spoken: `${numbered[1]}, ${numbered[2]}` };
 	if (/^>+/.test(prefix) && !/^>+$/.test(prefix)) {
 		return { kind: "prose", text: prefix.replace(/^>+[ \t]?/, "") };
 	}
@@ -210,7 +218,13 @@ export class SpeakableStream {
 	/** Message end: drain everything left, including a trailing partial sentence. */
 	flush(): string[] {
 		const out: string[] = [];
-		if (this.#mode === "linestart" && this.#prefix.length > 0 && !HR_LINE_RE.test(this.#prefix)) {
+		if (
+			this.#mode === "linestart" &&
+			this.#prefix.length > 0 &&
+			!HR_LINE_RE.test(this.#prefix) &&
+			!/^ {0,3}(?:[-*+]|\d{1,3}[.)])[ \t]*$/.test(this.#prefix) &&
+			!isPartialScopeDirectiveLine(this.#prefix, false)
+		) {
 			this.#buf += this.#prefix;
 		}
 		this.#prefix = "";
@@ -260,14 +274,21 @@ export class SpeakableStream {
 			// short undecided prefix ("Hi.", "OK") was prose all along.
 			const line = this.#prefix;
 			this.#prefix = "";
-			if (line.length > 0 && !HR_LINE_RE.test(line)) this.#buf += line;
+			if (
+				line.length > 0 &&
+				!HR_LINE_RE.test(line) &&
+				!/^ {0,3}(?:[-*+]|\d{1,3}[.)])[ \t]*$/.test(line) &&
+				!isPartialScopeDirectiveLine(line, false)
+			) {
+				this.#buf += line;
+			}
 			this.#hardBreak(out);
 			return;
 		}
 		this.#prefix += ch;
 		const decision = classifyPrefix(this.#prefix);
 		if (decision.kind === "undecided") {
-			if (this.#prefix.length > 8) {
+			if (this.#prefix.length > 28) {
 				this.#buf += this.#prefix;
 				this.#prefix = "";
 				this.#mode = "prose";

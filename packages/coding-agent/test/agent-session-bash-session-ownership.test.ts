@@ -56,6 +56,7 @@ describe("AgentSession bash session ownership", () => {
 		sessionManager: SessionManager = SessionManager.inMemory(tempDir.path()),
 		extensionRunner?: ExtensionRunner,
 		responseContent: () => string[] = () => ["Done"],
+		settingsOverrides: Record<string, unknown> = {},
 	): AgentSession {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
@@ -69,7 +70,7 @@ describe("AgentSession bash session ownership", () => {
 		session = new AgentSession({
 			agent,
 			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false }),
+			settings: Settings.isolated({ "compaction.enabled": false, ...settingsOverrides }),
 			modelRegistry,
 			extensionRunner,
 		});
@@ -557,6 +558,33 @@ describe("AgentSession bash session ownership", () => {
 						entry.message.output.includes(`artifact://${artifactId}`),
 				),
 		).toBe(true);
+	});
+
+	it("caps the saved original of a minimized command at tools.artifactMaxBytes", async () => {
+		// 64 KiB that the minimizer replaced, against a 16 KiB artifact cap (the setting is in MB).
+		const capBytes = 16 * 1024;
+		createSession(undefined, undefined, undefined, { "tools.artifactMaxBytes": capBytes / (1024 * 1024) });
+		const original = `${"o".repeat(63)}\n`.repeat(1024);
+		let artifactId: string | undefined;
+		vi.spyOn(bashExecutor, "executeBash").mockImplementation(async (_command, options) => {
+			artifactId = await options?.onMinimizedSave?.(original, {
+				filter: "test",
+				inputBytes: original.length,
+				outputBytes: 10,
+			});
+			return { ...bashResult, output: `[raw output: artifact://${artifactId}]` };
+		});
+
+		await session.executeBash("large minimized command");
+
+		expect(artifactId).toBeDefined();
+		const saved = session.sessionManager.getArtifactContent(artifactId!) ?? "";
+		expect(saved.match(/\[ARTIFACT TRUNCATED:[^\]]+\]/g) ?? []).toHaveLength(1);
+		const [head = "", tail = ""] = saved.split(/\n?\[ARTIFACT TRUNCATED:[^\]]+\]\n?/);
+		expect(original.startsWith(head)).toBe(true);
+		expect(original.endsWith(tail)).toBe(true);
+		expect(tail.length).toBeGreaterThan(0);
+		expect(Buffer.byteLength(head + tail, "utf-8")).toBeLessThanOrEqual(capBytes);
 	});
 
 	it("does not recreate a dropped session for a late bash result or artifact", async () => {

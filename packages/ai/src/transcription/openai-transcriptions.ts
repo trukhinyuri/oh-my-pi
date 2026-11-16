@@ -1,20 +1,9 @@
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
-import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
+import type { Api, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
-import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { postTranscriptionRequest, TranscriptionApiError, type TranscriptionOptions } from "./transport";
 import type { TranscriptionRequest, TranscriptionResult, TranscriptionSegment, TranscriptionWord } from "./types";
-
-export interface TranscriptionOptions {
-	apiKey: ApiKey;
-	fetch?: FetchImpl;
-	signal?: AbortSignal;
-}
-
-/** Non-2xx response from an OpenAI-compatible transcription endpoint. */
-export class TranscriptionApiError extends AIError.ProviderHttpError {
-	override readonly name = "TranscriptionApiError";
-}
 
 const upstreamResponseSchema = type({
 	text: "string",
@@ -96,23 +85,7 @@ export async function transcribeOpenAI(
 		form.append("timestamp_granularities[]", granularity);
 	}
 
-	const fetchImpl = options.fetch ?? fetch;
-	const response = await withAuth(
-		options.apiKey,
-		async key => {
-			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/audio/transcriptions`, {
-				method: "POST",
-				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
-				body: form,
-				signal: options.signal,
-			});
-			if (!attempt.ok) throw await responseError(attempt, model);
-			return attempt;
-		},
-		{ signal: options.signal },
-	);
-
-	const body: unknown = await response.json();
+	const body = await postTranscriptionRequest(model, form, options, response => responseError(response, model));
 	const parsed = upstreamResponseSchema(body);
 	if (parsed instanceof type.errors) {
 		throw new AIError.ProviderResponseError(

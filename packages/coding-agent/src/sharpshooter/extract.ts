@@ -1,9 +1,10 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { getSegmenter } from "@oh-my-pi/pi-tui";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { createPolicyCompletion } from "../auto-thinking/completion";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue, resolveRoleSelection } from "../config/model-resolver";
@@ -248,12 +249,13 @@ async function runSharpshooterExtraction(
 	if (!model || session.isDisposed || (cfgOffline.get(settings) && session.model?.provider !== model.provider)) return;
 
 	const input = prompt.render(extractInputTemplate, { ...envelope });
+	const complete = createPolicyCompletion({ registry: modelRegistry, settings, role: "smol" });
 	const response = await retryTransientCompletion(
 		() => {
 			if (cfgOffline.get(settings) && session.model?.provider !== model.provider) {
 				throw new Error("Sharpshooter model provider differs from the active session provider");
 			}
-			return completeSimple(
+			return complete(
 				model,
 				{
 					systemPrompt: [prompt.render(extractSystemTemplate)],

@@ -157,6 +157,12 @@ class LazyFakeSession {
 		return undefined;
 	}
 	setPlanModeState(): void {}
+	getMultitaskModeState(): undefined {
+		return undefined;
+	}
+	getPsiModeState(): undefined {
+		return undefined;
+	}
 	async sendCustomMessage(): Promise<void> {}
 	async sendUserMessage(): Promise<void> {}
 	async compact(): Promise<void> {}

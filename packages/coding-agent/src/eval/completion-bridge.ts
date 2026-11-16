@@ -14,12 +14,13 @@
 
 import { type } from "@oh-my-pi/omptype";
 import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent-core";
-import { type Api, type AssistantMessage, Effort, type Model, type Tool } from "@oh-my-pi/pi-ai";
+import { type Api, type AssistantMessage, type Context, Effort, type Model, type Tool } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel, getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { Snowflake } from "@oh-my-pi/pi-utils";
 import { extractTextContent, extractToolCall, parseJsonPayload } from "../commit/utils";
 
 import type { ModelRegistry } from "../config/model-registry";
+import { createAuxiliaryRequestPolicy } from "../auto-thinking/completion";
 import {
 	expandRoleAlias,
 	extractExplicitThinkingSelector,
@@ -148,32 +149,39 @@ interface CompletionCandidate {
 	model: Model<Api>;
 	reasoning: Effort | undefined;
 	disableReasoning: boolean;
+	/** A level the role chain names, as opposed to the tier default. Under a model policy it is admitted, never replaced. */
+	explicit: boolean;
 }
 
 function reasoningForCandidate(
 	tier: CompletionTier,
 	model: Model<Api>,
 	level?: ConfiguredThinkingLevel,
-	parent?: Pick<CompletionCandidate, "reasoning" | "disableReasoning">,
-): Pick<CompletionCandidate, "reasoning" | "disableReasoning"> {
+	parent?: Pick<CompletionCandidate, "reasoning" | "disableReasoning" | "explicit">,
+): Pick<CompletionCandidate, "reasoning" | "disableReasoning" | "explicit"> {
 	// "auto" is a session-level selector; completion() has no per-prompt
 	// classifier, so it follows the tier default just like an omitted suffix.
 	const normalizedLevel = level === AUTO_THINKING ? undefined : level;
-	if (shouldDisableReasoning(normalizedLevel)) return { reasoning: undefined, disableReasoning: true };
+	if (shouldDisableReasoning(normalizedLevel)) return { reasoning: undefined, disableReasoning: true, explicit: true };
 	const explicit = toReasoningEffort(normalizedLevel);
 	if (explicit !== undefined) {
-		return { reasoning: clampThinkingLevelForModel(model, explicit), disableReasoning: false };
+		return { reasoning: clampThinkingLevelForModel(model, explicit), disableReasoning: false, explicit: true };
 	}
 	// Bare nested entries inherit the failed candidate's effective effort
 	// instead of recomputing the tier default for a different model.
 	if (parent) {
-		if (parent.disableReasoning) return { reasoning: undefined, disableReasoning: true };
-		return { reasoning: clampThinkingLevelForModel(model, parent.reasoning), disableReasoning: false };
+		if (parent.disableReasoning) return { reasoning: undefined, disableReasoning: true, explicit: parent.explicit };
+		return {
+			reasoning: clampThinkingLevelForModel(model, parent.reasoning),
+			disableReasoning: false,
+			explicit: parent.explicit,
+		};
 	}
 	const requested = reasoningForTier(tier, model);
 	return {
 		reasoning: clampThinkingLevelForModel(model, requested),
 		disableReasoning: false,
+		explicit: false,
 	};
 }
 
@@ -215,7 +223,7 @@ function appendFallbackCandidates(
 	deps: FallbackExpansion,
 	selector: string,
 	model: Model<Api>,
-	parent: Pick<CompletionCandidate, "reasoning" | "disableReasoning"> | undefined,
+	parent: Pick<CompletionCandidate, "reasoning" | "disableReasoning" | "explicit"> | undefined,
 	roleHint: string | undefined,
 	seen: Set<string>,
 	expanded: Set<string>,
@@ -300,6 +308,7 @@ function resolveTierCandidates(tier: CompletionTier, session: ToolSession): Comp
 		{
 			context: {
 				chains: getRetryFallbackChains(session.settings),
+				fallbackTargetsOnly: session.settings.getRetryFallbackPolicy() !== undefined,
 				getModelRole: (role: string) => session.settings.getModelRole(role),
 				modelLookup: modelRegistry,
 			},
@@ -391,20 +400,30 @@ async function executeCompletion(
 				continue;
 			}
 			if (index > 0) retriesUsed += 1;
+			// Admission follows the session's model policy; without one the options below go out unchanged. A level
+			// the role chain names is the user's own choice and is only admitted. The tier default follows the preset
+			// (fixed: exactly its effort; auto: lowest permitted), since completion() has no per-prompt classifier.
+			const prepare = createAuxiliaryRequestPolicy({
+				registry,
+				settings: session.settings,
+				role: finalTier,
+				effort: candidate.explicit ? "explicit" : "clamp",
+			});
+			const context: Context = {
+				systemPrompt,
+				messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }],
+				tools,
+			};
 			response = await instrumentedCompleteSimple(
 				model,
-				{
-					systemPrompt,
-					messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }],
-					tools,
-				},
-				{
+				context,
+				await prepare(model, context, {
 					apiKey: registry.resolver(model, session.getSessionId?.() ?? undefined),
 					signal,
 					reasoning: candidate.reasoning,
 					disableReasoning: candidate.disableReasoning,
 					toolChoice: schema ? { type: "tool", name: STRUCTURED_TOOL_NAME } : undefined,
-				},
+				}),
 				{ telemetry, oneshotKind: "eval_completion" },
 			);
 			session.costGate?.record(response.usage.cost.total);

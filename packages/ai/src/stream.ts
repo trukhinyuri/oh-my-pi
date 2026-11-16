@@ -4,6 +4,8 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { isReviewedTierVariantWireId } from "@oh-my-pi/pi-catalog/compat/collapse";
+import { getAntigravityModelWireProfile } from "@oh-my-pi/pi-catalog/wire/gemini-headers";
 import {
 	isVertexAnthropicRawPredictUrl,
 	isVertexExpressOpenAIUrl,
@@ -24,6 +26,7 @@ import {
 	createAuthRetryKeyState,
 	isApiKeyResolver,
 	preferAuthRetryError,
+	resolveHasSiblingCredential,
 	resolvedApiKeyBearer,
 	resolveNextAuthRetryKey,
 } from "./auth-retry";
@@ -32,7 +35,8 @@ import { getEnvApiKey } from "./env-api-key";
 import * as AIError from "./error";
 import { ProviderHttpError } from "./error";
 import { assertProviderEnabled } from "./registry/oauth";
-import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
+import { isConcurrencyCapExclusion, isRateLimitOr429Outcome, isUsageLimitOutcome } from "./error/rate-limit";
+import { type AdaptivePermit, adaptiveConcurrency, classifyAdaptiveOutcome } from "./utils/adaptive-concurrency";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
 import { reachesOfficialEndpoint } from "./providers/anthropic-state";
 import type { AnthropicOptions } from "./providers/anthropic";
@@ -682,16 +686,39 @@ function withProviderInFlightLimit<
 	// provider exits are covered by one wrap. Official first-party providers are
 	// exempt (see `healLeakedThinking`); healing is otherwise idempotent.
 	const limit = resolveProviderInFlightLimit(model.provider, options);
-	if (limit === undefined) {
-		options?.beforeDispatch?.();
-		return healLeakedThinking(model, dispatch(false));
+	// Adaptive (AIMD) gate per account and provider: open until the provider
+	// throttles, then halved and regrown; over-limit requests queue here.
+	const requestScope = options as { apiKey?: unknown; credentialId?: unknown } | undefined;
+	const gate = adaptiveConcurrency.acquire(
+		{
+			provider: model.provider,
+			credentialId: typeof requestScope?.credentialId === "number" ? requestScope.credentialId : undefined,
+			apiKey: typeof requestScope?.apiKey === "string" ? requestScope.apiKey : undefined,
+			ceiling: limit,
+		},
+		options?.signal,
+	);
+	if (limit === undefined && !(gate instanceof Promise)) {
+		try {
+			options?.beforeDispatch?.();
+			const inner = healLeakedThinking(model, dispatch(false));
+			observeAdaptiveOutcome(model.provider, inner, gate, options?.signal);
+			return inner;
+		} catch (error) {
+			gate.release(classifyAdaptiveOutcome(model.provider, undefined, error));
+			throw error;
+		}
 	}
 
 	const outer = new AssistantMessageEventStream();
 	void (async () => {
+		let permit: AdaptivePermit | undefined;
 		let release: (() => Promise<void>) | undefined;
 		let releasePromise: Promise<void> | undefined;
+		let outcomeMessage: AssistantMessage | undefined;
+		let outcomeError: unknown;
 		const releaseOnce = () => {
+			permit?.release(classifyAdaptiveOutcome(model.provider, outcomeMessage, outcomeError));
 			if (!release) return Promise.resolve();
 			releasePromise ??= release();
 			return releasePromise;
@@ -713,6 +740,7 @@ function withProviderInFlightLimit<
 		};
 		try {
 			const startedWaitingAt = Date.now();
+			permit = gate instanceof Promise ? await gate : gate;
 			release = await acquireProviderInFlightSlot(model.provider, limit, options?.signal);
 			if (Date.now() - startedWaitingAt >= PROVIDER_INFLIGHT_SIGNAL_FALLBACK_MS) {
 				logger.debug("Provider in-flight limit wait completed", { provider: model.provider, limit });
@@ -721,7 +749,7 @@ function withProviderInFlightLimit<
 				throw options.signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch");
 			}
 			options?.beforeDispatch?.();
-			const inner = healLeakedThinking(model, dispatch(true));
+			const inner = healLeakedThinking(model, dispatch(limit !== undefined));
 			let terminalEvent: AssistantMessageEvent | undefined;
 			for await (const event of inner) {
 				if (event.type === "done" || event.type === "error") {
@@ -735,6 +763,7 @@ function withProviderInFlightLimit<
 				}
 			}
 			const result = await inner.result();
+			outcomeMessage = terminalEvent?.type === "error" ? terminalEvent.error : result;
 			// Releasing the permit is part of request completion. Publishing the
 			// result first lets an immediate follow-up turn contend with its own
 			// still-live lease, which is particularly costly on Windows.
@@ -744,11 +773,37 @@ function withProviderInFlightLimit<
 				else outer.end(result);
 			}
 		} catch (error) {
+			outcomeError ??= error;
 			await releaseBestEffort();
 			if (!outer.done) outer.fail(error);
 		}
 	})();
 	return outer;
+}
+
+/**
+ * Feed an unlimited-path request's outcome to its adaptive permit without
+ * consuming the stream. The permit is released when the stream settles, or
+ * when the caller aborts (a stream nobody finishes must not hold a slot).
+ */
+function observeAdaptiveOutcome(
+	provider: string,
+	inner: AssistantMessageEventStream,
+	permit: AdaptivePermit,
+	signal: AbortSignal | undefined,
+): void {
+	const onAbort = () => permit.release({ kind: "neutral" });
+	signal?.addEventListener("abort", onAbort, { once: true });
+	inner.result().then(
+		message => {
+			signal?.removeEventListener("abort", onAbort);
+			permit.release(classifyAdaptiveOutcome(provider, message));
+		},
+		error => {
+			signal?.removeEventListener("abort", onAbort);
+			permit.release(classifyAdaptiveOutcome(provider, undefined, error));
+		},
+	);
 }
 
 function createVertexAuthenticatedFetch(options: StreamOptions | undefined): FetchImpl {
@@ -872,17 +927,24 @@ export function stream<TApi extends Api>(
 		return withResolvedModelHeaders(model, options?.signal, resolvedModel => stream(resolvedModel, context, options));
 	}
 	if (!model.requiresGlyphTokenization) {
-		return withThinkingLoopGuard(model, options, opts =>
-			withProviderInFlightLimit(model, opts, limited => streamDispatch(model, context, opts, limited)),
+		return withThinkingLoopGuard(
+			model,
+			options,
+			opts => withProviderInFlightLimit(model, opts, limited => streamDispatch(model, context, opts, limited)),
+			context,
 		);
 	}
 	const codec = applyGlyphCodec(context);
 	const execHandlers = options?.execHandlers;
 	const wireOptions: OptionsForApi<TApi> | undefined =
 		execHandlers === undefined ? options : { ...options, execHandlers: codec.wrapCursorExecHandlers(execHandlers) };
+	// The guard sees the encoded wire stream, so it compares with the encoded context.
 	return codec.wrap(
-		withThinkingLoopGuard(model, wireOptions, opts =>
-			withProviderInFlightLimit(model, opts, limited => streamDispatch(model, codec.context, opts, limited)),
+		withThinkingLoopGuard(
+			model,
+			wireOptions,
+			opts => withProviderInFlightLimit(model, opts, limited => streamDispatch(model, codec.context, opts, limited)),
+			codec.context,
 		),
 	);
 }
@@ -1123,26 +1185,41 @@ function isRetryableUpstreamError(
 	error: unknown,
 	status: number | undefined,
 	message: string | undefined,
+	hasSiblingCredential = false,
 ): boolean {
 	if (AIError.isAuthRetryableError(error)) return true;
+	// Read-only: `error` may be the provider's terminal message, which must
+	// surface with its own classification. `contextualizeAuthRetryError`
+	// attaches the entitlement flags to its argument, so OR them in here.
+	const classified = AIError.classify(error) | AIError.modelEntitlementDenialKinds(error, model.provider, model.id);
+	if (AIError.is(classified, AIError.Flag.ContentBlocked) && !AIError.is(classified, AIError.Flag.AccountPolicy)) {
+		return false;
+	}
 	// 401 means the credential is bad; 403 is its valid-token twin (access
 	// denied by plan, model policy, or org restriction — a sibling account may
-	// not share it). Explicit account-scoped policy errors such as Codex
-	// `cyber_policy` are likewise rotatable. A denial of only the requested
-	// model (Codex ChatGPT account, Cursor plan, Anthropic model-not-found 404)
-	// is rotatable when its provider and requested model match.
+	// not share it). Safety/content-policy refusals such as Codex `cyber_policy`
+	// fail closed above and never rotate. A denial of only the requested model
+	// (Codex ChatGPT account, Cursor plan, Anthropic model-not-found 404) is
+	// rotatable when its provider and requested model match.
 	// Usage-limit phrasing (Codex's
 	// "You have hit your ChatGPT usage limit", Anthropic's "usage_limit_reached",
 	// Google's "resource_exhausted", OpenAI's "insufficient_quota") and 429s
 	// without transient rate-limit wording mean this account is parked but a
 	// sibling credential can usually pick the request up. Both are rotatable
 	// via `onAuthError`, whose resolver hands the error to `limits.rotate` to
-	// choose between a credential block and invalidation. Transient 429s
-	// ("Too many requests", per-minute caps) classify as RATE_LIMIT_EXCEEDED in
-	// `parseRateLimitReason` and stay in the provider's own backoff layer
-	// instead of burning siblings.
+	// choose between a credential block and invalidation. When a usable sibling
+	// exists, transient 429s ("Too many requests", per-minute caps) also rotate
+	// immediately instead of burning retries on the throttled account.
 	if (AIError.isModelEntitlementDenial(error, model.provider, model.id)) return true;
 	if (status === 401 || (status === 403 && !isConcurrencyCapExclusion(status, message))) return true;
+	if (
+		hasSiblingCredential &&
+		model.provider !== "google-antigravity" &&
+		!isConcurrencyCapExclusion(status, message) &&
+		isRateLimitOr429Outcome(status, message)
+	) {
+		return true;
+	}
 	return isUsageLimitOutcome(status, message);
 }
 
@@ -1278,16 +1355,33 @@ function streamSimpleRequest<TApi extends Api>(
 			apiKey?: string,
 			credentialId?: number,
 			oauthIdentity?: OAuthRequestIdentity,
+			hasSiblingCredential?: (signal?: AbortSignal) => boolean | Promise<boolean>,
 		): Promise<AuthRetryFailure | undefined> => {
 			const bufferedEvents: AssistantMessageEvent[] = [];
 			let emittedReplayUnsafeEvent = false;
+			const effectiveHasSibling = hasSiblingCredential ?? requestOptions?.hasSiblingCredential;
+			const canRotateWithSibling = async (
+				err: unknown,
+				status: number | undefined,
+				message: string | undefined,
+			): Promise<boolean> => {
+				if (isRetryableUpstreamError(model, err, status, message, false)) return true;
+				if (!effectiveHasSibling || !isRetryableUpstreamError(model, err, status, message, true)) return false;
+				return (await effectiveHasSibling(signal)) === true;
+			};
 			const flushBuffered = (): void => {
 				emitBufferedEvents(outer, bufferedEvents);
 				bufferedEvents.length = 0;
 			};
 
 			try {
-				const attemptOptions = { ...requestOptions, apiKey, credentialId, oauthIdentity };
+				const attemptOptions = {
+					...requestOptions,
+					apiKey,
+					credentialId,
+					oauthIdentity,
+					...(effectiveHasSibling ? { hasSiblingCredential: effectiveHasSibling } : {}),
+				};
 				const inner = streamSimpleRequest(model, context, attemptOptions);
 				for await (const event of inner) {
 					if (credentialId !== undefined) {
@@ -1302,12 +1396,11 @@ function streamSimpleRequest<TApi extends Api>(
 					if (
 						!emittedReplayUnsafeEvent &&
 						event.type === "error" &&
-						isRetryableUpstreamError(
-							model,
+						(await canRotateWithSibling(
 							event.error,
 							extractStatusFromAssistantError(event.error),
 							event.error.errorMessage,
-						)
+						))
 					) {
 						return {
 							error: contextualizeAuthRetryError(model, createAssistantAuthError(event.error)),
@@ -1329,12 +1422,11 @@ function streamSimpleRequest<TApi extends Api>(
 			} catch (error) {
 				if (
 					!emittedReplayUnsafeEvent &&
-					isRetryableUpstreamError(
-						model,
+					(await canRotateWithSibling(
 						error,
 						AIError.status(error),
 						error instanceof Error ? error.message : undefined,
-					)
+					))
 				) {
 					return { error: contextualizeAuthRetryError(model, error), bufferedEvents };
 				}
@@ -1356,11 +1448,13 @@ function streamSimpleRequest<TApi extends Api>(
 			let lastKey: string | undefined;
 			let credentialId: number | undefined;
 			let oauthIdentity: OAuthRequestIdentity | undefined;
+			let hasSiblingCredential: ((signal?: AbortSignal) => boolean | Promise<boolean>) | undefined;
 			try {
 				const resolved = await apiKeyResolver({ lastChance: false, error: undefined, signal });
 				lastKey = resolvedApiKeyBearer(resolved);
 				credentialId = typeof resolved === "string" ? undefined : resolved?.credentialId;
 				oauthIdentity = typeof resolved === "string" ? undefined : resolved?.oauthIdentity;
+				hasSiblingCredential = resolveHasSiblingCredential(resolved);
 			} catch (error) {
 				// A thrown resolver is a broker/OAuth/network failure, not a missing
 				// key — surface the cause instead of masking it as "No API key".
@@ -1382,7 +1476,7 @@ function streamSimpleRequest<TApi extends Api>(
 				return;
 			}
 			const retryState = createAuthRetryKeyState(lastKey);
-			let failure = await runAttempt(lastKey, credentialId, oauthIdentity);
+			let failure = await runAttempt(lastKey, credentialId, oauthIdentity, hasSiblingCredential);
 			if (!failure) return;
 			let reportedFailure = failure;
 			while (true) {
@@ -1391,6 +1485,7 @@ function streamSimpleRequest<TApi extends Api>(
 				if (signal?.aborted) break;
 				let nextCredentialId: number | undefined;
 				let nextOAuthIdentity: OAuthRequestIdentity | undefined;
+				let nextHasSiblingCredential: ((signal?: AbortSignal) => boolean | Promise<boolean>) | undefined;
 				const nextKey = await resolveNextAuthRetryKey(
 					retryState,
 					apiKeyResolver,
@@ -1399,10 +1494,16 @@ function streamSimpleRequest<TApi extends Api>(
 					resolved => {
 						nextCredentialId = typeof resolved === "string" ? undefined : resolved?.credentialId;
 						nextOAuthIdentity = typeof resolved === "string" ? undefined : resolved?.oauthIdentity;
+						nextHasSiblingCredential = resolveHasSiblingCredential(resolved);
 					},
 				);
 				if (nextKey === undefined) break;
-				const next = await runAttempt(nextKey, nextCredentialId, nextOAuthIdentity);
+				const next = await runAttempt(
+					nextKey,
+					nextCredentialId,
+					nextOAuthIdentity,
+					nextHasSiblingCredential ?? hasSiblingCredential,
+				);
 				if (!next) return;
 				reportedFailure =
 					preferAuthRetryError(reportedFailure.error, next.error) === reportedFailure.error
@@ -1428,39 +1529,47 @@ function streamSimpleRequest<TApi extends Api>(
 	// extension-registered APIs can't accidentally override a configured
 	// pi-native transport.
 	if (model.transport === "pi-native") {
-		return withThinkingLoopGuard(model, requestOptions, opts =>
-			withProviderInFlightLimit(model, opts, () => {
-				const nativeOptions =
-					model.api === "bedrock-converse-stream"
-						? {
-								...opts,
-								guardrailIdentifier: model.guardrailIdentifier ?? opts?.guardrailIdentifier,
-								guardrailVersion: model.guardrailVersion ?? opts?.guardrailVersion,
-								guardrailTrace: model.guardrailTrace ?? opts?.guardrailTrace,
-								// The model itself never crosses the wire — the client sends only
-								// `modelId` and the gateway resolves its own model — so the model's
-								// tags must be flattened in here or they are lost entirely. Per-call
-								// entries win per key; the merged map then wins per key over the
-								// gateway-resolved model's own tags in its `streamBedrock`.
-								requestMetadata:
-									model.requestMetadata || opts?.requestMetadata
-										? { ...model.requestMetadata, ...opts?.requestMetadata }
-										: undefined,
-								headers: forwardBedrockUserAgent(model.headers, opts?.headers),
-							}
-						: opts;
-				return streamPiNative(model, context, nativeOptions);
-			}),
+		return withThinkingLoopGuard(
+			model,
+			requestOptions,
+			opts =>
+				withProviderInFlightLimit(model, opts, () => {
+					const nativeOptions =
+						model.api === "bedrock-converse-stream"
+							? {
+									...opts,
+									guardrailIdentifier: model.guardrailIdentifier ?? opts?.guardrailIdentifier,
+									guardrailVersion: model.guardrailVersion ?? opts?.guardrailVersion,
+									guardrailTrace: model.guardrailTrace ?? opts?.guardrailTrace,
+									// The model itself never crosses the wire — the client sends only
+									// `modelId` and the gateway resolves its own model — so the model's
+									// tags must be flattened in here or they are lost entirely. Per-call
+									// entries win per key; the merged map then wins per key over the
+									// gateway-resolved model's own tags in its `streamBedrock`.
+									requestMetadata:
+										model.requestMetadata || opts?.requestMetadata
+											? { ...model.requestMetadata, ...opts?.requestMetadata }
+											: undefined,
+									headers: forwardBedrockUserAgent(model.headers, opts?.headers),
+								}
+							: opts;
+					return streamPiNative(model, context, nativeOptions);
+				}),
+			context,
 		);
 	}
 
 	// Check custom API registry (extension-provided APIs)
 	const customApiProvider = getCustomApi(model.api);
 	if (customApiProvider) {
-		return withThinkingLoopGuard(model, requestOptions, opts =>
-			withProviderInFlightLimit(model, opts, limited =>
-				customApiProvider.streamSimple(model, context, { ...opts, waitForTerminalDrain: limited }),
-			),
+		return withThinkingLoopGuard(
+			model,
+			requestOptions,
+			opts =>
+				withProviderInFlightLimit(model, opts, limited =>
+					customApiProvider.streamSimple(model, context, { ...opts, waitForTerminalDrain: limited }),
+				),
+			context,
 		);
 	}
 
@@ -1491,30 +1600,39 @@ function streamSimpleRequest<TApi extends Api>(
 
 	// GitLab Duo - wraps Anthropic/OpenAI behind GitLab AI Gateway direct access tokens
 	if (model.provider === "gitlab-duo") {
-		return withThinkingLoopGuard(model, requestOptions, opts =>
-			withProviderInFlightLimit(model, opts, limited =>
-				streamGitLabDuo(model, context, {
-					...opts,
-					apiKey,
-					waitForTerminalDrain: limited,
-				}),
-			),
+		return withThinkingLoopGuard(
+			model,
+			requestOptions,
+			opts =>
+				withProviderInFlightLimit(model, opts, limited =>
+					streamGitLabDuo(model, context, {
+						...opts,
+						apiKey,
+						waitForTerminalDrain: limited,
+					}),
+				),
+			context,
 		);
 	}
 
 	// GitLab Duo Workflow - IDE workflow protocol + WebSocket action bridge
 	if (model.api === "gitlab-duo-agent") {
 		// Does not route through withProviderInFlightLimit, so heal explicitly.
-		return withThinkingLoopGuard(model, requestOptions, opts => {
-			opts?.beforeDispatch?.();
-			return healLeakedThinking(
-				model,
-				streamGitLabDuoWorkflow(model as Model<"gitlab-duo-agent">, context, {
-					...opts,
-					apiKey,
-				}),
-			);
-		});
+		return withThinkingLoopGuard(
+			model,
+			requestOptions,
+			opts => {
+				opts?.beforeDispatch?.();
+				return healLeakedThinking(
+					model,
+					streamGitLabDuoWorkflow(model as Model<"gitlab-duo-agent">, context, {
+						...opts,
+						apiKey,
+					}),
+				);
+			},
+			context,
+		);
 	}
 
 	// Kimi Code - route to dedicated handler that wraps OpenAI or Anthropic API
@@ -1525,30 +1643,38 @@ function streamSimpleRequest<TApi extends Api>(
 		// thinking, so clamp disabled requests to the lowest supported effort
 		// (mirrors the mapOptionsForApi path every other provider takes).
 		const kimiOptions = normalizeMandatoryReasoningOptions(model, requestOptions);
-		return withThinkingLoopGuard(model, kimiOptions, opts =>
-			withProviderInFlightLimit(model, opts, limited =>
-				streamKimi(model as Model<"openai-completions">, context, {
-					...opts,
-					apiKey,
-					format: opts?.kimiApiFormat,
-					waitForTerminalDrain: limited,
-				}),
-			),
+		return withThinkingLoopGuard(
+			model,
+			kimiOptions,
+			opts =>
+				withProviderInFlightLimit(model, opts, limited =>
+					streamKimi(model as Model<"openai-completions">, context, {
+						...opts,
+						apiKey,
+						format: opts?.kimiApiFormat,
+						waitForTerminalDrain: limited,
+					}),
+				),
+			context,
 		);
 	}
 
 	// Synthetic - route to dedicated handler that wraps OpenAI or Anthropic API
 	if (model.provider === "synthetic") {
 		// Pass raw SimpleStreamOptions - streamSynthetic handles mapping internally.
-		return withThinkingLoopGuard(model, requestOptions, opts =>
-			withProviderInFlightLimit(model, opts, limited =>
-				streamSynthetic(model as Model<"openai-completions">, context, {
-					...opts,
-					apiKey,
-					format: opts?.syntheticApiFormat ?? "openai",
-					waitForTerminalDrain: limited,
-				}),
-			),
+		return withThinkingLoopGuard(
+			model,
+			requestOptions,
+			opts =>
+				withProviderInFlightLimit(model, opts, limited =>
+					streamSynthetic(model as Model<"openai-completions">, context, {
+						...opts,
+						apiKey,
+						format: opts?.syntheticApiFormat ?? "openai",
+						waitForTerminalDrain: limited,
+					}),
+				),
+			context,
 		);
 	}
 	const providerModel = getProviderDefinition(model.provider)?.prepareModel?.(model) ?? model;
@@ -1793,6 +1919,124 @@ function normalizeMandatoryReasoningOptions<TApi extends Api>(
 	return { ...options, reasoning: floor, disableReasoning: undefined, forceReasoningOff: undefined };
 }
 
+export interface SimpleRequestPolicy {
+	model: Model;
+	effort: Effort | "off" | undefined;
+	wireModelId: string;
+	wireEffort?: string;
+	thinkingBudget?: number;
+	serverSideFallback: boolean;
+}
+
+/**
+ * Describe the request with the same mandatory-thinking and API option mapping as dispatch.
+ * Hosts use this only for strict admission; unknown wrapper-owned wire shapes fail closed.
+ * No credential lookup, provider call, or invented effort/budget table.
+ */
+export function resolveSimpleRequestPolicy(
+	model: Model,
+	rawOptions?: SimpleStreamOptions,
+	payload?: unknown,
+): SimpleRequestPolicy {
+	if (
+		model.transport === "pi-native" ||
+		getCustomApi(model.api) ||
+		model.provider === "gitlab-duo" ||
+		model.api === "gitlab-duo-agent" ||
+		model.provider === "kimi-code" ||
+		model.provider === "synthetic"
+	) {
+		throw new AIError.ConfigurationError(
+			`Cannot attest the normalized request policy for wrapper-owned transport ${model.provider}/${model.id}`,
+		);
+	}
+	const requested =
+		rawOptions?.reasoning !== undefined && !rawOptions.disableReasoning && !rawOptions.forceReasoningOff;
+	const thinkingModel = requested ? model : withoutUnverifiedThinking(model);
+	const prepared = getProviderDefinition(thinkingModel.provider)?.prepareModel?.(thinkingModel) ?? thinkingModel;
+	const options = normalizeMandatoryReasoningOptions(prepared, rawOptions);
+	const mapped = mapOptionsForApi(prepared, options) as unknown as {
+		reasoning?: Effort;
+		effort?: string;
+		disableReasoning?: boolean;
+		forceReasoningOff?: boolean;
+		thinkingEnabled?: boolean;
+		thinkingBudgetTokens?: number;
+		thinking?: { enabled?: boolean; level?: string; budgetTokens?: number };
+		requestModelId?: string;
+		wireModelId?: string;
+		chatModelUid?: string;
+	};
+	const off =
+		!prepared.reasoning ||
+		options?.disableReasoning ||
+		options?.forceReasoningOff ||
+		mapped.disableReasoning ||
+		mapped.forceReasoningOff ||
+		mapped.thinkingEnabled === false ||
+		mapped.thinking?.enabled === false;
+	const effort = off ? "off" : (options?.reasoning ?? prepared.thinking?.defaultLevel);
+	const mappedReasoning = mapped.reasoning;
+	let wireEffort = off
+		? undefined
+		: (mapped.effort ??
+			mapped.thinking?.level ??
+			(mappedReasoning
+				? (getCompatReasoningEffortMap(prepared)?.[mappedReasoning] ??
+					prepared.thinking?.effortMap?.[mappedReasoning] ??
+					mappedReasoning)
+				: undefined));
+	let wireModelId =
+		mapped.requestModelId ??
+		mapped.wireModelId ??
+		mapped.chatModelUid ??
+		resolveWireModelId(prepared, effort === "off" ? undefined : effort);
+	let thinkingBudget = mapped.thinkingBudgetTokens ?? mapped.thinking?.budgetTokens;
+	if (
+		prepared.provider === "google-antigravity" &&
+		mapped.thinking?.enabled &&
+		isReviewedTierVariantWireId(prepared.provider, wireModelId)
+	) {
+		// The provider's buildRequest uses this same discovered SKU profile after generic budget mapping.
+		const profile = getAntigravityModelWireProfile(wireModelId, prepared.antigravityWireProfiles);
+		if (profile?.thinkingLevel !== undefined) {
+			wireEffort = profile.thinkingLevel;
+			thinkingBudget = undefined;
+		} else if (profile?.thinkingBudget !== undefined) {
+			wireEffort = undefined;
+			thinkingBudget = profile.thinkingBudget;
+		}
+	}
+	if (prepared.provider === "google-antigravity" && payload !== undefined) {
+		// After credential selection, the actual envelope contains the serving account's profile.
+		const actual = payload as {
+			model?: unknown;
+			request?: {
+				generationConfig?: {
+					thinkingConfig?: {
+						thinkingLevel?: unknown;
+						thinkingBudget?: unknown;
+					};
+				};
+			};
+		};
+		if (!actual || typeof actual.model !== "string")
+			throw new AIError.ConfigurationError("Cannot attest Antigravity payload model");
+		wireModelId = actual.model;
+		const thinking = actual.request?.generationConfig?.thinkingConfig;
+		wireEffort = typeof thinking?.thinkingLevel === "string" ? thinking.thinkingLevel : undefined;
+		thinkingBudget = typeof thinking?.thinkingBudget === "number" ? thinking.thinkingBudget : undefined;
+	}
+	return {
+		model,
+		effort,
+		wireModelId,
+		wireEffort,
+		thinkingBudget,
+		serverSideFallback: options?.disableServerSideFallback !== true || Boolean(options?.fallbacks?.length),
+	};
+}
+
 function supportsExplicitOpenAIResponsesPromptCache(compat: unknown): boolean {
 	return (
 		typeof compat === "object" &&
@@ -1854,6 +2098,7 @@ function mapOptionsForApi<TApi extends Api>(
 		headers: options?.headers,
 		initiatorOverride: options?.initiatorOverride,
 		maxRetryDelayMs: options?.maxRetryDelayMs,
+		requireServiceTier: options?.requireServiceTier,
 		metadata: options?.metadata,
 		loopGuard: options?.loopGuard,
 		taskBudget: options?.taskBudget,
@@ -1862,6 +2107,8 @@ function mapOptionsForApi<TApi extends Api>(
 		streamFirstEventTimeoutMs: options?.streamFirstEventTimeoutMs,
 		streamIdleTimeoutMs: options?.streamIdleTimeoutMs,
 		codexSseMaxAttempts: options?.codexSseMaxAttempts,
+		providerRetryWait: options?.providerRetryWait,
+		hasSiblingCredential: options?.hasSiblingCredential,
 		providerSessionState: options?.providerSessionState,
 		parentSessionId: options?.parentSessionId,
 		statefulResponses: options?.statefulResponses,

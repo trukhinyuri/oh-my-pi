@@ -151,6 +151,8 @@ export interface CommandCtor extends CommandMetadata {
 export interface CliConfig<TCommand extends CommandMetadata = CommandCtor> {
 	bin: string;
 	version: string;
+	/** Product name shown in the help header; defaults to `bin`. */
+	title?: string;
 	/** All registered commands keyed by their canonical name. */
 	commands: Map<string, TCommand>;
 }
@@ -296,7 +298,7 @@ export abstract class Command {
 export function renderRootHelp(config: CliConfig<CommandMetadata>): void {
 	const { bin, version, commands } = config;
 	const lines: string[] = [];
-	lines.push(`${bin} v${version}\n`);
+	lines.push(`${config.title ?? bin} v${version}\n`);
 	lines.push("USAGE");
 	lines.push(`  $ ${bin} [COMMAND]\n`);
 
@@ -416,6 +418,8 @@ export interface CommandEntry {
 export interface RunOptions {
 	bin: string;
 	version: string;
+	/** Product name shown in the help header; defaults to `bin`. */
+	title?: string;
 	argv: string[];
 	commands: CommandEntry[];
 	/** Custom help renderer with the fully loaded command constructors. */
@@ -486,7 +490,7 @@ export async function run(opts: RunOptions): Promise<void> {
 	}
 
 	const Cmd = await loadEntry(entry);
-	const config: CliConfig = { bin, version, commands: new Map([[entry.name, Cmd]]) };
+	const config: CliConfig = { bin, version, title: opts.title, commands: new Map([[entry.name, Cmd]]) };
 	const instance = new Cmd(commandArgv, config);
 	try {
 		await instance.run();
@@ -517,7 +521,7 @@ async function loadEntry(entry: CommandEntry): Promise<CommandCtor> {
 /** Load every command constructor for backward-compatible custom help callbacks. */
 async function loadAllCommands(opts: RunOptions): Promise<CliConfig> {
 	const loaded = await Promise.all(opts.commands.map(async entry => [entry.name, await loadEntry(entry)] as const));
-	return { bin: opts.bin, version: opts.version, commands: new Map(loaded) };
+	return { bin: opts.bin, version: opts.version, title: opts.title, commands: new Map(loaded) };
 }
 
 /** Resolve static command metadata for lightweight root help. */
@@ -525,5 +529,5 @@ async function loadAllCommandMetadata(opts: RunOptions): Promise<CliConfig<Comma
 	const loaded = await Promise.all(
 		opts.commands.map(async entry => [entry.name, entry.help ?? (await loadEntry(entry))] as const),
 	);
-	return { bin: opts.bin, version: opts.version, commands: new Map(loaded) };
+	return { bin: opts.bin, version: opts.version, title: opts.title, commands: new Map(loaded) };
 }

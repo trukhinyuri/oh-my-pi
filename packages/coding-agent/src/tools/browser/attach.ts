@@ -313,21 +313,36 @@ async function probeCdpAt(port: number, signal?: AbortSignal): Promise<boolean> 
  */
 async function resolveWrapperTarget(wrapperPath: string): Promise<string | null> {
 	if (process.platform !== "linux") return null;
-	const stat = await fs.stat(wrapperPath).catch(() => null);
-	if (!stat || !stat.isFile() || stat.size > 65_536) return null;
-	const content = await Bun.file(wrapperPath)
-		.text()
-		.catch(() => null);
-	if (!content || content.charCodeAt(0) === 0x7f) return null;
-	let target: string | null = null;
-	const execRegex = /^\s*exec\s+(?:-a\s+(?:"[^"]*"|'[^']*'|\S+)\s+)?["']?\$(?:HERE|\{HERE\})\/([^\s"'`;}]+)/;
-	for (const line of content.split("\n")) {
-		const match = execRegex.exec(line);
-		if (match?.[1]) target = match[1];
+	const visited = new Set<string>();
+	let current = wrapperPath;
+	for (let depth = 0; depth < 8; depth++) {
+		current = await fs.realpath(current).catch(() => current);
+		if (visited.has(current)) return null;
+		visited.add(current);
+		const stat = await fs.stat(current).catch(() => null);
+		if (!stat?.isFile()) return null;
+		if (stat.size > 65_536) return current === wrapperPath ? null : current;
+		const content = await Bun.file(current)
+			.text()
+			.catch(() => null);
+		if (!content) return null;
+		if (content.charCodeAt(0) === 0x7f) return current === wrapperPath ? null : current;
+		let target: string | undefined;
+		// Only literal absolute paths and the established $HERE wrapper convention.
+		// Never evaluate shell expressions while discovering a running process.
+		const execRegex = /^\s*exec\s+(?:-a\s+(?:"[^"]*"|'[^']*'|\S+)\s+)?(?:"([^"`]+)"|'([^']+)'|([^\s"'`;}]+))/;
+		for (const line of content.split("\n")) {
+			const match = execRegex.exec(line);
+			const token = match?.[1] ?? match?.[2] ?? match?.[3];
+			if (!token) continue;
+			const here = /^\$(?:HERE|\{HERE\})\/(.+)$/.exec(token);
+			if (here?.[1] && !/[\$`]/.test(here[1])) target = path.join(path.dirname(current), here[1]);
+			else if (path.isAbsolute(token) && !/[\$`]/.test(token)) target = token;
+		}
+		if (!target) return null;
+		current = target;
 	}
-	if (!target) return null;
-	const joined = path.join(path.dirname(wrapperPath), target);
-	return fs.realpath(joined).catch(() => joined);
+	return null;
 }
 
 /**

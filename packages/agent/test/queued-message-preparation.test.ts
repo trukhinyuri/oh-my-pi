@@ -849,6 +849,31 @@ describe("queued message preparation", () => {
 		expect(userTexts(agent.state.messages)).toEqual(["ordinary", "first steer"]);
 		expect(ends[1]).toContain(first);
 	});
+
+	it("passes the draining queue to the grouping predicate", async () => {
+		const mock = createMockModel({ handler: { content: ["done"] } });
+		const agent = new Agent({ streamFn: mock.stream, initialState: { model: mock.model } });
+		agent.replaceMessages([createAssistantMessage([{ type: "text", text: "ready" }])]);
+		const seen = new Set<string>();
+		// Join everything queued as steering; keep follow-ups one per turn.
+		agent.setQueuedMessageGrouping((_previous, _next, queue) => {
+			seen.add(queue);
+			return queue === "steering";
+		});
+		agent.steer(createUserMessage("steer A"));
+		agent.steer(createUserMessage("steer B"));
+		agent.followUp(createUserMessage("follow A"));
+		agent.followUp(createUserMessage("follow B"));
+
+		await agent.continue();
+
+		expect([...seen].sort()).toEqual(["followUp", "steering"]);
+		expect(mock.calls.map(call => userTexts(call.context.messages))).toEqual([
+			["steer A", "steer B"],
+			["steer A", "steer B", "follow A"],
+			["steer A", "steer B", "follow A", "follow B"],
+		]);
+	});
 });
 
 describe("queued message gate", () => {

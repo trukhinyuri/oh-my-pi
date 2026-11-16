@@ -8,6 +8,7 @@ import { type ImageContent, toolWireSchema } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { ToolSession } from "../../tools";
+import { inspectToolBlocker } from "../../tools/blocker";
 import { committedTodoPhases } from "../../tools/todo";
 import { isReplyWrite, toolResultReplies } from "@oh-my-pi/pi-tui/chat/reply-write";
 import { parseMCPProgress } from "@oh-my-pi/pi-tui/tools/mcp";
@@ -189,12 +190,14 @@ export function bridgeValueFromToolResult(
 	);
 	const text = textBlocks.map(block => block.text).join("");
 	const hasError = toolResultHasError(result);
+	const blocker = inspectToolBlocker({ toolName: name, isError: hasError, text, details: result.details });
+	const details = blocker ? { ...(isRecord(result.details) ? result.details : {}), blocker } : result.details;
 	if (emitStatus) {
 		const event = summarize(name, args, result, text, hasError);
-		if (event) emitStatus(event);
+		if (event || blocker) emitStatus({ ...event, op: event?.op ?? name, ...(blocker ? { blocker } : {}) });
 	}
-	if (result.details === undefined && imageBlocks.length === 0 && !hasError) return text;
-	const value: Exclude<ToolValue, string> = { text, details: result.details };
+	if (details === undefined && imageBlocks.length === 0 && !hasError) return text;
+	const value: Exclude<ToolValue, string> = { text, details };
 	if (imageBlocks.length > 0) {
 		value.images = imageBlocks.map(({ type: _type, ...image }) => image);
 	}
@@ -253,6 +256,7 @@ export async function callSessionTool(name: string, args: unknown, options: Tool
 			options.emitStatus?.({
 				op: request.name,
 				error: error instanceof Error ? error.message : String(error),
+				blocker: inspectToolBlocker({ toolName: request.name, isError: true, error }),
 			});
 			throw error;
 		}
@@ -381,6 +385,7 @@ export async function callSessionTool(name: string, args: unknown, options: Tool
 		options.emitStatus?.({
 			op: name,
 			error: error instanceof Error ? error.message : String(error),
+			blocker: inspectToolBlocker({ toolName: name, isError: true, error }),
 		});
 		throw error;
 	}

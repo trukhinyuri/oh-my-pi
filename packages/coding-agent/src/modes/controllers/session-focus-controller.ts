@@ -166,7 +166,11 @@ export class SessionFocusController {
 		if (!this.#focusedAgentId) return;
 		this.#focusedAgentId = undefined;
 		this.#attachedSession = undefined;
+		const generation = this.#attachGeneration + 1;
 		await this.#attach(this.ctx.session);
+		if (generation === this.#attachGeneration && this.#focusedAgentId === undefined) {
+			this.ctx.eventController.composerPrediction.catchUp();
+		}
 	}
 
 	dispose(): void {
@@ -210,7 +214,7 @@ export class SessionFocusController {
 		try {
 			this.ctx.unsubscribe?.();
 			this.ctx.clearTransientSessionUi({ viewOnly: true });
-			this.ctx.eventController.resetTranscriptAnchors();
+			this.ctx.eventController.resetTranscriptAnchors({ keepComposerPrediction: true });
 			let assistantStreamSynced = false;
 			const restoreAssistant = async (message: AssistantMessage): Promise<void> => {
 				if (generation !== this.#attachGeneration) return;

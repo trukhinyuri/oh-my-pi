@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Added
+
+- `web-search` accepts the `mistral` grounding value, and provider `mistral` declares it, so first-party Mistral rows are `web` role candidates for the Conversations `web_search` transport.
+- Added current Fable 5.2 and verification-gated Mythos 5.2 capability records. Model catalogue presence does not establish account access.
+- Anthropic model discovery can read every stored OAuth account's `/v1/models` roster (`resolveAccounts`), following pagination, and unions them: a model that some account does not list records the accounts that do in `accountAccess`, and a model every account lists records none. An unreadable roster aborts discovery instead of publishing a partial union; a credential the API rejects (401/403) is skipped.
+- Runner APIs `mistral-embeddings` (`embedding`), `mistral-transcriptions` (`stt`) and `mistral-speech` (`tts`) for Mistral's native media endpoints, with typed seed and discovery rows for the listed embedding, transcription and speech models. Provider `kind-apis` and model overrides accept them; unsupported OCR, moderation, FIM and realtime-only rows stay out of chat.
+
+### Changed
+
+- Refreshed provider model discovery snapshots while retaining unsupported or unavailable routes as diagnostic inventory, not verified access.
+
+### Fixed
+
+- A discovered row that moves to a typed non-chat runner API (for example a stale Mistral chat row now reported as an embedding, transcription or speech model) no longer inherits the old chat row's context window and output cap; discovery's unknown limit stays unknown.
+- Discovered first-party Anthropic rows keep the bundled base URL (`https://api.anthropic.com`) when the registry passes no base or an earlier row's `/v1` form. A discovered row under `/v1` republished a model a session had captured from its bundled row under another endpoint, so every request failed with "The captured model authority is obsolete" and the session fell back to another model (Fable 5.2 to Opus 5.5). Cached rows materialized under the `/v1` base are ignored once (materialization v2). Discovery still requests `/v1/models`.
+- Corrected first-party Fable/Mythos 5.2, Opus 5.5 and Sonnet token/cache pricing without overwriting gateway rate cards.
+- Applied Gemini 4 Argon's 65,536-token output ceiling to the direct streaming adapter rather than the lower non-streaming REST limit.
+- Fixed Mistral discovery listing embedding, OCR, moderation, transcription, and speech models as chat models; only rows with `capabilities.completion_chat` are offered as chat, with context, image input, and reasoning read from the row ([#18244](https://github.com/can1357/oh-my-pi/pull/18244) by [@VeigaPunk](https://github.com/VeigaPunk)). Supported media rows use typed runner APIs instead.
+- Fixed Vertex AI Mistral partner models (`mistral-medium-3`, `mistral-small-2503`, `codestral-2`) misrouting to the first-party Gemini endpoint; they now ride the `publishers/mistralai` raw-predict endpoint with ADC auth and an OpenAI-shaped body ([#19010](https://github.com/can1357/oh-my-pi/issues/19010), [#19022](https://github.com/can1357/oh-my-pi/pull/19022) by [@yuzu-octopus](https://github.com/yuzu-octopus)).
+- Corrected direct-Mistral model-specific reasoning contracts (Large 4 low/medium/high, Small 4 and Medium 3.5 none/high, GLM 5.3 low/high/max defaulting to max, with unserved tiers rounding up), GA Large 4 prices and latest alias, and native capability/alias precedence. Exact context limits follow service metadata; GLM 5.3, GLM 5.3 Flash and DeepSeek V4.1 Flash carry their cards' 128k output cap as 131072 instead of the 64000 fallback clamp, while other undocumented output caps and cross-provider limit backfills are removed. Native `vision: true` now sends DeepSeek V4.1 Flash images instead of a placeholder. Direct-endpoint probes establish low/high/max and explicit none for still-listed GLM 5.2 and DeepSeek V4.1 Flash. Published retired fixed ids are excluded without dropping still-listed or repointed aliases.
+- Excluded Alibaba Token Plan Wan 3 video and Xiaomi's exact retired V2.5 ids from chat discovery. NVIDIA's reviewed embedding-task ids are no longer offered through chat; parse/translation and unknown ids remain unchanged.
+- Corrected Token Plan GLM and Flash reasoning/vision metadata from its supported-model table without importing unverified effort controls or direct-host token limits.
 ### Fixed
 
 - Fixed `deepseek/deepseek-v4-flash` dropping attached images: DeepSeek serves the retired id with the multimodal V4.1 Flash, so it now keeps image input like `deepseek-flash` ([#19288](https://github.com/can1357/oh-my-pi/issues/19288))

@@ -392,6 +392,14 @@
 			"types": "./src/modes/*.ts",
 			"import": "./src/modes/*.ts"
 		},
+		"./operator-guard": {
+			"types": "./src/operator-guard/index.ts",
+			"import": "./src/operator-guard/index.ts"
+		},
+		"./operator-guard/*": {
+			"types": "./src/operator-guard/*.ts",
+			"import": "./src/operator-guard/*.ts"
+		},
 		"./modes/acp": {
 			"types": "./src/modes/acp/index.ts",
 			"import": "./src/modes/acp/index.ts"
@@ -419,6 +427,14 @@
 		"./modes/rpc/*": {
 			"types": "./src/modes/rpc/*.ts",
 			"import": "./src/modes/rpc/*.ts"
+		},
+		"./routing": {
+			"types": "./src/routing/index.ts",
+			"import": "./src/routing/index.ts"
+		},
+		"./routing/*": {
+			"types": "./src/routing/*.ts",
+			"import": "./src/routing/*.ts"
 		},
 		"./modes/utils/*": {
 			"types": "./src/modes/utils/*.ts",

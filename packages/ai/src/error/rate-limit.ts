@@ -1,3 +1,4 @@
+import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
 import { extractRetryHint } from "@oh-my-pi/pi-utils/fetch-retry";
 
 /**
@@ -385,6 +386,10 @@ export function parseRateLimitReason(errorMessage: string): RateLimitReason {
 		return "QUOTA_EXHAUSTED";
 	}
 
+	if (lower.includes("rate_limit") || lower.includes("rate-limit") || lower.includes("ratelimit")) {
+		return "RATE_LIMIT_EXCEEDED";
+	}
+
 	if (lower.includes("500") || lower.includes("internal error") || lower.includes("internal server error")) {
 		return "SERVER_ERROR";
 	}
@@ -600,4 +605,24 @@ export function isAccountScopedCapText(message: string): boolean {
  */
 export function isConcurrencyCapExclusion(status: number | undefined, message: string | undefined): boolean {
 	return message !== undefined && parseRateLimitReason(message) === "CONCURRENT_LIMIT" && status !== 402;
+}
+
+/**
+ * Whether a provider failure is an HTTP 429, rate-limit, or usage-limit
+ * response that should rotate immediately when a usable sibling credential
+ * exists on the same provider.
+ *
+ * Excludes 5xx and overloaded (529) responses so transient server errors and
+ * capacity overload keep their normal in-provider retry semantics.
+ */
+export function isRateLimitOr429Outcome(status: number | undefined, message: string | undefined): boolean {
+	const effectiveStatus = status ?? (message !== undefined ? extractHttpStatusFromError({ message }) : undefined);
+	if (effectiveStatus !== undefined && effectiveStatus >= 500) return false;
+	if (message !== undefined && /\b(?:529|overloaded(?:_error)?)\b/i.test(message)) {
+		return false;
+	}
+	if (effectiveStatus === 429) return true;
+	if (isUsageLimitOutcome(effectiveStatus, message)) return true;
+	if (message === undefined) return false;
+	return parseRateLimitReason(message) === "RATE_LIMIT_EXCEEDED";
 }

@@ -37,6 +37,12 @@ describe("disabledExtensions runtime filtering", () => {
 	let originalPiProfileEnv: string | undefined;
 	let originalUserProfile: string | undefined;
 	let originalClaudeConfigDir: string | undefined;
+	/** Release functions for this test's discovery settings holds; released newest-first in afterEach. */
+	const settingsHolds: Array<() => void> = [];
+
+	function bindSettings(settings: Settings): void {
+		settingsHolds.push(initializeWithSettings(settings));
+	}
 
 	beforeEach(async () => {
 		resetSettingsForTest();
@@ -64,10 +70,11 @@ describe("disabledExtensions runtime filtering", () => {
 				disabledExtensions: ["context-file:project:AGENTS.md"],
 			},
 		});
-		initializeWithSettings(settings);
+		bindSettings(settings);
 	});
 
 	afterEach(async () => {
+		while (settingsHolds.length > 0) settingsHolds.pop()?.();
 		resetSettingsForTest();
 		vi.restoreAllMocks();
 		restoreEnvValue("HOME", originalHome);
@@ -105,7 +112,7 @@ describe("disabledExtensions runtime filtering", () => {
 
 		const disabledExtensions = ["context-file:project:GEMINI.md", "context-file:user:GEMINI.md"];
 		const settings = Settings.isolated({ disabledExtensions });
-		initializeWithSettings(settings);
+		bindSettings(settings);
 
 		const runtime = await loadCapability<ContextFile>(contextFileCapability.id, { cwd: tempDir });
 		const dashboard = await loadAllExtensions(tempDir, disabledExtensions);
@@ -154,7 +161,7 @@ describe("disabledExtensions runtime filtering", () => {
 		await fs.writeFile(path.join(tempDir, ".gemini", "GEMINI.md"), "# session-disabled project instructions\n");
 
 		// Process-global settings disable nothing; the disablement is session-local.
-		initializeWithSettings(Settings.isolated({ disabledExtensions: [] }));
+		bindSettings(Settings.isolated({ disabledExtensions: [] }));
 
 		const disabledIds = ["context-file:project:GEMINI.md", "context-file:user:GEMINI.md"];
 		const dashboard = await loadAllExtensions(tempDir, disabledIds);
@@ -171,7 +178,7 @@ describe("disabledExtensions runtime filtering", () => {
 		await fs.mkdir(path.join(tempDir, ".gemini"), { recursive: true });
 		await fs.writeFile(path.join(tempDir, ".gemini", "GEMINI.md"), "# higher-priority project instructions\n");
 
-		initializeWithSettings(Settings.isolated({ disabledExtensions: ["context-file:project:GEMINI.md"] }));
+		bindSettings(Settings.isolated({ disabledExtensions: ["context-file:project:GEMINI.md"] }));
 
 		const dashboard = await loadAllExtensions(tempDir);
 		const agents = dashboard.find(extension => extension.path === path.join(tempDir, "AGENTS.md"));
@@ -189,7 +196,7 @@ describe("disabledExtensions runtime filtering", () => {
 		await fs.writeFile(path.join(tempDir, ".gemini", "GEMINI.md"), "# disabled lower-priority instructions\n");
 
 		const disabledIds = ["context-file:project:GEMINI.md"];
-		initializeWithSettings(Settings.isolated({ disabledExtensions: disabledIds }));
+		bindSettings(Settings.isolated({ disabledExtensions: disabledIds }));
 
 		const dashboard = await loadAllExtensions(tempDir, disabledIds);
 		const agents = dashboard.find(extension => extension.path === path.join(tempDir, ".omp", "AGENTS.md"));

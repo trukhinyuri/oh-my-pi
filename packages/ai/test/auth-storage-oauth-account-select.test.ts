@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { withOAuthAccess } from "@oh-my-pi/pi-ai/auth-retry";
-import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import { AuthStorage, oauthAccountKey, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 
@@ -154,6 +154,55 @@ describe("AuthStorage OAuth account selection", () => {
 		expect(new Set(attempted.slice(0, 2))).toEqual(new Set(["access-a", "access-b"]));
 		// With every account blocked, the normal last-resort lookup still prefers discovery matches.
 		expect(await storage.keys.get(PROVIDER, sessionId, options)).toMatch(/^access-[ab]$/);
+	});
+
+	test("keeps a gated Anthropic model on the organizations that serve it while they are rate-limited", async () => {
+		const credentialStore = store;
+		if (!credentialStore) throw new Error("test setup failed");
+		// The default usage provider would probe Anthropic's live usage API.
+		const storage = new AuthStorage(credentialStore, { usageProviderResolver: () => undefined });
+		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, credentials) => {
+			const credential = credentials[provider];
+			return credential ? { newCredentials: credential, apiKey: credential.access } : null;
+		});
+		// One person in three organizations: account uuid and email repeat, the
+		// subscription does not, and only organizations b and c serve the model.
+		const logins = ["a", "b", "c"].map(org => ({
+			...oauthCredential(org),
+			accountId: "acc-person",
+			email: "person@example.com",
+			orgId: `org-${org}`,
+		}));
+		await storage.credentials.set("anthropic", logins);
+		const modelId = "claude-mythos-5-2";
+		const accountIds = logins.slice(1).flatMap(login => oauthAccountKey(login, "anthropic") ?? []);
+		const sessionId = "anthropic-gated-model-session";
+		const error = new ProviderHttpError(
+			"This request would exceed your account's rate limit. Please try again later. retry-after-ms=13724000",
+			429,
+		);
+
+		const served: string[] = [];
+		for (const _login of accountIds) {
+			const key = await storage.keys.get("anthropic", sessionId, { modelId, accountIds });
+			if (!key) throw new Error("expected a stored account");
+			served.push(key);
+			const rotation = await storage.limits.rotate("anthropic", sessionId, {
+				error,
+				apiKey: key,
+				modelId,
+				accountIds,
+				waitForSibling: false,
+			});
+			// Organization a answers 404 for the model, so it never counts as a free sibling.
+			expect(rotation.switched).toBe(served.length < accountIds.length);
+		}
+
+		expect(new Set(served)).toEqual(new Set(["access-b", "access-c"]));
+		expect(storage.health.availability("anthropic", { modelId, accountIds, sessionId })).toBe("exhausted");
+		expect(await storage.keys.get("anthropic", sessionId, { modelId, accountIds })).toMatch(/^access-[bc]$/);
+		// Without the list, the same request moves to the organization with allowance left.
+		expect(await storage.keys.get("anthropic", sessionId, { modelId })).toBe("access-a");
 	});
 
 	test("resolves the account at the requested position by ID and touches only that one", async () => {
@@ -318,5 +367,44 @@ describe("AuthStorage OAuth account selection", () => {
 		expect("accessToken" in result).toBe(false);
 		// Target-only: no sibling credential was refreshed/rotated on the failure path.
 		expect(seen).toEqual(["access-b"]);
+	});
+
+	test("an account stored after rows a preflight refresh disabled still serves", async () => {
+		// Every entitled token is expired and its grant is dead, so preflight disables
+		// those rows and the pool compacts; the fresh, non-entitled account stored last
+		// must be served from its new position, not skipped through its old index.
+		// Upstream pauses google-antigravity by default (#18341); operators turn it back on
+		// through `auth.unpausedProviders`, the path these accounts take.
+		oauthUtils.setUnpausedProviders(["google-antigravity"]);
+		const memoryStore = await SqliteAuthCredentialStore.open(":memory:");
+		const storage = new AuthStorage(memoryStore, { usageProviderResolver: () => undefined });
+		try {
+			const refresh = vi.spyOn(oauthUtils, "refreshOAuthToken").mockRejectedValue(new Error("invalid_grant"));
+			const entitled = ["d1", "d2", "d3", "d4"].map(suffix => ({
+				...oauthCredential(suffix),
+				expires: Date.now() - 60 * 60_000,
+				projectId: `project-${suffix}`,
+			}));
+			await storage.credentials.set("google-antigravity", [
+				...entitled,
+				{ ...oauthCredential("live"), projectId: "project-live" },
+			]);
+
+			const apiKey = await storage.keys.get("google-antigravity", "session-compact", {
+				modelId: "claude-opus-5-5",
+				accountIds: entitled.map(credential => credential.accountId),
+			});
+
+			expect(refresh).toHaveBeenCalled();
+			expect(apiKey).toContain("access-live");
+			expect(
+				storage.credentials
+					.list("google-antigravity")
+					.map(row => (row.credential.type === "oauth" ? row.credential.accountId : undefined)),
+			).toEqual(["acc-live"]);
+		} finally {
+			storage.close();
+			oauthUtils.setUnpausedProviders([]);
+		}
 	});
 });

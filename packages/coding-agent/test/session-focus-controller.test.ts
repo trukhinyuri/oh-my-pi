@@ -69,6 +69,7 @@ interface Harness {
 		resetTranscriptAnchors: () => number;
 		renderInitialMessages: () => number;
 		mainUnsubscribe: () => number;
+		composerCatchUp: () => number;
 	};
 }
 
@@ -82,6 +83,7 @@ function makeHarness(options: { renderInitialMessages?: () => void | Promise<voi
 	let resetTranscriptAnchors = 0;
 	let renderInitialMessages = 0;
 	let mainUnsubscribe = 0;
+	let composerCatchUp = 0;
 
 	const ctx = {
 		session: main.session,
@@ -104,6 +106,11 @@ function makeHarness(options: { renderInitialMessages?: () => void | Promise<voi
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
 			markViewIdle() {},
+			composerPrediction: {
+				catchUp: () => {
+					composerCatchUp++;
+				},
+			},
 		},
 		statusLine: {
 			setSession: (session: AgentSession, focusedAgentId?: string) => {
@@ -150,6 +157,7 @@ function makeHarness(options: { renderInitialMessages?: () => void | Promise<voi
 			resetTranscriptAnchors: () => resetTranscriptAnchors,
 			renderInitialMessages: () => renderInitialMessages,
 			mainUnsubscribe: () => mainUnsubscribe,
+			composerCatchUp: () => composerCatchUp,
 		},
 	};
 }
@@ -207,6 +215,35 @@ describe("SessionFocusController", () => {
 		expect(h.controller.focusedAgentId).toBeUndefined();
 		expect(h.setSessionCalls.at(-1)).toEqual([h.main.session, undefined]);
 		expect(h.reloadTodoSessions).toEqual([worker.session, h.main.session]);
+	});
+
+	it("does not catch up the composer prediction again when a superseded main attachment finishes", async () => {
+		const mainRenderStarted = Promise.withResolvers<void>();
+		const mainRenderGate = Promise.withResolvers<void>();
+		let renderCalls = 0;
+		const h = makeHarness({
+			renderInitialMessages: () => {
+				renderCalls++;
+				if (renderCalls !== 2) return;
+				mainRenderStarted.resolve();
+				return mainRenderGate.promise;
+			},
+		});
+		const first = makeSessionStub();
+		const second = makeSessionStub();
+		registerSub(h.registry, "First", first.session, MAIN_AGENT_ID);
+		registerSub(h.registry, "Second", second.session, MAIN_AGENT_ID);
+
+		await h.controller.focusAgent("First");
+		const staleUnfocus = h.controller.unfocus();
+		await mainRenderStarted.promise;
+		await h.controller.focusAgent("Second");
+		await h.controller.unfocus();
+		expect(h.counts.composerCatchUp()).toBe(1);
+
+		mainRenderGate.resolve();
+		await staleUnfocus;
+		expect(h.counts.composerCatchUp()).toBe(1);
 	});
 
 	it("re-renders the pending steering block against the attached session's real queue on both focus directions (#11379)", async () => {

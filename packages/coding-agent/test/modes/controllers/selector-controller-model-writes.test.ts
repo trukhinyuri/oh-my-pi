@@ -3,7 +3,10 @@ import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { updateModelPresetExecution } from "@oh-my-pi/pi-coding-agent/config/model-preset-execution";
+import { getModelPreset, validateModelPresetExecution } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { cfgModelPresetManualModels } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { type RawSettings, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
@@ -109,6 +112,43 @@ describe("SelectorController model hub writes", () => {
 
 		expect(showError).not.toHaveBeenCalled();
 		expect(session?.model?.id).toBe("claude-opus-4-5");
+	});
+
+	it("lets the hub browse past a preset policy, assign a model it denies, and save that choice in a preset", async () => {
+		const settings = await Settings.init({ agentDir: tempDir.join("agent"), cwd: tempDir.path() });
+		updateModelPresetExecution(settings, {
+			policy: { allowedModels: ["anthropic/claude-sonnet-4-5"], allowedProviders: ["anthropic"] },
+		});
+		const { controller, showError } = start(settings, model("claude-sonnet-4-5"));
+		let args: unknown[] = [];
+		vi.spyOn(modelHubModule, "ModelHubComponent").mockImplementation(function (...hubArgs: unknown[]) {
+			args = hubArgs;
+			return { refreshAfterExternalMutation: () => {}, dispose: () => {} };
+		} as never);
+		controller.showModelSelector();
+		const registry = args[2] as modelHubModule.ModelHubRegistry;
+		const callbacks = args[4] as modelHubModule.ModelHubCallbacks;
+		const options = args[5] as modelHubModule.ModelHubOptions;
+		const ids = (models: ReadonlyArray<Model>) => models.map(entry => `${entry.provider}/${entry.id}`);
+
+		// The hub lists the whole connected catalog; unassigned roles still auto-select under the policy.
+		expect(ids(registry.getAvailable("all"))).toContain("anthropic/claude-opus-4-5");
+		expect(ids(options.autoCandidates?.() ?? [])).toEqual(["anthropic/claude-sonnet-4-5"]);
+
+		const opus = model("claude-opus-4-5");
+		expect(await callbacks.onAssign(opus, "default", undefined, "anthropic/claude-opus-4-5")).not.toBe(false);
+		expect(showError).not.toHaveBeenCalled();
+		expect(session?.model?.id).toBe("claude-opus-4-5");
+		expect(cfgModelPresetManualModels.get(settings)).toEqual(["anthropic/claude-opus-4-5"]);
+
+		callbacks.onSavePreset?.("Picked");
+		expect(showError).not.toHaveBeenCalled();
+		const lookup = getModelPreset(settings, "Picked");
+		if (lookup.kind !== "found") throw new Error(`preset not saved: ${lookup.kind}`);
+		expect(lookup.preset.modelRoles.default).toBe("anthropic/claude-opus-4-5");
+		expect(lookup.preset.execution?.policy.allowedModels).toEqual(["anthropic/claude-sonnet-4-5"]);
+		// The saved preset keeps its policy and still admits the hand-picked default.
+		expect(validateModelPresetExecution(settings, session!.modelRegistry, lookup.preset)).toBeUndefined();
 	});
 
 	it("refreshes the open hub once a confirmed compaction point has moved the model to its extended window", async () => {

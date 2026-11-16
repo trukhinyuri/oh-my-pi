@@ -9,8 +9,19 @@ use crate::{
     raw_finalize_unchecked, FromNapiValue, JsObjectValue, MaybeTypeTag, Object, ObjectFinalize,
     Reference, Result, TypeName, ValidateNapiValue,
   },
-  check_status, sys, Env, JsValue, Property, PropertyAttributes, Value, ValueType,
+  check_status, Env, JsValue, Property, PropertyAttributes, Value, ValueType,
 };
+#[cfg(not(test))]
+use crate::sys;
+#[cfg(test)]
+use ownership_tests::sys;
+#[cfg(test)]
+#[path = "class_ownership_tests.rs"]
+mod ownership_tests;
+#[cfg(all(feature = "napi8", not(target_family = "wasm"), not(test)))]
+use crate::bindgen_runtime::tag_object;
+#[cfg(all(feature = "napi8", not(target_family = "wasm"), test))]
+use ownership_tests::tag_object;
 
 #[derive(Clone, Copy)]
 pub struct This<'env, T = Object<'env>> {
@@ -254,6 +265,36 @@ pub trait JavaScriptClassExt: Sized {
   fn instance_of<'env, V: JsValue<'env>>(env: &Env, value: &V) -> Result<bool>;
 }
 
+/// Construction may fail before a finalizer owns the raw allocation.
+struct PendingClass<T> {
+  value: *mut T,
+  wrapped: bool,
+}
+
+impl<T> Drop for PendingClass<T> {
+  fn drop(&mut self) {
+    if !self.wrapped {
+      // SAFETY: new_instance takes ownership of the generated Box pointer.
+      // A successful wrap disarms this guard before any later fallible work.
+      drop(unsafe { Box::from_raw(self.value) });
+    }
+  }
+}
+
+struct FactoryCallGuard(bool);
+
+impl FactoryCallGuard {
+  fn enter() -> Self {
+    Self(crate::__private::___CALL_FROM_FACTORY.with(|flag| flag.replace(true)))
+  }
+}
+
+impl Drop for FactoryCallGuard {
+  fn drop(&mut self) {
+    crate::__private::___CALL_FROM_FACTORY.with(|flag| flag.set(self.0));
+  }
+}
+
 /// Non-generic core of [`new_instance`].
 ///
 /// Constructing and wrapping the JavaScript object does not depend on the
@@ -267,6 +308,7 @@ unsafe fn new_instance_raw(
   ctor_ref: sys::napi_ref,
   finalize_cb: sys::napi_finalize,
   class_name: &str,
+  ownership_transferred: &mut bool,
 ) -> Result<sys::napi_value> {
   let mut ctor = std::ptr::null_mut();
   check_status!(
@@ -276,21 +318,12 @@ unsafe fn new_instance_raw(
   )?;
 
   let mut result = std::ptr::null_mut();
-  crate::__private::___CALL_FROM_FACTORY.with(|inner| inner.set(true));
-  check_status!(
-    sys::napi_new_instance(env, ctor, 0, std::ptr::null_mut(), &mut result),
-    "Failed to construct class `{}`",
-    class_name,
-  )?;
-  crate::__private::___CALL_FROM_FACTORY.with(|inner| inner.set(false));
+  let create_status = {
+    let _factory_call = FactoryCallGuard::enter();
+    sys::napi_new_instance(env, ctor, 0, std::ptr::null_mut(), &mut result)
+  };
+  check_status!(create_status, "Failed to construct class `{}`", class_name)?;
   let mut object_ref = std::ptr::null_mut();
-  let initial_finalize: Box<dyn FnOnce()> = Box::new(|| {});
-  // `Arc` (not `Rc`) is required so it matches `Reference`'s `Arc<Cell<..>>` field and its
-  // `Sync` impl; the `Cell` is only accessed on the JS thread.
-  #[allow(clippy::arc_with_non_send_sync)]
-  let finalize_callbacks_ptr = std::sync::Arc::into_raw(std::sync::Arc::new(std::cell::Cell::new(
-    Box::into_raw(initial_finalize),
-  )));
   check_status!(
     sys::napi_wrap(
       env,
@@ -303,6 +336,17 @@ unsafe fn new_instance_raw(
     "Failed to wrap native object of class `{}`",
     class_name,
   )?;
+  // From this point the finalizer owns the native value, even if tagging
+  // fails later. Never reclaim that pointer from the caller's error path.
+  *ownership_transferred = true;
+  // Allocate reference bookkeeping only once wrapping has succeeded.
+  let initial_finalize: Box<dyn FnOnce()> = Box::new(|| {});
+  // `Arc` (not `Rc`) is required so it matches `Reference`'s `Arc<Cell<..>>` field and its
+  // `Sync` impl; the `Cell` is only accessed on the JS thread.
+  #[allow(clippy::arc_with_non_send_sync)]
+  let finalize_callbacks_ptr = std::sync::Arc::into_raw(std::sync::Arc::new(std::cell::Cell::new(
+    Box::into_raw(initial_finalize),
+  )));
 
   super::value_ref::add_ref(
     env,
@@ -315,13 +359,16 @@ unsafe fn new_instance_raw(
 
 /// # Safety
 ///
-/// create instance of class
+/// `wrapped_value` must be the generated class's owned Box pointer. Ownership
+/// is consumed on every result: before wrap it is reclaimed here; after wrap
+/// only the host finalizer may reclaim it, including a later type-tag error.
 #[doc(hidden)]
 pub unsafe fn new_instance<T: 'static + ObjectFinalize + MaybeTypeTag>(
   env: sys::napi_env,
   wrapped_value: *mut std::ffi::c_void,
   ctor_ref: sys::napi_ref,
 ) -> Result<sys::napi_value> {
+  let mut pending = PendingClass::<T> { value: wrapped_value.cast(), wrapped: false };
   let result = unsafe {
     new_instance_raw(
       env,
@@ -329,6 +376,7 @@ pub unsafe fn new_instance<T: 'static + ObjectFinalize + MaybeTypeTag>(
       ctor_ref,
       Some(raw_finalize_unchecked::<T>),
       type_name::<T>(),
+      &mut pending.wrapped,
     )
   }?;
 
@@ -337,7 +385,7 @@ pub unsafe fn new_instance<T: 'static + ObjectFinalize + MaybeTypeTag>(
   // targets (the `T: MaybeTypeTag` bound provides `T::type_tag()` only there).
   #[cfg(all(feature = "napi8", not(target_family = "wasm")))]
   unsafe {
-    crate::bindgen_runtime::tag_object(env, result, &T::type_tag())?;
+    tag_object(env, result, &T::type_tag())?;
   }
 
   Ok(result)

@@ -347,17 +347,26 @@ export class TanCommandController {
 		// steering the in-flight response; when idle this same call appends + persists
 		// the entry immediately (identical to omitting deliverAs).
 		const wasStreaming = session.isStreaming;
-		await session.sendCustomMessage(
-			{
-				customType: BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
-				content,
-				display: true,
-				attribution: "user",
-				details: { jobId, work: trimmedWork, sessionFile: cloneFile },
-			},
-			{ triggerTurn: false, deliverAs: "nextTurn" },
-		);
-		if (!wasStreaming) this.ctx.rebuildChatFromMessages();
+		try {
+			await session.sendCustomMessage(
+				{
+					customType: BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
+					content,
+					display: true,
+					attribution: "user",
+					details: { jobId, work: trimmedWork, sessionFile: cloneFile },
+				},
+				{ triggerTurn: false, deliverAs: "nextTurn" },
+			);
+			if (!wasStreaming) this.ctx.rebuildChatFromMessages();
+		} catch (error) {
+			// Registration already transferred ownership to the job manager.
+			// Returning a rejection here would restore an executable duplicate in
+			// the composer's draft, even though this child may already be running.
+			this.ctx.showWarning(
+				`Background request ${jobId} started, but its dispatch note could not be saved: ${error instanceof Error ? error.message : String(error)}. Track it in Agent Hub or /jobs; do not resubmit.`,
+			);
+		}
 		this.ctx.showStatus(`Dispatched background tan ${jobId}`);
 		return true;
 	}

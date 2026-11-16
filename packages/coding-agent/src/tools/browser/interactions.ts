@@ -75,7 +75,7 @@ interface ClickPoint {
 
 type ActionabilityResult =
 	| { ok: true; x: number; y: number }
-	| { ok: false; reason: string; coveredBy?: string; detached?: true };
+	| { ok: false; reason: string; coveredBy?: string; coveredBySelector?: string; detached?: true };
 
 interface PageRect {
 	left: number;
@@ -134,13 +134,21 @@ interface PageDocument {
 	elementFromPoint(x: number, y: number): PageElement | null;
 	createElement(tag: string): PageElement;
 	getElementById(id: string): PageElement | null;
+	querySelectorAll(selector: string): ArrayLike<unknown>;
 	documentElement: { append(element: PageElement): void };
+	readonly visibilityState: string;
 }
 
 interface PageGlobals {
 	document: PageDocument;
 	innerWidth: number;
 	innerHeight: number;
+	CSS?: { escape(value: string): string };
+	requestAnimationFrame(callback: () => void): number;
+	setTimeout(callback: () => void, ms: number): number;
+	performance: { now(): number };
+	/** Finishers of clicks waiting for an animation frame on this page; see `nudgeClickSettle`. */
+	__ompClickSettle?: Set<() => void>;
 	getComputedStyle(element: PageElement): {
 		display: string;
 		visibility: string;
@@ -329,7 +337,49 @@ function checkClickActionable(
 			.slice(0, 2)
 			.map(name => `.${name}`)
 			.join("");
-		return { ok: false as const, reason: "covered", coveredBy: `<${tag}${id}${classes}>` };
+		// A selector the next call can pass to `tab.click` to dismiss the cover: the id, a test hook
+		// attribute, or the shortest tag.class path from the cover upwards that matches it alone.
+		const escape = (value: string): string =>
+			page.CSS?.escape ? page.CSS.escape(value) : value.replace(/[^\w-]/g, m => `\\${m}`);
+		const quote = (value: string): string => `"${value.replace(/["\\]/g, m => `\\${m}`)}"`;
+		const matchesAlone = (selector: string): boolean => {
+			try {
+				return page.document.querySelectorAll(selector).length === 1;
+			} catch {
+				return false;
+			}
+		};
+		const step = (node: PageElement): string => {
+			if (node.id) return `#${escape(node.id)}`;
+			const nodeTag = node.tagName.toLowerCase();
+			for (const attr of ["data-testid", "data-test-id", "data-qa", "data-test", "name", "aria-label"]) {
+				const value = node.getAttribute(attr);
+				if (value) return `${nodeTag}[${attr}=${quote(value)}]`;
+			}
+			return (
+				nodeTag +
+				Array.from(node.classList)
+					.slice(0, 2)
+					.map(name => `.${escape(name)}`)
+					.join("")
+			);
+		};
+		let selector = "";
+		for (
+			let node: PageElement | null = topElement, depth = 0;
+			node && depth < 4;
+			node = node.parentElement, depth++
+		) {
+			const part = step(node);
+			selector = selector ? `${part} > ${selector}` : part;
+			if (part.startsWith("#") || matchesAlone(selector)) break;
+		}
+		return {
+			ok: false as const,
+			reason: "covered",
+			coveredBy: `<${tag}${id}${classes}>`,
+			coveredBySelector: selector,
+		};
 	}
 	return { ok: true as const, x: x - rect.left, y: y - rect.top };
 }
@@ -340,6 +390,123 @@ const clickActionableInPage = new Function(
 	"flags",
 	`return (${checkClickActionable.toString()})(el, flags, ${composedContains.toString()});`,
 ) as (el: unknown, flags: ClickFlags) => ActionabilityResult;
+
+interface SettleBox {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+interface SettleFlags extends ClickFlags {
+	/** Scroll the element into view before measuring (the first check of a click). */
+	scroll: boolean;
+	/**
+	 * A box measured on an earlier call; the element is stable when it still matches. Without one the
+	 * page takes both samples itself, one animation frame apart.
+	 */
+	previous: SettleBox | null;
+	/** Least time between the two samples a page takes itself; a frame sooner than this is skipped. */
+	minGapMs: number;
+}
+
+interface SettleResult {
+	/**
+	 * Whether the element's box held still between the two samples; `null` when the page could take
+	 * only one (it is hidden, so it runs no animation frames): `box` is that sample, to pass back as
+	 * `previous` after a pause.
+	 */
+	stable: boolean | null;
+	/** Frame-local box of the last sample; `null` when the element draws no box. */
+	box: SettleBox | null;
+	/**
+	 * The actionability check after the last sample; `null` when only one sample was taken, unless the
+	 * element is detached, which is always reported.
+	 */
+	result: ActionabilityResult | null;
+}
+
+/**
+ * Page half of {@link actionableClickPoint}: sample the element's box now and again on the first
+ * animation frame at least {@link SETTLE_MIN_GAP_MS} later (or once now against `flags.previous`),
+ * then run the actionability check, in one evaluation instead of a round trip per step. A frame that
+ * never comes (a throttled page, paused virtual time) is ended by {@link nudgeClickSettle}. `check`
+ * is {@link checkClickActionable} with `contains` bound in.
+ */
+function settleClickActionable(
+	el: unknown,
+	flags: SettleFlags,
+	check: (el: unknown, flags: ClickFlags) => ActionabilityResult,
+): Promise<SettleResult> {
+	const element = el as unknown as PageElement;
+	const page = globalThis as unknown as PageGlobals;
+	const measure = (): SettleBox | null => {
+		if (!element.isConnected || element.getClientRects().length === 0) return null;
+		const rect = element.getBoundingClientRect();
+		return { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+	};
+	// `!= null`, not `!== null`: the Chrome relay drops null-valued properties from evaluate arguments, so a
+	// `previous: null` arrives as a missing (undefined) field.
+	const held = (before: SettleBox | null | undefined, after: SettleBox | null | undefined): boolean =>
+		before != null &&
+		after != null &&
+		Math.abs(before.x - after.x) < 0.5 &&
+		Math.abs(before.y - after.y) < 0.5 &&
+		Math.abs(before.width - after.width) < 0.5 &&
+		Math.abs(before.height - after.height) < 0.5;
+	if (flags.scroll) element.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+	if (flags.previous != null) {
+		const box = measure();
+		return Promise.resolve({ stable: held(flags.previous, box), box, result: check(el, flags) });
+	}
+	// A detached element is reported on every path, so the caller can look it up again even on a page without frames.
+	if (page.document.visibilityState === "hidden") {
+		return Promise.resolve({ stable: null, box: measure(), result: element.isConnected ? null : check(el, flags) });
+	}
+	const first = measure();
+	const start = page.performance.now();
+	let framed = false;
+	const { promise, resolve } = Promise.withResolvers<SettleResult>();
+	const nudges = (page.__ompClickSettle ??= new Set());
+	const finish = (): void => {
+		if (!nudges.delete(finish)) return;
+		const box = measure();
+		// Nudged before any frame came: this page runs none right now, so hand back one sample as a hidden page does.
+		if (!framed) return resolve({ stable: null, box, result: element.isConnected ? null : check(el, flags) });
+		resolve({ stable: held(first, box), box, result: check(el, flags) });
+	};
+	nudges.add(finish);
+	const onFrame = (): void => {
+		framed = true;
+		// A frame that came at once leaves no time for the element to move; take the one after it.
+		if (page.performance.now() - start < flags.minGapMs) page.requestAnimationFrame(onFrame);
+		else finish();
+	};
+	page.requestAnimationFrame(onFrame);
+	return promise;
+}
+
+/** Page function (self-contained): end every {@link settleClickActionable} still waiting for a frame. */
+function nudgeClickSettle(): void {
+	const page = globalThis as unknown as PageGlobals;
+	for (const finish of Array.from(page.__ompClickSettle ?? [])) finish();
+}
+
+/** {@link settleClickActionable} with the actionability check bound in, as one self-contained page function. */
+const settleClickActionableInPage = new Function(
+	"el",
+	"flags",
+	`return (${settleClickActionable.toString()})(el, flags, (el, flags) => (${checkClickActionable.toString()})(el, flags, ${composedContains.toString()}));`,
+) as (el: unknown, flags: SettleFlags) => Promise<SettleResult>;
+
+/** How long a visible page may take to deliver the second sample's frame before it is taken without one. */
+const SETTLE_FRAME_NUDGE_MS = 50;
+/** Least time between a visible page's two samples: a frame that comes at once is passed over for the next. */
+const SETTLE_MIN_GAP_MS = 8;
+/** Pause before the second sample on a page that runs no animation frames; one frame's worth of time. */
+const SETTLE_HIDDEN_GAP_MS = 16;
+/** Pause before re-checking an element that moved or was not yet actionable. */
+const SETTLE_RETRY_MS = 34;
 
 /**
  * Return a visible point relative to the element's box, or explain why it cannot receive a click.
@@ -354,42 +521,69 @@ export async function isClickActionable(
 	return await untilAborted(signal, () => handle.evaluate(clickActionableInPage, flags));
 }
 
+/** The `covered by` refusal, naming the cover and a selector the next call can dismiss it with. */
+function coveredRefusal(result: Extract<ActionabilityResult, { ok: false }>): string {
+	const selector = result.coveredBySelector ? ` (selector: ${result.coveredBySelector})` : "";
+	return `covered by ${result.coveredBy}${selector}`;
+}
+
 async function actionableClickPoint(
 	handle: ElementHandle,
 	label: string,
 	signal: AbortSignal | undefined,
 	options: ClickAtOptions,
 ): Promise<ClickPoint> {
-	await untilAborted(signal, () =>
-		handle.evaluate(el => {
-			const element = el as unknown as PageElement;
-			element.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
-		}),
-	);
-	let previous = await untilAborted(signal, () => handle.boundingBox());
+	const viaLabel = (options.button ?? "left") === "left";
+	// In-page boxes are frame-local; only an element inside a child frame needs the main-frame offset,
+	// which `ElementHandle.boundingBox()` adds by measuring each ancestor frame's element.
+	const nested = handle.frame.parentFrame() !== null;
 	let refusal: string | undefined;
+	let scroll = true;
+	// A box from an earlier sample on a page that runs no animation frames; the next sample compares to it.
+	let previous: SettleBox | null = null;
+	let pauseMs = 0;
 	try {
 		while (true) {
 			throwIfAborted(signal);
-			await untilAborted(signal, () => Bun.sleep(16));
-			const current = await untilAborted(signal, () => handle.boundingBox());
-			const stable =
-				previous !== null &&
-				current !== null &&
-				Math.abs(previous.x - current.x) < 0.5 &&
-				Math.abs(previous.y - current.y) < 0.5 &&
-				Math.abs(previous.width - current.width) < 0.5 &&
-				Math.abs(previous.height - current.height) < 0.5;
-			const result = await isClickActionable(handle, signal, options);
-			if (!result.ok && result.detached) throw new ElementDetachedError(label);
-			// ElementHandle.boundingBox() is relative to the main frame; elementFromPoint() above is frame-local.
-			if (stable && result.ok && current) return { x: current.x + result.x, y: current.y + result.y };
-			if (stable && !result.ok && result.coveredBy) {
-				throw new ToolError(`${label} blocked: covered by ${result.coveredBy}`);
+			if (pauseMs > 0) await untilAborted(signal, () => Bun.sleep(pauseMs));
+			// A visible page that paints no frames would keep the evaluation waiting; end it from here.
+			const nudge = setTimeout(() => {
+				handle.evaluate(nudgeClickSettle).catch(() => undefined);
+			}, SETTLE_FRAME_NUDGE_MS);
+			let settled: SettleResult;
+			try {
+				settled = await untilAborted(signal, () =>
+					handle.evaluate(settleClickActionableInPage, {
+						viaLabel,
+						scroll,
+						previous,
+						minGapMs: SETTLE_MIN_GAP_MS,
+					}),
+				);
+			} finally {
+				clearTimeout(nudge);
 			}
-			refusal = result.ok ? "still moving" : result.coveredBy ? `covered by ${result.coveredBy}` : result.reason;
-			previous = current;
-			await untilAborted(signal, () => Bun.sleep(34));
+			scroll = false;
+			const { stable, box, result } = settled;
+			// A re-render replaced the element: the caller looks its selector up again instead of waiting out the deadline.
+			if (result && !result.ok && result.detached) throw new ElementDetachedError(label);
+			if (stable === null || result === null) {
+				previous = box;
+				pauseMs = SETTLE_HIDDEN_GAP_MS;
+				continue;
+			}
+			if (stable && result.ok && box) {
+				const current = nested ? await untilAborted(signal, () => handle.boundingBox()) : box;
+				if (current) return { x: current.x + result.x, y: current.y + result.y };
+			}
+			if (stable && !result.ok && result.coveredBy) {
+				throw new ToolError(`${label} blocked: ${coveredRefusal(result)}`);
+			}
+			refusal = result.ok ? "still moving" : result.coveredBy ? coveredRefusal(result) : result.reason;
+			// A page without frames keeps comparing against its last sample, as before; one with frames
+			// takes a fresh pair.
+			previous = previous === null ? null : box;
+			pauseMs = SETTLE_RETRY_MS;
 		}
 	} catch (error) {
 		if (signal?.aborted && refusal !== undefined) throw new ClickRefusedError(refusal, { cause: signal.reason });
@@ -654,16 +848,17 @@ const PICKER_VALUE_EXAMPLES: Record<string, string> = {
 const PICKER_INPUT_TYPES = Object.keys(PICKER_VALUE_EXAMPLES);
 
 /**
- * Focus a field that can take text, clear any existing value, then retype. A colour, date, time or
- * range input gets its value set the way its picker would, and refuses one it rejects. A
- * contenteditable element has its contents selected and replaced by one text insertion (or deleted
- * by Backspace for an empty value), as a paste would.
+ * Focus a field that can take text, clear any existing value, then insert the new one with a single
+ * text insertion, as a paste would. A colour, date, time or range input gets its value set the way
+ * its picker would, and refuses one it rejects. A contenteditable element has its contents selected
+ * and replaced by one text insertion (or deleted by Backspace for an empty value).
  *
  * Every step is a DOM evaluation or an input dispatch, so this works on tabs
  * that produce no animation frames — unlike Puppeteer's `Locator.fill`, whose
  * viewport/stability/enabled preconditions wait on `requestAnimationFrame`
  * and `IntersectionObserver` callbacks that a backgrounded headless tab never
- * delivers (#12892). Typing stops at the next key once `signal` aborts.
+ * delivers (#12892). Once `signal` aborts after the insertion was sent, the
+ * error says the value may have reached the field.
  */
 export async function fillViaHandle(handle: ElementHandle, value: string, signal?: AbortSignal): Promise<void> {
 	await focusTextEntryTarget(handle, "fill", signal);
@@ -848,7 +1043,21 @@ export async function fillViaHandle(handle: ElementHandle, value: string, signal
 			}
 			return;
 		case "field":
-			await typeKeys(page, value, signal);
+			if (!value) return;
+			throwIfAborted(signal);
+			try {
+				// One `Input.insertText` enters the whole value the way a paste does, firing `beforeinput`
+				// and `input` once, instead of one key event round-trip per code point.
+				await untilAborted(signal, () => page.keyboard.sendCharacter(value));
+			} catch (error) {
+				// The input was already sent and cannot be recalled, so the field may hold the value.
+				if (signal?.aborted) {
+					throw new TypingInterruptedError("the value was already sent and may have reached the field", {
+						cause: signal.reason,
+					});
+				}
+				throw error;
+			}
 	}
 }
 
@@ -1768,20 +1977,93 @@ export async function prepareElementUpload(
 	return preparedUpload(sources, sig => deliverToDropZone(handle, sources, route, staging, label, sig));
 }
 
+/**
+ * Puppeteer key names for the spellings agents bring from Playwright, xdotool and prose
+ * (`Ctrl`, `cmd`, `option`, `enter`, `esc`, `up`), keyed lower-case. Puppeteer's own names
+ * (`Control`, `Enter`, `ArrowUp`, `KeyA`, `a`) pass through unchanged.
+ */
+const KEY_ALIASES: Readonly<Record<string, KeyInput>> = {
+	ctrl: "Control",
+	control: "Control",
+	ctl: "Control",
+	cmd: "Meta",
+	command: "Meta",
+	meta: "Meta",
+	super: "Meta",
+	win: "Meta",
+	windows: "Meta",
+	alt: "Alt",
+	option: "Alt",
+	opt: "Alt",
+	shift: "Shift",
+	enter: "Enter",
+	return: "Enter",
+	esc: "Escape",
+	escape: "Escape",
+	tab: "Tab",
+	backspace: "Backspace",
+	bksp: "Backspace",
+	delete: "Delete",
+	del: "Delete",
+	space: "Space",
+	spacebar: "Space",
+	up: "ArrowUp",
+	down: "ArrowDown",
+	left: "ArrowLeft",
+	right: "ArrowRight",
+	arrowup: "ArrowUp",
+	arrowdown: "ArrowDown",
+	arrowleft: "ArrowLeft",
+	arrowright: "ArrowRight",
+	home: "Home",
+	end: "End",
+	pageup: "PageUp",
+	pgup: "PageUp",
+	pagedown: "PageDown",
+	pgdn: "PageDown",
+	insert: "Insert",
+	ins: "Insert",
+	capslock: "CapsLock",
+	contextmenu: "ContextMenu",
+	printscreen: "PrintScreen",
+};
+
+/** One key name as puppeteer spells it; names puppeteer already knows (or that are one character) stay as they are. */
+export function normalizeKeyName(name: string): string {
+	if ([...name].length === 1) return name;
+	const lower = name.toLowerCase();
+	const alias = KEY_ALIASES[lower];
+	if (alias) return alias;
+	const fn = /^f([1-9]|1\d|2[0-4])$/.exec(lower);
+	if (fn) return `F${fn[1]}`;
+	return name;
+}
+
+/**
+ * A key or `+`-joined chord as puppeteer spells it: `Ctrl+K` → `Control+K`, `cmd+enter` →
+ * `Meta+Enter`, `Alt+Shift+Tab` unchanged. Puppeteer still validates each name and throws
+ * `Unknown key: "…"` for what no spelling covers.
+ */
+export function normalizeKeyChord(combo: string): string {
+	if (typeof combo !== "string") return combo;
+	return splitKeyCombo(combo).map(normalizeKeyName).join("+");
+}
+
 /** Press a keyboard key without releasing it; a press cut off on its way is released, not left held. */
-export async function keyDown(page: Page, key: KeyInput, signal?: AbortSignal): Promise<void> {
-	const pressed = trackPress(page.keyboard.down(key));
+export async function keyDown(page: Page, key: string, signal?: AbortSignal): Promise<void> {
+	const normalized = normalizeKeyName(key) as KeyInput;
+	const pressed = trackPress(page.keyboard.down(normalized));
 	try {
 		await untilAborted(signal, () => pressed.press);
 	} catch (error) {
-		if (signal?.aborted && !pressed.refused) void page.keyboard.up(key).catch(() => {});
+		if (signal?.aborted && !pressed.refused) void page.keyboard.up(normalized).catch(() => {});
 		throw error;
 	}
 }
 
 /** Release a keyboard key previously pressed with keyDown. */
-export async function keyUp(page: Page, key: KeyInput, signal?: AbortSignal): Promise<void> {
-	await untilAborted(signal, () => page.keyboard.up(key));
+export async function keyUp(page: Page, key: string, signal?: AbortSignal): Promise<void> {
+	await untilAborted(signal, () => page.keyboard.up(normalizeKeyName(key) as KeyInput));
 }
 
 /**
@@ -1917,8 +2199,8 @@ export async function pressKey(
 	options?: KeyPressOptions,
 	signal?: AbortSignal,
 ): Promise<void> {
-	// Unchecked on purpose: puppeteer validates each name and throws `Unknown key: "…"`.
-	const keys = splitKeyCombo(combo) as KeyInput[];
+	// Spellings are normalized; puppeteer still validates each name and throws `Unknown key: "…"`.
+	const keys = splitKeyCombo(combo).map(normalizeKeyName) as KeyInput[];
 	const command = editingCommand(keys);
 	const pressed: { key: KeyInput; down: { press: Promise<void>; refused: boolean } }[] = [];
 	let failure: { error: unknown } | undefined;
@@ -1946,6 +2228,47 @@ export async function pressKey(
 		failure ??= { error };
 	}
 	if (failure) throw failure.error;
+}
+
+/**
+ * The `page.keyboard` a `tab.run` cell sees: puppeteer's keyboard, plus Playwright-style chords
+ * (`page.keyboard.press("Control+A")`, `"cmd+enter"`) that puppeteer alone rejects as `Unknown key`.
+ * Everything else (`type`, `sendCharacter`, …) reaches the real keyboard unchanged.
+ */
+export type ChordAwareKeyboard = Page["keyboard"] & {
+	press(key: string, options?: KeyPressOptions): Promise<void>;
+	down(key: string, options?: { text?: string }): Promise<void>;
+	up(key: string): Promise<void>;
+};
+
+export function chordAwareKeyboard(page: Page): ChordAwareKeyboard {
+	const keyboard = page.keyboard;
+	return new Proxy(keyboard as ChordAwareKeyboard, {
+		get(target, prop) {
+			if (prop === "press") {
+				return (key: string, options?: KeyPressOptions): Promise<void> => {
+					const chord = normalizeKeyChord(key);
+					return chord.includes("+") && chord.length > 1
+						? pressKey(page, chord, options)
+						: target.press(chord as KeyInput, options);
+				};
+			}
+			if (prop === "down")
+				return (key: string, options?: { text?: string }): Promise<void> =>
+					target.down(normalizeKeyName(key) as KeyInput, options);
+			if (prop === "up") return (key: string): Promise<void> => target.up(normalizeKeyName(key) as KeyInput);
+			if (prop === "insertText" && !("insertText" in target)) {
+				return (): never => {
+					throw new TypeError(
+						"page.keyboard.insertText does not exist (it is a Playwright API; this keyboard is Puppeteer's) — use tab.type(selector, text), tab.fill(selector, text) or page.keyboard.sendCharacter(text)",
+					);
+				};
+			}
+			// Receiver is the real keyboard: puppeteer's getters read `#private` fields a Proxy cannot carry.
+			const value = Reflect.get(target, prop, target);
+			return typeof value === "function" ? value.bind(target) : value;
+		},
+	});
 }
 
 /** Move the page pointer to viewport coordinates. */

@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
+import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { Type } from "@oh-my-pi/omptype/typebox";
 import { Database } from "bun:sqlite";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import type { Model } from "@oh-my-pi/pi-ai";
@@ -34,6 +35,9 @@ import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-ind
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
+import { toolResult } from "@oh-my-pi/pi-coding-agent/tools/tool-result";
+import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import type {
 	AgentSideConnection,
@@ -57,6 +61,8 @@ import { TOOL_NAME as DELAYED_MCP_TOOL_NAME } from "./fixtures/delayed-tool-mcp"
 
 import { cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
 import { cfgPlanAutosave, cfgPlanAutosaveDir, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
+import { cfgMultitaskEnabled } from "@oh-my-pi/pi-coding-agent/multitask-mode/settings";
+import { cfgPsiEnabled } from "@oh-my-pi/pi-coding-agent/psi-mode/settings";
 
 /** Validates an ACP wire payload against the in-house protocol schemas. */
 function expectAcpStructure(schema: Validator<unknown>, value: unknown): void {
@@ -185,6 +191,20 @@ class FakeAgentSession {
 		return () => {};
 	}
 	planModeState: PlanModeState | undefined;
+	multitaskModeState: { enabled: boolean } | undefined;
+	psiModeState: { enabled: boolean; activeScenarioId?: string } | undefined;
+	getMultitaskModeState() {
+		return this.multitaskModeState;
+	}
+	setMultitaskModeState(state: { enabled: boolean } | undefined) {
+		this.multitaskModeState = state;
+	}
+	getPsiModeState() {
+		return this.psiModeState;
+	}
+	setPsiModeState(state: { enabled: boolean; activeScenarioId?: string } | undefined) {
+		this.psiModeState = state;
+	}
 	waitForIdleCalls = 0;
 	waitForIdleBlocker: (() => Promise<void>) | undefined;
 	asyncJobDrain: ((options?: { timeoutMs?: number }) => Promise<boolean>) | undefined;
@@ -814,6 +834,82 @@ describe("ACP agent", () => {
 
 		harness.abortController.abort();
 		await Bun.sleep(0);
+	});
+
+	it("composes boolean overlays with plan and emits base updates only for base transitions", async () => {
+		const harness = await createHarness();
+		cfgPlanEnabled.set(Settings.instance, true);
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const sessionId = created.sessionId;
+		const session = harness.findSession(sessionId)!;
+		for (const id of ["multitask", "psi"]) {
+			expect(created.configOptions?.find(option => option.id === id)).toEqual({
+				id,
+				name: id === "psi" ? "Psi" : "Multitask",
+				category: "_omp_overlay",
+				type: "boolean",
+				currentValue: false,
+			});
+		}
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		const before = harness.updates.filter(n => n.update.sessionUpdate === "current_mode_update");
+		expect(before.at(-1)?.update).toEqual({ sessionUpdate: "current_mode_update", currentModeId: "plan" });
+		await harness.agent.setSessionConfigOption({ sessionId, configId: "multitask", value: true });
+		const both = await harness.agent.setSessionConfigOption({ sessionId, configId: "psi", value: true });
+		expect(session.planModeState?.enabled).toBe(true);
+		expect(session.getMultitaskModeState()?.enabled).toBe(true);
+		expect(session.getPsiModeState()?.enabled).toBe(true);
+		expect(both.configOptions.find(option => option.id === "mode")?.currentValue).toBe("plan");
+		expect(harness.updates.filter(n => n.update.sessionUpdate === "current_mode_update")).toEqual(before);
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		expect(session.planModeState).toBeUndefined();
+		expect(session.getMultitaskModeState()?.enabled).toBe(true);
+		expect(session.getPsiModeState()?.enabled).toBe(true);
+		await harness.agent.setSessionConfigOption({ sessionId, configId: "multitask", value: false });
+		expect(session.getMultitaskModeState()).toBeUndefined();
+		expect(session.getPsiModeState()?.enabled).toBe(true);
+		expectAcpNotifications(harness.updates);
+		await harness.agent.dispose();
+	});
+
+	it("keeps deprecated overlay mode aliases additive and validates option types", async () => {
+		const harness = await createHarness();
+		cfgPlanEnabled.set(Settings.instance, true);
+		const { sessionId } = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		await harness.agent.setSessionMode({ sessionId, modeId: "multitask" });
+		await harness.agent.setSessionMode({ sessionId, modeId: "psi" });
+		const session = harness.findSession(sessionId)!;
+		expect(session.planModeState?.enabled).toBe(true);
+		expect(session.getMultitaskModeState()?.enabled).toBe(true);
+		expect(session.getPsiModeState()?.enabled).toBe(true);
+		await expect(
+			harness.agent.setSessionConfigOption({ sessionId, configId: "multitask", value: "true" }),
+		).rejects.toThrow("Expected boolean");
+		await expect(
+			harness.agent.setSessionConfigOption({ sessionId, configId: "psi", value: "false" }),
+		).rejects.toThrow("Expected boolean");
+		await expect(harness.agent.setSessionConfigOption({ sessionId, configId: "mode", value: true })).rejects.toThrow(
+			"Expected string",
+		);
+		await harness.agent.dispose();
+	});
+
+	it("hides and refuses disabled overlays", async () => {
+		const harness = await createHarness();
+		cfgMultitaskEnabled.set(Settings.instance, false);
+		cfgPsiEnabled.set(Settings.instance, false);
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		expect(created.configOptions?.filter(option => option.category === "_omp_overlay")).toEqual([]);
+		for (const id of ["multitask", "psi"]) {
+			await expect(
+				harness.agent.setSessionConfigOption({ sessionId: created.sessionId, configId: id, value: true }),
+			).rejects.toThrow("Disabled ACP overlay");
+			await expect(harness.agent.setSessionMode({ sessionId: created.sessionId, modeId: id })).rejects.toThrow(
+				"Disabled ACP overlay",
+			);
+		}
+		await harness.agent.dispose();
 	});
 
 	it("plan-proposal handler errors when the plan file is missing", async () => {
@@ -2464,6 +2560,135 @@ describe("ACP agent", () => {
 			],
 		});
 		expect(harness.updates.map(update => update.update)).toContainEqual({ sessionUpdate: "plan", entries: [] });
+		expectAcpNotifications(harness.updates);
+
+		harness.abortController.abort();
+		await Bun.sleep(0);
+	});
+
+	it("names a live stored capture by its allocator owner, not the reused handle, and never on replay", async () => {
+		const harness = await createHarness();
+		const created = await harness.agent.newSession({ cwd: harness.cwdA, mcpServers: [] });
+		const session = harness.findSession(created.sessionId)!;
+		const captured = `\uFEFFhead\r\n\u001b[31m${"y".repeat(70_000)}\u001b[0m после\n`;
+		const captureFor = (owner: FakeAgentSession) =>
+			wrapToolWithMetaNotice({
+				name: "capture",
+				label: "capture",
+				description: "capture",
+				parameters: Type.Object({}),
+				execute: async (_toolCallId: string, _params: unknown): Promise<AgentToolResult<{ meta?: OutputMeta }>> => {
+					const builder = toolResult<{ meta?: OutputMeta }>({});
+					await builder.boundedText(captured, {
+						maxBytes: 1024,
+						toolName: "bash",
+						allocateArtifact: toolType => owner.sessionManager.allocateArtifactPath(toolType),
+					});
+					return builder.done();
+				},
+			});
+		const runTurn = async (toolCallId: string) => {
+			let result: AgentToolResult | undefined;
+			session.prompt = async (prompt: string): Promise<boolean> => {
+				session.promptCalls.push(prompt);
+				session.isStreaming = true;
+				result = await captureFor(session).execute(toolCallId, {});
+				for (const listener of session.listeners()) {
+					listener({
+						type: "tool_execution_end",
+						toolCallId,
+						toolName: "capture",
+						isError: false,
+						result,
+					} as AgentSessionEvent);
+					listener({ type: "agent_end", messages: [] } as AgentSessionEvent);
+				}
+				session.isStreaming = false;
+				return true;
+			};
+			const before = harness.updates.length;
+			await harness.agent.prompt({
+				sessionId: created.sessionId,
+				prompt: [{ type: "text", text: "capture" }],
+			} as PromptRequest);
+			const notification = harness.updates
+				.slice(before)
+				.find(
+					update => update.update.sessionUpdate === "tool_call_update" && update.update.toolCallId === toolCallId,
+				);
+			if (!notification || notification.update.sessionUpdate !== "tool_call_update") {
+				throw new Error("Expected a live tool_call_update");
+			}
+			return notification;
+		};
+		const readPinned = async (handle: string, artifactId: string, ifOwnerSessionId?: string) => {
+			const pages: Buffer[] = [];
+			let offset = 0;
+			let version: string | undefined;
+			for (;;) {
+				const page = await harness.agent.extMethod("_omp/artifacts/read", {
+					sessionId: handle,
+					artifactId,
+					offset,
+					maxBytes: 65_536,
+					ifVersion: version,
+					ifOwnerSessionId,
+				});
+				pages.push(Buffer.from(String(page.data), "base64"));
+				offset = Number(page.nextOffset);
+				version = String(page.version);
+				if (page.eof === true) return { bytes: Buffer.concat(pages), owner: page.ownerSessionId };
+			}
+		};
+
+		const ownerA = session.sessionManager.getSessionId();
+		const first = await runTurn("call_0");
+		expect(first._meta).toBeUndefined();
+		expect(first.update._meta).toEqual({ omp: { artifactRef: { artifactId: "0", ownerSessionId: ownerA } } });
+		const firstRead = await readPinned(created.sessionId, "0", ownerA);
+		expect(firstRead.bytes).toEqual(Buffer.from(captured, "utf8"));
+		expect(firstRead.owner).toBe(ownerA);
+
+		// The protocol handle survives a conversation switch; the old card's owner does not move with it.
+		await session.newSession();
+		const ownerB = session.sessionManager.getSessionId();
+		expect(ownerB).not.toBe(ownerA);
+		await expect(readPinned(created.sessionId, "0", ownerA)).rejects.toThrow(
+			"Artifact ownership cannot be established for this session.",
+		);
+		const second = await runTurn("call_0");
+		expect(second.update._meta).toEqual({ omp: { artifactRef: { artifactId: "0", ownerSessionId: ownerB } } });
+		await expect(readPinned(created.sessionId, "0", ownerA)).rejects.toThrow("Artifact owner session conflict.");
+		expect((await readPinned(created.sessionId, "0", ownerB)).owner).toBe(ownerB);
+
+		// Replay never carries a ref, even for a result written with a genuine in-memory record;
+		// the stored namespace still reports its durable owner to the reader.
+		const stored = new FakeAgentSession(harness.cwdA);
+		harness.sessions.push(stored);
+		const storedResult = await captureFor(stored).execute("call_0", {});
+		stored.sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call_0",
+			toolName: "capture",
+			content: storedResult.content,
+			details: storedResult.details,
+			isError: false,
+			timestamp: Date.now(),
+		});
+		await stored.sessionManager.ensureOnDisk();
+		await stored.sessionManager.flush();
+		const replayFrom = harness.updates.length;
+		await harness.agent.loadSession({ sessionId: stored.sessionId, cwd: harness.cwdA, mcpServers: [] });
+		const replayed = harness.updates
+			.slice(replayFrom)
+			.filter(update => update.update.sessionUpdate === "tool_call_update");
+		expect(replayed.length).toBeGreaterThan(0);
+		for (const { update } of replayed) {
+			if (update.sessionUpdate === "tool_call_update") expect(update._meta).toBeUndefined();
+		}
+		const storedRead = await readPinned(stored.sessionId, "0");
+		expect(storedRead.owner).toBe(stored.sessionId);
+		expect(storedRead.bytes).toEqual(Buffer.from(captured, "utf8"));
 		expectAcpNotifications(harness.updates);
 
 		harness.abortController.abort();

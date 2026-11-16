@@ -11,7 +11,7 @@ import {
 
 /**
  * Contract: LoopWatchdog turns event-loop lag into exactly one
- * `logger.warn("ui.loop-blocked", { blockedMs, cpuMs, phase, phaseMs? })` line
+ * structured warning with lateness, accounting windows and phase attribution
  * per block. A tick more than `thresholdMs` past its deadline logs only on the
  * rising edge. Its phase must outweigh unlabeled time after that deadline;
  * only named phases include `phaseMs`. A stopped watchdog emits nothing.
@@ -29,7 +29,8 @@ function harness(options: Partial<{ intervalMs: number; thresholdMs: number; sle
 		scheduled = cb;
 		return {};
 	};
-	const wd = new LoopWatchdog({ now, schedule, ...options });
+	// No thread scheduler accounting: these cases pin the base log shape.
+	const wd = new LoopWatchdog({ now, schedule, schedNow: () => undefined, ...options });
 	return {
 		wd,
 		setNow(value: number): void {
@@ -68,7 +69,14 @@ describe("LoopWatchdog", () => {
 		expect(warnSpy).toHaveBeenCalledTimes(1);
 		expect(warnSpy.mock.calls[0]).toEqual([
 			"ui.loop-blocked",
-			{ blockedMs: 310, cpuMs: expect.any(Number), phase: "render", phaseMs: 310 },
+			{
+				blockedMs: 310,
+				intervalMs: 250,
+				cpuSampleWindowMs: 560,
+				cpuMs: expect.any(Number),
+				phase: "render",
+				phaseMs: 310,
+			},
 		]);
 	});
 
@@ -162,6 +170,8 @@ describe("LoopWatchdog", () => {
 		expect(warnSpy).toHaveBeenCalledTimes(1);
 		expect(warnSpy.mock.calls[0]![1]).toEqual({
 			blockedMs: 350,
+			intervalMs: 250,
+			cpuSampleWindowMs: 600,
 			cpuMs: expect.any(Number),
 			phase: "ui.select-filter",
 			phaseMs: 350,
@@ -187,6 +197,8 @@ describe("LoopWatchdog", () => {
 		expect(warnSpy).toHaveBeenCalledTimes(1);
 		expect(warnSpy.mock.calls[0]![1]).toEqual({
 			blockedMs: 350,
+			intervalMs: 250,
+			cpuSampleWindowMs: 600,
 			cpuMs: expect.any(Number),
 			phase: "unknown",
 		});
@@ -211,6 +223,8 @@ describe("LoopWatchdog", () => {
 		expect(warnSpy).toHaveBeenCalledTimes(1);
 		expect(warnSpy.mock.calls[0]![1]).toEqual({
 			blockedMs: 350,
+			intervalMs: 250,
+			cpuSampleWindowMs: 600,
 			cpuMs: expect.any(Number),
 			phase: "ui.select-filter",
 			phaseMs: 350,
@@ -282,8 +296,21 @@ describe("LoopWatchdog", () => {
 		fireTick();
 
 		expect(warnSpy.mock.calls).toEqual([
-			["ui.loop-blocked", { blockedMs: 350, cpuMs: expect.any(Number), phase: "A", phaseMs: 350 }],
-			["ui.loop-blocked", { blockedMs: 350, cpuMs: expect.any(Number), phase: "unknown" }],
+			[
+				"ui.loop-blocked",
+				{
+					blockedMs: 350,
+					intervalMs: 250,
+					cpuSampleWindowMs: 600,
+					cpuMs: expect.any(Number),
+					phase: "A",
+					phaseMs: 350,
+				},
+			],
+			[
+				"ui.loop-blocked",
+				{ blockedMs: 350, intervalMs: 250, cpuSampleWindowMs: 600, cpuMs: expect.any(Number), phase: "unknown" },
+			],
 		]);
 	});
 
@@ -299,7 +326,10 @@ describe("LoopWatchdog", () => {
 		fireTick();
 
 		expect(warnSpy.mock.calls).toEqual([
-			["ui.loop-blocked", { blockedMs: 350, cpuMs: expect.any(Number), phase: "unknown" }],
+			[
+				"ui.loop-blocked",
+				{ blockedMs: 350, intervalMs: 250, cpuSampleWindowMs: 600, cpuMs: expect.any(Number), phase: "unknown" },
+			],
 		]);
 	});
 
@@ -317,7 +347,17 @@ describe("LoopWatchdog", () => {
 		fireTick();
 
 		expect(warnSpy.mock.calls).toEqual([
-			["ui.loop-blocked", { blockedMs: 350, cpuMs: expect.any(Number), phase: "A", phaseMs: 350 }],
+			[
+				"ui.loop-blocked",
+				{
+					blockedMs: 350,
+					intervalMs: 250,
+					cpuSampleWindowMs: 600,
+					cpuMs: expect.any(Number),
+					phase: "A",
+					phaseMs: 350,
+				},
+			],
 		]);
 	});
 
@@ -396,6 +436,199 @@ describe("LoopWatchdog", () => {
 		wd.stop();
 		setNow(5_000); // a stopped watchdog's stale deadline is not a stall
 		expect(wd.isStalled()).toBe(false);
+	});
+
+	test("reports loop-thread accounting over its complete sampling window, not just lateness", () => {
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		let nowValue = 0;
+		let sched = { runMs: 1_000, waitMs: 50 };
+		let scheduled: (() => void) | undefined;
+		const wd = new LoopWatchdog({
+			now: () => nowValue,
+			schedNow: () => sched,
+			schedule: cb => {
+				scheduled = cb;
+				return {};
+			},
+		});
+
+		wd.start(); // deadline 250, sched baseline { run 1000, wait 50 }
+		// Over the full 1,500ms sample: 120ms on CPU and 900ms runnable. Lateness alone is 1,250ms.
+		nowValue = 1_500;
+		sched = { runMs: 1_120, waitMs: 950 };
+		scheduled!();
+
+		expect(warnSpy).toHaveBeenCalledTimes(1);
+		expect(warnSpy.mock.calls[0]![1]).toMatchObject({
+			blockedMs: 1_250,
+			intervalMs: 250,
+			cpuSampleWindowMs: 1_500,
+			schedulerSampleWindowMs: 1_500,
+			threadCpuMs: 120,
+			runqueueMs: 900,
+		});
+
+		// The next window starts from the sample the late tick took, not from a fresh read.
+		nowValue = 1_750;
+		scheduled!();
+		nowValue = 2_400;
+		sched = { runMs: 1_420, waitMs: 960 };
+		scheduled!();
+		expect(warnSpy).toHaveBeenCalledTimes(2);
+		expect(warnSpy.mock.calls[1]![1]).toMatchObject({
+			blockedMs: 400,
+			intervalMs: 250,
+			cpuSampleWindowMs: 650,
+			schedulerSampleWindowMs: 650,
+			threadCpuMs: 300,
+			runqueueMs: 10,
+		});
+	});
+
+	test("does not describe pre-deadline runqueue time as late-window accounting", () => {
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		let now = 0;
+		let cpu = 0;
+		let sched = { runMs: 0, waitMs: 0 };
+		let tick: (() => void) | undefined;
+		const watchdog = new LoopWatchdog({
+			now: () => now,
+			cpuNow: () => cpu,
+			schedNow: () => sched,
+			schedule: callback => {
+				tick = callback;
+				return {};
+			},
+		});
+		watchdog.start();
+		// Before deadline: 200ms runnable and 20ms CPU. After it: 300ms CPU.
+		now = 250;
+		cpu = 20;
+		sched = { runMs: 20, waitMs: 200 };
+		pushLoopPhase("late-cpu");
+		now = 550;
+		cpu = 320;
+		sched = { runMs: 320, waitMs: 200 };
+		popLoopPhase();
+		tick!();
+		watchdog.stop();
+		expect(warnSpy.mock.calls[0]![1]).toEqual({
+			blockedMs: 300,
+			intervalMs: 250,
+			cpuSampleWindowMs: 550,
+			cpuMs: 320,
+			threadCpuMs: 320,
+			runqueueMs: 200,
+			schedulerSampleWindowMs: 550,
+			phase: "late-cpu",
+			phaseMs: 300,
+		});
+	});
+
+	test("keeps the retained scheduler sample epoch when rearming takes time", () => {
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		let now = 0;
+		let rearmWork = false;
+		let tick: (() => void) | undefined;
+		const watchdog = new LoopWatchdog({
+			now: () => now,
+			cpuNow: () => 0,
+			schedNow: () => {
+				const sample = { runMs: 0, waitMs: 0 };
+				if (rearmWork) {
+					now += 25;
+					rearmWork = false;
+				}
+				return sample;
+			},
+			schedule: callback => {
+				tick = callback;
+				return {};
+			},
+		});
+		watchdog.start();
+		now = 250;
+		rearmWork = true;
+		tick!(); // Sample at250; rearm at275; next deadline525.
+		now = 825;
+		tick!();
+		watchdog.stop();
+		expect(warnSpy.mock.calls[0]![1]).toMatchObject({
+			blockedMs: 300,
+			intervalMs: 250,
+			cpuSampleWindowMs: 550,
+			schedulerSampleWindowMs: 575,
+		});
+	});
+
+	test("uses the new sample epoch when an injected sampler recovers during rearm", () => {
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		let now = 0;
+		let reads = 0;
+		let tick: (() => void) | undefined;
+		const watchdog = new LoopWatchdog({
+			now: () => now,
+			cpuNow: () => 0,
+			schedNow: () => {
+				reads++;
+				if (reads === 2) {
+					now += 30;
+					return undefined;
+				}
+				return { runMs: 0, waitMs: 0 };
+			},
+			schedule: callback => {
+				tick = callback;
+				return {};
+			},
+		});
+		watchdog.start();
+		now = 250;
+		tick!(); // Tick sample absent; replacement sampled at280; deadline530.
+		now = 900;
+		tick!();
+		watchdog.stop();
+		expect(warnSpy.mock.calls[0]![1]).toMatchObject({
+			blockedMs: 370,
+			cpuSampleWindowMs: 620,
+			schedulerSampleWindowMs: 620,
+		});
+	});
+
+	test("reads live Linux schedstat on each tick within a sub-50µs per-tick budget", () => {
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		let nowValue = 0;
+		let scheduled: (() => void) | undefined;
+		const wd = new LoopWatchdog({
+			now: () => nowValue,
+			schedule: cb => {
+				scheduled = cb;
+				return {};
+			},
+		});
+
+		wd.start();
+		const ticks = 500;
+		const t0 = performance.now();
+		for (let i = 1; i <= ticks; i++) {
+			nowValue = i * 250;
+			scheduled!();
+		}
+		const perTickUs = ((performance.now() - t0) * 1_000) / ticks;
+		expect(perTickUs).toBeLessThan(50);
+
+		// A stalled tick with the default reader includes finite threadCpuMs and runqueueMs on Linux.
+		nowValue += 1_000;
+		scheduled!();
+		wd.stop();
+		expect(warnSpy).toHaveBeenCalledTimes(1);
+		if (process.platform === "linux") {
+			const payload = warnSpy.mock.calls[0]![1] as { threadCpuMs?: number; runqueueMs?: number };
+			expect(typeof payload.threadCpuMs).toBe("number");
+			expect(payload.threadCpuMs).toBeGreaterThanOrEqual(0);
+			expect(typeof payload.runqueueMs).toBe("number");
+			expect(payload.runqueueMs).toBeGreaterThanOrEqual(0);
+		}
 	});
 });
 

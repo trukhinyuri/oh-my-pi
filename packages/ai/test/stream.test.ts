@@ -1446,9 +1446,9 @@ describe("Generate E2E Tests", () => {
 	});
 
 	describe.skipIf(!e2eApiKey("MISTRAL_API_KEY"))(
-		"Mistral Provider (devstral-medium-latest via OpenAI Completions)",
+		"Mistral Provider (mistral-large-4-0 via native OpenAI Completions)",
 		() => {
-			const llm = getBundledModel("mistral", "devstral-medium-latest");
+			const llm = getBundledModel("mistral", "mistral-large-4-0");
 
 			it(
 				"should complete basic text generation",
@@ -1477,15 +1477,15 @@ describe("Generate E2E Tests", () => {
 			it(
 				"should handle multi-turn with thinking and tools",
 				async () => {
-					await multiTurn(llm, { reasoning: Effort.Medium });
+					await multiTurn(llm, { reasoning: Effort.High });
 				},
 				{ retry: 3 },
 			);
 		},
 	);
 
-	describe.skipIf(!e2eApiKey("MISTRAL_API_KEY"))("Mistral Provider (pixtral-12b with image support)", () => {
-		const llm = getBundledModel("mistral", "pixtral-12b");
+	describe.skipIf(!e2eApiKey("MISTRAL_API_KEY"))("Mistral Provider (mistral-small-2603 with image support)", () => {
+		const llm = getBundledModel("mistral", "mistral-small-2603");
 
 		it(
 			"should complete basic text generation",

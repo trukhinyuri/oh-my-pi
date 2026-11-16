@@ -12,6 +12,8 @@ import {
 	resolveApproval,
 	resolveApprovalFromContext,
 } from "../approval";
+import type { JsStatusEvent } from "../../eval/js/shared/types";
+import { type BlockerRecord, inspectToolBlocker } from "../blocker";
 import type { ToolSession } from "../index";
 import { ToolAbortError, toWorkerErrorPayload } from "../tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
@@ -47,6 +49,11 @@ function controlPolicy(context: ApprovalContextSource): ApprovalPolicy {
 	return resolveApproval({ name: "computer.control", approval: "exec" }, undefined, "always-ask", userPolicies).policy;
 }
 
+/** Host-side metadata from bridged calls is kept outside the desktop worker's serialization. */
+export interface ComputerRunResult extends ComputerRunOk {
+	details?: { blocker: BlockerRecord };
+}
+
 /** Runs desktop scripts and owns their persistent worker session. */
 export interface ComputerController {
 	run(
@@ -55,7 +62,7 @@ export interface ComputerController {
 		snapshot: ComputerSessionSnapshot,
 		signal?: AbortSignal,
 		context?: AgentToolContext,
-	): Promise<ComputerRunOk>;
+	): Promise<ComputerRunResult>;
 	revokeControl?(): Promise<void>;
 	/** The owner's agent turn `turn` ended: let the display sleep now, keeping control, refs and the worker. */
 	releaseDisplay?(turn: number): void;
@@ -99,7 +106,7 @@ const DEFAULT_TIMEOUTS: ComputerSupervisorTimeouts = {
 export type ComputerSessionToolCaller = (
 	name: string,
 	args: unknown,
-	options: { session: ToolSession; signal?: AbortSignal; emitStatus?: () => void },
+	options: { session: ToolSession; signal?: AbortSignal; emitStatus?: (event: JsStatusEvent) => void },
 ) => Promise<unknown>;
 
 /** Native physical-Escape stop counts, read on the host so they outlive the worker that observed them. */
@@ -119,6 +126,7 @@ interface PendingRun {
 	signal?: AbortSignal;
 	toolCalls: Map<string, AbortController>;
 	context?: AgentToolContext;
+	blocker?: BlockerRecord;
 }
 
 interface PendingCapabilities {
@@ -280,7 +288,7 @@ export class ComputerSupervisor implements ComputerController {
 		snapshot: ComputerSessionSnapshot,
 		signal?: AbortSignal,
 		context?: AgentToolContext,
-	): Promise<ComputerRunOk> {
+	): Promise<ComputerRunResult> {
 		if (this.#closed) throw new ToolError("Computer session is closed");
 		if (this.#escapeStopped()) throw new ToolError(ESCAPE_REFUSED_MESSAGE);
 		if (signal?.aborted) throw new ToolAbortError();
@@ -307,7 +315,7 @@ export class ComputerSupervisor implements ComputerController {
 
 		try {
 			this.#worker?.send({ type: "run", id, code, timeoutMs, session, escape: this.#escapeScope() });
-			let result: ComputerRunOk;
+			let result: ComputerRunResult;
 			try {
 				result = await this.#raceWithGrace(promise, timeoutMs);
 			} catch (error) {
@@ -320,11 +328,17 @@ export class ComputerSupervisor implements ComputerController {
 				const own = error instanceof Error && !(error instanceof ToolAbortError) ? error.message : undefined;
 				throw new ToolError(own ? `${own}\n\n${ESCAPE_STOPPED_MESSAGE}` : ESCAPE_STOPPED_MESSAGE);
 			}
+			if (pending.blocker) result = { ...result, details: { blocker: pending.blocker } };
 			// The stop landed after the script finished, its input out: keep what it did, led by the user's stop.
 			if (this.#escapeStopped()) {
 				return { ...result, displays: [{ type: "text", text: ESCAPE_AFTER_CALL_MESSAGE }, ...result.displays] };
 			}
 			return result;
+		} catch (error) {
+			if (pending.blocker && error instanceof Error) {
+				Object.assign(error, { details: { blocker: pending.blocker } });
+			}
+			throw error;
 		} finally {
 			signal?.removeEventListener("abort", abort);
 			this.#pending.delete(id);
@@ -515,7 +529,14 @@ export class ComputerSupervisor implements ComputerController {
 			const value = await this.#callSessionTool(message.name, message.args, {
 				session: this.#session,
 				signal: controller.signal,
-				emitStatus: () => {},
+				emitStatus: event => {
+					if (this.#pending.get(message.runId) !== pending || !event.blocker || pending.blocker) return;
+					pending.blocker = inspectToolBlocker({
+						toolName: message.name,
+						isError: event.hasError === true,
+						details: event,
+					});
+				},
 			});
 			this.#safeSend({ type: "tool-reply", id: message.id, reply: { ok: true, value } });
 		} catch (error) {

@@ -9,18 +9,28 @@ function createFixture() {
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("openrouter", "selected-openrouter-key");
 	const modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
-	const model = buildModel({
+	const spec = {
 		id: "vendor/selected-grounding-model",
 		name: "Selected OpenRouter Grounding",
-		api: "openrouter",
+		api: "openrouter" as const,
 		provider: "openrouter",
 		baseUrl: "https://openrouter-grounding.example.test/api/v1",
 		reasoning: false,
-		input: ["text"],
+		input: ["text" as const],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		contextWindow: 128_000,
 		maxTokens: 16_384,
+	};
+	// OpenRouter rosters are credential-scoped, so requests must carry the
+	// registry's catalog binding: select the model the registry publishes, as a
+	// session does, instead of a hand-built object the registry never issued.
+	modelRegistry.registerProvider("openrouter", {
+		baseUrl: spec.baseUrl,
+		api: spec.api,
+		apiKey: "selected-openrouter-key",
+		models: [spec],
 	});
+	const model = modelRegistry.find("openrouter", spec.id) ?? buildModel(spec);
 	return { authStorage, modelRegistry, model };
 }
 

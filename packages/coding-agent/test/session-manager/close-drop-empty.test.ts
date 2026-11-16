@@ -6,6 +6,7 @@ import type { AnnotationOverlay } from "@oh-my-pi/pi-tui/overlays/annotation-ove
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
+import { CHILD_RUNTIME_ENV } from "../helpers/child-runtime";
 
 async function fileExists(p: string): Promise<boolean> {
 	try {
@@ -64,7 +65,7 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 		using tempDir = TempDir.createSync("@pi-session-close-drop-plan-startup-");
 		const session = SessionManager.create(tempDir.path(), tempDir.path());
 		session.appendModelChange("hai-proxy/anthropic--claude-4.6-opus");
-		session.appendModeChange("plan", { planFilePath: "local://PLAN.md" });
+		session.appendModeSetPatch({ base: { id: "plan", paused: false, planFilePath: "local://PLAN.md" } });
 
 		await session.saveDraft("plan-mode draft");
 		await session.saveDraft("");
@@ -162,7 +163,7 @@ describe("SessionManager close() drops empty metadata-only sessions", () => {
 			],
 			{
 				cwd: path.resolve(import.meta.dir, "../../../.."),
-				env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "" },
+				env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "", ...CHILD_RUNTIME_ENV },
 				stdin: "ignore",
 				stdout: "pipe",
 				stderr: "ignore",

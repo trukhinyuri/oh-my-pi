@@ -2033,11 +2033,14 @@ func (v *TodoStatus) UnmarshalJSON(data []byte) error {
 type GoalOp string
 
 const (
-	GoalOpGet    GoalOp = "get"
-	GoalOpCreate GoalOp = "create"
-	GoalOpResume GoalOp = "resume"
-	GoalOpPause  GoalOp = "pause"
-	GoalOpDrop   GoalOp = "drop"
+	GoalOpGet            GoalOp = "get"
+	GoalOpCreate         GoalOp = "create"
+	GoalOpResume         GoalOp = "resume"
+	GoalOpPause          GoalOp = "pause"
+	GoalOpDrop           GoalOp = "drop"
+	GoalOpSetChecks      GoalOp = "set_checks"
+	GoalOpClearChecks    GoalOp = "clear_checks"
+	GoalOpRefreezeChecks GoalOp = "refreeze_checks"
 )
 
 func (v *GoalOp) UnmarshalJSON(data []byte) error {
@@ -2046,7 +2049,7 @@ func (v *GoalOp) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := GoalOp(s); value {
-	case GoalOpGet, GoalOpCreate, GoalOpResume, GoalOpPause, GoalOpDrop:
+	case GoalOpGet, GoalOpCreate, GoalOpResume, GoalOpPause, GoalOpDrop, GoalOpSetChecks, GoalOpClearChecks, GoalOpRefreezeChecks:
 		*v = value
 		return nil
 	}
@@ -2074,6 +2077,31 @@ func (v *GoalStatus) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	return unknownValue("GoalStatus", s)
+}
+
+type GoalGateStage string
+
+const (
+	GoalGateStageEvidence   GoalGateStage = "evidence"
+	GoalGateStageNoChecks   GoalGateStage = "no-checks"
+	GoalGateStageTampered   GoalGateStage = "tampered"
+	GoalGateStageChecks     GoalGateStage = "checks"
+	GoalGateStageVerifier   GoalGateStage = "verifier"
+	GoalGateStageAcceptance GoalGateStage = "acceptance"
+	GoalGateStageChanged    GoalGateStage = "changed"
+)
+
+func (v *GoalGateStage) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "GoalGateStage")
+	if err != nil {
+		return err
+	}
+	switch value := GoalGateStage(s); value {
+	case GoalGateStageEvidence, GoalGateStageNoChecks, GoalGateStageTampered, GoalGateStageChecks, GoalGateStageVerifier, GoalGateStageAcceptance, GoalGateStageChanged:
+		*v = value
+		return nil
+	}
+	return unknownValue("GoalGateStage", s)
 }
 
 type SlashCommandSource string
@@ -2285,16 +2313,286 @@ func (v *ToolDescriptor) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type GoalAcceptance struct {
+	Checks       []string             `json:"checks"`
+	Source       GoalAcceptanceSource `json:"source"`
+	ScriptHashes map[string]string    `json:"scriptHashes"`
+	FrozenAt     int64                `json:"frozenAt"`
+}
+
+func (v *GoalAcceptance) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GoalAcceptance", v.decodeFrom)
+}
+
+func (v *GoalAcceptance) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GoalAcceptance
+	d := fieldDecoder{raw: raw, owner: "GoalAcceptance"}
+	d.required("checks", &out.Checks)
+	d.required("source", &out.Source)
+	d.required("scriptHashes", &out.ScriptHashes)
+	d.required("frozenAt", &out.FrozenAt)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type GoalAcceptanceSource string
+
+const (
+	GoalAcceptanceSourceObjective GoalAcceptanceSource = "objective"
+	GoalAcceptanceSourceUser      GoalAcceptanceSource = "user"
+	GoalAcceptanceSourceAgent     GoalAcceptanceSource = "agent"
+)
+
+func (v *GoalAcceptanceSource) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "GoalAcceptanceSource")
+	if err != nil {
+		return err
+	}
+	switch value := GoalAcceptanceSource(s); value {
+	case GoalAcceptanceSourceObjective, GoalAcceptanceSourceUser, GoalAcceptanceSourceAgent:
+		*v = value
+		return nil
+	}
+	return unknownValue("GoalAcceptanceSource", s)
+}
+
+type GoalCheckResult struct {
+	Command    string  `json:"command"`
+	ExitCode   *int64  `json:"exitCode"`
+	TimedOut   bool    `json:"timedOut"`
+	DurationMs float64 `json:"durationMs"`
+	OutputTail string  `json:"outputTail"`
+}
+
+func (v *GoalCheckResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GoalCheckResult", v.decodeFrom)
+}
+
+func (v *GoalCheckResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GoalCheckResult
+	d := fieldDecoder{raw: raw, owner: "GoalCheckResult"}
+	d.required("command", &out.Command)
+	d.nullable("exitCode", &out.ExitCode)
+	d.required("timedOut", &out.TimedOut)
+	d.required("durationMs", &out.DurationMs)
+	d.required("outputTail", &out.OutputTail)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type GoalVerifierResult struct {
+	Verdict          GoalVerifierResultVerdict `json:"verdict"`
+	Model            *string                   `json:"model,omitempty"`
+	Summary          *string                   `json:"summary,omitempty"`
+	Unmet            []string                  `json:"unmet,omitempty"`
+	InadequateChecks []string                  `json:"inadequateChecks,omitempty"`
+}
+
+func (v *GoalVerifierResult) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GoalVerifierResult", v.decodeFrom)
+}
+
+func (v *GoalVerifierResult) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GoalVerifierResult
+	d := fieldDecoder{raw: raw, owner: "GoalVerifierResult"}
+	d.required("verdict", &out.Verdict)
+	d.optional("model", &out.Model)
+	d.optional("summary", &out.Summary)
+	d.optional("unmet", &out.Unmet)
+	d.optional("inadequateChecks", &out.InadequateChecks)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type GoalVerifierResultVerdict string
+
+const (
+	GoalVerifierResultVerdictPass  GoalVerifierResultVerdict = "pass"
+	GoalVerifierResultVerdictFail  GoalVerifierResultVerdict = "fail"
+	GoalVerifierResultVerdictError GoalVerifierResultVerdict = "error"
+	GoalVerifierResultVerdictOff   GoalVerifierResultVerdict = "off"
+)
+
+func (v *GoalVerifierResultVerdict) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "GoalVerifierResultVerdict")
+	if err != nil {
+		return err
+	}
+	switch value := GoalVerifierResultVerdict(s); value {
+	case GoalVerifierResultVerdictPass, GoalVerifierResultVerdictFail, GoalVerifierResultVerdictError, GoalVerifierResultVerdictOff:
+		*v = value
+		return nil
+	}
+	return unknownValue("GoalVerifierResultVerdict", s)
+}
+
+type GoalCompletionSettings struct {
+	RequireChecks  bool                                 `json:"requireChecks"`
+	Verifier       GoalCompletionSettingsVerifier       `json:"verifier"`
+	UserAcceptance GoalCompletionSettingsUserAcceptance `json:"userAcceptance"`
+}
+
+func (v *GoalCompletionSettings) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GoalCompletionSettings", v.decodeFrom)
+}
+
+func (v *GoalCompletionSettings) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GoalCompletionSettings
+	d := fieldDecoder{raw: raw, owner: "GoalCompletionSettings"}
+	d.required("requireChecks", &out.RequireChecks)
+	d.required("verifier", &out.Verifier)
+	d.required("userAcceptance", &out.UserAcceptance)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type GoalCompletionSettingsVerifier string
+
+const (
+	GoalCompletionSettingsVerifierRequired GoalCompletionSettingsVerifier = "required"
+	GoalCompletionSettingsVerifierOff      GoalCompletionSettingsVerifier = "off"
+)
+
+func (v *GoalCompletionSettingsVerifier) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "GoalCompletionSettingsVerifier")
+	if err != nil {
+		return err
+	}
+	switch value := GoalCompletionSettingsVerifier(s); value {
+	case GoalCompletionSettingsVerifierRequired, GoalCompletionSettingsVerifierOff:
+		*v = value
+		return nil
+	}
+	return unknownValue("GoalCompletionSettingsVerifier", s)
+}
+
+type GoalCompletionSettingsUserAcceptance string
+
+const (
+	GoalCompletionSettingsUserAcceptanceInteractive GoalCompletionSettingsUserAcceptance = "interactive"
+	GoalCompletionSettingsUserAcceptanceAlways      GoalCompletionSettingsUserAcceptance = "always"
+	GoalCompletionSettingsUserAcceptanceOff         GoalCompletionSettingsUserAcceptance = "off"
+)
+
+func (v *GoalCompletionSettingsUserAcceptance) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "GoalCompletionSettingsUserAcceptance")
+	if err != nil {
+		return err
+	}
+	switch value := GoalCompletionSettingsUserAcceptance(s); value {
+	case GoalCompletionSettingsUserAcceptanceInteractive, GoalCompletionSettingsUserAcceptanceAlways, GoalCompletionSettingsUserAcceptanceOff:
+		*v = value
+		return nil
+	}
+	return unknownValue("GoalCompletionSettingsUserAcceptance", s)
+}
+
+type GoalCompletionAttempt struct {
+	At               int64                            `json:"at"`
+	AcceptanceDigest string                           `json:"acceptanceDigest"`
+	GoalRevision     int64                            `json:"goalRevision"`
+	Outcome          GoalCompletionAttemptOutcome     `json:"outcome"`
+	Checks           []GoalCheckResult                `json:"checks"`
+	Settings         *GoalCompletionSettings          `json:"settings,omitempty"`
+	RefusedAt        *GoalGateStage                   `json:"refusedAt,omitempty"`
+	Reason           *string                          `json:"reason,omitempty"`
+	UnfrozenScripts  []string                         `json:"unfrozenScripts,omitempty"`
+	Verifier         *GoalVerifierResult              `json:"verifier,omitempty"`
+	Acceptance       *GoalCompletionAttemptAcceptance `json:"acceptance,omitempty"`
+}
+
+func (v *GoalCompletionAttempt) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "GoalCompletionAttempt", v.decodeFrom)
+}
+
+func (v *GoalCompletionAttempt) decodeFrom(raw map[string]json.RawMessage) error {
+	var out GoalCompletionAttempt
+	d := fieldDecoder{raw: raw, owner: "GoalCompletionAttempt"}
+	d.required("at", &out.At)
+	d.required("acceptanceDigest", &out.AcceptanceDigest)
+	d.required("goalRevision", &out.GoalRevision)
+	d.required("outcome", &out.Outcome)
+	d.required("checks", &out.Checks)
+	d.optional("settings", &out.Settings)
+	d.optional("refusedAt", &out.RefusedAt)
+	d.optional("reason", &out.Reason)
+	d.optional("unfrozenScripts", &out.UnfrozenScripts)
+	d.optional("verifier", &out.Verifier)
+	d.optional("acceptance", &out.Acceptance)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type GoalCompletionAttemptOutcome string
+
+const (
+	GoalCompletionAttemptOutcomeComplete GoalCompletionAttemptOutcome = "complete"
+	GoalCompletionAttemptOutcomeRefused  GoalCompletionAttemptOutcome = "refused"
+)
+
+func (v *GoalCompletionAttemptOutcome) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "GoalCompletionAttemptOutcome")
+	if err != nil {
+		return err
+	}
+	switch value := GoalCompletionAttemptOutcome(s); value {
+	case GoalCompletionAttemptOutcomeComplete, GoalCompletionAttemptOutcomeRefused:
+		*v = value
+		return nil
+	}
+	return unknownValue("GoalCompletionAttemptOutcome", s)
+}
+
+type GoalCompletionAttemptAcceptance string
+
+const (
+	GoalCompletionAttemptAcceptanceAccepted GoalCompletionAttemptAcceptance = "accepted"
+	GoalCompletionAttemptAcceptanceRejected GoalCompletionAttemptAcceptance = "rejected"
+	GoalCompletionAttemptAcceptanceOff      GoalCompletionAttemptAcceptance = "off"
+	GoalCompletionAttemptAcceptanceNoUI     GoalCompletionAttemptAcceptance = "no-ui"
+)
+
+func (v *GoalCompletionAttemptAcceptance) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "GoalCompletionAttemptAcceptance")
+	if err != nil {
+		return err
+	}
+	switch value := GoalCompletionAttemptAcceptance(s); value {
+	case GoalCompletionAttemptAcceptanceAccepted, GoalCompletionAttemptAcceptanceRejected, GoalCompletionAttemptAcceptanceOff, GoalCompletionAttemptAcceptanceNoUI:
+		*v = value
+		return nil
+	}
+	return unknownValue("GoalCompletionAttemptAcceptance", s)
+}
+
 // A tracked goal: its objective, lifecycle status, and resource accounting.
 type Goal struct {
-	ID              string     `json:"id"`
-	Objective       string     `json:"objective"`
-	Status          GoalStatus `json:"status"`
-	TokensUsed      int64      `json:"tokensUsed"`
-	TimeUsedSeconds float64    `json:"timeUsedSeconds"`
-	CreatedAt       int64      `json:"createdAt"`
-	UpdatedAt       int64      `json:"updatedAt"`
-	TokenBudget     *int64     `json:"tokenBudget,omitempty"`
+	ID                    string                 `json:"id"`
+	Objective             string                 `json:"objective"`
+	Status                GoalStatus             `json:"status"`
+	TokensUsed            int64                  `json:"tokensUsed"`
+	TimeUsedSeconds       float64                `json:"timeUsedSeconds"`
+	CreatedAt             int64                  `json:"createdAt"`
+	UpdatedAt             int64                  `json:"updatedAt"`
+	Revision              *int64                 `json:"revision,omitempty"`
+	TokenBudget           *int64                 `json:"tokenBudget,omitempty"`
+	Acceptance            *GoalAcceptance        `json:"acceptance,omitempty"`
+	LastCompletionAttempt *GoalCompletionAttempt `json:"lastCompletionAttempt,omitempty"`
 }
 
 func (v *Goal) UnmarshalJSON(data []byte) error {
@@ -2311,7 +2609,10 @@ func (v *Goal) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("timeUsedSeconds", &out.TimeUsedSeconds)
 	d.required("createdAt", &out.CreatedAt)
 	d.required("updatedAt", &out.UpdatedAt)
+	d.optional("revision", &out.Revision)
 	d.optional("tokenBudget", &out.TokenBudget)
+	d.optional("acceptance", &out.Acceptance)
+	d.optional("lastCompletionAttempt", &out.LastCompletionAttempt)
 	if d.err != nil {
 		return d.err
 	}
@@ -4359,6 +4660,84 @@ func (v AdvisorYieldedEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"advisor_yielded"`, nil)
 }
 
+// Terminal-boundary advisor review status, separate from the streamed answer.
+type AdvisorReviewEvent struct {
+	Phase AdvisorReviewEventPhase `json:"phase"`
+	// Present on end. revised_unchecked has no start when the continuation's re-review limit is exhausted.
+	Outcome *AdvisorReviewEventOutcome `json:"outcome,omitempty"`
+	// Present for unchecked: why the review wait released without completion.
+	Reason *string `json:"reason,omitempty"`
+	// True when this wait reviews an advisor-triggered revision.
+	Revision *bool `json:"revision,omitempty"`
+}
+
+func (v *AdvisorReviewEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AdvisorReviewEvent", v.decodeFrom)
+}
+
+func (v *AdvisorReviewEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AdvisorReviewEvent
+	d := fieldDecoder{raw: raw, owner: "AdvisorReviewEvent"}
+	d.constant("type", "advisor_review")
+	d.required("phase", &out.Phase)
+	d.optional("outcome", &out.Outcome)
+	d.optional("reason", &out.Reason)
+	d.optional("revision", &out.Revision)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AdvisorReviewEvent) MarshalJSON() ([]byte, error) {
+	type plain AdvisorReviewEvent
+	return encodeObject(plain(v), `"type":"advisor_review"`, nil)
+}
+
+type AdvisorReviewEventPhase string
+
+const (
+	AdvisorReviewEventPhaseStart AdvisorReviewEventPhase = "start"
+	AdvisorReviewEventPhaseEnd   AdvisorReviewEventPhase = "end"
+)
+
+func (v *AdvisorReviewEventPhase) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "AdvisorReviewEventPhase")
+	if err != nil {
+		return err
+	}
+	switch value := AdvisorReviewEventPhase(s); value {
+	case AdvisorReviewEventPhaseStart, AdvisorReviewEventPhaseEnd:
+		*v = value
+		return nil
+	}
+	return unknownValue("AdvisorReviewEventPhase", s)
+}
+
+type AdvisorReviewEventOutcome string
+
+const (
+	AdvisorReviewEventOutcomeClean            AdvisorReviewEventOutcome = "clean"
+	AdvisorReviewEventOutcomeContinuing       AdvisorReviewEventOutcome = "continuing"
+	AdvisorReviewEventOutcomeNotes            AdvisorReviewEventOutcome = "notes"
+	AdvisorReviewEventOutcomeUnchecked        AdvisorReviewEventOutcome = "unchecked"
+	AdvisorReviewEventOutcomeRevisedUnchecked AdvisorReviewEventOutcome = "revised_unchecked"
+)
+
+func (v *AdvisorReviewEventOutcome) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "AdvisorReviewEventOutcome")
+	if err != nil {
+		return err
+	}
+	switch value := AdvisorReviewEventOutcome(s); value {
+	case AdvisorReviewEventOutcomeClean, AdvisorReviewEventOutcomeContinuing, AdvisorReviewEventOutcomeNotes, AdvisorReviewEventOutcomeUnchecked, AdvisorReviewEventOutcomeRevisedUnchecked:
+		*v = value
+		return nil
+	}
+	return unknownValue("AdvisorReviewEventOutcome", s)
+}
+
 // Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`.
 type TtsrTriggeredEvent struct {
 	Rules []map[string]json.RawMessage `json:"rules"`
@@ -4618,6 +4997,7 @@ func (ModelChangedEvent) isRpcAgentEvent()           {}
 func (ConfigWarningsChangedEvent) isRpcAgentEvent()  {}
 func (AdvisorCostChangedEvent) isRpcAgentEvent()     {}
 func (AdvisorYieldedEvent) isRpcAgentEvent()         {}
+func (AdvisorReviewEvent) isRpcAgentEvent()          {}
 func (TtsrTriggeredEvent) isRpcAgentEvent()          {}
 func (TodoReminderEvent) isRpcAgentEvent()           {}
 func (TodoAutoClearEvent) isRpcAgentEvent()          {}
@@ -4697,6 +5077,8 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
+	case "advisor_review":
+		value, err = decodeVariant[AdvisorReviewEvent](raw)
 	case "ttsr_triggered":
 		value, err = decodeVariant[TtsrTriggeredEvent](raw)
 	case "todo_reminder":
@@ -6829,6 +7211,7 @@ func (ModelChangedEvent) isRpcNotification()            {}
 func (ConfigWarningsChangedEvent) isRpcNotification()   {}
 func (AdvisorCostChangedEvent) isRpcNotification()      {}
 func (AdvisorYieldedEvent) isRpcNotification()          {}
+func (AdvisorReviewEvent) isRpcNotification()           {}
 func (TtsrTriggeredEvent) isRpcNotification()           {}
 func (TodoReminderEvent) isRpcNotification()            {}
 func (TodoAutoClearEvent) isRpcNotification()           {}
@@ -6945,6 +7328,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
+	case "advisor_review":
+		value, err = decodeVariant[AdvisorReviewEvent](raw)
 	case "ttsr_triggered":
 		value, err = decodeVariant[TtsrTriggeredEvent](raw)
 	case "todo_reminder":
@@ -7034,6 +7419,7 @@ func (ModelChangedEvent) isRpcServerFrame()            {}
 func (ConfigWarningsChangedEvent) isRpcServerFrame()   {}
 func (AdvisorCostChangedEvent) isRpcServerFrame()      {}
 func (AdvisorYieldedEvent) isRpcServerFrame()          {}
+func (AdvisorReviewEvent) isRpcServerFrame()           {}
 func (TtsrTriggeredEvent) isRpcServerFrame()           {}
 func (TodoReminderEvent) isRpcServerFrame()            {}
 func (TodoAutoClearEvent) isRpcServerFrame()           {}
@@ -7160,6 +7546,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
+	case "advisor_review":
+		value, err = decodeVariant[AdvisorReviewEvent](raw)
 	case "ttsr_triggered":
 		value, err = decodeVariant[TtsrTriggeredEvent](raw)
 	case "todo_reminder":
@@ -7942,9 +8330,10 @@ func (c Commands) SetSlowMode(ctx context.Context, p SetSlowModeCommand) (bool, 
 
 // GoalCommand holds the parameters of "goal".
 type GoalCommand struct {
-	Op          GoalOp  `json:"op"`
-	Objective   *string `json:"objective,omitempty"`
-	TokenBudget *int64  `json:"token_budget,omitempty"`
+	Op          GoalOp   `json:"op"`
+	Objective   *string  `json:"objective,omitempty"`
+	TokenBudget *int64   `json:"token_budget,omitempty"`
+	Checks      []string `json:"checks,omitempty"`
 }
 
 // Goal sends "goal": Read or change goal mode with the lifecycle of the interactive `/goal` command.

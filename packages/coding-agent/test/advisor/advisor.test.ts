@@ -5706,6 +5706,99 @@ describe("advisor", () => {
 			expect(failures).toEqual([]);
 		});
 
+		it.each<{
+			label: string;
+			errorMessage: string;
+			stopDetails?: { type: string; category?: string };
+		}>([
+			{
+				label: "pure cyber_policy",
+				errorMessage:
+					"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
+			},
+			{
+				label: "pure content_filter",
+				errorMessage: "Provider returned error finish_reason: content_filter",
+			},
+			{
+				label: "stopDetails content_filter without content_filter in errorMessage",
+				errorMessage: "Generation blocked (PROHIBITED_CONTENT)",
+				stopDetails: { type: "content_filter", category: "PROHIBITED_CONTENT" },
+			},
+			{
+				label: "mixed 429 usage_limit_reached + cyber_policy",
+				errorMessage: "429 usage_limit_reached: You have hit your ChatGPT usage limit (code=cyber_policy)",
+			},
+			{
+				label: "mixed 429 usage_limit_reached + stopDetails content_filter",
+				errorMessage: "429 usage_limit_reached: You have hit your ChatGPT usage limit",
+				stopDetails: { type: "content_filter", category: "SAFETY" },
+			},
+			{
+				label: "mixed Codex model entitlement + cyber_policy",
+				errorMessage:
+					"The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account. (code=cyber_policy)",
+			},
+		])(
+			"drops a content-blocked batch after one attempt without stripping reasoning or latching quota ($label)",
+			async ({ errorMessage, stopDetails }) => {
+				const promptInputs: Array<string | AgentMessage[]> = [];
+				const failures: unknown[] = [];
+				let quotaExhaustedNotifications = 0;
+				const state: { messages: AgentMessage[]; error?: string } = { messages: [] };
+				const agent: AdvisorAgent = {
+					prompt: async input => {
+						promptInputs.push(input);
+						state.error = errorMessage;
+						state.messages.push({
+							role: "assistant",
+							content: [],
+							stopReason: "error",
+							...(stopDetails ? { stopDetails } : {}),
+							errorMessage,
+							timestamp: promptInputs.length + 1,
+						} as unknown as AgentMessage);
+					},
+					abort: () => {},
+					reset: () => {},
+					rollbackTo: count => {
+						state.messages.length = count;
+						state.error = undefined;
+					},
+					state,
+				};
+				const messages = [
+					{
+						role: "assistant",
+						content: [
+							{ type: "thinking", thinking: "private reasoning" },
+							{ type: "text", text: "answer" },
+						],
+						timestamp: 1,
+					} as AgentMessage,
+				];
+				const runtime = new AdvisorRuntime(
+					agent,
+					{
+						snapshotMessages: () => messages,
+						notifyFailure: error => failures.push(error),
+						notifyQuotaExhausted: () => {
+							quotaExhaustedNotifications += 1;
+						},
+					},
+					0,
+				);
+
+				runtime.onTurnEnd(messages);
+				await settleUntil(() => failures.length === 1 && runtime.backlog === 0);
+
+				expect(promptInputs).toHaveLength(1);
+				expect(failures).toHaveLength(1);
+				expect(quotaExhaustedNotifications).toBe(0);
+				expect(runtime.backlog).toBe(0);
+			},
+		);
+
 		it("calls onTurnError with state.error before retrying the batch", async () => {
 			const promptInputs: Array<string | AgentMessage[]> = [];
 			const turnErrors: unknown[] = [];

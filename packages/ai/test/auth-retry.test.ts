@@ -8,6 +8,8 @@ import {
 	withAuth,
 	withOAuthAccess,
 } from "@oh-my-pi/pi-ai";
+import { resolveAfterRotation } from "@oh-my-pi/pi-ai/auth-retry";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { MissingApiKeyError, OAuthError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 
 function authError(status = 401): Error & { status: number } {
@@ -41,6 +43,43 @@ describe("isApiKeyResolver / resolveApiKeyOnce", () => {
 		expect(resolved).toBe("minted");
 		// Initial resolve must look like an initial resolve, not a retry.
 		expect(seen).toEqual({ lastChance: false, error: undefined, signal: undefined });
+	});
+});
+
+describe("resolveAfterRotation", () => {
+	it("preserves a refreshed peer bearer after a hard-auth decline", async () => {
+		const resolved = { apiKey: "peer-bearer", credentialId: 7 };
+		expect(await resolveAfterRotation({ switched: false }, authError(), async () => resolved)).toBe(resolved);
+	});
+
+	it("marks a sibling-unblock resolution while preserving credential provenance", async () => {
+		const resolved = { apiKey: "sibling", credentialId: 7, oauthAccess: "oauth-access" };
+		expect(
+			await resolveAfterRotation(
+				{ switched: true, afterSiblingWait: true },
+				usageLimitError(),
+				async () => resolved,
+			),
+		).toEqual({ ...resolved, afterSiblingWait: true });
+		expect(
+			await resolveAfterRotation({ switched: true, afterSiblingWait: true }, usageLimitError(), async () => "key"),
+		).toEqual({ apiKey: "key", afterSiblingWait: true });
+	});
+
+	it.each([
+		usageLimitError(),
+		opaque429Error(),
+		AIError.attach(new Error("model denied"), AIError.create(AIError.Flag.AccountPolicy)),
+		AIError.attach(new Error("content refused"), AIError.create(AIError.Flag.ContentBlocked)),
+	])("does not resolve a blocked fallback after a no-sibling decline: %s", async error => {
+		let resolves = 0;
+		expect(
+			await resolveAfterRotation({ switched: false }, error, async () => {
+				resolves++;
+				return "blocked-fallback";
+			}),
+		).toBeUndefined();
+		expect(resolves).toBe(0);
 	});
 });
 
@@ -252,6 +291,49 @@ describe("withAuth", () => {
 			),
 		).rejects.toBe(quota);
 		expect(keys).toEqual(["exhausted", "stale"]);
+	});
+
+	it.each([
+		["a 403 seat denial", () => authError(403)],
+		[
+			"an exact model denial",
+			() =>
+				AIError.attach(
+					new ProviderHttpError(
+						'404 {"type":"error","error":{"type":"not_found_error","message":"model: m"}}',
+						404,
+					),
+					AIError.create(AIError.Flag.AccountPolicy),
+				),
+		],
+	])("retains the exhausted key's reset when the rotated key fails with %s", async (_name, denial) => {
+		const quota = usageLimitError();
+		const keys: string[] = [];
+		await expect(
+			withAuth(
+				ctx =>
+					ctx.error === undefined ? "exhausted" : ctx.lastChance && keys.length === 1 ? "sibling" : undefined,
+				async key => {
+					keys.push(key);
+					throw key === "exhausted" ? quota : denial();
+				},
+			),
+		).rejects.toBe(quota);
+		expect(keys).toEqual(["exhausted", "sibling"]);
+	});
+
+	it("surfaces a rotated key's safety refusal over an earlier quota reset", async () => {
+		const quota = usageLimitError();
+		const refusal = Object.assign(new Error("403 cyber_policy: request blocked"), { status: 403 });
+		await expect(
+			withAuth(
+				ctx => (ctx.error === undefined ? "exhausted" : ctx.lastChance ? "sibling" : undefined),
+				async key => {
+					throw key === "exhausted" ? quota : refusal;
+				},
+				{ isAuthError: () => true },
+			),
+		).rejects.toBe(refusal);
 	});
 
 	it("switches accounts before refreshing the same account on usage limits", async () => {

@@ -1,5 +1,33 @@
+import * as fs from "node:fs";
 import { performance } from "node:perf_hooks";
 import { logger, resetLoopPhaseWindow, takeLoopPhaseAttribution } from "@oh-my-pi/pi-utils";
+
+/** Cumulative scheduler accounting of the thread running the event loop, in ms. */
+export interface ThreadSchedSample {
+	/** Time on a CPU. */
+	runMs: number;
+	/** Time runnable but waiting for a CPU (run-queue delay). */
+	waitMs: number;
+}
+
+/**
+ * Linux reader for `/proc/thread-self/schedstat` ("<run ns> <run-queue wait ns> <slices>"), called from the loop
+ * thread itself. Disables itself after the first failure (non-Linux, no CONFIG_SCHED_INFO); ~2µs per read.
+ */
+function createThreadSchedReader(): () => ThreadSchedSample | undefined {
+	let available = process.platform === "linux";
+	return () => {
+		if (!available) return undefined;
+		try {
+			const [run, wait] = fs.readFileSync("/proc/thread-self/schedstat", "latin1").split(" ");
+			const runMs = Number(run) / 1e6;
+			const waitMs = Number(wait) / 1e6;
+			if (Number.isFinite(runMs) && Number.isFinite(waitMs)) return { runMs, waitMs };
+		} catch {}
+		available = false;
+		return undefined;
+	};
+}
 
 export interface LoopWatchdogOptions {
 	/** How far ahead each probe tick is scheduled, in ms. Default 250. */
@@ -12,6 +40,8 @@ export interface LoopWatchdogOptions {
 	now?: () => number;
 	/** Process CPU time in ms; injectable for tests. Default `process.cpuUsage`. */
 	cpuNow?: () => number;
+	/** Loop-thread scheduler accounting; injectable for tests. Default: `/proc/thread-self/schedstat` on Linux. */
+	schedNow?: () => ThreadSchedSample | undefined;
 	/** Timer source; injectable for tests. Default `setTimeout`. */
 	schedule?: (cb: () => void, ms: number) => LoopWatchdogTimer;
 }
@@ -54,6 +84,16 @@ const CPU_BUSY_RATIO = 0.01;
  * alone cannot tell them apart, and suppressing on duration discards exactly the
  * worst stalls. Only a gap the process spent negligible CPU on is treated as
  * sleep. CPU accounting is process-wide, so worker activity errs toward logging.
+ *
+ * `blockedMs` and phase attribution cover only lateness after the deadline.
+ * CPU accounting begins when the timer is armed: `cpuSampleWindowMs` includes
+ * the configured `intervalMs` before that deadline. Scheduler deltas
+ * (`threadCpuMs`, `runqueueMs`) use the preceding tick's retained sample, so
+ * `schedulerSampleWindowMs` also includes any work before that timer was rearmed.
+ * These counters do not partition `blockedMs`: pre-deadline CPU or run-queue
+ * time must not be attributed to the late window or its named phase. No sample
+ * is taken at the deadline. Window timestamps bracket the accounting reads;
+ * small read/rounding skew is not a separate kernel-wait measurement.
  */
 export class LoopWatchdog {
 	#intervalMs: number;
@@ -61,6 +101,9 @@ export class LoopWatchdog {
 	#sleepMs: number;
 	#now: () => number;
 	#cpuNow: () => number;
+	#schedNow: () => ThreadSchedSample | undefined;
+	#expectedSched: ThreadSchedSample | undefined;
+	#expectedSchedAt = 0;
 	#schedule: (cb: () => void, ms: number) => LoopWatchdogTimer;
 	#expected = 0;
 	#expectedCpu = 0;
@@ -85,6 +128,7 @@ export class LoopWatchdog {
 				const usage = process.cpuUsage();
 				return (usage.user + usage.system) / 1000;
 			});
+		this.#schedNow = options.schedNow ?? createThreadSchedReader();
 		this.#schedule =
 			options.schedule ??
 			((cb, ms) => {
@@ -134,11 +178,14 @@ export class LoopWatchdog {
 		return blockedMs > this.#sleepMs && cpuMs < blockedMs * CPU_BUSY_RATIO;
 	}
 
-	#armTick(): void {
+	#armTick(sched = this.#schedNow(), schedAt?: number): void {
 		const generation = this.#generation;
-		this.#expected = this.#now() + this.#intervalMs;
+		const armedAt = this.#now();
+		this.#expected = armedAt + this.#intervalMs;
 		resetLoopPhaseWindow(this.#expected, this.#now);
 		this.#expectedCpu = this.#cpuNow();
+		this.#expectedSched = sched;
+		this.#expectedSchedAt = schedAt ?? armedAt;
 		this.#handle = this.#schedule(() => this.#tick(generation), this.#intervalMs);
 		this.#handle.unref?.();
 	}
@@ -148,6 +195,7 @@ export class LoopWatchdog {
 		const now = this.#now();
 		const blockedMs = now - this.#expected;
 		const cpuMs = this.#cpuNow() - this.#expectedCpu;
+		const sched = this.#schedNow();
 		// Consume every valid tick, even without a warning, so no phase carries
 		// forward into a later, phase-less block.
 		const phase = takeLoopPhaseAttribution(now);
@@ -158,17 +206,27 @@ export class LoopWatchdog {
 				this.#stallEndedAt = now;
 				if (!this.#wasBlocked) {
 					this.#wasBlocked = true;
+					const start = this.#expectedSched;
 					logger.warn("ui.loop-blocked", {
 						blockedMs: Math.round(blockedMs),
+						intervalMs: this.#intervalMs,
+						cpuSampleWindowMs: Math.round(blockedMs + this.#intervalMs),
 						cpuMs: Math.round(cpuMs),
 						phase: phase?.label ?? "unknown",
 						...(phase ? { phaseMs: Math.round(phase.ms) } : {}),
+						...(sched && start
+							? {
+									threadCpuMs: Math.round(sched.runMs - start.runMs),
+									runqueueMs: Math.round(sched.waitMs - start.waitMs),
+									schedulerSampleWindowMs: Math.round(now - this.#expectedSchedAt),
+								}
+							: {}),
 					});
 				}
 			}
 		} else {
 			this.#wasBlocked = false;
 		}
-		this.#armTick();
+		this.#armTick(sched, sched ? now : undefined);
 	}
 }

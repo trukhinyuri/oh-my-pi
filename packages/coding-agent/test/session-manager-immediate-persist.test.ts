@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { assistantDiscardIdentity } from "@oh-my-pi/pi-coding-agent/session/assistant-discard";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { MemorySessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { parseJsonlLenient, TempDir } from "@oh-my-pi/pi-utils";
@@ -389,7 +390,7 @@ describe("SessionManager JSONL software-crash durability", () => {
 		}
 	});
 
-	it("reparents metadata children and keeps billed usage when durably discarding an entry", async () => {
+	it("retains protected metadata and billed usage instead of rewinding its parent", async () => {
 		const cwd = makeTempDir("@pi-discard-metadata-cwd-");
 		const sessionDir = path.join(cwd, "sessions");
 		const manager = SessionManager.create(cwd, sessionDir);
@@ -401,34 +402,27 @@ describe("SessionManager JSONL software-crash durability", () => {
 		const discardedId = manager.appendMessage(discarded);
 		const serviceTierId = manager.appendServiceTierChange(null);
 		const usageBefore = manager.getUsageStatistics();
-		await manager.discardEntryDurably(discardedId);
+		expect(
+			await manager.appendAssistantDiscardBoundary({
+				entryId: discardedId,
+				identity: assistantDiscardIdentity(discarded),
+				isCurrent: () => true,
+				canStage: () => true,
+			}),
+		).toBe(false);
 		await manager.close();
 
 		const reloaded = await SessionManager.open(sessionFile, sessionDir);
 		const branch = reloaded.getBranch();
-		expect(branch.some(entry => entry.id === discardedId)).toBe(false);
-		expect(branch).toContainEqual(expect.objectContaining({ id: serviceTierId, parentId: priorId }));
-		expect(branch.some(entry => entry.type === "model_usage")).toBe(false);
-		expect(reloaded.getEntries()).toContainEqual(
-			expect.objectContaining({
-				type: "model_usage",
-				parentId: serviceTierId,
-				provider: discarded.provider,
-				model: discarded.model,
-				usage: discarded.usage,
-			}),
-		);
-		expect(branch.at(-1)).toMatchObject({
-			type: "branch_summary",
-			summary: "",
-			details: { kind: "discarded-entry-branch", discardedEntryId: discardedId },
-			parentId: serviceTierId,
-		});
+		expect(branch.map(entry => entry.id)).toEqual([priorId, discardedId, serviceTierId]);
+		expect(branch.at(-1)).toMatchObject({ id: serviceTierId, parentId: discardedId });
+		expect(reloaded.getEntries().filter(entry => entry.id === discardedId)).toHaveLength(1);
+		expect(reloaded.getEntries().some(entry => entry.type === "model_usage")).toBe(false);
 		expect(reloaded.getUsageStatistics()).toEqual(usageBefore);
 		await reloaded.close();
 	});
 
-	it("persists a branch marker when a discarded entry has content children", async () => {
+	it("retains a failed turn and its newer content child on the active branch", async () => {
 		const cwd = makeTempDir("@pi-discard-content-cwd-");
 		const sessionDir = path.join(cwd, "sessions");
 		const manager = SessionManager.create(cwd, sessionDir);
@@ -436,26 +430,119 @@ describe("SessionManager JSONL software-crash durability", () => {
 		if (!sessionFile) throw new Error("Expected a persisted session file path");
 
 		const priorId = manager.appendMessage(assistantMessage("prior turn"));
-		const discardedId = manager.appendMessage(assistantMessage(""));
+		const discarded = assistantMessage("");
+		const discardedId = manager.appendMessage(discarded);
 		const contentChildId = manager.appendMessage({
 			role: "user",
-			content: "preserve off branch",
+			content: "preserve on branch",
 			timestamp: Date.now(),
 		});
-		await manager.discardEntryDurably(discardedId);
+		expect(
+			await manager.appendAssistantDiscardBoundary({
+				entryId: discardedId,
+				identity: assistantDiscardIdentity(discarded),
+				isCurrent: () => true,
+				canStage: () => true,
+			}),
+		).toBe(false);
 		await manager.close();
 
 		const reloaded = await SessionManager.open(sessionFile, sessionDir);
 		const branch = reloaded.getBranch();
 		expect(reloaded.getEntries()).toContainEqual(expect.objectContaining({ id: discardedId }));
 		expect(reloaded.getEntries()).toContainEqual(expect.objectContaining({ id: contentChildId }));
-		expect(branch.some(entry => entry.id === discardedId || entry.id === contentChildId)).toBe(false);
-		expect(branch.at(-1)).toMatchObject({
-			type: "branch_summary",
-			summary: "",
-			details: { kind: "discarded-entry-branch", discardedEntryId: discardedId },
-			parentId: priorId,
-		});
+		expect(branch.map(entry => entry.id)).toEqual([priorId, discardedId, contentChildId]);
+		expect(branch.at(-1)).toMatchObject({ id: contentChildId, parentId: discardedId });
 		await reloaded.close();
 	});
+
+	it("appends a backward-readable discard boundary and bills the original turn once", async () => {
+		const cwd = makeTempDir("@pi-discard-boundary-cwd-");
+		const manager = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const file = manager.getSessionFile()!;
+		const priorId = manager.appendMessage({ role: "user", content: "prior", timestamp: 1 });
+		const failed = assistantMessage("");
+		const failedId = manager.appendMessage(failed);
+		const usageBefore = manager.getUsageStatistics();
+		expect(
+			await manager.appendAssistantDiscardBoundary({
+				entryId: failedId,
+				identity: assistantDiscardIdentity(failed),
+				isCurrent: () => true,
+				canStage: () => true,
+			}),
+		).toBe(true);
+		await manager.close();
+		const resumed = await SessionManager.open(file, path.join(cwd, "sessions"));
+		expect(resumed.getBranch().at(-1)).toMatchObject({
+			type: "branch_summary",
+			summary: "",
+			parentId: priorId,
+			details: { kind: "discarded-entry-branch", discardedEntryId: failedId },
+		});
+		expect(resumed.buildSessionContext().messages).toEqual([{ role: "user", content: "prior", timestamp: 1 }]);
+		expect(resumed.getEntries().filter(entry => entry.id === failedId)).toHaveLength(1);
+		expect(resumed.getUsageStatistics()).toEqual(usageBefore);
+		await resumed.close();
+	});
+
+	for (const cancel of [false, true]) {
+		it(`preserves concurrent boundary descendants when commit is ${cancel ? "cancelled" : "accepted"}`, async () => {
+			const storage = new MemorySessionStorage();
+			const manager = SessionManager.create("/cwd", "/sessions", storage);
+			manager.appendMessage({ role: "user", content: "prior", timestamp: 1 });
+			const failed = assistantMessage("");
+			const failedId = manager.appendMessage(failed);
+			await manager.ensureOnDisk();
+			await manager.flush();
+			const file = manager.getSessionFile()!;
+			const usageBefore = manager.getUsageStatistics();
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const write = storage.writeTextAtomic.bind(storage);
+			let first = true;
+			let current = true;
+			let committedLive = false;
+			storage.writeTextAtomic = async (...args: Parameters<MemorySessionStorage["writeTextAtomic"]>) => {
+				if (first) {
+					first = false;
+					entered.resolve();
+					await release.promise;
+				}
+				await write(...args);
+			};
+			const pending = manager.appendAssistantDiscardBoundary(
+				{
+					entryId: failedId,
+					identity: assistantDiscardIdentity(failed),
+					isCurrent: () => current,
+					canStage: () => true,
+				},
+				undefined,
+				() => {
+					committedLive = true;
+				},
+			);
+			await entered.promise;
+			const userId = manager.appendMessage({ role: "user", content: "concurrent", timestamp: 2 });
+			const tierId = manager.appendServiceTierChange({ openai: "flex" });
+			if (cancel) current = false;
+			release.resolve();
+			if (cancel) await expect(pending).rejects.toThrow("superseded");
+			else expect(await pending).toBe(true);
+			expect(committedLive).toBe(!cancel);
+			await manager.flush();
+			const context = manager.buildSessionContext();
+			const resumed = await SessionManager.open(file, "/sessions", storage);
+			expect(resumed.buildSessionContext()).toEqual(context);
+			const branch = resumed.getBranch();
+			expect(branch.some(entry => entry.id === failedId)).toBe(cancel);
+			expect(branch.some(entry => entry.id === userId)).toBe(true);
+			expect(branch.at(-1)?.id).toBe(tierId);
+			expect(resumed.getEntries().filter(entry => entry.id === failedId)).toHaveLength(1);
+			expect(resumed.getUsageStatistics()).toEqual(usageBefore);
+			await resumed.close();
+			await manager.close();
+		});
+	}
 });

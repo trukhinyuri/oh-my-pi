@@ -181,6 +181,8 @@ export type {
 	ExtensionAskDialogResultItem,
 	ExtensionAskDialogSubmitResult,
 	ExtensionAskDialogChatResult,
+	ExtensionAskDialogBackResult,
+	ExtensionAskDialogDeferResult,
 	ExtensionAskDialogResult,
 } from "@oh-my-pi/pi-tui/overlays/ask-dialog";
 
@@ -196,7 +198,18 @@ export interface ExtensionFormDialogResult {
 	 */
 	notes?: OptionNote[];
 	timedOut?: boolean;
+	/**
+	 * The user left the form instead of submitting it: `back` revisits the previous ask (`← Назад`),
+	 * `defer` postpones the form's questions (`Отложить`; every named field unless `fields` names some).
+	 * `data` then holds the values as they stood. Only reported when the caller passed `canGoBack`/`allowDefer`.
+	 */
+	navigation?: ExtensionFormDialogNavigation;
+	/** The operator's active decision time on this form (ms); reported when the caller passed timer options. */
+	operatorElapsedMs?: number;
 }
+
+/** How a form was left without submitting: see {@link ExtensionFormDialogResult.navigation}. */
+export type ExtensionFormDialogNavigation = { kind: "back" } | { kind: "defer"; fields?: string[] };
 
 export function getExtensionUISelectOptionLabel(option: ExtensionUISelectItem): string {
 	return typeof option === "string" ? option : option.label;
@@ -229,6 +242,8 @@ export function timedOutAskDialogResult(questions: ExtensionAskDialogQuestion[])
 export interface ExtensionUIDialogOptions {
 	signal?: AbortSignal;
 	timeout?: number;
+	/** Ask dialog only: invoked after the first synchronous terminal render. */
+	onMounted?: () => void;
 	/** Invoked when the UI times out while waiting for a selection/input */
 	onTimeout?: () => void;
 	/** Invoked when the UI-managed timeout countdown starts */
@@ -267,6 +282,18 @@ export interface ExtensionUIDialogOptions {
 	markableCount?: number;
 	/** Allow image pastes in rich ask-dialog custom-answer and note prompts. */
 	acceptImages?: boolean;
+	/** Ask dialog only: true when a previous answered step in this session can be revisited via Back (`← Назад`). */
+	canGoBack?: boolean;
+	/** Ask dialog only: short label/header of the previous step for footer hint display. */
+	previousStepLabel?: string;
+	/** Ask dialog only: enables deferring a question (`Отложить`). */
+	allowDefer?: boolean;
+	/** Ask dialog only: count of already-deferred questions in the session queue. */
+	deferredCount?: number;
+	/** Ask dialog only: accumulated operator active decision time (ms) across earlier ask dialogs in this session. */
+	priorOperatorElapsedMs?: number;
+	/** Ask dialog only: epoch ms when the current stage/turn started. */
+	stageStartedAtMs?: number;
 }
 
 /** Raw terminal input listener for extensions. */
@@ -1450,7 +1477,7 @@ export interface ToolApprovalResolvedEvent {
 }
 
 /** Stable ids for the interactive plan review's choices; labels may change (keep's label carries a token count). */
-export type PlanReviewChoice = "execute" | "compact" | "keep" | "refine" | "save";
+export type PlanReviewChoice = "execute" | "parallel" | "compact" | "keep" | "refine" | "save";
 /** A choice as displayed in the interactive plan review, delivered in display order by `plan_review_requested`. */
 export interface PlanReviewOption {
 	id: PlanReviewChoice;
@@ -1502,7 +1529,7 @@ export interface PlanReviewResolvedEvent {
  * loop it replaces that text, and on a paused loop `enter` resumes it.
  */
 export type SessionModeRequest =
-	| { mode: "plan" | "vibe"; action: "enter" | "exit" }
+	| { mode: "plan" | "vibe" | "multitask" | "psi"; action: "enter" | "exit" }
 	| { mode: "goal"; action: "enter"; objective: string; tokenBudget?: number }
 	| { mode: "goal"; action: "pause" | "resume" | "drop" }
 	| { mode: "loop"; action: "enter"; prompt?: string; limit?: LoopLimitConfig; condition?: LoopConditionConfig }
@@ -1512,16 +1539,18 @@ export type SessionModeRequest =
 export interface SessionModeState {
 	plan: { status: "inactive" | "active" | "paused"; planFilePath?: string };
 	vibe: { status: "inactive" | "active" };
-	goal: { status: "inactive" | "active" | "paused"; objective?: string; tokenBudget?: number };
+	multitask: { status: "inactive" | "active" | "suspended" };
+	psi: { status: "inactive" | "active" | "suspended" };
+	goal: { status: "inactive" | "active" | "paused" | "suspended"; objective?: string; tokenBudget?: number };
 	loop: { status: "inactive" | "active" | "paused" };
 }
 
 /**
  * Outcome of `ctx.sessionModes.set()`. `busy`: a turn, compaction, or another mode transition is
  * running, the session is still restoring its saved modes (startup or a session switch), or a
- * completed goal is still being torn down — retry once idle. `conflict`: another mode blocks this one
- * (exit it first). `disabled`: a setting gates it (`extensionHandlers.modeControl`, `plan.enabled`,
- * `goal.enabled`). `invalid_request`: malformed or not applicable now.
+ * completed goal is still being torn down — retry once idle. `conflict`: an incompatible mode is active
+ * (see overlayAdmission). `disabled`: a setting gates it (`extensionHandlers.modeControl`, `plan.enabled`,
+ * `goal.enabled`, `multitask.enabled`, `psi.enabled`). `invalid_request`: malformed or not applicable now.
  */
 export type SessionModeResult =
 	| { ok: true; changed: boolean; state: SessionModeState }
@@ -2531,6 +2560,8 @@ export interface Extension {
 export interface PreparedExtension {
 	path: string;
 	resolvedPath: string;
+	/** Only module imports can be reconstructed in another thread; omitted means an in-memory factory. */
+	source?: "module" | "factory";
 	factory: ExtensionFactory | null;
 	error: string | null;
 }

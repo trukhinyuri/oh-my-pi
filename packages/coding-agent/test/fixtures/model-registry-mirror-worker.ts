@@ -2,7 +2,11 @@ import { type MessagePort, parentPort } from "node:worker_threads";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import { type AgentTool, normalizeTools } from "@oh-my-pi/pi-agent-core";
 import { type Api, type Context, type Model, streamSimple } from "@oh-my-pi/pi-ai";
+import { logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../../src/config/model-registry";
+import { resolveModelScope } from "../../src/config/model-resolver";
+import { Settings } from "../../src/config/settings";
+import { routeModels } from "../../src/routing/router";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import { authService } from "../../src/thread/services/auth";
@@ -50,6 +54,17 @@ export interface MirrorProbe {
 	refreshRuntimeProviders(registry: ModelRegistry): Promise<void>;
 	/** Register a provider on the mirror itself; returns whether the mirror then serves it. */
 	registerLocally(registry: ModelRegistry, provider: string): Promise<boolean>;
+	/** Mirror's discovery status and `isProviderDiscoveryPending(provider)`, plus scope-resolution warnings on the worker. */
+	discoveryPendingAndScope(
+		registry: ModelRegistry,
+		provider: string,
+		patterns: string[],
+	): Promise<{ status: string | undefined; pending: boolean; ids: string[]; warnings: string[] }>;
+	catalogRevision(registry: ModelRegistry): Promise<number>;
+	isSelectorSuppressed(registry: ModelRegistry, selector: string): Promise<boolean>;
+	suppressSelector(registry: ModelRegistry, selector: string, untilMs: number): Promise<void>;
+	clearSuppressedSelector(registry: ModelRegistry, selector: string): Promise<void>;
+	routeInWorker(registry: ModelRegistry, patterns: string[]): Promise<{ patterns: string[]; note?: string }>;
 }
 
 function isTestGlobals(value: unknown): value is { ready(probe: MirrorProbe): void } {
@@ -156,6 +171,45 @@ const probe: MirrorProbe = {
 			"worker-local-extension",
 		);
 		return registry.find(provider, "worker-local-model") !== undefined;
+	},
+	discoveryPendingAndScope: async (registry, provider, patterns) => {
+		const status = registry.getProviderDiscoveryState(provider)?.status;
+		const pending = registry.isProviderDiscoveryPending(provider);
+		const warnings: string[] = [];
+		const unregister = logger.registerLogSink(event => {
+			if (event.level === "warn") warnings.push(event.message);
+		});
+		try {
+			const scoped = await resolveModelScope(
+				patterns,
+				registry,
+				undefined,
+				Settings.isolated({ enabledModels: patterns }),
+			);
+			return { status, pending, ids: scoped.map(s => s.model.id), warnings };
+		} finally {
+			unregister();
+		}
+	},
+	catalogRevision: async registry => registry.catalogRevision,
+	isSelectorSuppressed: async (registry, selector) => registry.isSelectorSuppressed(selector),
+	suppressSelector: async (registry, selector, untilMs) => {
+		registry.suppressSelector(selector, untilMs);
+	},
+	clearSuppressedSelector: async (registry, selector) => {
+		registry.clearSuppressedSelector(selector);
+	},
+	routeInWorker: async (registry, patterns) => {
+		const res = await routeModels({
+			patterns,
+			settings: Settings.isolated({
+				"routing.switchThreshold": 0.9,
+				enabledModels: ["anthropic/claude-opus-5-5:high", "google-antigravity/claude-opus-5-5:high"],
+			}),
+			registry,
+			authStorage: registry.authStorage,
+		});
+		return { patterns: res.patterns, ...(res.note ? { note: res.note } : {}) };
 	},
 };
 

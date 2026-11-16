@@ -4,6 +4,7 @@ import { getWebKitHostPath, isRecord, logger, untilAborted } from "@oh-my-pi/pi-
 import type { EvalPreludeContext, EvalPreludeDefinition } from "../eval/preludes";
 import type { ToolSession } from "../sdk";
 import { enforceInlineByteCap } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import type { BlockerRecord } from "./blocker";
 import { resolveCmuxKind } from "./browser/cmux/rpc";
 import { describeRelayTargets, listRelayTargets, type RelayTarget, resolveSpawnArgs } from "./browser/attach";
 import {
@@ -127,6 +128,9 @@ const browserSchema = type({
 		"browser to drive: 'relay' (the user's Chrome), 'tern' (Tern picture-in-picture), 'webkit', 'chromium' (managed), 'own' (omp's own browser: WebKit if installed, else Chromium), 'auto' (default choice without the relay), a CDP endpoint URL to attach to, or an executable path to spawn",
 	),
 	"argv?": type("string[]").describe("extra cli args when app is an executable path"),
+	"relay_url?": type("string").describe(
+		"with app 'relay' (implied when omitted): drive the relay at this URL (http://127.0.0.1:<port>) instead of browser.relayUrl, e.g. one relay per Chrome profile",
+	),
 	"target?": type("string").describe(
 		"URL/title substring picking the page to drive; inside Tern, adopts the user's browser block (or its id)",
 	),
@@ -168,6 +172,7 @@ interface BrowserPreludeDetails {
 	viewport?: { width: number; height: number; deviceScaleFactor?: number };
 	screenshots?: ScreenshotResult[];
 	value?: unknown;
+	blocker?: BlockerRecord;
 }
 
 /**
@@ -186,6 +191,21 @@ export function resolveBrowserKind(
 	env: Record<string, string | undefined> = process.env,
 ): BrowserKind {
 	const app = params.app;
+	// `relay_url` picks the relay for this open, e.g. one per Chrome profile. A blank one
+	// must not fall back to another relay: that is another signed-in profile.
+	const explicitRelayUrl = params.relay_url;
+	if (explicitRelayUrl !== undefined) {
+		if (explicitRelayUrl.trim() === "") {
+			throw new ToolError(
+				"relay_url is an empty URL; pass a relay URL such as http://127.0.0.1:9224, or omit it for browser.relayUrl.",
+			);
+		}
+		if (app !== undefined && app !== "relay") {
+			throw new ToolError(
+				`relay_url drives the user's Chrome through that relay, so it needs app: "relay", not ${JSON.stringify(app)}.`,
+			);
+		}
+	}
 	if (app !== undefined && URL_SCHEME.test(app)) {
 		return { kind: "connected", cdpUrl: app.replace(/\/+$/, "") };
 	}
@@ -203,8 +223,8 @@ export function resolveBrowserKind(
 	const relayUrl = cfgBrowserRelayUrl.get(session.settings);
 	// Explicit app: "relay" wins over every setting; PI_BROWSER_RELAY stays the
 	// final kill switch (a relay that is down would otherwise brick the tool).
-	if (app === "relay") {
-		const relayKind = resolveRelayKind({ settingEnabled: true, url: relayUrl }, env);
+	if (app === "relay" || explicitRelayUrl !== undefined) {
+		const relayKind = resolveRelayKind({ settingEnabled: true, url: explicitRelayUrl ?? relayUrl }, env);
 		if (relayKind) return relayKind;
 	}
 	if (app === "tern") {
@@ -414,12 +434,45 @@ function sweepIdleOwnedTabs(session: ToolSession): Promise<number> {
 	});
 }
 
+/**
+ * omp-ng compatibility: before upstream made `app` a string (81d8ecfe80), omp-ng's browser took
+ * `app: { cdp_url?, path?, args?, target?, relay?: <url> | boolean, tern?: boolean }`, and the owner's skills, rules
+ * and guards still call it that way. Map the object form onto the string form with the old precedence
+ * (`cdp_url`, then `path`, then `relay`, then `tern`) so those callers keep driving the browser they named: a dropped
+ * `cdp_url` or `target` would open another browser instead and silently substitute its page. `args` becomes `argv`
+ * (top-level `args` are a serialized function's arguments), `target` moves to the top level, a relay URL becomes
+ * `relay_url` (a blank one stays blank and is refused, never replaced by another relay), `relay: true` is
+ * `app: "relay"`, `tern: true` is `app: "tern"`, and `relay: false` / `tern: false` is `app: "auto"` (a browser without
+ * the user's signed-in Chrome). Top-level `target` / `argv` the caller also passed win over the legacy ones.
+ */
+export function normalizeLegacyBrowserApp(parameters: unknown): unknown {
+	if (!parameters || typeof parameters !== "object" || Array.isArray(parameters)) return parameters;
+	const params = parameters as Record<string, unknown>;
+	const app = params.app;
+	if (!app || typeof app !== "object" || Array.isArray(app)) return parameters;
+	const legacy = app as Record<string, unknown>;
+	const { app: _legacyApp, ...rest } = params;
+	const base: Record<string, unknown> = { ...rest };
+	if (legacy.target !== undefined && base.target === undefined) base.target = legacy.target;
+	if (typeof legacy.cdp_url === "string") return { ...base, app: legacy.cdp_url };
+	if (typeof legacy.path === "string") {
+		return legacy.args !== undefined && base.argv === undefined
+			? { ...base, app: legacy.path, argv: legacy.args }
+			: { ...base, app: legacy.path };
+	}
+	if (typeof legacy.relay === "string") return { ...base, app: "relay", relay_url: legacy.relay };
+	if (legacy.relay === true) return { ...base, app: "relay" };
+	if (legacy.tern === true) return { ...base, app: "tern" };
+	if (legacy.relay === false || legacy.tern === false) return { ...base, app: "auto" };
+	return base;
+}
+
 async function invokeBrowser(
 	session: ToolSession,
 	parameters: unknown,
 	context: EvalPreludeContext,
 ): Promise<AgentToolResult<unknown>> {
-	const parsed = browserSchema(parameters);
+	const parsed = browserSchema(normalizeLegacyBrowserApp(parameters));
 	if (parsed instanceof type.errors) {
 		throw new ToolError(`browser received invalid arguments: ${parsed.summary}`);
 	}
@@ -750,6 +803,7 @@ async function openOnKind(
 		const title = tab.info.title ?? "";
 		details.url = url;
 		details.viewport = tab.info.viewport;
+		if (tab.info.blocker) details.blocker = tab.info.blocker;
 		const verb = result.created ? "Opened" : "Reused";
 		// One line: the tab and its browser, where it landed unless that is the URL the call asked for, and its title.
 		let opened = `${verb} tab ${JSON.stringify(name)} on ${describeBrowser(tab)}`;
@@ -880,13 +934,14 @@ async function runBrowser(
 		details.url = tab.info.url;
 	}
 
-	const { displays, returnValue, screenshots } = await runInTab(name, {
+	const { displays, returnValue, screenshots, blocker } = await runInTab(name, {
 		code,
 		timeoutMs,
 		signal,
 		session,
 		waitsForDownload: params.action === "call" && params.chain?.[0]?.method === "waitForDownload",
 	});
+	if (blocker) details.blocker = blocker;
 
 	if (screenshots.length) details.screenshots = screenshots;
 

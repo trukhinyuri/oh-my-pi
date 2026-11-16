@@ -87,6 +87,12 @@ export interface AdvisorConfig {
 	scope?: AdvisorSessionScope;
 	/** Whether primary assistant thinking blocks are included in updates sent to this advisor (defaults to `true`). */
 	includeReasoning?: boolean;
+	/**
+	 * Maximum non-`advise` tool calls per review. Once reached, the advisor is told
+	 * the budget is exhausted and gets one final turn where only `advise` runs.
+	 * Omitted means unbounded.
+	 */
+	maxToolCalls?: number;
 }
 
 /** Which level a `WATCHDOG.yml` lives at: the project root or the user agent dir. */

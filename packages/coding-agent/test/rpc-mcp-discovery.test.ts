@@ -6,6 +6,7 @@ import type { AgentEvent, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Process } from "@oh-my-pi/pi-natives";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { isRecord, ptree, readLines, removeWithRetries } from "@oh-my-pi/pi-utils";
+import { CHILD_RUNTIME_ENV } from "./helpers/child-runtime";
 
 const device = "mcp__stub_regression_announce";
 const deviceUri = `xd://${device}`;
@@ -68,6 +69,7 @@ describe("CLI RPC MCP discovery", () => {
 				PI_CONFIG_DIR: ".omp",
 				PI_CODING_AGENT_DIR: agentDir,
 				PI_NO_TITLE: "1",
+				...CHILD_RUNTIME_ENV,
 			};
 			using model = ptree.spawn([process.execPath, fakeModel, agentDir], {
 				cwd: project,

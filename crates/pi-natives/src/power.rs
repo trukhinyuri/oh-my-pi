@@ -6,6 +6,8 @@
 
 use napi_derive::napi;
 
+use crate::task;
+
 /// Options for starting a power assertion.
 ///
 /// Each boolean maps to a `caffeinate(8)` flag and the closest corresponding
@@ -189,13 +191,13 @@ pub(crate) mod platform {
 
 #[cfg(target_os = "linux")]
 mod platform {
-	use log::debug;
-	use napi::{Error, Result};
-	use parking_lot::Mutex;
-	use zbus::{blocking::Connection, zvariant::OwnedFd};
+	use std::{future::Future, time::Duration};
 
-	/// Message prefix marking "no platform backend present". Mirrored by
-	/// `POWER_BACKEND_UNAVAILABLE_CODE` in `packages/coding-agent`.
+	use log::debug;
+	use napi::{Error, Result, bindgen_prelude::block_on};
+	use tokio::sync::Mutex;
+	use zbus::{Connection, zvariant::OwnedFd};
+
 	const POWER_BACKEND_UNAVAILABLE_CODE: &str = "PowerBackendUnavailable";
 	const LOGIN1_DESTINATION: &str = "org.freedesktop.login1";
 	const LOGIN1_PATH: &str = "/org/freedesktop/login1";
@@ -205,85 +207,92 @@ mod platform {
 	const SCREENSAVER_INTERFACE: &str = "org.freedesktop.ScreenSaver";
 	const INHIBIT_MODE: &str = "block";
 	const INHIBIT_WHO: &str = "omp";
+	const DBUS_TIMEOUT: Duration = Duration::from_secs(2);
 
-	// The connections own their D-Bus transports, while each assertion owns
-	// only its login1 inhibitor fd and ScreenSaver cookie. Reuse healthy
-	// transports so a new assertion does not synchronously reconnect from the
-	// JavaScript thread. The system bus is dropped after a login1 call failure
-	// (login1 inhibitors are fd-backed, so reconnecting never orphans them);
-	// the shared session bus is never dropped on a ScreenSaver call error,
-	// because doing so would release every other session's still-valid cookie.
-	static SYSTEM_BUS: Mutex<Option<Connection>> = Mutex::new(None);
-	static SESSION_BUS: Mutex<Option<Connection>> = Mutex::new(None);
+	// login1 inhibits are descriptor-owned, independent of the cached bus.
+	static SYSTEM_BUS: Mutex<Option<Connection>> = Mutex::const_new(None);
 
-	/// Holds login1's inhibitor descriptor and the desktop `ScreenSaver` cookie.
-	/// Closing the descriptor and releasing the cookie removes both inhibits.
+	// Bound authentication/Hello as well as RPCs. A blocking API's method
+	// timeout alone does not bound connection establishment.
+	async fn bounded<T>(work: impl Future<Output = zbus::Result<T>>) -> zbus::Result<T> {
+		tokio::time::timeout(DBUS_TIMEOUT, work)
+			.await
+			.unwrap_or_else(|_| {
+				Err(
+					std::io::Error::new(std::io::ErrorKind::TimedOut, "power D-Bus operation timed out")
+						.into(),
+				)
+			})
+	}
+
+	/// Each display cookie owns its connection. On timeout the server may
+	/// have allocated a cookie without returning it: disconnecting releases
+	/// that unknown cookie without disturbing another assertion. Dropping
+	/// these fields closes descriptors/transports, never makes a blocking RPC.
 	pub struct AssertionInner {
-		login1_inhibitor:   Option<OwnedFd>,
-		screensaver_cookie: Option<u32>,
+		login1_inhibitor: Option<OwnedFd>,
+		screensaver:      Option<(Connection, u32)>,
 	}
 
 	impl AssertionInner {
+		// Called only by the public API's native blocking task, not from JS.
 		pub fn start(what: Option<&str>, display: bool, reason: &str) -> Result<Self> {
-			// The login1 inhibitor is the only real sleep prevention here, so
-			// acquire it first and propagate any failure.
-			let login1_inhibitor = match what {
-				Some(what) => Some(Self::start_login1(what, reason)?),
-				None => None,
-			};
-			// The desktop ScreenSaver inhibit is a best-effort supplement (it
-			// only keeps an attached display awake). On headless/SSH sessions it
-			// is unavailable, and propagating that failure would drop the login1
-			// inhibitor acquired above during unwinding — leaving the caller
-			// with no sleep prevention at all. Degrade to login1-only.
-			let screensaver_cookie = if display {
-				match Self::start_screensaver(reason) {
-					Ok(cookie) => Some(cookie),
-					Err(error) => {
-						debug!("Unable to acquire ScreenSaver display inhibitor: {error}");
-						None
-					},
-				}
-			} else {
-				None
-			};
-			Ok(Self { login1_inhibitor, screensaver_cookie })
+			block_on(async {
+				let login1_inhibitor = match what {
+					Some(what) => Some(Self::start_login1(what, reason).await?),
+					None => None,
+				};
+				let screensaver = if display {
+					match Self::start_screensaver(reason).await {
+						Ok(inhibitor) => Some(inhibitor),
+						Err(error) => {
+							debug!("Unable to acquire ScreenSaver display inhibitor: {error}");
+							None
+						},
+					}
+				} else {
+					None
+				};
+				Ok(Self { login1_inhibitor, screensaver })
+			})
 		}
 
-		fn start_login1(what: &str, reason: &str) -> Result<OwnedFd> {
-			let mut system_bus = SYSTEM_BUS.lock();
-			// Connect only when the cache is empty: `get_or_insert` would open and
-			// drop a fresh connection on every acquisition.
-			let connection = match &mut *system_bus {
-				Some(connection) => connection,
-				slot => slot.insert(Connection::system().map_err(|error| {
-					// An absent bus socket means this host has no D-Bus at all
-					// (headless container). Tag it with a stable code so callers
-					// can tell "no backend" apart from a bus that exists but
-					// refuses or rejects us, which stays a plain failure.
-					let absent = matches!(
-						&error,
-						zbus::Error::Connection(source, _) | zbus::Error::InputOutput(source)
-							if source.kind() == std::io::ErrorKind::NotFound
-					);
-					let code = if absent {
-						format!("{POWER_BACKEND_UNAVAILABLE_CODE}: ")
-					} else {
-						String::new()
-					};
-					Error::from_reason(format!("{code}Unable to connect to the system bus: {error}"))
-				})?),
-			};
-			let reply = match connection.call_method(
+		async fn start_login1(what: &str, reason: &str) -> Result<OwnedFd> {
+			let connection = bounded(async {
+				let mut bus = SYSTEM_BUS.lock().await;
+				if bus.is_none() {
+					*bus = Some(Connection::system().await?);
+				}
+				Ok(bus.as_ref().expect("system bus just initialized").clone())
+			})
+			.await
+			.map_err(|error| {
+				let absent = matches!(
+					&error,
+					zbus::Error::Connection(source, _) | zbus::Error::InputOutput(source)
+						if source.kind() == std::io::ErrorKind::NotFound
+				);
+				let code = if absent {
+					format!("{POWER_BACKEND_UNAVAILABLE_CODE}: ")
+				} else {
+					String::new()
+				};
+				Error::from_reason(format!("{code}Unable to connect to the system bus: {error}"))
+			})?;
+			let reply = match bounded(connection.call_method(
 				Some(LOGIN1_DESTINATION),
 				LOGIN1_PATH,
 				Some(LOGIN1_MANAGER),
 				"Inhibit",
 				&(what, INHIBIT_WHO, reason, INHIBIT_MODE),
-			) {
+			))
+			.await
+			{
 				Ok(reply) => reply,
 				Err(error) => {
-					*system_bus = None;
+					if let Ok(mut bus) = SYSTEM_BUS.try_lock() {
+						*bus = None;
+					}
 					return Err(Error::from_reason(format!("login1 Inhibit failed: {error}")));
 				},
 			};
@@ -292,61 +301,47 @@ mod platform {
 			})
 		}
 
-		fn start_screensaver(reason: &str) -> Result<u32> {
-			let mut session_bus = SESSION_BUS.lock();
-			let connection = match &mut *session_bus {
-				Some(connection) => connection,
-				slot => slot.insert(Connection::session().map_err(|error| {
-					Error::from_reason(format!("Unable to connect to the session bus: {error}"))
-				})?),
-			};
-			let reply = match connection.call_method(
+		async fn start_screensaver(reason: &str) -> Result<(Connection, u32)> {
+			let connection = bounded(Connection::session()).await.map_err(|error| {
+				Error::from_reason(format!("Unable to connect to the session bus: {error}"))
+			})?;
+			let cookie = bounded(connection.call_method(
 				Some(SCREENSAVER_DESTINATION),
 				SCREENSAVER_PATH,
 				Some(SCREENSAVER_INTERFACE),
 				"Inhibit",
 				&(INHIBIT_WHO, reason),
-			) {
-				Ok(reply) => reply,
+			))
+			.await
+			.and_then(|reply| reply.body().deserialize::<u32>());
+			match cookie {
+				Ok(cookie) => Ok((connection, cookie)),
 				Err(error) => {
-					// A method error does not invalidate the shared transport,
-					// and dropping it here would orphan every other session's
-					// ScreenSaver cookie (the service releases inhibitors when
-					// the connection closes). Leave the connection in place;
-					// only the connection-acquisition failure above leaves it
-					// unset for the next acquisition to reconnect.
-					return Err(Error::from_reason(format!("ScreenSaver Inhibit failed: {error}")));
+					let _ = bounded(connection.close()).await;
+					Err(Error::from_reason(format!("ScreenSaver Inhibit failed: {error}")))
 				},
-			};
-			reply.body().deserialize::<u32>().map_err(|error| {
-				Error::from_reason(format!("Invalid ScreenSaver inhibitor response: {error}"))
-			})
+			}
 		}
 
+		// Explicit stop runs in a native task. There is deliberately no
+		// Drop -> stop path: a JS finalizer must never wait for UnInhibit.
 		pub fn stop(&mut self) {
 			self.login1_inhibitor.take();
-			let Some(cookie) = self.screensaver_cookie.take() else {
+			let Some((connection, cookie)) = self.screensaver.take() else {
 				return;
 			};
-			let mut session_bus = SESSION_BUS.lock();
-			let Some(connection) = session_bus.as_mut() else {
-				return;
-			};
-			// Best-effort release: ignore errors so a failed UnInhibit never
-			// drops the shared transport out from under other sessions' cookies.
-			let _ = connection.call_method(
-				Some(SCREENSAVER_DESTINATION),
-				SCREENSAVER_PATH,
-				Some(SCREENSAVER_INTERFACE),
-				"UnInhibit",
-				&(cookie,),
-			);
-		}
-	}
-
-	impl Drop for AssertionInner {
-		fn drop(&mut self) {
-			self.stop();
+			block_on(async {
+				let _ = bounded(connection.call_method(
+					Some(SCREENSAVER_DESTINATION),
+					SCREENSAVER_PATH,
+					Some(SCREENSAVER_INTERFACE),
+					"UnInhibit",
+					&(cookie,),
+				))
+				.await;
+				// Also releases an unacknowledged cookie after a timeout.
+				let _ = bounded(connection.close()).await;
+			});
 		}
 	}
 }
@@ -431,15 +426,73 @@ mod platform {
 #[napi(js_name = "PowerAssertion")]
 pub struct PowerAssertion {
 	#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-	inners: Vec<platform::AssertionInner>,
+	inners:       Vec<platform::AssertionInner>,
+	// Keep the unsupported no-op handle non-zero-sized: napi's generated ZST
+	// replacement allocation is not a Box<Self> and cannot be reclaimed as one.
+	#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+	_placeholder: u8,
+}
+
+/// Keep platform resources in Rust ownership until JS has accepted an empty
+/// class instance. napi class conversion can fail after consuming its Box;
+/// a failed handoff must not strand an acquired inhibitor in that allocation.
+pub struct AcquiredPowerAssertion(PowerAssertion);
+
+impl napi::bindgen_prelude::TypeName for AcquiredPowerAssertion {
+	fn type_name() -> &'static str {
+		<PowerAssertion as napi::bindgen_prelude::TypeName>::type_name()
+	}
+
+	fn value_type() -> napi::ValueType {
+		<PowerAssertion as napi::bindgen_prelude::TypeName>::value_type()
+	}
+}
+
+impl napi::bindgen_prelude::ToNapiValue for AcquiredPowerAssertion {
+	unsafe fn to_napi_value(
+		env: napi::sys::napi_env,
+		owned: Self,
+	) -> napi::Result<napi::sys::napi_value> {
+		let empty = PowerAssertion {
+			#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+			inners: Vec::new(),
+			#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+			_placeholder: 0,
+		};
+		let env = napi::Env::from_raw(env);
+		let mut instance =
+			<PowerAssertion as napi::bindgen_prelude::JavaScriptClassExt>::into_instance(empty, &env)?;
+		// The generated typed instance is fresh and not yet exposed to JS.
+		// Move resources only after every fallible construction step; there
+		// is no second raw unwrap or pointer-ownership guess in this handoff.
+		*instance = owned.0;
+		Ok(instance.value)
+	}
 }
 
 #[napi]
 impl PowerAssertion {
-	/// Acquire a power assertion. Unsupported platforms return a no-op handle
-	/// so callers can stay cross-platform.
-	#[napi(factory)]
-	pub fn start(options: Option<PowerAssertionOptions>) -> napi::Result<Self> {
+	/// Acquire off the JavaScript thread. Resolves to the owned handle;
+	/// unsupported platforms resolve to a no-op handle.
+	#[napi(ts_return_type = "Promise<PowerAssertion>")]
+	pub fn start(options: Option<PowerAssertionOptions>) -> task::Promise<AcquiredPowerAssertion> {
+		task::blocking("power.start", (), move |_| Self::acquire(options).map(AcquiredPowerAssertion))
+	}
+
+	/// Release off the JavaScript thread. Ownership is moved before the task
+	/// is queued, so concurrent/repeated stop calls cannot release twice.
+	#[napi(ts_return_type = "Promise<void>")]
+	pub fn stop(&mut self) -> task::Promise<()> {
+		#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+		let mut owned = Self { inners: std::mem::take(&mut self.inners) };
+		#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+		let mut owned = Self { _placeholder: 0 };
+		task::blocking("power.stop", (), move |_| owned.release())
+	}
+}
+
+impl PowerAssertion {
+	fn acquire(options: Option<PowerAssertionOptions>) -> napi::Result<Self> {
 		let reason = options
 			.as_ref()
 			.and_then(|value| value.reason.as_deref())
@@ -510,15 +563,12 @@ impl PowerAssertion {
 		#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 		{
 			let _ = (reason, effective_idle, system, user, display);
-			Ok(Self {})
+			Ok(Self { _placeholder: 0 })
 		}
 	}
 
-	/// Release every assertion held by this handle. Safe to call multiple
-	/// times; subsequent calls are a no-op.
-	#[napi]
 	#[allow(clippy::missing_const_for_fn, reason = "not const on supported platforms")]
-	pub fn stop(&mut self) -> napi::Result<()> {
+	fn release(&mut self) -> napi::Result<()> {
 		#[cfg(target_os = "macos")]
 		{
 			let mut first_err: Option<napi::Error> = None;

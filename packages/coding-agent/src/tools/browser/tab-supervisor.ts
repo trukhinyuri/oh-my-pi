@@ -1,6 +1,7 @@
 import {
 	getProjectDir,
 	getPuppeteerDir,
+	isRecord,
 	logger,
 	postmortem,
 	Snowflake,
@@ -12,6 +13,7 @@ import type { CDPSession, Page, Target } from "puppeteer-core";
 import { callSessionTool } from "../../eval/js/tool-bridge";
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
 import { webpExclusionForModel } from "@oh-my-pi/pi-tui/chat/image-loading";
+import { type BlockerRecord, inspectToolBlocker } from "../blocker";
 import type { ToolSession } from "../index";
 import { expandPath } from "../path-utils";
 import { CELL_BUDGET_SLACK_MS } from "../run-scope";
@@ -85,6 +87,7 @@ export interface PendingRun {
 	session: ToolSession;
 	signal?: AbortSignal;
 	toolCalls: Map<string, AbortController>;
+	blocker?: BlockerRecord;
 	/**
 	 * Fires when `releaseTab` closes the tab out from under an in-flight run
 	 * (sibling `browser close --all`, session-scoped reap, etc.). Composed
@@ -147,6 +150,8 @@ export interface WorkerTabSession extends TabSessionBase<PuppeteerBrowserHandle>
 	uploadDir: string;
 	/** In flight while a worker that exited on its own is replaced; runs wait for it before driving the tab. */
 	workerRecovery?: Promise<boolean>;
+	/** A failed re-adoption Chrome forbade; keep the page/owner and retry only when explicitly used. */
+	foreignFrameRecoveryBlocked?: boolean;
 	/** `Date.now()` of the last unexpected worker exit; a second one soon after closes the tab instead. */
 	workerExitedAt?: number;
 	/** Set when a worker exited with no run in flight and the tab was reattached; the next call reports it. */
@@ -306,6 +311,14 @@ const DEBUGGER_DETACH_REFUSAL =
 	"Chrome refuses the attach while another extension's frame, such as a password manager's inline autofill menu, is open in it";
 /** Chrome's `chrome.debugger.onDetach` reason when the user pressed Cancel on its debugging bar. */
 const USER_CANCELLED_DEBUGGER = "canceled_by_user";
+const FOREIGN_FRAME_REFUSAL = /Cannot access a chrome-extension:\/\/ URL of different extension/i;
+function isForeignFrameRecoveryRefusal(tab: WorkerTabSession, error: unknown): boolean {
+	return (
+		(tab.kindTag === "relay" || tab.kindTag === "connected") &&
+		error instanceof Error &&
+		FOREIGN_FRAME_REFUSAL.test(error.message)
+	);
+}
 // Init budget for the worker that replaces one that exited on its own; adopting a live page takes well under a second.
 const WORKER_EXIT_REATTACH_TIMEOUT_MS = 10_000;
 // A replacement worker that exits on its own this soon after the previous exit closes the tab instead of looping.
@@ -334,9 +347,17 @@ class DebuggerDetachedError extends ToolError {
 		readonly when: "during" | "before",
 		/** Chrome's reason for the detach (`target_closed`, `canceled_by_user`). */
 		readonly reason: string,
+		readonly blocker?: BlockerRecord,
 	) {
 		super(message);
 	}
+}
+
+/** Keep structured worker metadata on errors as they cross the tool and eval bridges. */
+function withBlocker<T extends Error>(error: T, blocker: BlockerRecord | undefined): T {
+	if (!blocker) return error;
+	const details = "details" in error && isRecord(error.details) ? error.details : undefined;
+	return Object.assign(error, { details: { ...details, blocker: details?.blocker ?? blocker } });
 }
 const REPORTED_INIT_FAILURE = Symbol("reported-init-failure");
 
@@ -463,7 +484,43 @@ async function acquireTabImpl(
 	// one if the reattach closed it, instead of reporting a tab whose worker is gone.
 	const reattaching = awaitWorkerRecovery(name, opts, "Browser tab open aborted");
 	if (reattaching) await reattaching;
-	const existing = tabs.get(name);
+	let existing = tabs.get(name);
+	if (existing?.backend === "worker" && existing.state === "alive") {
+		const current = existing;
+		const remainingMs = Math.max(1, opts.timeoutMs - (performance.now() - startedAt));
+		const present = await raceWithTimeout(
+			untilAborted(opts.signal, () => tabTargetPresent(current)),
+			remainingMs,
+			`Timed out checking whether tab ${JSON.stringify(name)} is still open`,
+		);
+		if (tabs.get(name) !== existing || existing.state !== "alive") {
+			return await acquireTabImpl(name, browser, { ...opts, deadlineStartMs: startedAt });
+		}
+		if (present === false) {
+			// Only an explicit open replaces a page confirmed gone. A relay may hide a live
+			// target while Chrome refuses its debugger; that is not evidence of closure.
+			const needsTarget = !existing.ownsPage && opts.target === undefined;
+			if (opts.persist === undefined && existing.ownerSessionId === opts.ownerSessionId) {
+				opts = { ...opts, persist: existing.persist };
+			}
+			if (existing.browser === browser && !needsTarget) {
+				holdBrowser(browser);
+				tempHold = true;
+			}
+			try {
+				await releaseTab(name, { kill: false, timeoutMs: remainingMs });
+			} catch (error) {
+				if (tempHold) await releaseBrowser(browser, { kill: false }).catch(() => undefined);
+				throw error;
+			}
+			if (needsTarget) {
+				throw new ToolError(
+					`The borrowed page for tab ${JSON.stringify(name)} is no longer available. Select an explicit target to open a different page.`,
+				);
+			}
+			existing = undefined;
+		}
+	}
 	if (existing) {
 		if (existing.browser === browser && existing.state === "alive") {
 			const requestedCmuxSurface = "client" in browser ? (opts.cmuxSurface ?? browser.surface) : undefined;
@@ -744,8 +801,11 @@ async function navigateOpenedTab(
 			tabs.get(name)?.state !== "alive"
 		)
 			throw error;
-		throw new ToolError(
-			`${error.message}\nTab ${JSON.stringify(name)} stays open on what loaded; reach it with browser.tab(${JSON.stringify(name)}).`,
+		throw Object.assign(
+			new ToolError(
+				`${error.message}\nTab ${JSON.stringify(name)} stays open on what loaded; reach it with browser.tab(${JSON.stringify(name)}).`,
+			),
+			"details" in error ? { details: error.details } : {},
 		);
 	}
 	// An abort that lands as the navigation completes still cancels the open.
@@ -1335,7 +1395,7 @@ async function runInTabWithSnapshot(
 						: `${error.message}. The user cancelled Chrome's debugging bar${landed}. omp released the tab; the relay hides it until its URL changes, so navigate it in Chrome, then open it again`;
 					if (tabs.get(name) === tab && tab.state === "alive") await forceKillTab(name, cancelled);
 					if (opts.signal?.aborted) throw new ToolAbortError();
-					throw new ToolError(cancelled);
+					throw withBlocker(new ToolError(cancelled), error.blocker);
 				}
 				// Re-adopt the same Chrome tab on a new worker. No `recover` pass: the page is healthy, and stopping
 				// its loading would cancel a navigation the call itself started. Chrome reports the same reason when the
@@ -1343,7 +1403,7 @@ async function runInTabWithSnapshot(
 				const detached = `${error.message}. ${DEBUGGER_DETACH_CAUSE}${landed}`;
 				const lost = tab.ownsPage
 					? `${error.message}${landed}. omp could not reattach to the tab it had opened, so it tried to close it: either the tab had closed, or ${DEBUGGER_DETACH_REFUSAL}. Open a new tab to continue; if another extension's frame was the cause, it can detach omp there again`
-					: `${error.message}${landed}. omp could not reattach to the tab, so it was released: either the tab was closed, or ${DEBUGGER_DETACH_REFUSAL}. If the tab is still open, open it again once that frame is gone; if Chrome refused the attach, the relay hides the tab until its URL changes, so navigate it in Chrome first`;
+					: `${error.message}${landed}. omp could not reattach to the tab, so it was released: either the tab was closed, or ${DEBUGGER_DETACH_REFUSAL}. If the tab is still open, close that menu and open the tab again; the relay retries automatically without navigation`;
 				const reattached = await recoverWorkerTab(tab, name, opts.timeoutMs, lost, {
 					recover: false,
 					failedReason: lost,
@@ -1351,19 +1411,25 @@ async function runInTabWithSnapshot(
 				});
 				// A cancel that landed while the tab was re-adopted wins over the detach report and the retry.
 				if (opts.signal?.aborted) throw new ToolAbortError();
-				if (!reattached) throw new ToolError(lost);
+				if (!reattached) throw withBlocker(new ToolError(lost), error.blocker);
 				if (error.when === "during" || opts.readopted) {
-					throw new DebuggerReattachedError(
-						`${detached}. omp reattached to the same tab on a new worker without reloading it, so the next call works; check the page before repeating this one. ${WORKER_RESETS}.`,
-						error.when,
+					throw withBlocker(
+						new DebuggerReattachedError(
+							`${detached}. omp reattached to the same tab on a new worker without reloading it, so the next call works; check the page before repeating this one. ${WORKER_RESETS}.`,
+							error.when,
+						),
+						error.blocker,
 					);
 				}
 				// Nothing ran: run the call on the new worker, within what the re-adoption left of its budget.
 				const remainingMs = Math.floor(opts.timeoutMs - (performance.now() - startedAt));
 				if (remainingMs <= 0) {
-					throw new DebuggerReattachedError(
-						`${detached}. omp reattached to the same tab on a new worker without reloading it, but that used up this call's ${opts.timeoutMs}ms budget, so the call was not run again; repeat it. ${WORKER_RESETS}.`,
-						error.when,
+					throw withBlocker(
+						new DebuggerReattachedError(
+							`${detached}. omp reattached to the same tab on a new worker without reloading it, but that used up this call's ${opts.timeoutMs}ms budget, so the call was not run again; repeat it. ${WORKER_RESETS}.`,
+							error.when,
+						),
+						error.blocker,
 					);
 				}
 				// Its pending entry must go first, or the tab reads as busy.
@@ -1411,7 +1477,7 @@ async function runInTabWithSnapshot(
 			if (tabs.get(name) === tab) await forceKillTab(name, "Browser code execution did not stop after cancellation");
 			throw new ToolAbortError();
 		}
-		throw error;
+		throw error instanceof Error ? withBlocker(error, pending.blocker) : error;
 	} finally {
 		clearTimeout(abortTimer);
 		opts.signal?.removeEventListener("abort", abort);
@@ -1451,6 +1517,15 @@ async function recoverWorkerTab(
 			signal: opts.signal,
 		});
 	} catch (recycleError) {
+		if (isForeignFrameRecoveryRefusal(tab, recycleError) && tabs.get(name) === tab && tab.state === "alive") {
+			// A Chrome permission refusal is not evidence the page is dead. Keep both its target and its owner.
+			tab.foreignFrameRecoveryBlocked = true;
+			throw new ToolError(
+				`Chrome refused to reattach to tab ${JSON.stringify(name)}: ${recycleError instanceof Error ? recycleError.message : String(recycleError)}. ` +
+					`The tab and its session ownership were kept. Close the other extension's menu, then read this same tab again. ` +
+					`Do not repeat input blindly: input sent before the failure may already have landed.`,
+			);
+		}
 		logger.warn("Failed to recycle browser tab worker; killing tab", {
 			error: recycleError instanceof Error ? recycleError.message : String(recycleError),
 		});
@@ -1698,21 +1773,40 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 		}
 	}
 	if (cleanupError) throw cleanupError;
+	if (targetCloseFailed) {
+		throw new ToolError(
+			`Could not confirm closure of tab ${JSON.stringify(name)}; its browser page may still be open`,
+		);
+	}
 	return wasAlive && tab.ownsPage && !closesPage ? "kept" : "released";
 }
 
 export async function releaseAllTabs(opts: ReleaseTabOptions = {}): Promise<number> {
 	const names = [...tabs.keys()];
 	let count = 0;
+	let failure: { error: unknown } | undefined;
 	for (const name of names) {
-		if (await releaseTab(name, opts)) count++;
+		try {
+			if (await releaseTab(name, opts)) count++;
+		} catch (error) {
+			failure ??= { error };
+		}
 	}
+	if (failure) throw failure.error;
 	return count;
 }
 
 export async function dropHeadlessTabs(): Promise<void> {
 	const names = [...tabs.values()].filter(tab => tab.kindTag === "headless").map(tab => tab.name);
-	for (const name of names) await releaseTab(name);
+	let failure: { error: unknown } | undefined;
+	for (const name of names) {
+		try {
+			await releaseTab(name);
+		} catch (error) {
+			failure ??= { error };
+		}
+	}
+	if (failure) throw failure.error;
 }
 
 /**
@@ -1736,12 +1830,18 @@ export async function releaseTabsForOwner(ownerId: string, opts: ReleaseTabOptio
 	if (!ownerId) return 0;
 	const names = [...tabs.values()].filter(tab => tab.ownerSessionId === ownerId).map(tab => tab.name);
 	let count = 0;
+	let failure: { error: unknown } | undefined;
 	for (const name of names) {
 		// Read right before `releaseTab` looks the name up, so the choice is made for the tab it releases.
 		const tab = tabs.get(name);
 		const keepPage = tab?.persist === true && tab.kindTag === "relay";
-		if (await releaseTab(name, { ...opts, keepPage })) count++;
+		try {
+			if (await releaseTab(name, { ...opts, keepPage })) count++;
+		} catch (error) {
+			failure ??= { error };
+		}
 	}
+	if (failure) throw failure.error;
 	return count;
 }
 
@@ -1770,6 +1870,22 @@ function isIdleManaged(tab: TabSession): boolean {
 		isSettleManaged(tab) ||
 		((tab.backend === "tern" || tab.backend === "webkit") && tab.state === "alive" && !tab.persist)
 	);
+}
+
+/** Authoritative target existence, including relay targets hidden from ordinary discovery. */
+async function tabTargetPresent(tab: WorkerTabSession): Promise<boolean | undefined> {
+	try {
+		const connection = browserConnection(tab.browser.browser);
+		if (tab.kindTag === "relay") {
+			const { targetInfo } = await connection.send("Target.getTargetInfo", { targetId: tab.targetId });
+			return targetInfo.targetId === tab.targetId;
+		}
+		const { targetInfos } = await connection.send("Target.getTargets");
+		return targetInfos.some(target => target.targetId === tab.targetId);
+	} catch {
+		// An unavailable connection cannot establish absence; leave the page and ownership alone.
+		return undefined;
+	}
 }
 
 /**
@@ -2188,9 +2304,11 @@ function handleTabMessage(tab: WorkerTabSession, msg: WorkerOutbound): void {
 		if (!pending) return;
 		// The run's own `finally` drops the entry: a recovery after its result still holds the tab busy.
 		if (msg.ok) {
+			msg.payload.blocker ??= pending.blocker;
 			pending.resolve(msg.payload);
 			return;
 		}
+		msg.error.blocker ??= pending.blocker;
 		pending.reject(errorFromPayload(msg.error));
 		return;
 	}
@@ -2230,9 +2348,13 @@ async function dispatchToolCall(
 		const value = await callSessionTool(msg.name, msg.args, {
 			session: pending.session,
 			signal: ctrl.signal,
-			emitStatus: () => {
-				// Status events from tool calls aren't piped back to user code yet; the worker
-				// already pushes its own helper status via the display channel.
+			emitStatus: event => {
+				if (tab.pending.get(msg.runId) !== pending || !event.blocker || pending.blocker) return;
+				pending.blocker = inspectToolBlocker({
+					toolName: msg.name,
+					isError: event.hasError === true,
+					details: event,
+				});
 			},
 		});
 		safeSend(tab, { type: "tool-reply", id: msg.id, reply: { ok: true, value } });
@@ -2255,7 +2377,17 @@ function awaitWorkerRecovery(
 	abortMessage?: string,
 ): Promise<WorkerTabSession> | undefined {
 	const recovering = tabs.get(name);
-	if (recovering?.backend !== "worker" || !recovering.workerRecovery) return undefined;
+	if (recovering?.backend !== "worker") return undefined;
+	if (recovering.foreignFrameRecoveryBlocked && !recovering.workerRecovery && recovering.pending.size === 0) {
+		if (opts.signal?.aborted) throw new ToolAbortError(abortMessage);
+		const recovery = recoverWorkerTab(recovering, name, opts.timeoutMs, "Browser tab recovery failed", {
+			recover: false,
+		}).finally(() => {
+			if (recovering.workerRecovery === recovery) recovering.workerRecovery = undefined;
+		});
+		recovering.workerRecovery = recovery;
+	}
+	if (!recovering.workerRecovery) return undefined;
 	recovering.lastActivityAt = Date.now();
 	return raceWithTimeout(
 		untilAborted(opts.signal, recovering.workerRecovery),
@@ -2355,7 +2487,12 @@ async function recycleTimedOutWorkerTab(
 	// must not restart the recycle's init budget.
 	const startedAt = performance.now();
 	const oldWorker = tab.worker;
-	await oldWorker.terminate().catch(() => undefined);
+	await oldWorker
+		.terminate()
+		.then(() => {
+			(oldWorker as ExitTrackedWorker)[kWorkerExited] = true;
+		})
+		.catch(() => undefined);
 	const browserWSEndpoint = tab.browser.wsEndpoint;
 	const payload: WorkerInitPayload = {
 		mode: "attach",
@@ -2381,6 +2518,7 @@ async function recycleTimedOutWorkerTab(
 			return false;
 		}
 		tab.worker = replacement;
+		tab.foreignFrameRecoveryBlocked = false;
 		tab.info = info;
 		tab.state = "alive";
 		attachTabWorker(tab, replacement);
@@ -2392,6 +2530,8 @@ async function recycleTimedOutWorkerTab(
 	} catch (error) {
 		await worker.terminate().catch(() => undefined);
 		if (opts.signal?.aborted) throw error;
+		// Another worker cannot bypass Chrome's refusal. Preserve it for the supervisor instead of trying inline.
+		if (isForeignFrameRecoveryRefusal(tab, error)) throw error;
 		// The page crashed again as this attach brought it back; a second attach would only revive it once more.
 		if (error instanceof RendererCrashedError) throw error;
 		// The recycle's budget is exhausted: the run caller already timed out, so a
@@ -2603,9 +2743,10 @@ function errorFromPayload(payload: RunErrorPayload): Error {
 			payload.message,
 			payload.debuggerDetached.when,
 			payload.debuggerDetached.reason,
+			payload.blocker,
 		);
 		if (payload.stack) error.stack = payload.stack;
-		return error;
+		return withBlocker(error, payload.blocker);
 	}
 	const error = payload.rendererCrashed
 		? new RendererCrashedError(payload.message)
@@ -2621,7 +2762,7 @@ function errorFromPayload(payload: RunErrorPayload): Error {
 	error.name = payload.name;
 	if (payload.stack) error.stack = payload.stack;
 	if (payload.missingPageGlobal) addPageGlobalHint(error);
-	return error;
+	return withBlocker(error, payload.blocker);
 }
 
 function logWorkerMessage(msg: Extract<WorkerOutbound, { type: "log" }>): void {

@@ -208,25 +208,6 @@ class ChromeBackedExtension {
 		);
 	}
 
-	/** The tab's URL changed in Chrome (`chrome.tabs.onUpdated`). */
-	urlChanged(url: string): void {
-		this.#relay.send(
-			JSON.stringify({
-				t: "tabUpdated",
-				tab: {
-					tabId: TAB_ID,
-					url,
-					title: "Sign in",
-					active: true,
-					discarded: false,
-					windowId: 1,
-					pinned: false,
-					groupId: -1,
-				},
-			}),
-		);
-	}
-
 	/**
 	 * Chrome ends the attachment by itself: its cross-site frames' sessions detach, the command in flight fails,
 	 * then `onDetach` fires, all before the extension handles any later request.
@@ -301,7 +282,7 @@ describe("relay tabs Chrome detaches omp from", () => {
 			{ session: tool, toolCallId: "relay-detach", signal },
 		);
 		const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
-		return { text, value: isRecord(result.details) ? result.details.value : undefined };
+		return { text, value: isRecord(result.details) ? result.details.value : undefined, details: result.details };
 	}
 
 	/** Adopt a page through the relay and leave state on it that only survives a re-adoption without reload. */
@@ -513,7 +494,11 @@ describe("relay tabs Chrome detaches omp from", () => {
 			const stalled = invoke({ action: "run", ...HANG }).catch((error: unknown) => error);
 			await evaluating;
 			await ext.chromeDetach("target_closed");
-			const failure = String(await stalled);
+			const error = await stalled;
+			expect(error).toMatchObject({
+				details: { blocker: { kind: "transport_detach", source: "protocol", retrySafe: false } },
+			});
+			const failure = String(error);
 			expect(failure).toContain("Chrome detached omp from this tab (target_closed) during this call");
 			expect(failure).toContain("password manager");
 			expect(failure).toContain("may already have landed");
@@ -585,6 +570,7 @@ describe("relay tabs Chrome detaches omp from", () => {
 			const next = await invoke(readMark);
 			expect(next.value).toBe("kept");
 			expect(next.text).toContain("Chrome had detached omp from this tab since the last call");
+			expect(next.details).not.toHaveProperty("blocker");
 		},
 		60_000,
 	);
@@ -604,6 +590,7 @@ describe("relay tabs Chrome detaches omp from", () => {
 			expect(result.text).toContain(
 				"omp reattached to the same tab on a new worker, without reloading it, and then ran this call",
 			);
+			expect(result.details).not.toHaveProperty("blocker");
 		},
 		60_000,
 	);
@@ -671,7 +658,7 @@ describe("relay tabs Chrome detaches omp from", () => {
 	);
 
 	it.skipIf(!CHROMIUM_AVAILABLE)(
-		"fails fast once Chrome refuses the re-adoption",
+		"fails fast while a foreign frame is open and reopens the same page once it closes without navigation",
 		async () => {
 			const ext = await openRelayTab();
 			ext.refuseAttach = true;
@@ -679,16 +666,22 @@ describe("relay tabs Chrome detaches omp from", () => {
 			const stalled = invoke({ action: "run", ...HANG }).catch((error: unknown) => error);
 			await evaluating;
 			await ext.chromeDetach("target_closed");
-			const failure = String(await stalled);
+			const error = await stalled;
+			expect(error).toMatchObject({ details: { blocker: { kind: "transport_detach" } } });
+			const failure = String(error);
 			expect(failure).toContain("Chrome detached omp from this tab (target_closed) during this call");
 			expect(failure).toContain("could not reattach");
 			const later = String(await invoke(readMark).catch((error: unknown) => error));
 			expect(later).toContain("could not reattach");
-			expect(later).toContain("navigate it in Chrome first");
-			// The guidance holds: once the frame is gone and the tab's URL changed, it opens again, page state intact.
+			expect(later).toContain("close that menu");
+			expect(later).toContain("without navigation");
+			// Closing the foreign frame emits no tab update or URL change.
 			ext.refuseAttach = false;
-			await page?.evaluate("location.hash = 'moved'");
-			ext.urlChanged(`${pageUrl}#moved`);
+			// Real sockets and tab workers use platform deadlines; fake timers would stall their handshake.
+			const deadline = Date.now() + 10_000;
+			while (!relay?.bridge.listTargets().some(target => target.url === pageUrl) && Date.now() < deadline)
+				await Bun.sleep(50);
+			expect(relay?.bridge.listTargets().some(target => target.url === pageUrl)).toBe(true);
 			await invoke({ action: "open", app: "relay", target: "case=", timeout: 20 });
 			expect((await invoke(readMark)).value).toBe("kept");
 		},
@@ -705,7 +698,9 @@ describe("relay tabs Chrome detaches omp from", () => {
 				const stalled = invoke({ action: "run", ...HANG }).catch((error: unknown) => error);
 				await evaluating;
 				await ext.chromeDetach("canceled_by_user");
-				const failure = String(await stalled);
+				const error = await stalled;
+				expect(error).toMatchObject({ details: { blocker: { kind: "transport_detach" } } });
+				const failure = String(error);
 				expect(failure).toContain("Chrome detached omp from this tab (canceled_by_user) during this call");
 				expect(failure).toContain("The user cancelled Chrome's debugging bar");
 				expect(failure).toContain("navigate it in Chrome, then open it again");

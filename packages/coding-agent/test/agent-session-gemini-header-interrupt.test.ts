@@ -146,7 +146,10 @@ describe("AgentSession Gemini header-runaway interrupt", () => {
 	beforeAll(async () => {
 		sharedDir = TempDir.createSync("@pi-gemini-header-interrupt-shared-");
 		authStorage = await AuthStorage.create(path.join(sharedDir.path(), "auth.db"));
-		authStorage.keys.setRuntime("openrouter", "openrouter-test-key");
+		// Direct providers: upstream e81da9ed06 makes OpenRouter's roster credential-scoped, so the
+		// registry refuses a hand-built OpenRouter model that carries no catalog binding.
+		authStorage.keys.setRuntime("google", "google-test-key");
+		authStorage.keys.setRuntime("deepseek", "deepseek-test-key");
 		modelRegistry = new ModelRegistry(authStorage);
 	});
 
@@ -166,9 +169,10 @@ describe("AgentSession Gemini header-runaway interrupt", () => {
 	function buildSession(
 		streamFn: Agent["streamFn"],
 		overrides?: Record<string, unknown>,
-		modelId = "google/gemini-3.5-flash",
+		modelId = "gemini-3.5-flash",
+		provider = "google",
 	): void {
-		const model = createMockModel({ provider: "openrouter", id: modelId }).model;
+		const model = createMockModel({ provider, id: modelId }).model;
 		const agent = new Agent({
 			getApiKey: requestedModel => `${requestedModel.provider}-test-key`,
 			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
@@ -267,6 +271,7 @@ describe("AgentSession Gemini header-runaway interrupt", () => {
 			},
 			undefined,
 			"deepseek-reasoner",
+			"deepseek",
 		);
 
 		await session?.prompt("Do the task");

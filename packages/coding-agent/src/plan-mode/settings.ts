@@ -60,3 +60,17 @@ export const cfgPlanAutosaveDir = register({
 		condition: "planAutosaveEnabled",
 	},
 });
+
+export const cfgPlanStrictReadOnly = register({
+	id: "plan.strictReadOnly",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Modes",
+		label: "Strict Read-Only Plan Mode",
+		description:
+			"Block shell, eval, and mutating execution tools while plan mode is active, allowing only read-only tools plus local:// plan writes and xd://propose",
+		condition: "planModeEnabled",
+	},
+});

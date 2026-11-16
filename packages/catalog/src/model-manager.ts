@@ -730,6 +730,10 @@ function mergeDynamicModel<TApi extends Api>(
 			return { ...previous, ...next };
 		};
 	}
+	// A row now served by a typed non-chat runner on another API (a stale chat
+	// row whose id discovery reports as an embedding/speech model) shares no
+	// limits with the old transport: discovery's unknown stays unknown.
+	const runnerMoved = modelKind(dynamicModel) !== "chat" && dynamicModel.api !== existingModel.api;
 	// Re-build from spec stage: sparse compat comes from `compatConfig` (the
 	// verbatim override vocabulary), never the resolved `compat` record. The
 	// override is transport-scoped, so a bundled row authored for one API must
@@ -763,8 +767,12 @@ function mergeDynamicModel<TApi extends Api>(
 			...(longContextCost ? { longContext: longContextCost } : {}),
 			...(timeBasedCost ? { timeBased: timeBasedCost } : {}),
 		},
-		contextWindow: preferDiscoveryLimit(dynamicModel.contextWindow, existingModel.contextWindow),
-		maxTokens: preferDiscoveryLimit(dynamicModel.maxTokens, existingModel.maxTokens),
+		contextWindow: runnerMoved
+			? dynamicModel.contextWindow
+			: preferDiscoveryLimit(dynamicModel.contextWindow, existingModel.contextWindow),
+		maxTokens: runnerMoved
+			? dynamicModel.maxTokens
+			: preferDiscoveryLimit(dynamicModel.maxTokens, existingModel.maxTokens),
 		headers: resolveHeaders
 			? undefined
 			: dynamicModel.headers

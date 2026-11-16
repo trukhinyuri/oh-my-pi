@@ -29,6 +29,7 @@ describe("commit role thinking selection", () => {
 				getApiKey: async () => "test-key",
 				getApiKeyForProvider: async () => "test-key",
 				getApiKeyWithCredentialForProvider: async () => "test-key",
+				getModelAccountIds: () => undefined,
 				authStorage,
 				resolver: () => async () => "test-key",
 			};

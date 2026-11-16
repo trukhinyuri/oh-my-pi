@@ -56,6 +56,24 @@ describe("composer startup cache", () => {
 		reader.close();
 	});
 
+	it("round-trips pinBottom true and false and defaults legacy rows to false", () => {
+		const project = path.join(root, "project");
+		const cache = ComposerCache.open(dbPath);
+		try {
+			for (const pinBottom of [true, false]) {
+				cache.writeUi(project, { ...COMPOSER_DEFAULTS, pinBottom }, {});
+				expect(cache.read(project).preferences?.pinBottom).toBe(pinBottom);
+			}
+			const { pinBottom: _omitted, ...legacy } = COMPOSER_DEFAULTS;
+			cache.writeUi(project, legacy as typeof COMPOSER_DEFAULTS, {});
+			expect(cache.read(project).preferences?.pinBottom).toBe(COMPOSER_DEFAULTS.pinBottom);
+			cache.writeUi(project, { ...COMPOSER_DEFAULTS, pinBottom: "invalid" } as never, {});
+			expect(cache.read(project).preferences).toBeUndefined();
+		} finally {
+			cache.close();
+		}
+	});
+
 	it("prefers a project's own status over the last status written elsewhere", () => {
 		const cache = ComposerCache.open(dbPath);
 		cache.writeStatus(path.join(root, "a"), statusFor(ThinkingLevel.Low));

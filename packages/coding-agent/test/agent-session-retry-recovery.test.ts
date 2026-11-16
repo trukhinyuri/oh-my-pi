@@ -9,9 +9,13 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { resolveAssistantErrorPresentation } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	assistantDiscardIdentity,
+	assistantDiscardIdentityDigest,
+} from "@oh-my-pi/pi-coding-agent/session/assistant-discard";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SILENT_ABORT_MARKER } from "@oh-my-pi/pi-coding-agent/session/messages";
-import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import type { SessionEntry, SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
@@ -225,6 +229,54 @@ describe("AgentSession retry recovery", () => {
 		return { session, sessionManager, retryEndEvents, requestedKeys };
 	}
 
+	it.each([false, true])("bounds temporary DNS recovery (exhausted: %s)", async exhausted => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic test model");
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const mock = createMockModel();
+		const requestedModels: string[] = [];
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (requestedModel, context, options) => {
+				requestedModels.push(`${requestedModel.provider}/${requestedModel.id}`);
+				mock.push(
+					exhausted || requestedModels.length === 1
+						? { throw: "getaddrinfo EAI_AGAIN api.example.test" }
+						: { content: ["Recovered after temporary DNS failure."], stopReason: "stop" },
+				);
+				return mock.stream(requestedModel, context, options);
+			},
+		});
+		const session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(tempDir.path()),
+			settings: Settings.isolated({
+				"compaction.enabled": false,
+				"retry.enabled": true,
+				"retry.baseDelayMs": 5,
+				"retry.maxRetries": 2,
+				"retry.fallbackChains": {},
+				"features.unexpectedStopDetection": "none",
+			}),
+			modelRegistry,
+		});
+		sessions.push(session);
+		const ends: AutoRetryEndEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_end") ends.push(event);
+		});
+		await session.prompt("Recover from a temporary DNS failure");
+		await session.waitForIdle();
+		expect(requestedModels).toEqual(Array(exhausted ? 3 : 2).fill(`${model.provider}/${model.id}`));
+		expect(ends).toHaveLength(1);
+		expect(ends[0]?.success).toBe(!exhausted);
+		const last = session.messages.findLast(message => message.role === "assistant");
+		expect(last?.stopReason).toBe(exhausted ? "error" : "stop");
+		if (exhausted) expect(last?.errorMessage).toContain("Retry budget exhausted");
+		else expect(last?.content).toEqual([{ type: "text", text: "Recovered after temporary DNS failure." }]);
+	});
+
 	it("waitForIdle waits for retry recovery event delivery", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
@@ -351,6 +403,156 @@ describe("AgentSession retry recovery", () => {
 			),
 		).toBe(true);
 	});
+
+	it("projects a recovery audit only at its owning boundary and never into model replay", async () => {
+		const manager = SessionManager.inMemory();
+		managers.push(manager);
+		const parentId = manager.appendMessage({ role: "user", content: "finish the request", timestamp: 1 });
+		const failed = assistantMessage({
+			stopReason: "error",
+			errorMessage: RETRIABLE_SERVER_ERROR,
+			timestamp: 2,
+		});
+		const failedId = manager.appendMessage(failed);
+		const identityDigest = assistantDiscardIdentityDigest(failed, failedId);
+		await manager.appendAssistantDiscardBoundary({
+			entryId: failedId,
+			identity: assistantDiscardIdentity(failed),
+			isCurrent: () => true,
+			canStage: () => true,
+		});
+		const boundary = manager.getEntry(manager.getLeafId()!);
+		if (boundary?.type !== "branch_summary") throw new Error("Expected committed recovery boundary");
+		const ownerDetails = structuredClone(boundary.details) as Record<string, unknown>;
+		failed.retryRecovery = retryRecovery("plain", "error; retried");
+		expect(assistantDiscardIdentityDigest(failed, failedId)).toBe(identityDigest);
+		const accepted = assistantMessage({ content: [{ type: "text", text: "finished" }], timestamp: 3 });
+		manager.appendMessage(accepted);
+
+		const modelMessages = manager.buildSessionContext().messages;
+		expect(modelMessages).toEqual([
+			expect.objectContaining({ role: "user", content: "finish the request" }),
+			accepted,
+		]);
+		expect(manager.buildSessionContext({ transcript: true }).messages).toEqual([modelMessages[0], failed, accepted]);
+		expect(manager.getEntries().filter(entry => entry.id === failedId)).toHaveLength(1);
+
+		const unrelated = assistantMessage({ ...failed, timestamp: 4 });
+		const sameParentId = manager.appendMessageToBranch(unrelated, parentId);
+		boundary.details = { ...ownerDetails, discardedEntryId: sameParentId };
+		expect(manager.buildSessionContext({ transcript: true }).messages).toEqual(modelMessages);
+		const identicalId = manager.appendMessageToBranch(structuredClone(failed), parentId);
+		boundary.details = { ...ownerDetails, discardedEntryId: identicalId };
+		expect(manager.buildSessionContext({ transcript: true }).messages).toEqual(modelMessages);
+		const unrelatedId = manager.appendMessageToBranch(unrelated, null);
+		boundary.details = { ...ownerDetails, discardedEntryId: unrelatedId };
+		expect(manager.buildSessionContext({ transcript: true }).messages).toEqual(modelMessages);
+		expect(manager.buildSessionContext().messages).toEqual(modelMessages);
+
+		boundary.details = { ...ownerDetails, discardedEntryId: "missing" };
+		expect(manager.buildSessionContext({ transcript: true }).messages).toEqual(modelMessages);
+		boundary.details = { kind: "discarded-entry-branch", discardedEntryId: failedId };
+		expect(manager.buildSessionContext({ transcript: true }).messages).toEqual(modelMessages);
+		boundary.details = ownerDetails;
+		boundary.fromExtension = true;
+		expect(manager.buildSessionContext({ transcript: true }).messages).toEqual(modelMessages);
+		boundary.fromExtension = false;
+		boundary.fromId = "wrong-parent";
+		expect(manager.buildSessionContext({ transcript: true }).messages).toEqual(modelMessages);
+		boundary.fromId = parentId;
+		const toolBearing = assistantMessage({
+			...failed,
+			content: [{ type: "toolCall", id: "forged", name: "write", arguments: {} }],
+		});
+		const toolBearingId = manager.appendMessageToBranch(toolBearing, parentId);
+		boundary.details = {
+			...ownerDetails,
+			discardedEntryId: toolBearingId,
+			discardedIdentityDigest: assistantDiscardIdentityDigest(toolBearing, toolBearingId),
+		};
+		expect(manager.buildSessionContext({ transcript: true }).messages).toEqual(modelMessages);
+		boundary.details = ownerDetails;
+		expect(manager.buildSessionContext({ transcript: true }).messages).toEqual([modelMessages[0], failed, accepted]);
+	});
+
+	for (const shape of ["large-text", "signed-reasoning"] as const) {
+		it(`keeps the owning audit after persistence normalizes ${shape}`, async () => {
+			const reasoning = {
+				type: "reasoning",
+				id: "rs-audit",
+				encrypted_content: "test-encrypted-reasoning",
+				summary: [],
+			};
+			const overrides: Partial<AssistantMessage> =
+				shape === "large-text"
+					? { content: [{ type: "text", text: "x".repeat(600_000) }] }
+					: {
+							api: "openai-responses",
+							provider: "openai",
+							model: "gpt-5.5",
+							content: [
+								{ type: "thinking", thinking: "partial plan", thinkingSignature: JSON.stringify(reasoning) },
+								{ type: "text", text: "partial answer" },
+							],
+							providerPayload: { type: "openaiResponsesHistory", items: [reasoning] },
+						};
+			const manager = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "sessions"));
+			managers.push(manager);
+			const parentId = manager.appendMessage({ role: "user", content: "finish the request", timestamp: 1 });
+			const failed = assistantMessage({
+				...overrides,
+				stopReason: "error",
+				errorMessage: RETRIABLE_SERVER_ERROR,
+				retryRecovery: retryRecovery("plain", "error; retried"),
+				timestamp: 2,
+			});
+			const failedId = manager.appendMessage(failed);
+			const digest = assistantDiscardIdentityDigest(failed, failedId);
+			await manager.appendAssistantDiscardBoundary({
+				entryId: failedId,
+				identity: assistantDiscardIdentity(failed),
+				isCurrent: () => true,
+				canStage: () => true,
+			});
+			const boundaryId = manager.getLeafId();
+			if (!boundaryId) throw new Error("Expected a committed recovery boundary");
+			manager.appendMessage(assistantMessage({ content: [{ type: "text", text: "finished" }], timestamp: 3 }));
+			const siblingId = manager.appendMessageToBranch({ ...failed }, parentId);
+			const file = manager.getSessionFile();
+			if (!file) throw new Error("Expected a persisted audit fixture");
+			await manager.close();
+
+			const reopened = await SessionManager.open(file, path.join(tempDir.path(), "sessions"), undefined, {
+				suppressBreadcrumb: true,
+			});
+			managers.push(reopened);
+			const stored = reopened.getEntry(failedId);
+			if (stored?.type !== "message" || stored.message.role !== "assistant") {
+				throw new Error("Expected the original failed audit record");
+			}
+			// Exercise the real file transform, not merely an in-memory clone.
+			expect(stored.message.content).not.toEqual(failed.content);
+			expect(assistantDiscardIdentityDigest(stored.message, failedId)).toBe(digest);
+			expect(reopened.getEntries().filter(entry => entry.id === failedId)).toHaveLength(1);
+			const transcript = reopened.buildSessionContext({ transcript: true }).messages;
+			expect(transcript).toContainEqual(stored.message);
+			expect(transcript.filter(message => message.role === "assistant" && message.retryRecovery)).toHaveLength(1);
+			const modelMessages = reopened.buildSessionContext().messages;
+			expect(modelMessages.map(message => message.role)).toEqual(["user", "assistant"]);
+			expect(modelMessages.some(message => message.role === "assistant" && message.stopReason === "error")).toBe(
+				false,
+			);
+
+			const boundary = reopened.getEntry(boundaryId);
+			if (boundary?.type !== "branch_summary") throw new Error("Expected the persisted boundary");
+			boundary.details = {
+				...(boundary.details as Record<string, unknown>),
+				discardedEntryId: siblingId,
+			};
+			expect(reopened.buildSessionContext({ transcript: true }).messages).toEqual(modelMessages);
+			expect(reopened.buildSessionContext().messages).toEqual(modelMessages);
+		});
+	}
 
 	it("waits through a local busy overlap before continuing an automatic retry", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -568,6 +770,7 @@ describe("AgentSession retry recovery", () => {
 		requestedModels: string[];
 		fallbackEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>>;
 		sessionManager: SessionManager;
+		fallbackControls: SessionEntry[];
 	}> {
 		const { primary: model, fallback: fallbackModel } = models;
 		if (!model || !fallbackModel) {
@@ -604,14 +807,24 @@ describe("AgentSession retry recovery", () => {
 		sessions.push(session);
 		mockSchedulerWaitWithClock();
 		const fallbackEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>> = [];
+		const fallbackControls: SessionEntry[] = [];
 		session.subscribe(event => {
-			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+			if (event.type === "retry_fallback_applied") {
+				fallbackEvents.push(event);
+				fallbackControls.push(
+					...structuredClone(
+						sessionManager
+							.getBranch()
+							.filter(entry => entry.type === "model_change" || entry.type === "thinking_level_change"),
+					),
+				);
+			}
 		});
 
 		await session.prompt("Trigger a socket drop");
 		await session.waitForIdle();
 		await sessionManager.flush();
-		return { primary, fallback, requestedModels, fallbackEvents, sessionManager };
+		return { primary, fallback, requestedModels, fallbackEvents, sessionManager, fallbackControls };
 	}
 
 	const droppedAfterThinking: MockResponse = {
@@ -640,26 +853,48 @@ describe("AgentSession retry recovery", () => {
 	it("retries the same model only once, then consults the fallback chain", async () => {
 		// The same-model retry is bounded to the first attempt: a second drop must
 		// fall through to the chain rather than keep retrying the primary.
-		const { primary, fallback, requestedModels, fallbackEvents } = await runFallbackChainRecovery([
-			droppedAfterThinking,
-			droppedAfterThinking,
-			{ content: ["recovered on fallback"], stopReason: "stop" },
-		]);
+		const { primary, fallback, requestedModels, fallbackEvents, sessionManager, fallbackControls } =
+			await runFallbackChainRecovery([
+				droppedAfterThinking,
+				droppedAfterThinking,
+				{ content: ["recovered on fallback"], stopReason: "stop" },
+			]);
 
 		expect(requestedModels).toEqual([primary, primary, fallback]);
 		expect(fallbackEvents).toHaveLength(1);
+		successfulAssistantEntry(sessionManager, "recovered on fallback");
+		expect(fallbackControls.length).toBeGreaterThan(0);
+		for (const entry of fallbackControls) expect(sessionManager.getEntry(entry.id)).toEqual(entry);
+		const file = sessionManager.getSessionFile();
+		if (!file) throw new Error("Expected durable fallback session");
+		const reopened = await SessionManager.open(file, path.join(tempDir.path(), "sessions"), undefined, {
+			suppressBreadcrumb: true,
+		});
+		managers.push(reopened);
+		for (const entry of fallbackControls) expect(reopened.getEntry(entry.id)).toEqual(entry);
+		successfulAssistantEntry(reopened, "recovered on fallback");
+		const transcriptErrors = reopened
+			.buildSessionContext({ transcript: true })
+			.messages.filter(message => message.role === "assistant" && message.stopReason === "error");
+		expect(transcriptErrors).toHaveLength(2);
+		expect(
+			reopened
+				.buildSessionContext()
+				.messages.some(message => message.role === "assistant" && message.stopReason === "error"),
+		).toBe(false);
 	});
 
 	it("still consults the fallback chain when no same-model retry is left", async () => {
 		// With `retry.maxRetries: 0` the first attempt is already over budget, so the
 		// chain is the only recovery: the socket-drop gate must not suppress it.
-		const { primary, fallback, requestedModels, fallbackEvents } = await runFallbackChainRecovery(
+		const { primary, fallback, requestedModels, fallbackEvents, sessionManager } = await runFallbackChainRecovery(
 			[droppedAfterThinking, { content: ["recovered on fallback"], stopReason: "stop" }],
 			0,
 		);
 
 		expect(requestedModels).toEqual([primary, fallback]);
 		expect(fallbackEvents).toHaveLength(1);
+		successfulAssistantEntry(sessionManager, "recovered on fallback");
 	});
 
 	it("keeps the immediate fallback for a socket drop with no streamed content", async () => {
@@ -708,7 +943,7 @@ describe("AgentSession retry recovery", () => {
 
 	it("still consults the fallback chain for a Codex steering rejection when no same-model retry is left", async () => {
 		// With `retry.maxRetries: 0` the chain is the only recovery left.
-		const { primary, fallback, requestedModels, fallbackEvents } = await runFallbackChainRecovery(
+		const { primary, fallback, requestedModels, fallbackEvents, sessionManager } = await runFallbackChainRecovery(
 			[steerRejectedAfterThinking, { content: ["recovered on fallback"], stopReason: "stop" }],
 			0,
 			codexModels,
@@ -716,6 +951,7 @@ describe("AgentSession retry recovery", () => {
 
 		expect(requestedModels).toEqual([primary, fallback]);
 		expect(fallbackEvents).toHaveLength(1);
+		successfulAssistantEntry(sessionManager, "recovered on fallback");
 	});
 
 	it("maps assistant error presentation for recovered, unrecovered, and silent abort turns", () => {
@@ -782,5 +1018,8 @@ describe("AgentSession retry recovery", () => {
 			role: "assistant",
 			content: [{ type: "text", text: "recovered after credential switch" }],
 		});
+		const transcript = reloadedManager.buildSessionContext({ transcript: true });
+		expect(transcript.messages.map(message => message.role)).toEqual(["user", "assistant", "assistant"]);
+		expect(transcript.messages).toContainEqual(recoveredEntry.message);
 	});
 });

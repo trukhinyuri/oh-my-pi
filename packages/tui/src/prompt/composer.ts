@@ -46,6 +46,8 @@ export interface ComposerPreferences {
 	readonly spellingTypoDetection: boolean;
 	readonly spellingAutocomplete: WordCompletionMethod;
 	readonly spellingAutocorrect: boolean;
+	/** Keep the composer dock anchored at the bottom row of the viewport across empty/short transcripts and HUD contractions. */
+	readonly pinBottom?: boolean;
 }
 
 /** Settings-schema-compatible defaults used when constructing a dependency-free composer. */
@@ -61,6 +63,7 @@ export const COMPOSER_DEFAULTS: ComposerPreferences = {
 	spellingTypoDetection: true,
 	spellingAutocomplete: "auto",
 	spellingAutocorrect: false,
+	pinBottom: false,
 };
 
 /** Welcome data that can be supplied initially or patched as startup resolves it. */
@@ -511,6 +514,12 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 		transcript.beginFrame(frame);
 		transcript.completeScrollback = this.#preferences.completeScrollback;
 		const history = this.#offerHistory(transcript, width, rows, preRoots.length + belowFloor);
+		if (transcript.isReplayPending) {
+			// Close measurement scope without painting or resetting the terminal.
+			// TUI schedules the next slice; the header and ledger still commit once.
+			transcript.renderViewport(width, 0, frame);
+			return { viewport: [], deferred: true };
+		}
 		const headerVisible = !this.#headerRetired && this.#offeredHistory?.source !== "header";
 		const headerRows = headerVisible ? this.#header.render(width) : [];
 		const before = [...headerRows, ...preRoots];
@@ -555,7 +564,15 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 		// where the screen has no slack to fill: the editor moved up, or output
 		// filled the rows back in.
 		if (fillSlack === 0) this.#billedChromeContracted = false;
-		const slack = promotedChromeContracted || this.#billedChromeContracted ? 0 : fillSlack;
+		// `pinBottom` keeps the composer dock on the bottom row across empty or
+		// short transcripts and HUD contractions (replays position themselves).
+		const slack = this.#preferences.pinBottom
+			? history?.kind === "replay"
+				? 0
+				: Math.max(0, rows - mutable.length)
+			: promotedChromeContracted || this.#billedChromeContracted
+				? 0
+				: fillSlack;
 		// Park the slack below the live rows rather than above them. Above, it
 		// splits the on-screen history from the live tail and reads as a hole
 		// punched into whatever was streaming — a table's rows included — and
@@ -956,6 +973,7 @@ export class Composer implements TerminalFrameProvider, NativeSurfaceProvider {
 		}
 		if (this.#headerReplayPending) {
 			const transcriptReplay = transcript.peekReplayBatch(width);
+			if (transcript.isReplayPending) return undefined;
 			// A replay follows a scrollback clear, so the header recomposes at
 			// the new width exactly like transcript entries do. An empty
 			// recompose (welcome unmounted after retirement) falls back to the

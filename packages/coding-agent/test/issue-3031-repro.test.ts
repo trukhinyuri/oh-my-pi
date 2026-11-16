@@ -96,8 +96,8 @@ describe("issue #3031 — mnemopi embeddings live in an isolated subprocess", ()
 	}, 10_000);
 
 	it("carries (model, cacheDir) on every embed so a respawned worker can self-init", async () => {
-		// Without this contract: after `shutdownMnemopiEmbedClient()` runs on
-		// session dispose, mnemopi still holds the cached `LocalEmbeddingModel`
+		// Without this contract: after the last session releases its embedding
+		// client lease, mnemopi still holds the cached `LocalEmbeddingModel`
 		// wrapper. The next embed re-spawns a fresh subprocess that has never
 		// seen `init`, and a bare `embed` request would trip the "embed before
 		// init" guard and break local embeddings for the rest of the process.

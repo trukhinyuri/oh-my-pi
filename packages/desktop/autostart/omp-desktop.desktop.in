@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OMP Desktop (council, background)
+Comment=Starts omp Desktop hidden at login so the council window opens instantly from the bar
+Exec=@OMP_DESKTOP@ --hidden
+Icon=/usr/share/pixmaps/chatgpt.png
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

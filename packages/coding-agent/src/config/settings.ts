@@ -55,8 +55,19 @@ import {
 } from "./registry";
 // Registers every setting before any instance is read (definitions live next to their domains).
 import "./all-settings";
-import { cfgDisabledProviders, cfgModelRoles, cfgModelRoleStorage } from "./model-settings";
+import {
+	cfgDisabledProviders,
+	cfgModelProviderOrder,
+	cfgActiveModelPreset,
+	cfgModelRoles,
+	cfgModelRoleStorage,
+	cfgRetryFallbackPolicy,
+	type ModelPresetFallbackChains,
+} from "./model-settings";
+import { getModelPreset, matchesModelPreset } from "./model-presets";
 import { cfgShellPath } from "../exec/settings";
+import { cfgRetryFallbackChains } from "../session/settings";
+import { cfgTaskAgentAdvisor, cfgTaskAgentModelOverrides } from "../task/settings";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Types
@@ -69,6 +80,62 @@ export type SettingProvenance = "env" | "runtime" | "overlay" | "project" | "glo
 export interface RawSettings {
 	[key: string]: unknown;
 }
+
+/** Lossless default settings applied to live root sessions on Yuri's fork. */
+export const YURI_LOSSLESS_DEFAULT_SETTINGS: RawSettings = {
+	skills: {
+		fullDescriptions: true,
+	},
+	tools: {
+		outputMaxColumns: 0,
+		artifactMaxBytes: 0,
+		artifactSpillThreshold: 128,
+		artifactHeadBytes: 64,
+		artifactTailBytes: 64,
+		artifactTailLines: 2000,
+	},
+	read: {
+		defaultLimit: 4000,
+		summarize: {
+			enabled: false,
+			minTotalLines: 5000,
+			unfoldUntil: 2000,
+			unfoldLimit: 5000,
+		},
+	},
+	glob: {
+		defaultLimit: 2000,
+		maxLimit: 10000,
+	},
+	grep: {
+		fileLimit: 200,
+		perFileMatches: 100,
+		singleFileMatches: 2000,
+		totalCap: 10000,
+	},
+	shellMinimizer: {
+		enabled: false,
+		maxCaptureBytes: 67_108_864,
+	},
+	async: {
+		inlineResultMaxChars: 100_000,
+	},
+	webSearch: {
+		snippetMaxChars: 0,
+	},
+	mnemopi: {
+		recallPreviewChars: 0,
+	},
+	task: {
+		upstreamOutputMaxChars: 0,
+		upstreamDependencyMaxChars: 0,
+	},
+	spotlight: {
+		experiment: {
+			enabled: false,
+		},
+	},
+};
 
 type YamlContentGeneration = {
 	kind: "content";
@@ -420,7 +487,7 @@ export function dropSettingsGroupShadows(data: RawSettings, sourcePath: string, 
 			continue;
 		}
 		if (typeof value !== "object" || value === null || Array.isArray(value)) {
-			logger.warn("Settings: ignoring project setting that would shadow a settings group", {
+			logger.debug("Settings: ignoring project setting that would shadow a settings group", {
 				setting: path,
 				source: sourcePath,
 			});
@@ -1302,7 +1369,7 @@ export class Settings {
 	 */
 	pinDefaultValue(setting: AnySetting): void {
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "pinDefaultValue", id: setting.id });
-		const value = setting.default;
+		const value = setting.protocolPinValue;
 		if (value === undefined || this.isConfigured(setting)) return;
 		this.writeValue(setting, value, "override");
 		this.#softPins.add(setting);
@@ -2231,6 +2298,33 @@ export class Settings {
 			return { entry, source };
 		}
 		return this.#parent?.getOwnedModelPreset(name);
+	}
+
+	/** A child's complete policy snapshot, read whole rather than deep-merged with its parent. */
+	#pinnedRetryFallbackPolicy(): { chains?: ModelPresetFallbackChains } | undefined {
+		const pinned = getByPath(this.#overrides, cfgRetryFallbackPolicy.segments);
+		if (isRecord(pinned)) return pinned as { chains?: ModelPresetFallbackChains };
+		return this.#parent ? this.#parent.#pinnedRetryFallbackPolicy() : undefined;
+	}
+
+	/**
+	 * Selected preset's complete policy, only while its roles/thinking/tiers still match.
+	 * Children pin this separately from the user's retry.fallbackChains; missing, malformed
+	 * or diverged presets use the original chains instead of changing startup behaviour.
+	 */
+	getRetryFallbackPolicy(): ModelPresetFallbackChains | undefined {
+		const name = cfgActiveModelPreset.get(this);
+		if (name) {
+			const lookup = getModelPreset(this, name);
+			if (lookup.kind !== "found" || !matchesModelPreset(this, lookup.preset)) return undefined;
+			return lookup.preset.fallbackChains;
+		}
+		return this.#pinnedRetryFallbackPolicy()?.chains;
+	}
+
+	/** Effective routing boundary: a preset policy replaces, never merges, the user's chains. */
+	getRetryFallbackChains(): ModelPresetFallbackChains {
+		return this.getRetryFallbackPolicy() ?? cfgRetryFallbackChains.get(this);
 	}
 
 	/**
@@ -4353,7 +4447,40 @@ export class Settings {
 
 	/** `layers` (global, project, `--config` overlay, runtime) merged in precedence order. */
 	#mergeOwnLayers(layers: OwnLayers): RawSettings {
-		let merged = this.#deepMerge(this.#deepMerge({}, layers.global), projectLayerForMerge(layers.project), {
+		const isRootLiveInstance =
+			!this.#parent &&
+			this.#configPath !== null &&
+			process.env.NODE_ENV !== "test" &&
+			process.env.BUN_ENV !== "test";
+		const baseLayer: RawSettings = isRootLiveInstance
+			? {
+					...YURI_LOSSLESS_DEFAULT_SETTINGS,
+					defaultThinkingLevel: "high",
+					modelRoles: { ...cfgModelRoles.default },
+					disabledProviders: [...cfgDisabledProviders.default],
+					modelProviderOrder: [...cfgModelProviderOrder.default],
+					retry: {
+						fallbackChains: { ...cfgRetryFallbackChains.default },
+					},
+					task: {
+						isolation: { enabled: true },
+						enableEffort: true,
+						enableLsp: true,
+						showResolvedModelBadge: true,
+						maxConcurrency: 16,
+						maxRecursionDepth: 2,
+						upstreamOutputMaxChars: 0,
+						upstreamDependencyMaxChars: 0,
+						agentModelOverrides: { ...cfgTaskAgentModelOverrides.default },
+						agentAdvisor: { ...cfgTaskAgentAdvisor.default },
+					},
+					advisor: {
+						enabled: true,
+						reviewMode: "agent-end",
+					},
+				}
+			: {};
+		let merged = this.#deepMerge(this.#deepMerge(baseLayer, layers.global), projectLayerForMerge(layers.project), {
 			arrays: "layer",
 		});
 		merged = this.#deepMerge(merged, layers.configOverlay, { arrays: "layer" });

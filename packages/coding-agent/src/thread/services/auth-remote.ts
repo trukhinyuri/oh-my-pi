@@ -21,6 +21,9 @@ import type {
 	AuthCredentialSnapshot,
 	AuthCredentialSnapshotEntry,
 	AuthCredentialStore,
+	AuthDiscoveryBinding,
+	AuthDiscoveryPublication,
+	AuthDiscoveryResolution,
 	AuthPeekOptions,
 	AuthSource,
 	AuthSourceOptions,
@@ -31,11 +34,14 @@ import type {
 	CheckCredentialsOptions,
 	ClientUsageReport,
 	ClientUsageSummary,
+	CredentialAvailability,
+	CredentialAvailabilityOptions,
 	CredentialDisabledEvent,
 	CredentialHealthResult,
 	CredentialRotation,
 	CredentialsApi,
 	DisabledCredentialSummary,
+	HasSiblingCredentialOptions,
 	HealthApi,
 	InvalidateCredentialMatchingOptions,
 	KeysApi,
@@ -217,9 +223,11 @@ function baseUrlTable(
 
 class RemoteCredentials implements CredentialsApi {
 	readonly #remote: AuthRemote;
+	readonly #availability: RemoteAuthAvailability;
 
-	constructor(remote: AuthRemote) {
+	constructor(remote: AuthRemote, availability: RemoteAuthAvailability) {
 		this.#remote = remote;
+		this.#availability = availability;
 	}
 
 	get generation(): number {
@@ -231,14 +239,18 @@ class RemoteCredentials implements CredentialsApi {
 	onDisabled(listener: (event: CredentialDisabledEvent) => void | Promise<void>): () => void {
 		return remoteUnsubscribe(this.#remote.callSync("credentials.onDisabled", listener));
 	}
-	reload(): Promise<void> {
-		return this.#remote.call("credentials.reload");
+	async reload(): Promise<void> {
+		await this.#remote.call("credentials.reload");
+		this.#availability.invalidate();
 	}
-	poll(): Promise<boolean> {
-		return this.#remote.call("credentials.poll");
+	async poll(): Promise<boolean> {
+		const changed = await this.#remote.call("credentials.poll");
+		this.#availability.invalidate();
+		return changed;
 	}
-	revalidate(): Promise<void> {
-		return this.#remote.call("credentials.revalidate");
+	async revalidate(): Promise<void> {
+		await this.#remote.call("credentials.revalidate");
+		this.#availability.invalidate();
 	}
 	get(provider: string): AuthCredential | undefined {
 		return this.#remote.callSync("credentials.get", provider);
@@ -261,20 +273,28 @@ class RemoteCredentials implements CredentialsApi {
 	getOAuth(provider: string): OAuthCredential | undefined {
 		return this.#remote.callSync("credentials.getOAuth", provider);
 	}
-	set(provider: string, credential: AuthCredentialEntry): Promise<void> {
-		return this.#remote.call("credentials.set", provider, credential);
+	async set(provider: string, credential: AuthCredentialEntry): Promise<void> {
+		await this.#remote.call("credentials.set", provider, credential);
+		this.#availability.invalidate();
 	}
-	upsert(provider: string, credential: AuthCredential): Promise<AuthCredentialSnapshotEntry[]> {
-		return this.#remote.call("credentials.upsert", provider, credential);
+	async upsert(provider: string, credential: AuthCredential): Promise<AuthCredentialSnapshotEntry[]> {
+		const entries = await this.#remote.call("credentials.upsert", provider, credential);
+		this.#availability.invalidate();
+		return entries;
 	}
-	remove(provider: string): Promise<void> {
-		return this.#remote.call("credentials.remove", provider);
+	async remove(provider: string): Promise<void> {
+		await this.#remote.call("credentials.remove", provider);
+		this.#availability.invalidate();
 	}
-	removeById(provider: string, credentialId: number): Promise<boolean> {
-		return this.#remote.call("credentials.removeById", provider, credentialId);
+	async removeById(provider: string, credentialId: number): Promise<boolean> {
+		const removed = await this.#remote.call("credentials.removeById", provider, credentialId);
+		this.#availability.invalidate();
+		return removed;
 	}
-	disable(id: number, disabledCause: string): Promise<boolean> {
-		return this.#remote.call("credentials.disable", id, disabledCause);
+	async disable(id: number, disabledCause: string): Promise<boolean> {
+		const disabled = await this.#remote.call("credentials.disable", id, disabledCause);
+		this.#availability.invalidate();
+		return disabled;
 	}
 	listDisabled(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]> {
 		return this.#remote.call("credentials.listDisabled", provider, signal);
@@ -315,6 +335,26 @@ class RemoteKeys implements KeysApi {
 	peek(provider: string, options?: AuthPeekOptions): Promise<string | undefined> {
 		return this.#remote.call("keys.peek", provider, options);
 	}
+	peekWithBinding(provider: string, options?: AuthPeekOptions): Promise<AuthDiscoveryResolution | undefined> {
+		return this.#remote.call("keys.peekWithBinding", provider, options);
+	}
+	getWithBinding(
+		provider: string,
+		sessionId?: string,
+		options?: AuthApiKeyOptions,
+	): Promise<AuthDiscoveryResolution | undefined> {
+		return this.#remote.call("keys.getWithBinding", provider, sessionId, options);
+	}
+	discoveryBinding(provider: string): AuthDiscoveryBinding | undefined {
+		return this.#availability.of(provider).discoveryBinding;
+	}
+	discoveryPublication(provider: string): AuthDiscoveryPublication | undefined {
+		return this.#availability.of(provider).discoveryPublication;
+	}
+	invalidateDiscovery(provider?: string, options?: { commandsOnly?: boolean }): void {
+		this.invalidate();
+		this.#remote.notify("keys.invalidateDiscovery", provider, options);
+	}
 	source(provider: string, options?: AuthSourceOptions): AuthSource | undefined {
 		return this.#availability.source(provider, options?.env ?? "dedicated");
 	}
@@ -344,8 +384,13 @@ class RemoteKeys implements KeysApi {
 		this.invalidate();
 		this.#remote.notify("keys.clearConfig");
 	}
-	setResolver(resolver: (config: string) => Promise<string | undefined>): void {
-		this.#remote.notify("keys.setResolver", resolver);
+	setResolver(
+		resolver: (config: string) => Promise<string | undefined>,
+		invalidate?: (config: string) => void,
+		readResolvedCommand?: (config: string) => Promise<string | undefined>,
+	): void {
+		this.invalidate();
+		this.#remote.notify("keys.setResolver", resolver, invalidate, readResolvedCommand);
 	}
 	resolver(provider: string, options?: { sessionId?: string; baseUrl?: string; modelId?: string }): ApiKeyResolver {
 		return this.#remote.callSync("keys.resolver", provider, options);
@@ -556,6 +601,9 @@ class RemoteHealth implements HealthApi {
 			baseUrls: baseUrlTable(this.#availability, baseUrlResolver),
 		});
 	}
+	availability(provider: Provider, options?: CredentialAvailabilityOptions): CredentialAvailability {
+		return this.#remote.callSync("health.availability", provider, options);
+	}
 }
 
 class RemoteLimits implements LimitsApi {
@@ -585,6 +633,13 @@ class RemoteLimits implements LimitsApi {
 		options?: InvalidateCredentialMatchingOptions,
 	): Promise<boolean> {
 		return this.#remote.call("limits.invalidateMatching", provider, apiKey, options);
+	}
+	hasSibling(
+		provider: string,
+		sessionId: string | undefined,
+		options?: HasSiblingCredentialOptions,
+	): Promise<boolean> {
+		return this.#remote.call("limits.hasSibling", provider, sessionId, options);
 	}
 }
 
@@ -656,7 +711,7 @@ export class RemoteAuthStorageBackend implements AuthStorageBackend {
 	constructor(remote: AuthRemote) {
 		this.#remote = remote;
 		const availability = new RemoteAuthAvailability(remote);
-		this.credentials = new RemoteCredentials(remote);
+		this.credentials = new RemoteCredentials(remote, availability);
 		this.keys = new RemoteKeys(remote, availability);
 		this.oauth = new RemoteOAuth(remote, availability);
 		this.sessions = new RemoteSessions(remote, availability);

@@ -1,9 +1,70 @@
 import type { Database } from "bun:sqlite";
+import * as piNativesModule from "@oh-my-pi/pi-natives";
 
 import { embeddingDim, type VecType } from "../config";
 import { closeQuietly, type DatabasePath, openDatabase } from "../db";
 
 export { cosineSimilarity } from "./vector-math";
+
+export interface BinaryVectorNativeBindings {
+	hammingDistanceBits?: (a: Uint8Array, b: Uint8Array, dimBits?: number | null) => number;
+	binaryVectorDistances?: (
+		query: Uint8Array,
+		matrix: Uint8Array,
+		stride: number,
+		count: number,
+		dimBits?: number | null,
+	) => Uint32Array;
+}
+
+const defaultNativeBindings = piNativesModule as typeof piNativesModule & BinaryVectorNativeBindings;
+let activeNativeBindings: BinaryVectorNativeBindings = defaultNativeBindings;
+let nativeHammingAvailable: boolean | null = null;
+let nativeBinaryDistancesAvailable: boolean | null = null;
+
+export function __setBinaryVectorNativeBindingsForTests(overrides?: BinaryVectorNativeBindings | null): void {
+	activeNativeBindings = overrides ?? defaultNativeBindings;
+	nativeHammingAvailable = null;
+	nativeBinaryDistancesAvailable = null;
+}
+
+export function canUseNativeHamming(): boolean {
+	if (nativeHammingAvailable !== null) {
+		return nativeHammingAvailable;
+	}
+	const fn = activeNativeBindings.hammingDistanceBits;
+	if (typeof fn !== "function") {
+		nativeHammingAvailable = false;
+		return false;
+	}
+	try {
+		const probe = new Uint8Array(1);
+		const distance = fn(probe, probe);
+		nativeHammingAvailable = typeof distance === "number" && Number.isFinite(distance);
+	} catch {
+		nativeHammingAvailable = false;
+	}
+	return nativeHammingAvailable;
+}
+
+export function canUseNativeBinaryDistances(): boolean {
+	if (nativeBinaryDistancesAvailable !== null) {
+		return nativeBinaryDistancesAvailable;
+	}
+	const fn = activeNativeBindings.binaryVectorDistances;
+	if (typeof fn !== "function") {
+		nativeBinaryDistancesAvailable = false;
+		return false;
+	}
+	try {
+		const probe = new Uint8Array(1);
+		const distances = fn(probe, probe, 1, 1);
+		nativeBinaryDistancesAvailable = distances instanceof Uint32Array && distances.length === 1;
+	} catch {
+		nativeBinaryDistancesAvailable = false;
+	}
+	return nativeBinaryDistancesAvailable;
+}
 
 export const BITS_PER_BYTE = 8;
 export const EMBEDDING_DIM = embeddingDim();
@@ -133,6 +194,13 @@ export function maximallyInformativeBinarization(embedding: readonly number[]): 
 export function hammingDistance(binaryA: Uint8Array | ArrayBuffer, binaryB: Uint8Array | ArrayBuffer): number {
 	const a = binaryA instanceof Uint8Array ? binaryA : new Uint8Array(binaryA);
 	const b = binaryB instanceof Uint8Array ? binaryB : new Uint8Array(binaryB);
+	if (canUseNativeHamming() && typeof activeNativeBindings.hammingDistanceBits === "function") {
+		try {
+			return activeNativeBindings.hammingDistanceBits(a, b);
+		} catch {
+			nativeHammingAvailable = false;
+		}
+	}
 	const shared = Math.min(a.length, b.length);
 	let distance = 0;
 	for (let i = 0; i < shared; i += 1) {
@@ -155,6 +223,18 @@ function hammingDistanceForDimension(
 	const a = binaryA instanceof Uint8Array ? binaryA : new Uint8Array(binaryA);
 	const b = binaryB instanceof Uint8Array ? binaryB : new Uint8Array(binaryB);
 	const effectiveDim = Math.max(0, Math.trunc(dim));
+	if (
+		canUseNativeHamming() &&
+		typeof activeNativeBindings.hammingDistanceBits === "function" &&
+		Number.isFinite(effectiveDim) &&
+		effectiveDim <= 0xffff_ffff
+	) {
+		try {
+			return activeNativeBindings.hammingDistanceBits(a, b, effectiveDim);
+		} catch {
+			nativeHammingAvailable = false;
+		}
+	}
 	const wholeBytes = effectiveDim >> 3;
 	let distance = 0;
 	for (let i = 0; i < wholeBytes; i += 1) {
@@ -278,6 +358,8 @@ export class BinaryVectorStore {
 export class FastBinarySearch {
 	private readonly memoryIds: string[];
 	private readonly vectors: Uint8Array[];
+	private readonly stride: number;
+	private readonly flatMatrix: Uint8Array | null;
 
 	constructor(
 		binaryVectors: ReadonlyMap<string, Uint8Array | ArrayBuffer> | Record<string, Uint8Array | ArrayBuffer>,
@@ -298,18 +380,63 @@ export class FastBinarySearch {
 				}
 			}
 		}
+		const firstStride = this.vectors[0]?.length ?? 0;
+		const uniformStride = firstStride > 0 && this.vectors.every(vec => vec.length === firstStride) ? firstStride : 0;
+		this.stride = uniformStride;
+		if (uniformStride > 0) {
+			const matrix = new Uint8Array(this.vectors.length * uniformStride);
+			for (let i = 0; i < this.vectors.length; i += 1) {
+				const vec = this.vectors[i];
+				if (vec !== undefined) {
+					matrix.set(vec, i * uniformStride);
+				}
+			}
+			this.flatMatrix = matrix;
+		} else {
+			this.flatMatrix = null;
+		}
 	}
 
 	search(queryBinary: Uint8Array | ArrayBuffer, topK = 10): BinaryVectorSearchResult[] {
 		const query = queryBinary instanceof Uint8Array ? queryBinary : new Uint8Array(queryBinary);
 		const results: BinaryVectorSearchResult[] = [];
-		for (let i = 0; i < this.vectors.length; i += 1) {
-			const distance = hammingDistance(query, this.vectors[i] ?? new Uint8Array());
-			results.push({
-				memory_id: this.memoryIds[i] ?? "",
-				distance,
-				score: informationTheoreticScore(distance),
-			});
+		let usedNativeBatch = false;
+		if (
+			this.flatMatrix !== null &&
+			query.length === this.stride &&
+			canUseNativeBinaryDistances() &&
+			typeof activeNativeBindings.binaryVectorDistances === "function"
+		) {
+			try {
+				const distances = activeNativeBindings.binaryVectorDistances(
+					query,
+					this.flatMatrix,
+					this.stride,
+					this.vectors.length,
+				);
+				for (let i = 0; i < this.vectors.length; i += 1) {
+					const distance = distances[i] ?? 0;
+					results.push({
+						memory_id: this.memoryIds[i] ?? "",
+						distance,
+						score: informationTheoreticScore(distance),
+					});
+				}
+				usedNativeBatch = true;
+			} catch {
+				nativeBinaryDistancesAvailable = false;
+				results.length = 0;
+			}
+		}
+		if (!usedNativeBatch) {
+			for (let i = 0; i < this.vectors.length; i += 1) {
+				const distance = hammingDistance(query, this.vectors[i] ?? new Uint8Array());
+				results.push({
+					memory_id: this.memoryIds[i] ?? "",
+					distance,
+					score: informationTheoreticScore(distance),
+				});
+			}
 		}
 		results.sort((a, b) => a.distance - b.distance || a.memory_id.localeCompare(b.memory_id));
 		return results.slice(0, Math.max(0, Math.trunc(topK)));

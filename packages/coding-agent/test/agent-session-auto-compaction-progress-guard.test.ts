@@ -765,7 +765,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 		});
 	});
 
-	it("restores the persisted overflow error when compaction skips without committing", async () => {
+	it("preserves the failed turn identity throughout a skipped recovery compaction", async () => {
 		// `#runAutoCompaction` returning COMPACTION_CHECK_NONE without writing a
 		// compaction summary (no available model, hook cancel, compaction error)
 		// MUST NOT erase the user-visible assistant error: the transcript would
@@ -775,8 +775,16 @@ describe("AgentSession auto-compaction progress guard", () => {
 		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
 		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
 
+		let stagedLiveRetained = false;
+		let stagedEntryId: string | undefined;
 		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
 		session.subscribe(event => {
+			if (event.type === "auto_compaction_start") {
+				stagedLiveRetained = session.agent.state.messages.includes(assistantMsg);
+				stagedEntryId = sessionManager
+					.getBranch()
+					.find(entry => entry.type === "message" && entry.message === assistantMsg)?.id;
+			}
 			if (event.type === "auto_compaction_end") onCompactionDone();
 		});
 
@@ -789,6 +797,13 @@ describe("AgentSession auto-compaction progress guard", () => {
 
 		expect(promptSpy).not.toHaveBeenCalled();
 		expect(continueSpy).not.toHaveBeenCalled();
+		expect(stagedLiveRetained).toBe(true);
+		if (stagedEntryId === undefined) throw new Error("Expected a staged failed-turn journal entry");
+		const physical = sessionManager
+			.getEntries()
+			.filter(entry => entry.type === "message" && entry.message === assistantMsg);
+		expect(physical).toHaveLength(1);
+		expect(physical[0]?.id).toBe(stagedEntryId);
 		expect(sessionManager.getBranch()).toContainEqual(
 			expect.objectContaining({
 				type: "message",
@@ -833,10 +848,10 @@ describe("AgentSession auto-compaction progress guard", () => {
 		);
 	});
 
-	it("restores the persisted overflow error when no-op recovery blocks automatic continuation", async () => {
+	it("retains the persisted overflow error when no-op recovery blocks automatic continuation", async () => {
 		// A no-preparation overflow recovery returns the blocked-continuation result
 		// to prevent a no-op compaction loop, but it has not written a compaction
-		// summary. The failed assistant must be restored so the transcript keeps the
+		// summary. The failed assistant remains intact so the transcript keeps the
 		// error that explains why the turn stopped.
 		vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
 		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
@@ -868,9 +883,9 @@ describe("AgentSession auto-compaction progress guard", () => {
 		);
 	});
 
-	it("restores the persisted overflow error before draining queued no-op recovery", async () => {
+	it("retains the persisted overflow error while draining queued no-op recovery", async () => {
 		// A queued user turn still deserves a follow-up, but no-op recovery has not
-		// written a compaction summary. Restore the failed assistant before the queue
+		// written a compaction summary. Keep the failed assistant while the queue
 		// drains so the transcript keeps the reason recovery stopped.
 		session.agent.followUp({
 			role: "custom",
@@ -1039,7 +1054,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 			compactHookEnabled = false;
 		});
 
-		it("keeps a truncated deliverable without compacting or retrying", async () => {
+		it("preserves a truncated deliverable and continues only the remainder without compaction", async () => {
 			// The Opus 1024-token `length` stops: output cap, not window, ran out;
 			// compacting a half-empty window only destroyed history.
 			const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext");
@@ -1053,10 +1068,164 @@ describe("AgentSession auto-compaction progress guard", () => {
 			await endTurn(truncated);
 
 			expect(handoffSpy).not.toHaveBeenCalled();
-			expect(continueSpy).not.toHaveBeenCalled();
+			expect(continueSpy).toHaveBeenCalledTimes(1);
 			expect(warnings.some(message => /output limit/.test(message))).toBe(true);
-			expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "message", message: truncated });
+			expect(sessionManager.getBranch()).toContainEqual(
+				expect.objectContaining({ type: "message", message: truncated }),
+			);
+			expect(session.agent.state.messages.at(-1)).toMatchObject({
+				role: "developer",
+				content: [{ type: "text", text: expect.stringContaining("Continue only the remaining") }],
+			});
 			expect(session.agent.state.messages).toContain(truncated);
+		});
+
+		it("retains an incomplete failure after repeated identical capped output", async () => {
+			const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+			const first = lengthStop([{ type: "text", text: "unchanged prefix" }]);
+			await endTurn(first);
+			for (let i = 0; i < INCOMPLETE_RECOVERY_MAX_RETRIES; i++) {
+				await endTurn({
+					...lengthStop([{ type: "text", text: "unchanged prefix" }]),
+					timestamp: first.timestamp + i + 1,
+				});
+			}
+			expect(continueSpy).toHaveBeenCalledTimes(INCOMPLETE_RECOVERY_MAX_RETRIES);
+			expect(session.getLastAssistantMessage()).toMatchObject({
+				stopReason: "error",
+				errorMessage: expect.stringContaining("incomplete"),
+			});
+			expect(sessionManager.getBranch()).toContainEqual(
+				expect.objectContaining({ type: "message", message: first }),
+			);
+		});
+
+		it("bounds changing output bursts, retains a long prefix, and prints it with incomplete status", async () => {
+			const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+			const prefix = "valid-prefix-".repeat(4096);
+			const start = Date.now();
+			for (let index = 0; index <= INCOMPLETE_RECOVERY_MAX_RETRIES; index++) {
+				await endTurn({
+					...lengthStop([{ type: "text", text: index === 0 ? prefix : `different section ${index}` }]),
+					timestamp: start + index,
+				});
+			}
+			expect(continueSpy).toHaveBeenCalledTimes(INCOMPLETE_RECOVERY_MAX_RETRIES);
+			const outcome = session.getLastAssistantMessage()!;
+			expect(outcome.stopReason).toBe("error");
+			expect(outcome.content).toContainEqual({ type: "text", text: prefix });
+			expect(outcome.content).toContainEqual({
+				type: "text",
+				text: `different section ${INCOMPLETE_RECOVERY_MAX_RETRIES}`,
+			});
+			vi.spyOn(session.agent, "prompt").mockResolvedValue();
+			vi.spyOn(telemetryExport, "flushTelemetryExport").mockResolvedValue();
+			const stdout: string[] = [];
+			vi.spyOn(process.stdout, "write").mockImplementation((...args: unknown[]) => {
+				if (typeof args[0] === "string") stdout.push(args[0]);
+				const callback = args.at(-1);
+				if (typeof callback === "function") callback();
+				return true;
+			});
+			const exitCode = await runPrintMode(session, { mode: "text", initialMessage: "continue explicitly" });
+			expect(exitCode).toBe(1);
+			expect(stdout.join("")).toContain(prefix);
+		});
+
+		it("does not manufacture a paused error while inspecting old output at prompt time", async () => {
+			const old = lengthStop([{ type: "text", text: "old retained prefix" }]);
+			sessionManager.appendMessage(old);
+			session.agent.appendMessage(old);
+			const notices: string[] = [];
+			session.subscribe(event => {
+				if (event.type === "notice") notices.push(event.message);
+			});
+			const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+			vi.spyOn(session.agent, "prompt").mockResolvedValue();
+			await session.prompt("A new user request");
+			expect(continueSpy).not.toHaveBeenCalled();
+			expect(notices.some(message => message.includes("automatic continuation is paused"))).toBe(false);
+			expect(session.getLastAssistantMessage()?.stopReason).not.toBe("error");
+			expect(session.agent.state.messages).toContain(old);
+		});
+
+		it("does not restart an explicit aborted delivery", async () => {
+			const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+			await endTurn({ ...lengthStop([{ type: "text", text: "partial before user pause" }]), stopReason: "aborted" });
+			expect(continueSpy).not.toHaveBeenCalled();
+		});
+
+		it.each(["setting", "goal"] as const)("honors an explicit %s pause without discarding the prefix", async kind => {
+			const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+			if (kind === "setting") {
+				// createTestSession seeds a runtime override; a global set is
+				// shadowed by it and would leave automatic continuation enabled.
+				cfgCompactionAutoContinue.override(session.settings, false);
+				expect(cfgCompactionAutoContinue.get(session.settings)).toBe(false);
+			} else {
+				activateOngoingGoal("paused-delivery");
+				const state = session.getGoalModeState()!;
+				session.setGoalModeState({ ...state, goal: { ...state.goal, status: "paused" } });
+			}
+			const prefix = lengthStop([{ type: "text", text: "keep this incomplete prefix" }]);
+			await endTurn(prefix);
+			expect(continueSpy).not.toHaveBeenCalled();
+			expect(session.agent.state.messages).toContain(prefix);
+			expect(session.getLastAssistantMessage()).toMatchObject({
+				stopReason: "error",
+				errorMessage: expect.stringContaining("paused"),
+			});
+		});
+
+		it("continues distinct chunks without dropping earlier deliverable text", async () => {
+			const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+			const first = lengthStop([{ type: "text", text: "first section" }]);
+			const second = { ...lengthStop([{ type: "text", text: "second section" }]), timestamp: first.timestamp + 1 };
+			await endTurn(first);
+			await endTurn(second);
+			expect(continueSpy).toHaveBeenCalledTimes(2);
+			expect(session.agent.state.messages).toContain(first);
+			expect(session.agent.state.messages).toContain(second);
+			const final = {
+				...lengthStop([{ type: "text", text: "final section" }]),
+				stopReason: "stop" as const,
+				timestamp: first.timestamp + 2,
+			};
+			await endTurn(final);
+			expect(session.getLastAssistantMessage()?.content).toEqual([
+				{ type: "text", text: "first section" },
+				{ type: "text", text: "second section" },
+				{ type: "text", text: "final section" },
+			]);
+		});
+
+		it("lets queued user steering replace generated continuation", async () => {
+			let queued = true;
+			const steer = {
+				role: "user" as const,
+				content: "Pause the previous delivery; answer this instead.",
+				timestamp: Date.now(),
+			};
+			vi.spyOn(session.agent, "hasQueuedMessages").mockImplementation(() => queued);
+			const continueSpy = vi.spyOn(session.agent, "continue").mockImplementation(async () => {
+				// A real continue dequeues its input. Keeping the mock queue
+				// permanently nonempty makes the native idle drain run forever.
+				queued = false;
+				session.agent.appendMessage(steer);
+				sessionManager.appendMessage(steer);
+			});
+			const prefix = lengthStop([{ type: "text", text: "preserved prefix" }]);
+			await endTurn(prefix);
+			expect(continueSpy).toHaveBeenCalledTimes(1);
+			expect(session.agent.state.messages.at(-1)).toEqual(steer);
+			expect(
+				session.agent.state.messages.some(
+					message =>
+						message.role === "developer" &&
+						JSON.stringify(message.content).includes("Continue only the remaining"),
+				),
+			).toBe(false);
+			expect(session.agent.state.messages).toContain(prefix);
 		});
 
 		it("retries a reasoning-only turn without compacting, telling the model its reasoning was discarded", async () => {
@@ -1128,8 +1297,10 @@ describe("AgentSession auto-compaction progress guard", () => {
 				await endTurn(truncated);
 
 				expect(handoffSpy).not.toHaveBeenCalled();
-				expect(continueSpy).not.toHaveBeenCalled();
-				expect(sessionManager.getBranch().at(-1)).toMatchObject({ type: "message", message: truncated });
+				expect(continueSpy).toHaveBeenCalledTimes(1);
+				expect(sessionManager.getBranch()).toContainEqual(
+					expect.objectContaining({ type: "message", message: truncated }),
+				);
 				expect(session.agent.state.messages).toContain(truncated);
 			});
 		});

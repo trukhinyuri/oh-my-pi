@@ -22,8 +22,9 @@ import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type { Api, completeSimple, ImageContent, Model, TextContent } from "@oh-my-pi/pi-ai";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { logger, prompt, toError } from "@oh-my-pi/pi-utils";
+import { createAuxiliaryRequestPolicy } from "../auto-thinking/completion";
 import { extractTextContent } from "../commit/utils";
-import type { ModelRegistry } from "../config/model-registry";
+import { ModelRegistry } from "../config/model-registry";
 import { expandRoleAlias, getModelMatchPreferences, resolveModelFromString } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { type LocalProtocolOptions, resolveLocalRoot } from "../internal-urls";
@@ -160,24 +161,35 @@ async function describeImage(
 ): Promise<string | null> {
 	if (deps.costGate?.check()) return null;
 	try {
-		const response = await instrumentedCompleteSimple(
-			visionModel,
-			{
-				systemPrompt: [prompt.render(describeSystemPrompt)],
-				messages: [
-					{
-						role: "user",
-						content: [
-							{ type: "image", data: image.data, mimeType: image.mimeType },
-							{ type: "text", text: prompt.render(describeUserPrompt) },
-						],
-						timestamp: Date.now(),
-					},
-				],
-			},
-			{ apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId), signal },
-			{ telemetry, oneshotKind: ONESHOT_KIND, completeImpl: deps.completeImpl },
-		);
+		const context = {
+			systemPrompt: [prompt.render(describeSystemPrompt)],
+			messages: [
+				{
+					role: "user" as const,
+					content: [
+						{ type: "image" as const, data: image.data, mimeType: image.mimeType },
+						{ type: "text" as const, text: prompt.render(describeUserPrompt) },
+					],
+					timestamp: Date.now(),
+				},
+			],
+		};
+		// Under a model-execution scope the request is admitted as the `vision` role; a refusal returns null.
+		const baseOptions = { apiKey: deps.modelRegistry.resolver(visionModel, deps.sessionId), signal };
+		const requestOptions =
+			deps.modelRegistry instanceof ModelRegistry
+				? await createAuxiliaryRequestPolicy({
+						registry: deps.modelRegistry,
+						settings: deps.settings,
+						role: "vision",
+						effort: "clamp",
+					})(visionModel, context, baseOptions)
+				: baseOptions;
+		const response = await instrumentedCompleteSimple(visionModel, context, requestOptions, {
+			telemetry,
+			oneshotKind: ONESHOT_KIND,
+			completeImpl: deps.completeImpl,
+		});
 		deps.costGate?.record(response.usage.cost.total);
 		if (response.stopReason === "error" || response.stopReason === "aborted") {
 			logger.warn("image attachment description did not complete", {

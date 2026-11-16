@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { buildNonInteractiveEnv, NON_INTERACTIVE_ENV } from "@oh-my-pi/pi-coding-agent/exec/non-interactive-env";
+import { CHILD_RUNTIME_ENV } from "./helpers/child-runtime";
 
 describe("buildNonInteractiveEnv", () => {
 	it("defaults Windows child-process encoding to UTF-8 when inherited env is unset", () => {
@@ -165,6 +166,7 @@ it("filters expanded dotenv values while preserving matching and empty launcher 
 					NODE_ENV: "development",
 					PATH: process.env.PATH ?? "",
 					SHELL: process.env.SHELL ?? "/bin/bash",
+					...CHILD_RUNTIME_ENV,
 				},
 				stdout: "pipe",
 				stderr: "pipe",

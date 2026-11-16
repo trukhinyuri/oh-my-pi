@@ -190,7 +190,7 @@ export class TodoTracker {
 		}
 		const activeToolNames = this.#host.getActiveToolNames();
 		if (!activeToolNames.includes("todo")) {
-			logger.warn("Eager todo enforcement skipped because todo is not active", { activeToolNames });
+			logger.debug("Eager todo enforcement skipped because todo is not active", { activeToolNames });
 			return undefined;
 		}
 		const message: AgentMessage = {

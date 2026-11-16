@@ -1,7 +1,8 @@
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../config/model-registry";
-import { cfgModelRoles } from "../config/model-settings";
+import { cfgActiveModelPreset, cfgModelRoles, cfgRetryFallbackPolicy } from "../config/model-settings";
+import { getModelPresetExecutionScope } from "../config/model-preset-execution";
 import { formatModelSelectorValue, parseModelString } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { formatModelString, formatModelStringWithRouting } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
@@ -49,6 +50,8 @@ export interface RetryFallbackResolutionContext {
 	chains: RetryFallbackChains;
 	getModelRole(role: string): string | undefined;
 	modelLookup: RetryFallbackModelLookup;
+	/** Complete preset policies admit only listed targets, never an implicit role primary. */
+	fallbackTargetsOnly?: boolean;
 }
 
 /** Active retry fallback state retained until the primary can be restored. */
@@ -59,6 +62,12 @@ export interface ActiveRetryFallbackState {
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
 	lastAppliedFallbackThinkingLevel: ConfiguredThinkingLevel | undefined;
 	pinned: boolean;
+	/**
+	 * True while the usage preflight is the only reason for `pinned`: such a pin
+	 * records exhausted quota, so it lifts once the primary reports healthy again.
+	 * Any other pin (a classifier refusal) clears it and holds for the session.
+	 */
+	pinnedByUsagePreflight?: boolean;
 	/**
 	 * Set once a turn on the fallback target settles successfully. Until then the
 	 * switch is only a routing decision — nothing has been produced by the new
@@ -182,9 +191,36 @@ export function expandDefaultRetryFallbackChains(
 
 /** Resolves configured fallback chains, applying the default chain to named roles. */
 export function getRetryFallbackChains(settings: Settings): RetryFallbackChains {
-	const configuredChains = cfgRetryFallbackChains.get(settings);
+	const captured = getModelPresetExecutionScope(settings);
+	const configuredChains = captured?.active
+		? (captured.execution?.fallbackChains ?? {})
+		: settings.getRetryFallbackChains();
 	if (!configuredChains || typeof configuredChains !== "object") return {};
 	return expandDefaultRetryFallbackChains(configuredChains, Object.keys(settings.getModelRoles()));
+}
+
+/** Allowed preset targets for initial/auth/deferred resolution, or undefined for legacy routing. */
+export function getPresetRetryFallbackSelectors(
+	settings: Settings,
+	currentSelector: string,
+	currentModel: Model,
+	availableModels: readonly Model[],
+	roleHint?: string,
+): string[] | undefined {
+	if (settings.getRetryFallbackPolicy() === undefined) return undefined;
+	const context: RetryFallbackResolutionContext = {
+		chains: getRetryFallbackChains(settings),
+		fallbackTargetsOnly: true,
+		getModelRole: role => settings.getModelRole(role),
+		modelLookup: {
+			find: (provider, id) => availableModels.find(model => model.provider === provider && model.id === id),
+			hasProvider: provider => availableModels.some(model => model.provider === provider),
+		},
+	};
+	const key = resolveRetryFallbackChainKey(context, currentSelector, currentModel, roleHint);
+	return key
+		? findRetryFallbackCandidates(context, key, currentSelector, currentModel).map(candidate => candidate.raw)
+		: [];
 }
 
 /**
@@ -197,14 +233,26 @@ export interface RetryFallbackRole {
 	primary: string;
 	/** Fallback selectors walked after the primary; empty explicitly disables fallbacks. */
 	chain: string[];
+	/** Complete spawn policy (null means original retry routing); absent on older session files. */
+	policy?: RetryFallbackChains | null;
 }
 
 /** Reads the primary and chain installed for `role`, including an explicitly empty chain. */
 export function getRetryFallbackRole(settings: Settings, role: string): RetryFallbackRole | undefined {
 	const primary = settings.getModelRole(role);
-	const chain = cfgRetryFallbackChains.get(settings)[role];
+	const policy = settings.getRetryFallbackPolicy();
+	const chains = getRetryFallbackChains(settings);
+	const chain = chains[role] ?? (policy !== undefined ? (chains.default ?? []) : undefined);
 	if (!primary || !Array.isArray(chain)) return undefined;
-	return { primary, chain };
+	return {
+		primary,
+		chain,
+		...(policy !== undefined
+			? { policy }
+			: settings.hasRuntimeOverride(cfgRetryFallbackPolicy)
+				? { policy: null }
+				: {}),
+	};
 }
 
 /**
@@ -215,8 +263,11 @@ export function getRetryFallbackRole(settings: Settings, role: string): RetryFal
 export function installRetryFallbackRole(
 	settings: Settings,
 	role: string,
-	{ primary, chain }: RetryFallbackRole,
+	{ primary, chain, policy }: RetryFallbackRole,
 ): void {
+	const effectivePolicy = policy === undefined ? settings.getRetryFallbackPolicy() : (policy ?? undefined);
+	if (policy !== undefined) cfgRetryFallbackPolicy.override(settings, policy === null ? {} : { chains: policy });
+	if (effectivePolicy !== undefined || policy !== undefined) cfgActiveModelPreset.override(settings, "");
 	const modelRoles: Record<string, string> = {};
 	const existingRoles = settings.getModelRoles();
 	for (const key in existingRoles) {
@@ -225,19 +276,31 @@ export function installRetryFallbackRole(
 	}
 	modelRoles[role] = primary;
 	cfgModelRoles.override(settings, modelRoles);
+	// A preset's complete target set outranks agent model lists, auth fallback and
+	// revived synthetic roles. Do not materialize it in retry.fallbackChains.
+	if (effectivePolicy !== undefined) {
+		const allowed = new Set(Object.values(effectivePolicy).flat());
+		const scopedChain = chain.filter(selector => allowed.has(selector));
+		cfgRetryFallbackPolicy.override(settings, {
+			chains: { ...effectivePolicy, [role]: scopedChain },
+		});
+		return;
+	}
 	const fallbackChains: RetryFallbackChains = { [role]: chain };
 	const existingChains = cfgRetryFallbackChains.get(settings);
 	for (const key in existingChains) {
 		if (key !== role) fallbackChains[key] = existingChains[key];
 	}
 	cfgRetryFallbackChains.override(settings, fallbackChains);
+	// An active execution scope serves its own captured chains, not `retry.fallbackChains`.
+	getModelPresetExecutionScope(settings)?.setFallbackChain(role, chain);
 }
 
 /**
  * Catalog slice covering every provider a selector's patterns name, or
  * `undefined` when a pattern is provider-less and needs the whole catalog.
  */
-function providerScopedPool(
+export function providerScopedPool(
 	modelRegistry: Pick<ModelRegistry, "find" | "getProviderModels">,
 	patterns: readonly string[],
 ): Model[] | undefined {
@@ -269,7 +332,7 @@ export function validateRetryFallbackChains(
 	warn: (message: string) => void,
 	options: { isDiscoveryPending?: (provider: string) => boolean } = {},
 ): void {
-	const configuredChains = cfgRetryFallbackChains.get(settings);
+	const configuredChains = settings.getRetryFallbackChains();
 	if (configuredChains === undefined) return;
 	const report = warn;
 	const isDiscoveryPending = options.isDiscoveryPending ?? (() => false);
@@ -277,6 +340,7 @@ export function validateRetryFallbackChains(
 		report("retry.fallbackChains must be a mapping of role names or model selectors to selector arrays.");
 		return;
 	}
+	const executionScope = getModelPresetExecutionScope(settings);
 
 	for (const key in configuredChains) {
 		const chain = configuredChains[key];
@@ -305,16 +369,25 @@ export function validateRetryFallbackChains(
 			report(`Fallback chain for ${keyKind} '${key}' must be an array of selector strings.`);
 			continue;
 		}
+		if (keyKind === "role" && executionScope) {
+			try {
+				executionScope.assertRole(key);
+			} catch {
+				continue;
+			}
+		}
 		// Compatibility is a catalog property, independent of credentials and enabled providers.
 		const kindRole = keyKind === "role" && isKindRole(key) ? getRoleInfo(key, settings) : undefined;
 		// Provider-qualified selectors are checked against their providers' slices
 		// first; the full catalog (expensive to compose) only backs a failed check,
 		// so warnings are unchanged while the happy path stays cheap.
 		let kindRoleCatalog: Model[] | undefined;
+		// The chain is served under its own role: an execution policy admits a
+		// specialist (search runner, image model) for that role, not for `default`.
 		const resolvesForKindRole = (selectorStr: string, pool: Model[] | undefined): boolean =>
 			pool !== undefined &&
 			kindRole !== undefined &&
-			resolveModelRoleValue(selectorStr, pool.filter(kindRole.accepts), { settings }).model !== undefined;
+			resolveModelRoleValue(selectorStr, pool.filter(kindRole.accepts), { settings, role: key }).model !== undefined;
 		for (const selectorStr of chain) {
 			if (typeof selectorStr !== "string") {
 				report(`Fallback chain for ${keyKind} '${key}' contains a non-string selector.`);
@@ -644,6 +717,24 @@ export function findRetryFallbackCandidates(
 	currentModel?: Model | null,
 	options?: { allowMissingPrimary?: boolean; wrapAround?: boolean },
 ): RetryFallbackSelector[] {
+	if (context.fallbackTargetsOnly) {
+		const current = parseRetryFallbackSelector(currentSelector, context.modelLookup);
+		const candidates: RetryFallbackSelector[] = [];
+		const seen = new Set<string>();
+		for (const entry of context.chains[chainKey] ?? []) {
+			const parsed = parseRetryFallbackChainEntry(context, entry, current);
+			if (!parsed || seen.has(parsed.raw)) continue;
+			// A preset lists targets, not extra attempts at this model at another effort.
+			if (
+				(parsed.provider === current?.provider && parsed.id === current.id) ||
+				(parsed.provider === currentModel?.provider && parsed.id === currentModel.id)
+			)
+				continue;
+			seen.add(parsed.raw);
+			candidates.push(parsed);
+		}
+		return candidates;
+	}
 	const chain = getRetryFallbackEffectiveChain(
 		context,
 		chainKey,

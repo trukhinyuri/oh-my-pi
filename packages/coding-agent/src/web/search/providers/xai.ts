@@ -14,7 +14,7 @@ import { SearchProviderError } from "../../../web/search/types";
 import { formatQuery, parseSearchQuery, type QuerySyntax, type StructuredQuery } from "../query";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
-import { SearchProvider } from "./base";
+import { assertHostedSearchPreset, SearchProvider } from "./base";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
 /**
@@ -538,6 +538,7 @@ export async function requestXAIResponses(
 	request: XAIRequest,
 	body: Record<string, unknown>,
 ): Promise<{ response: XAIResponsesResponse; authMode: "api_key" | "oauth" }> {
+	assertHostedSearchPreset(request);
 	const { model, modelRegistry } = request;
 	if (model.provider !== "xai" && model.provider !== "xai-oauth") {
 		throw new SearchProviderError("xai", `Selected model ${model.provider}/${model.id} is not an xAI model`, 400);

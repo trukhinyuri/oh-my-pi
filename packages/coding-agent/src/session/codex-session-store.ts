@@ -11,7 +11,7 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isEnoent, isRecord, tryParseJson } from "@oh-my-pi/pi-utils";
 import { readForeignJsonRecords } from "./foreign-session-jsonl";
 import type { ForeignSessionInfo, ForeignSessionStore } from "./foreign-session-store";
 import type { CompactionEntry, ModelChangeEntry, SessionEntry, SessionMessageEntry } from "./session-entries";
@@ -25,6 +25,9 @@ interface CodexThreadRow {
 	cwd: string;
 	title: string | null;
 	first_user_message: string | null;
+	/** Absent from state databases that predate these columns. */
+	source?: string | null;
+	thread_source?: string | null;
 }
 
 interface CodexIndexRow {
@@ -39,10 +42,16 @@ interface CodexCompaction {
 	compactionItem?: Record<string, unknown>;
 }
 
+/** The omp provider id and the model id a Codex turn ran on. */
+interface CodexModel {
+	provider: string;
+	id: string;
+}
+
 interface ConvertedRecord {
 	message?: UserMessage | AssistantMessage | ToolResultMessage;
 	followingMessage?: ToolResultMessage;
-	model?: string;
+	model?: CodexModel;
 	rollbackTurns?: number;
 	title?: string;
 	timestamp?: number;
@@ -155,18 +164,24 @@ function reasoningContent(payload: Record<string, unknown>): ThinkingContent[] {
 	return parts;
 }
 
+/** Codex's built-in `openai` provider is omp's `openai-codex`; any other Codex provider id is kept as recorded. */
+function codexProviderId(value: unknown): string | undefined {
+	if (typeof value !== "string" || value === "") return undefined;
+	return value === "openai" ? "openai-codex" : value;
+}
+
 function assistantMessage(
 	content: AssistantMessage["content"],
 	timestamp: number,
-	model: string,
+	model: CodexModel,
 	stopReason: AssistantMessage["stopReason"],
 ): AssistantMessage {
 	return {
 		role: "assistant",
 		content,
 		api: "openai-codex-responses",
-		provider: "openai-codex",
-		model,
+		provider: model.provider,
+		model: model.id,
 		usage: EMPTY_USAGE,
 		stopReason,
 		timestamp,
@@ -184,6 +199,27 @@ async function readJsonLines(filePath: string): Promise<Record<string, unknown>[
 	return records;
 }
 
+/**
+ * Codex compresses a rollout untouched for a week to `<name>.jsonl.zst` and restores `<name>.jsonl` before
+ * appending to it again; its state database may name either form, including the one that is gone. Read
+ * whichever exists, plain first, as Codex does.
+ */
+async function readRollout(filePath: string): Promise<Record<string, unknown>[]> {
+	const plainPath = filePath.endsWith(".zst") ? filePath.slice(0, -".zst".length) : filePath;
+	try {
+		return await readJsonLines(plainPath);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+		return await readJsonLines(`${plainPath}.zst`);
+	}
+}
+
+/** A plain rollout, or a compressed one whose plain form is absent (the plain file is the one Codex reads). */
+function isRolloutFile(name: string, siblings: ReadonlySet<string>): boolean {
+	if (name.endsWith(".jsonl")) return true;
+	return name.endsWith(".jsonl.zst") && !siblings.has(name.slice(0, -".zst".length));
+}
+
 async function rolloutFiles(directory: string): Promise<string[]> {
 	let entries: fs.Dirent[];
 	try {
@@ -191,18 +227,33 @@ async function rolloutFiles(directory: string): Promise<string[]> {
 	} catch {
 		return [];
 	}
+	const names = new Set(entries.map(entry => entry.name));
 	const files: string[] = [];
 	for (const entry of entries) {
 		const child = path.join(directory, entry.name);
 		if (entry.isDirectory()) files.push(...(await rolloutFiles(child)));
-		else if (entry.isFile() && entry.name.endsWith(".jsonl")) files.push(child);
+		else if (entry.isFile() && isRolloutFile(entry.name, names)) files.push(child);
 	}
 	return files;
 }
 
 function rolloutId(filePath: string): string {
-	const match = /([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl$/i.exec(filePath);
-	return match?.[1] ?? path.basename(filePath, ".jsonl");
+	const match = /([0-9a-f]{8}-[0-9a-f-]{27})\.jsonl(?:\.zst)?$/i.exec(filePath);
+	return match?.[1] ?? path.basename(filePath).replace(/\.jsonl(?:\.zst)?$/, "");
+}
+
+/** Codex `ThreadSource` values of threads Codex starts by itself. */
+const INTERNAL_THREAD_SOURCES = new Set(["subagent", "guardian_review", "memory_consolidation"]);
+
+/**
+ * Whether Codex records a thread as its own work rather than a user's session: a subagent, guardian-review or
+ * memory-consolidation `thread_source`, or a `SubAgent`/`Internal` session `source` (`{"subagent": …}`,
+ * `{"internal": …}`; JSON text in the state database, an object in `session_meta`).
+ */
+function isInternalCodexThread(source: unknown, threadSource: unknown): boolean {
+	if (typeof threadSource === "string" && INTERNAL_THREAD_SOURCES.has(threadSource)) return true;
+	const value = typeof source === "string" && source.startsWith("{") ? tryParseJson(source) : source;
+	return isRecord(value) && ("subagent" in value || "internal" in value);
 }
 
 async function stateDatabasePath(root: string): Promise<string | undefined> {
@@ -233,15 +284,43 @@ async function loadIndex(root: string): Promise<Map<string, CodexIndexRow>> {
 	return index;
 }
 
+// Labels Codex counts as user input besides `user.*`: empty or unknown labels, and the notes it writes in place
+// of media it could not use (`is_user_authorization_message` in codex-rs/core/src/context/contextual_user_message.rs).
+const CODEX_USER_INPUT_KINDS = new Set([
+	"",
+	"unknown",
+	"images.preparation_error",
+	"images.unsupported",
+	"audio.unsupported",
+]);
+
+/**
+ * Codex labels each content part of the user-role items it writes with the part's source. An item whose parts all
+ * carry non-user labels (AGENTS.md instructions, environment context, selected skills) is context Codex added, not
+ * user input. Unlabelled and partly labelled items count as user input, as they do in Codex.
+ */
+function isCodexHostContext(payload: Record<string, unknown>): boolean {
+	const metadata = payload.internal_chat_message_metadata_passthrough;
+	if (!isRecord(metadata) || !Array.isArray(metadata.content_item_kinds) || !Array.isArray(payload.content)) {
+		return false;
+	}
+	const kinds: unknown[] = metadata.content_item_kinds;
+	if (kinds.length !== payload.content.length) return false;
+	return kinds.every(
+		kind => typeof kind === "string" && !kind.startsWith("user.") && !CODEX_USER_INPUT_KINDS.has(kind),
+	);
+}
+
 function convertedResponseItem(
 	payload: Record<string, unknown>,
 	timestamp: number,
-	model: string,
+	model: CodexModel,
 	toolNames: Map<string, string>,
 ): ConvertedRecord | undefined {
 	const type = stringField(payload, "type");
 	if (type === "message") {
 		const role = stringField(payload, "role");
+		if (role === "user" && isCodexHostContext(payload)) return undefined;
 		const content = responseContent(payload.content);
 		if (content.length === 0) return undefined;
 		if (role === "user") return { message: { role: "user", content, timestamp } };
@@ -309,7 +388,7 @@ function convertedResponseItem(
 function convertedEvent(
 	payload: Record<string, unknown>,
 	timestamp: number,
-	model: string,
+	model: CodexModel,
 	canonicalUserText: Set<string>,
 	canonicalAssistantText: Set<string>,
 	canonicalToolCalls: Set<string>,
@@ -471,14 +550,21 @@ export class CodexSessionStore implements ForeignSessionStore {
 			try {
 				const database = new Database(databasePath, { readonly: true });
 				try {
-					const rows = database
-						.query<CodexThreadRow, []>(
-							"SELECT id, rollout_path, created_at, updated_at, cwd, title, first_user_message FROM threads",
-						)
-						.all();
+					const columns = ["id", "rollout_path", "created_at", "updated_at", "cwd", "title", "first_user_message"];
+					// `source` and `thread_source` record why Codex created a thread; state databases without them
+					// list every thread.
+					for (const { name } of database.query<{ name: string }, []>("PRAGMA table_info(threads)").all()) {
+						if (name === "source" || name === "thread_source") columns.push(name);
+					}
+					const rows = database.query<CodexThreadRow, []>(`SELECT ${columns.join(", ")} FROM threads`).all();
 					const sessions: ForeignSessionInfo[] = [];
+					let hasInternalThreads = false;
 					for (const row of rows) {
 						if (!row.id || !row.rollout_path || !row.cwd) continue;
+						if (isInternalCodexThread(row.source, row.thread_source)) {
+							hasInternalThreads = true;
+							continue;
+						}
 						const rolloutPath = path.isAbsolute(row.rollout_path)
 							? row.rollout_path
 							: path.join(this.#root, row.rollout_path);
@@ -499,7 +585,9 @@ export class CodexSessionStore implements ForeignSessionStore {
 						(left, right) =>
 							right.modified.getTime() - left.modified.getTime() || left.id.localeCompare(right.id),
 					);
-					if (sessions.length > 0) return sessions;
+					// Codex's own threads still count as indexed: a database that holds only those must not fall
+					// back to scanning every rollout file.
+					if (sessions.length > 0 || hasInternalThreads) return sessions;
 				} finally {
 					database.close();
 				}
@@ -515,6 +603,7 @@ export class CodexSessionStore implements ForeignSessionStore {
 		for (const filePath of files) {
 			const first = await firstJsonRecord(filePath);
 			if (first?.type !== "session_meta" || !isRecord(first.payload)) continue;
+			if (isInternalCodexThread(first.payload.source, first.payload.thread_source)) continue;
 			const id = stringField(first.payload, "id") ?? rolloutId(filePath);
 			const cwd = stringField(first.payload, "cwd");
 			if (!cwd) continue;
@@ -544,7 +633,7 @@ export class CodexSessionStore implements ForeignSessionStore {
 		if (info.source !== "codex") throw new Error(`Cannot load ${info.source} session with CodexSessionStore`);
 		let records: Record<string, unknown>[];
 		try {
-			records = await readJsonLines(info.path);
+			records = await readRollout(info.path);
 		} catch (error) {
 			throw new Error(`Unable to read Codex session ${info.id} at ${info.path}`, { cause: error });
 		}
@@ -557,7 +646,10 @@ export class CodexSessionStore implements ForeignSessionStore {
 		const canonical = canonicalTexts(records);
 		const converted: ConvertedRecord[] = [];
 		const toolNames = new Map<string, string>();
-		let model = "codex";
+		// Codex records the provider a thread starts on in session_meta; older rollouts have none.
+		const sessionMeta = metadata && isRecord(metadata.payload) ? metadata.payload : {};
+		const threadId = stringField(sessionMeta, "id") ?? info.id;
+		let model: CodexModel = { provider: codexProviderId(sessionMeta.model_provider) ?? "openai-codex", id: "codex" };
 		let fallbackTimestamp = info.created.getTime();
 		let title = info.title;
 
@@ -568,9 +660,24 @@ export class CodexSessionStore implements ForeignSessionStore {
 			let item: ConvertedRecord | undefined;
 			if (record.type === "turn_context") {
 				const nextModel = stringField(record.payload, "model");
-				if (nextModel && nextModel !== model) {
-					model = nextModel;
+				if (nextModel && nextModel !== model.id) {
+					model = { provider: model.provider, id: nextModel };
 					item = { model, timestamp };
+				}
+			} else if (record.type === "event_msg" && record.payload.type === "thread_settings_applied") {
+				// Codex snapshots the provider and model the thread continues on, for example after a resume under
+				// another provider. Snapshots copied from another thread's history carry that thread's id.
+				const settings = record.payload.thread_settings;
+				const owner = stringField(record.payload, "thread_id");
+				if (isRecord(settings) && (owner === undefined || owner === threadId)) {
+					const next: CodexModel = {
+						provider: codexProviderId(settings.model_provider_id) ?? model.provider,
+						id: stringField(settings, "model") || model.id,
+					};
+					if (next.provider !== model.provider || next.id !== model.id) {
+						model = next;
+						item = { model, timestamp };
+					}
 				}
 			} else if (record.type === "response_item") {
 				item = convertedResponseItem(record.payload, timestamp, model, toolNames);
@@ -635,7 +742,7 @@ export class CodexSessionStore implements ForeignSessionStore {
 					id,
 					parentId,
 					timestamp,
-					model: `openai-codex/${item.model}`,
+					model: `${item.model.provider}/${item.model.id}`,
 				};
 				entry = modelEntry;
 			} else if (item.compaction) {

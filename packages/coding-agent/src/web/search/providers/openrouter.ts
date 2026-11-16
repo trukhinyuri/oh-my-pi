@@ -3,7 +3,7 @@ import type { SearchCitation, SearchResponse, SearchSource, SearchUsage } from "
 import { asRecord } from "@oh-my-pi/pi-utils";
 import { SearchProviderError } from "../../../web/search/types";
 import type { SearchParams } from "./base";
-import { SearchProvider } from "./base";
+import { assertHostedSearchPreset, SearchProvider } from "./base";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
 const DEFAULT_NUM_RESULTS = 5;
@@ -172,6 +172,7 @@ function parseResponse(response: OpenRouterResponse, modelId: string): SearchRes
 
 /** Execute OpenRouter chat-completions grounding with the web plugin. */
 export async function searchOpenRouterGrounded(params: SearchParams): Promise<SearchResponse> {
+	assertHostedSearchPreset(params);
 	const numSearchResults = params.numSearchResults ?? DEFAULT_NUM_RESULTS;
 	const keyOrResolver = params.modelRegistry.resolver(params.model, params.sessionId);
 	const response = await withAuth(

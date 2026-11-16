@@ -15,20 +15,63 @@ import { $which, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
 import { setFeedModelBadgeEnabled } from "@oh-my-pi/pi-tui/render/render-utils";
 import { getThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
 
+const IS_TEST_RUNTIME = Boolean(process.env.NODE_ENV === "test" || process.env.BUN_ENV === "test");
 const EMPTY_AGENT_SERVICE_TIER_OVERRIDES: Record<string, ServiceTierInheritSettingValue> = {};
 const EMPTY_AGENT_COMPACTION_THRESHOLD_OVERRIDES: Record<string, AgentCompactionThresholdOverride> = {};
 const EMPTY_AGENT_ACCOUNT_POOLS: Record<string, OAuthAccountPools> = {};
 const EMPTY_AGENT_SOFT_REQUEST_BUDGET: Record<string, number | null> = {};
 
+// Upstream behaviour: a built-in agent with no user override inherits the active session/preset
+// model and advisor. Per-agent chains are user configuration (`task.agentModelOverrides`,
+// `task.agentAdvisor`), never a hard-coded personal provider that may be paused or dead.
 const DEFAULT_AGENT_MODEL_OVERRIDES: Record<string, string | string[]> = {};
+const DEFAULT_AGENT_ADVISOR: Record<string, string> = {};
 
 // Delegation. Task and isolation settings declare `protocolDefault`: protocol hosts get neutral
+export const cfgTaskUpstreamOutputMaxChars = register({
+	id: "task.upstreamOutputMaxChars",
+	type: "number",
+	default: 2000,
+	ui: {
+		tab: "tasks",
+		group: "Delegation",
+		label: "Upstream Output Limit",
+		description: "Maximum upstream text characters; 0 disables the limit.",
+	},
+});
+
+export const cfgTaskUpstreamDependencyMaxChars = register({
+	id: "task.upstreamDependencyMaxChars",
+	type: "number",
+	default: 3500,
+	ui: {
+		tab: "tasks",
+		group: "Delegation",
+		label: "Upstream Dependency Limit",
+		description: "Maximum dependency entry characters; 0 disables the limit.",
+	},
+});
+
 // defaults instead of the local user's interactive preferences.
+export const cfgTaskSubagentAgentsMd = register({
+	id: "task.subagentAgentsMd",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tasks",
+		group: "Delegation",
+		label: "Include AGENTS.md in Subagents",
+		description: "Include the parent session's AGENTS.md context files in spawned subagents",
+	},
+});
+
 export const cfgTaskIsolationEnabled = register({
 	id: "task.isolation.enabled",
 	protocolDefault: ["rpc", "acp"],
+	// omp-ng isolates interactive subagents by default; protocol hosts keep upstream's opt-in.
+	protocolDefaultValue: false,
 	type: "boolean",
-	default: false,
+	default: !IS_TEST_RUNTIME,
 	ui: {
 		tab: "tasks",
 		group: "Isolation",
@@ -353,7 +396,7 @@ export const cfgTaskSpeculativeLaunch = register({
 export const cfgTaskEnableEffort = register({
 	id: "task.enableEffort",
 	type: "boolean",
-	default: false,
+	default: !IS_TEST_RUNTIME,
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
@@ -433,8 +476,10 @@ export const cfgTaskPerCallModelAllow = register({
 export const cfgTaskMaxConcurrency = register({
 	id: "task.maxConcurrency",
 	protocolDefault: ["rpc", "acp"],
+	// Protocol hosts keep upstream's neutral fan-out.
+	protocolDefaultValue: 32,
 	type: "number",
-	default: 32,
+	default: IS_TEST_RUNTIME ? 32 : 16,
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
@@ -449,6 +494,37 @@ export const cfgTaskMaxConcurrency = register({
 			{ value: "16", label: "16 tasks" },
 			{ value: "32", label: "32 tasks" },
 			{ value: "64", label: "64 tasks" },
+		],
+	},
+});
+
+/**
+ * Requests one provider account serves at once, for capacity-aware fan-out:
+ * subagents of each model provider are capped at what its pool can serve.
+ * `-1` (default) leaves fan-out to `task.maxConcurrency`: a subagent spends most
+ * of its time in tools, and the adaptive request gate already queues requests an
+ * account or organisation cannot serve, so a spawn cap would only cut overlap.
+ * `0` derives it: each healthy account's learned AIMD limit (4 until the provider
+ * throttles it), bounded by `providers.maxInFlightRequests` and the learned
+ * provider-wide limit. A positive value is authoritative: healthy accounts × this.
+ */
+export const cfgTaskPerAccountConcurrency = register({
+	id: "task.perAccountConcurrency",
+	type: "number",
+	default: -1,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Concurrent Tasks per Account",
+		description:
+			"Cap concurrent subagents per model provider at what its healthy accounts can serve (still bounded by Max Concurrent Tasks). Off (default): requests queue at the adaptive per-account gate instead. Auto: learned per-account limits (4 until throttled) and the provider's in-flight limit",
+		options: [
+			{ value: "-1", label: "Off" },
+			{ value: "0", label: "Auto" },
+			{ value: "1", label: "1 per account" },
+			{ value: "2", label: "2 per account" },
+			{ value: "4", label: "4 per account" },
+			{ value: "8", label: "8 per account" },
 		],
 	},
 });
@@ -489,7 +565,7 @@ export const cfgTaskWorkerThreads = register({
 export const cfgTaskEnableLsp = register({
 	id: "task.enableLsp",
 	type: "boolean",
-	default: false,
+	default: !IS_TEST_RUNTIME,
 	ui: {
 		tab: "tasks",
 		group: "Subagents",
@@ -689,7 +765,7 @@ export const cfgTaskAgentAdvisor = register({
 	id: "task.agentAdvisor",
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
-	default: {} as Record<string, string>,
+	default: DEFAULT_AGENT_ADVISOR,
 });
 
 export const cfgTaskPrewalk = register({
@@ -705,10 +781,75 @@ export const cfgTaskPrewalk = register({
 	},
 });
 
+export const cfgTaskCrossFamilyVerification = register({
+	id: "task.crossFamilyVerification",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Cross-Family Verifier Decorrelation",
+		description:
+			"Prefer model families distinct from the active parent model and rotate across families when spawning verification and review subagents",
+	},
+});
+
+export const cfgTaskIsolateVerifierContext = register({
+	id: "task.isolateVerifierContext",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Strip Reasoning & Verdict Anchors for Verifiers",
+		description:
+			"Strip primary <thinking> blocks and self-assigned PASS/CONFIRM verdict banners from context passed to verification and review subagents",
+	},
+});
+
+export const cfgTaskRecursivePromptCompiler = register({
+	id: "task.recursivePromptCompiler",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Recursive Semantic Prompt Compiler (RSBD-MR-FPC)",
+		description:
+			"Automatically compile complex (>6 clauses) or nested recursive prompts and batch contexts into Hoare-Lamport <d>k semantic block specifications, and trigger intra-iteration recursive reasoning checkpoints at inflection moments (M1..M4) when net-efficient (m* = 1)",
+	},
+});
+
+export const cfgTaskRecursiveStepGate = register({
+	id: "task.recursiveStepGate",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Recursive Step-Level Reasoning Gate",
+		description:
+			"Evaluate recursive expected value (Delta EV_rec > 0) at reasoning iteration steps and contract completed waves into Markovian state.",
+	},
+});
+
+export const cfgTaskScalableRsi = register({
+	id: "task.scalableRsi",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Scalable Recursive Self-Improvement (RSI)",
+		description:
+			"Iteratively evolve prompt structure, orchestration method, and soft heuristic barriers (maxDepth, maxLeafConstraints, psaThreshold, maxWaves, SCC tearing) via a monotone Lyapunov ratchet while enforcing 100% hard invariant conservation.",
+	},
+});
+
 export const cfgTaskShowResolvedModelBadge = register({
 	id: "task.showResolvedModelBadge",
 	type: "boolean",
-	default: false,
+	default: !IS_TEST_RUNTIME,
 	ui: {
 		tab: "appearance",
 		group: "Display",

@@ -29,50 +29,48 @@ describe("startPowerAssertion", () => {
 		resetPowerBackendUnavailableForTests();
 	});
 
-	it("does not warn when the system bus is unavailable, logs debug once, and stops retrying the backend", () => {
+	it("does not warn when the system bus is unavailable, logs debug once, and stops retrying the backend", async () => {
 		resetPowerBackendUnavailableForTests();
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
 		const start = vi.fn(unavailable);
-		expect(startPowerAssertion(options, start)).toBeUndefined();
-		expect(startPowerAssertion(options, start)).toBeUndefined();
+		expect(await startPowerAssertion(options, start)).toBeUndefined();
+		expect(await startPowerAssertion(options, start)).toBeUndefined();
 		expect(start).toHaveBeenCalledTimes(1);
 		expect(warn).toHaveBeenCalledTimes(0);
 		expect(debug).toHaveBeenCalledTimes(1);
 	});
 
-	it("still warns when the system bus exists but refuses the connection", () => {
+	it("still warns when the system bus exists but refuses the connection", async () => {
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
 		const refused = () => {
 			throw new Error("Unable to connect to the system bus: I/O error: Connection refused (os error 111)");
 		};
-		expect(startPowerAssertion(options, refused)).toBeUndefined();
+		expect(await startPowerAssertion(options, refused)).toBeUndefined();
 		expect(warn).toHaveBeenCalledTimes(1);
 		expect(debug).toHaveBeenCalledTimes(0);
 	});
 
-	it("still warns on other failures", () => {
+	it("still warns on other failures", async () => {
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
 		const debug = vi.spyOn(logger, "debug").mockImplementation(() => {});
 		const failing = () => {
 			throw new Error("login1 Inhibit failed: access denied");
 		};
-		expect(startPowerAssertion(options, failing)).toBeUndefined();
+		expect(await startPowerAssertion(options, failing)).toBeUndefined();
 		expect(warn).toHaveBeenCalledTimes(1);
 		expect(debug).toHaveBeenCalledTimes(0);
 	});
 
-	it("calls the native PowerAssertion.start with its class as the receiver by default", () => {
-		// napi class statics read their class from `this`; an unbound call throws
-		// "Failed to create instance of class `start`" and no assertion is held.
+	it("calls the native PowerAssertion.start with its class as the receiver by default", async () => {
 		vi.spyOn(logger, "warn").mockImplementation(() => {});
 		let receiver: unknown;
 		vi.spyOn(PowerAssertion, "start").mockImplementation(function (this: unknown) {
 			receiver = this;
 			throw new Error("stub");
 		});
-		startPowerAssertion(options);
+		await startPowerAssertion(options);
 		expect(receiver).toBe(PowerAssertion);
 	});
 });

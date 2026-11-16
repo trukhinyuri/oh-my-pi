@@ -47,12 +47,16 @@ interface AsyncQuiescenceHarness {
 	settleCalls: () => number;
 	emitTerminalYield: (data: unknown) => void;
 	emitAssistant: (text: string, totalTokens?: number) => void;
+	emitToolStart: (toolCallId: string, toolName: string) => void;
+	emitToolEnd: (toolCallId: string, toolName: string) => void;
+	startJob: () => void;
 	finishJob: () => void;
 }
 
 interface AsyncSessionOptions {
 	abort?: () => Promise<void>;
 	dispose?: () => Promise<void>;
+	initialAsyncPending?: boolean;
 }
 
 /**
@@ -71,8 +75,10 @@ function createAsyncSession(
 	const prompts: string[] = [];
 	let abortCount = 0;
 	let settleCount = 0;
-	let pendingAsync = true;
-	let runningJobs: Array<{ id: string; label?: string }> = [{ id: "job-1", label: "background build" }];
+	let pendingAsync = options.initialAsyncPending ?? true;
+	let runningJobs: Array<{ id: string; label?: string }> = pendingAsync
+		? [{ id: "job-1", label: "background build" }]
+		: [];
 	let toolCallSeq = 0;
 
 	const emit = (event: AgentSessionEvent) => {
@@ -91,6 +97,27 @@ function createAsyncSession(
 				details: { status: "success", data },
 			},
 		} as AgentSessionEvent);
+	};
+	const emitToolStart = (toolCallId: string, toolName: string) => {
+		emit({
+			type: "tool_execution_start",
+			toolCallId,
+			toolName,
+			args: {},
+		} as AgentSessionEvent);
+	};
+	const emitToolEnd = (toolCallId: string, toolName: string) => {
+		emit({
+			type: "tool_execution_end",
+			toolCallId,
+			toolName,
+			result: { content: [{ type: "text", text: "Spawned background job." }] },
+			isError: false,
+		} as AgentSessionEvent);
+	};
+	const startJob = () => {
+		pendingAsync = true;
+		runningJobs = [{ id: "job-1", label: "background build" }];
 	};
 
 	const finishJob = () => {
@@ -126,6 +153,9 @@ function createAsyncSession(
 		settleCalls: () => settleCount,
 		emitTerminalYield,
 		emitAssistant,
+		emitToolStart,
+		emitToolEnd,
+		startJob,
 		finishJob,
 	};
 
@@ -218,6 +248,38 @@ describe("runSubprocess async quiescence fresh-yield contract", () => {
 		// The fresh yield — not the stale one — is the result of record.
 		expect(result.exitCode).toBe(0);
 		expect(result.output).toContain("FRESH: build failed");
+		expect(result.output).not.toContain("STALE");
+	});
+
+	it("keeps a terminal yield pending until a sibling tool registers its async job", async () => {
+		const harness = createAsyncSession(
+			({ promptIndex, harness: h }) => {
+				if (promptIndex === 1) {
+					h.emitToolStart("task-1", "task");
+					h.emitTerminalYield({ report: "STALE: child still running" });
+					h.startJob();
+					h.emitToolEnd("task-1", "task");
+					return;
+				}
+				if (promptIndex === 2) return;
+				h.emitTerminalYield({ report: "FRESH: child result delivered" });
+			},
+			{ initialAsyncPending: false },
+		);
+		mockCreateAgentSession(harness.session);
+
+		const result = await runSubprocess({
+			cwd: "/tmp",
+			agent: baseAgent,
+			task: "spawn a child and finish",
+			index: 0,
+			id: "quiescence-sibling-registration",
+		});
+
+		expect(harness.prompts).toHaveLength(3);
+		expect(harness.settleCalls()).toBe(1);
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toContain("FRESH: child result delivered");
 		expect(result.output).not.toContain("STALE");
 	});
 

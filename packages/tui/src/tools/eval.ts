@@ -127,6 +127,8 @@ export interface EvalToolDetails {
 	/** Text the cell's tool calls sent to `out://`, oldest first; transcripts draw each as a reply after the call. */
 	replies?: string[];
 	isError?: boolean;
+	/** First external blocker reported by a bridged call; interpreted by the session layer. */
+	blocker?: unknown;
 	meta?: OutputMeta;
 	/** First backend that produced cells. Kept for transcript compatibility. */
 	language?: EvalLanguage;
@@ -264,7 +266,7 @@ export function upsertStatusEvent(events: EvalStatusEvent[], event: EvalStatusEv
 	if (key !== undefined) {
 		const idx = events.findIndex(e => statusEventKey(e) === key);
 		if (idx >= 0) {
-			events[idx] = event;
+			events[idx] = events[idx].blocker ? { ...event, blocker: events[idx].blocker } : event;
 			return;
 		}
 	}
@@ -276,8 +278,8 @@ export function upsertStatusEvent(events: EvalStatusEvent[], event: EvalStatusEv
  * the oldest discrete event or MCP progress snapshot is dropped and counted.
  * Agent/judgment-batch snapshots stay, since agent cards read them, and so does
  * the newest committed `todo` result, which the session todo panel refreshes
- * from. Renderers already show only the newest
- * events behind an "… N earlier" row.
+ * from. Blocker-bearing events also survive, so subsequent output cannot erase
+ * recovery metadata. Renderers show only the newest events behind an "… N earlier" row.
  */
 export function recordStatusEvent(log: StatusEventLog, event: EvalStatusEvent): void {
 	const events = (log.statusEvents ??= []);
@@ -285,7 +287,7 @@ export function recordStatusEvent(log: StatusEventLog, event: EvalStatusEvent): 
 	if (events.length <= MAX_STATUS_EVENTS) return;
 	const keep = events.findLastIndex(e => e.op === "todo" && e.committed === true);
 	const oldest = events.findIndex(
-		(e, i) => i !== keep && (e.op === "mcp_progress" || statusEventKey(e) === undefined),
+		(e, i) => i !== keep && !e.blocker && (e.op === "mcp_progress" || statusEventKey(e) === undefined),
 	);
 	if (oldest < 0) return;
 	events.splice(oldest, 1);

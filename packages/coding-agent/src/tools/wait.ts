@@ -5,23 +5,32 @@ import {
 	type AgentToolUpdateCallback,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core";
-import { formatDuration, prompt } from "@oh-my-pi/pi-utils";
+import { formatDuration, logger, prompt } from "@oh-my-pi/pi-utils";
 import { IrcBus } from "../irc/bus";
 import waitDescription from "../prompts/tools/wait.md" with { type: "text" };
 import waitIdleTemplate from "../prompts/tools/wait-idle.md" with { type: "text" };
 import type { ToolSession } from ".";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { buildJobResult, settledJobIds, snapshotJobs, undeliveredJobs } from "../async/job-control";
+import { ManagedTimers } from "../extensibility/extensions/managed-timers";
 import { hasLiveOwnedService, listServicesTolerant, waitForOwnedServiceCompletion } from "../launch/services";
 import { USER_AWAIT_ID } from "../registry/agent-awaits";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import type { CoordinationDetails } from "@oh-my-pi/pi-tui/tools/wait";
+import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { throwIfAborted } from "./tool-errors";
+import { cfgRetryMaxDelayMs } from "../session/settings";
 
 import { cfgLaunchEnabled } from "./settings";
 
-const waitSchema = type({});
+const waitSchema = type({
+	"until?": type("string").describe("Wait until this ISO 8601 timestamp with timezone; use instead of delayMs"),
+	"delayMs?": type("number >= 0").describe(
+		"Delay in milliseconds; holds this turn unless the host supports a later wake",
+	),
+});
+const MAX_TIMER_DELAY_MS = 2 ** 31 - 1;
 /**
  * Windows (ms) a blocking wait gives its first wake before it returns with
  * nothing new. Each back-to-back idle wait climbs one rung, so the agent gets
@@ -50,6 +59,167 @@ interface IdleStreak {
 	endedAt: number;
 	/** Window time spent across the streak. */
 	waitedMs: number;
+}
+
+interface WaitTimerState {
+	timers: ManagedTimers;
+	wakeAt?: number;
+	settle?: () => void;
+	disposed: boolean;
+}
+
+// Tool factories can be called again during a session; all instances share one pending wake.
+const waitTimers = new WeakMap<ToolSession, WaitTimerState>();
+
+async function timedWait(
+	session: ToolSession,
+	params: typeof waitSchema.infer,
+	signal?: AbortSignal,
+): Promise<AgentToolResult<CoordinationDetails>> {
+	if (params.until !== undefined && params.delayMs !== undefined) {
+		throw new ToolError("Specify either until or delayMs, not both.");
+	}
+	const now = Date.now();
+	let delayMs: number;
+	if (params.until !== undefined) {
+		if (!/T.*(?:Z|[+-]\d{2}:\d{2})$/i.test(params.until)) {
+			throw new ToolError("until must be an ISO 8601 timestamp with a timezone.");
+		}
+		delayMs = Date.parse(params.until) - now;
+	} else {
+		delayMs = params.delayMs!;
+		if (delayMs < 0) throw new ToolError("delayMs must be non-negative.");
+	}
+	if (!Number.isFinite(delayMs)) throw new ToolError("Wake time must be finite and valid.");
+	if (session.isDisposed?.() || waitTimers.get(session)?.disposed) {
+		throw new ToolError("Cannot wait on a disposed session.");
+	}
+	const deliver = session.queueWaitTimerWake;
+	if (session.canWakeAfterTurn?.() !== true || !deliver || !session.registerDisposeCallback) {
+		const maxDelayMs = cfgRetryMaxDelayMs.get(session.settings);
+		const boundedDelayMs = Math.max(0, Math.ceil(delayMs));
+		if (!Number.isFinite(maxDelayMs) || maxDelayMs < 0 || (maxDelayMs > 0 && boundedDelayMs > maxDelayMs)) {
+			throw new ToolError(
+				`This session cannot wake after the turn ends and the delay exceeds retry.maxDelayMs (${maxDelayMs} ms). Defer this step or report the blocker; no wake was scheduled.`,
+			);
+		}
+		return holdUntil(now + boundedDelayMs, signal);
+	}
+	throwIfAborted(signal);
+	let state = waitTimers.get(session);
+	if (!state) {
+		const created: WaitTimerState = {
+			timers: new ManagedTimers((event, error) => logger.warn("Wait timer wake failed", { event, error })),
+			disposed: false,
+		};
+		const clear = () => {
+			created.timers.clearAll();
+			created.wakeAt = undefined;
+			created.settle?.();
+			created.settle = undefined;
+		};
+		session.registerDisposeCallback(() => {
+			created.disposed = true;
+			clear();
+		});
+		session.registerSessionChangeCallback?.(clear);
+		session.registerWaitTimerCancelCallback?.(clear);
+		waitTimers.set(session, created);
+		state = created;
+	}
+	if (state.disposed) throw new ToolError("Cannot schedule a wake on a disposed session.");
+	if (state.wakeAt !== undefined) {
+		throw new ToolError(`A wake is already scheduled for ${new Date(state.wakeAt).toISOString()}. End the turn.`);
+	}
+	const clampedDelayMs = Math.min(MAX_TIMER_DELAY_MS, Math.max(0, Math.ceil(delayMs)));
+	const wakeAt = now + clampedDelayMs;
+	const sessionId = session.getSessionId?.();
+	state.wakeAt = wakeAt;
+	const settled = Promise.withResolvers<void>();
+	const beginWake = session.trackWaitTimerWake?.(settled.promise);
+	const finish = () => {
+		if (state.settle === finish) {
+			state.wakeAt = undefined;
+			state.settle = undefined;
+		}
+		beginWake?.();
+		settled.resolve();
+	};
+	state.settle = finish;
+	const admitTurn = () => {
+		if (state.settle !== finish || state.disposed || session.isDisposed?.() || session.getSessionId?.() !== sessionId)
+			return false;
+		state.wakeAt = undefined;
+		state.settle = undefined;
+		beginWake?.();
+		return true;
+	};
+	state.timers.setTimeout(async () => {
+		// Keep the slot and pending marker through delivery preflight. Cancellation
+		// retracts this notice at its admission gate without touching a replacement.
+		if (state.settle !== finish) return;
+		try {
+			await deliver(wakeAt, admitTurn);
+		} finally {
+			finish();
+		}
+	}, clampedDelayMs);
+	return {
+		content: [
+			{
+				type: "text",
+				text: `Wake scheduled for ${new Date(wakeAt).toISOString()}${delayMs > MAX_TIMER_DELAY_MS ? " (delay clamped to the timer limit)" : ""}. End the turn if nothing else is actionable. The wake lasts only while this session remains open.`,
+			},
+		],
+		details: {
+			op: "wait",
+			jobs: [],
+			timer: { state: "scheduled", wakeAt, ...(delayMs > MAX_TIMER_DELAY_MS ? { clamped: true } : {}) },
+		},
+	};
+}
+
+/** A single-shot host must keep a short cooldown inside the current turn, not lose it at exit. */
+async function holdUntil(wakeAt: number, signal?: AbortSignal): Promise<AgentToolResult<CoordinationDetails>> {
+	let timer: NodeJS.Timeout | undefined;
+	const elapsed = Promise.withResolvers<void>();
+	const interrupted = () => elapsed.resolve();
+	const arm = () => {
+		const remaining = wakeAt - Date.now();
+		if (remaining <= 0 || signal?.aborted) elapsed.resolve();
+		else timer = setTimeout(arm, Math.min(remaining, MAX_TIMER_DELAY_MS));
+	};
+	signal?.addEventListener("abort", interrupted, { once: true });
+	try {
+		arm();
+		await elapsed.promise;
+	} finally {
+		clearTimeout(timer);
+		signal?.removeEventListener("abort", interrupted);
+	}
+	if (signal?.aborted) {
+		if (signal.reason === TOOL_INTERRUPT_ABORT_REASON) {
+			return {
+				content: [
+					{
+						type: "text",
+						text: `Wait interrupted by message. Do not retry before ${new Date(wakeAt).toISOString()}; no wake was scheduled.`,
+					},
+				],
+				details: { op: "wait", jobs: [], interrupted: true },
+			};
+		}
+		throwIfAborted(signal);
+	}
+	return {
+		content: [
+			{
+				type: "text",
+				text: `Delay elapsed (held in-session until ${new Date(wakeAt).toISOString()}). Continue now; no later wake is pending.`,
+			},
+		],
+		details: { op: "wait", jobs: [], timer: { state: "elapsed", wakeAt } },
+	};
 }
 
 interface WaitMessaging {
@@ -210,7 +380,8 @@ export function hasWaitTool(session: ToolSession): boolean {
 export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetails> {
 	readonly name = "wait";
 	readonly label = "Wait";
-	readonly summary = "Wait for the next result of a background job or service you started, or a reply you asked for";
+	readonly summary =
+		"Wait for owned work, a requested reply, or a timed retry; schedule wakes only on a wake-capable host";
 	readonly description: string;
 	readonly parameters = waitSchema;
 	readonly strict = true;
@@ -233,13 +404,16 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 
 	async execute(
 		toolCallId: string,
-		_params: typeof waitSchema.infer,
+		params: typeof waitSchema.infer,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<CoordinationDetails>,
 	): Promise<AgentToolResult<CoordinationDetails>> {
 		// Any wait ends the idle streak unless its window elapses too (`#elapsed`).
 		const idle = this.#idle;
 		this.#idle = undefined;
+		if (params.until !== undefined || params.delayMs !== undefined) {
+			return timedWait(this.session, params, signal);
+		}
 		const registry = this.session.agentRegistry;
 		const senderId = this.session.getAgentId?.() ?? undefined;
 		const messaging = registry && senderId ? { registry, senderId } : undefined;

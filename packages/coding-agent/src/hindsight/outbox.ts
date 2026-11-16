@@ -184,7 +184,7 @@ export class HindsightOutbox {
 			id: `omp-retain-${new Bun.CryptoHasher("sha256").update(identity).digest("hex").slice(0, 32)}`,
 			scope,
 			tags: scope === "global" ? [] : (call.tags ?? []).map(tag => this.#clean(tag)),
-			timestamp: new Date().toISOString(),
+			timestamp: new Date(Date.now() + index).toISOString(),
 			content,
 			context,
 			sessionId: this.#clean(call.sessionId),
@@ -224,7 +224,9 @@ export class HindsightOutbox {
 		// Hindsight unions a request's item tags onto its document(s): one request per tag set, so
 		// untagged global memories never share a request with project-tagged ones.
 		const groups = new Map<string, Pending[]>();
-		for (const entry of pending.sort((a, b) => a.published - b.published)) {
+		for (const entry of pending.sort(
+			(a, b) => Date.parse(a.event.timestamp) - Date.parse(b.event.timestamp) || a.file.localeCompare(b.file),
+		)) {
 			const key = JSON.stringify(entry.event.tags.toSorted());
 			const group = groups.get(key);
 			if (group) group.push(entry);

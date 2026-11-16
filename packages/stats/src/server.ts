@@ -1,7 +1,7 @@
 import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { isEnoent, isLocalRequestHost, logger } from "@oh-my-pi/pi-utils";
 import { $, type Server } from "bun";
 import {
 	getCostDashboardStats,
@@ -161,7 +161,9 @@ const ensureClientBuild = async () => {
 /**
  * Required on every spending/mutating POST. A custom header forces a CORS
  * preflight, which this server never approves, so a hostile page cannot
- * trigger a paid judge run through a cross-site form or `fetch`.
+ * trigger a paid judge run through a cross-site form or `fetch`. A page made
+ * same-origin by DNS rebinding sends no preflight; on a loopback bind the
+ * Host check in `createDashboardServer` stops it.
  */
 const STATS_ACTION_HEADER = "X-Omp-Stats-Action";
 
@@ -443,11 +445,26 @@ export function formatStatsDashboardUrl(hostname: string, port: number): string 
 	return `http://${urlHostname}:${port}`;
 }
 
+/**
+ * Whether the dashboard is bound to loopback, so its own clients address it by IP literal or a localhost name. An
+ * explicit network bind (`--host 0.0.0.0`, a LAN address) keeps serving whatever name its clients use.
+ */
+function isLoopbackHostname(hostname: string): boolean {
+	const host = hostname.toLowerCase().replace(/^\[(.*)\]$/, "$1");
+	return host === "localhost" || host === "::1" || /^127(?:\.\d{1,3}){3}$/.test(host);
+}
+
 function createDashboardServer(port: number, hostname: string): Server<undefined> {
+	// After DNS rebinding a web page is same-origin with a loopback dashboard, so CORS and the action header's
+	// preflight no longer stop it, but its Host still names the page's site.
+	const refuseForeignHosts = isLoopbackHostname(hostname);
 	const server = Bun.serve({
 		port,
 		hostname,
 		async fetch(req, server) {
+			if (refuseForeignHosts && !isLocalRequestHost(req.headers.get("host"))) {
+				return new Response("Host header is specified and is not an IP address or localhost.", { status: 403 });
+			}
 			const url = new URL(req.url);
 			const path = url.pathname;
 

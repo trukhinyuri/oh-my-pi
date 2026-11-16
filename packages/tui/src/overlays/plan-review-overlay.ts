@@ -17,10 +17,22 @@
  * scroll, and the external-editor key opens the plan. Under Tern the options
  * are a horizontal bar, so ←/→ select options and Shift+←/→ drive the slider.
  */
+import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { parseImageMetadata, sanitizeText } from "@oh-my-pi/pi-utils";
+import { BracketedPasteHandler } from "../bracketed-paste";
 import {
+	compactImageMarkers,
+	formatVisionMarker,
+	PLACEHOLDER_REGEX,
+	renderPlaceholders,
+} from "../prompt/composer-attachments";
+import { extractImagePastePathsFromText } from "../prompt/custom-editor";
+import {
+	type AutocompleteProvider,
 	type Component,
 	Ellipsis,
 	Editor,
+	type Focusable,
 	getWidthConfigEpoch,
 	Markdown,
 	type MarkdownTheme,
@@ -31,7 +43,6 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "../index";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { sanitizeStatusText } from "../chrome/shared";
 import { getEditorTheme, getMarkdownTheme, getThemeEpoch, theme } from "../theme/theme";
 import {
@@ -223,6 +234,11 @@ function resolveLineRow(
 	return best;
 }
 
+export interface PlanReviewResult {
+	choice: string;
+	images?: ImageContent[];
+}
+
 export interface PlanReviewOverlayCallbacks {
 	/** Invoked with the chosen option label (never a disabled one). */
 	onPick: (label: string) => void;
@@ -240,6 +256,8 @@ export interface PlanReviewOverlayCallbacks {
 	onFeedbackChange?: (feedback: string) => void;
 	/** Invoked with a serializable annotation snapshot whenever annotations change. */
 	onAnnotationStateChange?: (state: PlanReviewAnnotationState) => void;
+	/** Invoked alongside `onPick` with the full result including any pasted images. */
+	onResult?: (result: PlanReviewResult) => void;
 }
 
 export interface PlanReviewOverlayOptions {
@@ -260,9 +278,20 @@ export interface PlanReviewOverlayOptions {
 	externalEditorName?: string;
 	/** Serializable annotations restored into this overlay instance. */
 	annotationState?: PlanReviewAnnotationState;
+	/** Autocomplete provider for `/skill:...`, slash commands, and `@path` references in annotations. */
+	autocompleteProvider?: AutocompleteProvider;
+	/** Allow clipboard images to be attached during plan review (default true). */
+	acceptImages?: boolean;
+	/** Called for an empty bracketed paste when `acceptImages` is enabled. */
+	onPasteImage?: () => Promise<boolean>;
+	/** Called for each image path in a bracketed paste when `acceptImages` is enabled. */
+	onPasteImagePath?: (path: string) => void | Promise<void>;
+	/** Optional repaint callback when async autocomplete or clipboard pastes settle. */
+	requestRender?: () => void;
 }
 
-export class PlanReviewOverlay implements Component {
+export class PlanReviewOverlay implements Component, Focusable {
+	focused = false;
 	#mdTheme: MarkdownTheme;
 	#scrollView: ScrollView;
 	#sections: OverlaySection[] = [];
@@ -326,6 +355,16 @@ export class PlanReviewOverlay implements Component {
 	#editingAnnotation: AnnotationSelection | undefined;
 	#annotationChooser: AnnotationChooser | undefined;
 
+	#acceptImages: boolean;
+	#images: ImageContent[] = [];
+	#unanchoredAttachments: string[] = [];
+	#pasteHandler = new BracketedPasteHandler();
+	#pendingPastes: { settled: boolean; text: string | undefined; inAnnotation: boolean }[] = [];
+	#annotationSubmitQueued = false;
+	#onPasteImage: PlanReviewOverlayOptions["onPasteImage"];
+	#onPasteImagePath: PlanReviewOverlayOptions["onPasteImagePath"];
+	#requestRender: PlanReviewOverlayOptions["requestRender"];
+	#result: PlanReviewResult | undefined;
 	/** Bumped on every section/annotation change (all of them funnel through {@link #recomputeFeedback}). */
 	#annotationRev = 0;
 	#nativeContent: NativePlanContent | undefined;
@@ -366,16 +405,152 @@ export class PlanReviewOverlay implements Component {
 		} else {
 			this.#sliderIndex = 0;
 		}
+		this.#acceptImages = options.acceptImages ?? true;
+		this.#onPasteImage = options.onPasteImage;
+		this.#onPasteImagePath = options.onPasteImagePath;
+		this.#requestRender = options.requestRender;
 		this.#editor = new Editor(getEditorTheme());
 		this.#editor.setBorderVisible(false);
 		this.#editor.setPromptGutter("> ");
 		this.#editor.setUseTerminalCursor(false);
-		this.#editor.onSubmit = value => this.#submitAnnotation(value);
+		this.#editor.disableSubmit = true;
+		if (this.#acceptImages) {
+			this.#editor.atomicTokenPattern = PLACEHOLDER_REGEX;
+			this.#editor.decorateText = text =>
+				renderPlaceholders(
+					text,
+					{
+						renderText: value => value,
+						renderReference: value => theme.bold(theme.fg("accent", value)),
+						renderSkill: label => label,
+						renderMention: label => label,
+					},
+					PLACEHOLDER_REGEX,
+				);
+		}
+		this.#editor.onAutocompleteUpdate = () => this.#requestRender?.();
+		if (options.autocompleteProvider) {
+			this.#editor.setAutocompleteProvider(options.autocompleteProvider);
+		}
 		this.#setSections(planContent);
 		this.#restoreAnnotationState(options.annotationState);
 		if (Array.isArray(options.annotationState?.annotations) && options.annotationState.annotations.length > 0) {
 			this.#recomputeFeedback();
 		}
+	}
+
+	/** Attach or replace the annotation editor's autocomplete provider. */
+	setAutocompleteProvider(provider: AutocompleteProvider): void {
+		this.#editor.setAutocompleteProvider(provider);
+	}
+
+	/** Result settled when an option was confirmed, including any attached images. */
+	getResult(): PlanReviewResult | undefined {
+		return this.#result;
+	}
+
+	/** Whether this overlay currently accepts clipboard image attachments (`PasteTarget`). */
+	get acceptsImages(): boolean {
+		return this.#acceptImages && !this.#committed;
+	}
+
+	/** True when this overlay already carries its own empty-bracketed-paste callback (`onPasteImage`). */
+	get hasPasteImageCallback(): boolean {
+		return typeof this.#onPasteImage === "function";
+	}
+
+	/** Attach an image and return its `[Image #N]` marker (`PasteTarget`). */
+	attachImage(image: ImageContent, dims?: { width: number; height: number }): string | undefined {
+		if (!this.acceptsImages) return undefined;
+		this.#images.push(image);
+		return formatVisionMarker("image", this.#images.length, dims);
+	}
+
+	/** Reserve ordered clipboard delivery (`PasteTarget`). */
+	beginPaste(): (text: string | undefined) => boolean {
+		if (this.#committed) return () => false;
+		const pending = { settled: false, text: undefined as string | undefined, inAnnotation: this.#annotating };
+		this.#pendingPastes.push(pending);
+		return text => {
+			if (this.#committed || pending.settled) return false;
+			pending.settled = true;
+			pending.text = text;
+			if (!text) this.#annotationSubmitQueued = false;
+			let delivered = 0;
+			for (const item of this.#pendingPastes) {
+				if (!item.settled) break;
+				if (item.text) {
+					if (this.#annotating || item.inAnnotation) {
+						this.#editor.pasteText(item.text);
+					} else {
+						this.#unanchoredAttachments.push(item.text);
+					}
+				}
+				delivered++;
+			}
+			if (delivered > 0) this.#pendingPastes.splice(0, delivered);
+			if (this.#pendingPastes.length === 0 && this.#annotationSubmitQueued && this.#annotating) {
+				this.#annotationSubmitQueued = false;
+				this.#submitAnnotation(this.#editor.getExpandedText());
+			}
+			this.#requestRender?.();
+			return !!text;
+		};
+	}
+
+	/** Route pasted text or image markers into the annotation editor or overlay attachments (`PasteTarget`). */
+	pasteText(text: string): void {
+		if (this.#committed) return;
+		if (this.#pendingPastes.length > 0) {
+			this.beginPaste()(text);
+			return;
+		}
+		if (this.#annotating) {
+			this.#editor.pasteText(text);
+		} else if (PLACEHOLDER_REGEX.test(text.trim())) {
+			this.#unanchoredAttachments.push(text.trim());
+		}
+		this.#requestRender?.();
+	}
+
+	/** Load and attach an image from a local file path (`PasteTarget`). */
+	async pasteImagePath(path: string): Promise<boolean> {
+		if (this.#committed) return false;
+		if (!this.acceptsImages) {
+			this.pasteText(path);
+			return false;
+		}
+		if (this.#onPasteImagePath) {
+			await this.#onPasteImagePath(path);
+			return true;
+		}
+		const finish = this.beginPaste();
+		try {
+			const bytes = await Bun.file(path).bytes();
+			const meta = parseImageMetadata(bytes);
+			if (!meta) return finish(path);
+			const dims = meta.width && meta.height ? { width: meta.width, height: meta.height } : undefined;
+			const marker = this.attachImage({ type: "image", data: bytes.toBase64(), mimeType: meta.mimeType }, dims);
+			return finish(marker);
+		} catch {
+			finish(undefined);
+			return false;
+		}
+	}
+
+	#collectReferencedImages(): ImageContent[] {
+		if (this.#images.length === 0) return [];
+		const parts: string[] = [];
+		for (const section of this.#sections) {
+			for (const annotation of section.annotations) {
+				parts.push(annotation.note);
+			}
+		}
+		parts.push(...this.#unanchoredAttachments);
+		const combined = parts.join("\n");
+		const compacted = compactImageMarkers(combined, this.#images.length, { byAppearance: true });
+		if (compacted === null) return [...this.#images];
+		return compacted.keep.map(i => this.#images[i]).filter((img): img is ImageContent => img !== undefined);
 	}
 
 	invalidate(): void {
@@ -629,31 +804,45 @@ export class PlanReviewOverlay implements Component {
 	#confirmSelection(): void {
 		const index = this.#selectedIndex;
 		if (index >= 0 && index < this.#options.length && !this.#disabled.has(index)) {
+			const label = this.#options[index]!;
+			const images = this.#collectReferencedImages();
 			this.#committed = true;
-			this.#committedLabel = this.#options[index]!;
-			this.callbacks.onPick(this.#options[index]!);
+			this.#committedLabel = label;
+			this.#result = {
+				choice: label,
+				...(images.length > 0 ? { images } : {}),
+			};
+			this.callbacks.onResult?.(this.#result);
+			this.callbacks.onPick(label);
 		}
 	}
 
 	handleInput(keyData: string): void {
 		if (this.#committed) return;
+		const paste = this.#pasteHandler.process(keyData);
+		if (paste.handled) {
+			if (paste.pasteContent === undefined) return;
+			const content = paste.pasteContent;
+			if (this.acceptsImages && content.length === 0 && this.#onPasteImage) {
+				void this.#onPasteImage();
+			} else {
+				const imagePaths = this.acceptsImages ? extractImagePastePathsFromText(content) : undefined;
+				if (imagePaths && this.#onPasteImagePath) {
+					for (const path of imagePaths) void this.#onPasteImagePath(path);
+				} else {
+					this.pasteText(content);
+				}
+			}
+			if (paste.remaining.length > 0) this.handleInput(paste.remaining);
+			return;
+		}
 		if (keyData.startsWith("\x1b[<") && this.#handleMouse(keyData)) return;
 		if (this.#annotationChooser) {
 			this.#handleAnnotationChooser(keyData);
 			return;
 		}
 		if (this.#annotating) {
-			if (this.callbacks.onAnnotationExternalEditor && matchesAppExternalEditor(keyData)) {
-				this.callbacks.onAnnotationExternalEditor(this.#editor.getExpandedText(), text => {
-					if (text !== null && this.#annotating) this.#editor.setText(text);
-				});
-				return;
-			}
-			if (matchesSelectCancel(keyData)) {
-				this.#exitAnnotate();
-				return;
-			}
-			this.#editor.handleInput(keyData);
+			this.#handleAnnotationInput(keyData);
 			return;
 		}
 		if (matchesSelectCancel(keyData)) {
@@ -696,6 +885,66 @@ export class PlanReviewOverlay implements Component {
 				this.#handleToc(keyData);
 				return;
 		}
+	}
+
+	#handleAnnotationInput(keyData: string): void {
+		if (this.#editor.isShowingAutocomplete()) {
+			if (matchesSelectCancel(keyData) || matchesKey(keyData, "escape") || matchesKey(keyData, "esc")) {
+				const cancelKey = matchesSelectCancel(keyData)
+					? keyData
+					: getKeybindings().getKeys("tui.select.cancel")[0] === "ctrl+g"
+						? "\x07"
+						: "\x1b";
+				this.#editor.handleInput(cancelKey);
+				return;
+			}
+			if (
+				matchesKey(keyData, "up") ||
+				matchesKey(keyData, "down") ||
+				matchesKey(keyData, "pageUp") ||
+				matchesKey(keyData, "pageDown") ||
+				matchesKey(keyData, "right")
+			) {
+				this.#editor.handleInput(keyData);
+				return;
+			}
+			if (
+				matchesKey(keyData, "tab") ||
+				keyData === "\t" ||
+				matchesKey(keyData, "enter") ||
+				matchesKey(keyData, "return") ||
+				keyData === "\r" ||
+				keyData === "\n"
+			) {
+				this.#editor.handleInput("\t");
+				return;
+			}
+		}
+		if (this.callbacks.onAnnotationExternalEditor && matchesAppExternalEditor(keyData)) {
+			this.callbacks.onAnnotationExternalEditor(this.#editor.getExpandedText(), text => {
+				if (text !== null && this.#annotating) this.#editor.setText(text);
+			});
+			return;
+		}
+		if (matchesSelectCancel(keyData) || matchesKey(keyData, "escape") || matchesKey(keyData, "esc")) {
+			this.#exitAnnotate();
+			return;
+		}
+		const isShiftEnter =
+			matchesKey(keyData, "shift+enter") ||
+			matchesKey(keyData, "shift+return") ||
+			keyData === "\x1b[13;2u" ||
+			keyData === "\x1b[13;2~" ||
+			keyData === "\x1b[27;2;13~";
+		if (!isShiftEnter && (matchesKey(keyData, "enter") || matchesKey(keyData, "return") || keyData === "\n")) {
+			if (this.#pendingPastes.length > 0) {
+				this.#annotationSubmitQueued = true;
+				return;
+			}
+			this.#submitAnnotation(this.#editor.getExpandedText());
+			return;
+		}
+		this.#editor.handleInput(isShiftEnter ? "\x1b[13;2u" : keyData);
 	}
 
 	/**
@@ -1518,7 +1767,11 @@ export class PlanReviewOverlay implements Component {
 			this.#editor.focused = true;
 			return [caption, ...this.#editor.render(innerWidth), theme.fg("dim", hintParts.join(" · "))];
 		}
-		return [theme.fg("dim", this.#buildHelp())];
+		const attachmentBadge =
+			this.#unanchoredAttachments.length > 0
+				? `${theme.bold(theme.fg("accent", this.#unanchoredAttachments.join(" ")))} · `
+				: "";
+		return [`${attachmentBadge}${theme.fg("dim", this.#buildHelp())}`];
 	}
 
 	/** The native sheet: large glass, titled by the plan's own title heading (the body never repeats it). */

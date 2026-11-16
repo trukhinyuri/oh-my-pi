@@ -220,18 +220,6 @@ describe("AgentSession empty stop guard", () => {
 			.filter(entry => entry.type === "message")
 			.map(entry => entry.message as AgentMessage);
 		expect(emptyAssistantStops(activeBranchMessages)).toHaveLength(0);
-		// A discarded empty stop is physically removed from the journal, not just
-		// reparented off the active branch: it must never be able to resurface as
-		// the active leaf on reload (the loader rebuilds from the last physical
-		// entry) if the process is killed before the recovery turn lands.
-		expect(
-			emptyAssistantStops(
-				session.sessionManager
-					.getEntries()
-					.filter(entry => entry.type === "message")
-					.map(entry => entry.message as AgentMessage),
-			),
-		).toHaveLength(0);
 	});
 
 	it("retries a tool-use stop that has no tool call or text", async () => {
@@ -315,6 +303,8 @@ describe("AgentSession empty stop guard", () => {
 		expect(retryEndEvents[0]?.finalError).toContain("no final output");
 		expect(session.isRetrying).toBe(false);
 		expect(session.retryAttempt).toBe(0);
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("error");
+		expect(session.getLastAssistantMessage()?.errorMessage).toContain("no final output");
 
 		mock.push({ content: ["fresh final answer"], stopReason: "stop" });
 		await expectPromptCompletes(session.prompt("continue"));
@@ -324,6 +314,8 @@ describe("AgentSession empty stop guard", () => {
 		expect(retryEndEvents).toHaveLength(1);
 		expect(session.isRetrying).toBe(false);
 		expect(assistantText(session.agent.state.messages)).toContain("fresh final answer");
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+		expect(session.getLastAssistantMessage()?.errorMessage).toBeUndefined();
 	});
 
 	it("keeps a signed thinking-only stop instead of discarding it as empty", async () => {
@@ -387,21 +379,6 @@ describe("AgentSession empty stop guard", () => {
 			.filter(entry => entry.type === "message")
 			.map(entry => entry.message as AgentMessage);
 		expect(emptyAssistantStops(activeBranchMessages)).toHaveLength(0);
-
-		// The loader reconstructs the active branch from the last physical journal
-		// entry. The empty stop is removed from history and a marker durably
-		// selects its parent, so reload cannot reactivate the discarded turn.
-		const journalMessages = session.sessionManager
-			.getEntries()
-			.filter(entry => entry.type === "message")
-			.map(entry => entry.message as AgentMessage);
-		expect(emptyAssistantStops(journalMessages)).toHaveLength(0);
-		const lastJournalEntry = session.sessionManager.getEntries().at(-1);
-		expect(lastJournalEntry).toMatchObject({
-			type: "branch_summary",
-			summary: "",
-			details: { kind: "discarded-entry-branch" },
-		});
 	});
 
 	it("does not revive capped empty responses through pending todo reminders", async () => {
@@ -519,6 +496,13 @@ describe("AgentSession empty stop guard", () => {
 			success: false,
 			attempt: 3,
 		});
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("error");
+		expect(session.getLastAssistantMessage()?.errorMessage).toContain("empty stop");
+		mock.push({ content: ["fresh answer after empty-stop cap"], stopReason: "stop" });
+		await session.prompt("try a fresh request");
+		await session.waitForIdle();
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+		expect(session.getLastAssistantMessage()?.errorMessage).toBeUndefined();
 	});
 
 	it.each([

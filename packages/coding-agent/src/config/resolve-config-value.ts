@@ -27,6 +27,11 @@ function commandKey(valueConfig: string): string {
 	return valueConfig.slice(1).trim();
 }
 
+/** Read a completed command result without execution, retry, or joining in-flight work. */
+export async function readResolvedCommandConfig(valueConfig: string): Promise<string | undefined> {
+	return isCommandConfigValue(valueConfig) ? commandResultCache.get(commandKey(valueConfig)) : undefined;
+}
+
 /** Invalidate one command-backed value, including its failure backoff and pending cache generation. */
 export function invalidateCommandConfig(valueConfig: string | undefined): void {
 	if (!isCommandConfigValue(valueConfig)) return;

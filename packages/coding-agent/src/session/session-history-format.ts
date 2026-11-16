@@ -10,14 +10,16 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { countNewlines, escapeXmlText, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
-import type {
-	BashExecutionMessage,
-	BranchSummaryMessage,
-	CompactionSummaryMessage,
-	CustomMessage,
-	FileMentionMessage,
-	HookMessage,
-	PythonExecutionMessage,
+import {
+	type BashExecutionMessage,
+	type BranchSummaryMessage,
+	type CompactionSummaryMessage,
+	type CustomMessage,
+	type FileMentionMessage,
+	type HookMessage,
+	type PythonExecutionMessage,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	type SkillPromptDetails,
 } from "./messages";
 import { truncateMiddle } from "@oh-my-pi/pi-tui/tools/streaming-output";
 
@@ -411,7 +413,12 @@ function executionLine(
  * reviewer — and its constraints don't drive the file-write misreads this
  * targets.
  */
-export const PRIMARY_CONTEXT_CUSTOM_TYPES: ReadonlySet<string> = new Set(["plan-mode-context", "plan-mode-reference"]);
+export const PRIMARY_CONTEXT_CUSTOM_TYPES: ReadonlySet<string> = new Set([
+	"plan-mode-context",
+	"plan-mode-reference",
+	"multitask-mode-context",
+	"psi-mode-context",
+]);
 
 /**
  * Hidden non-primary custom messages whose content is needed to understand visible transcript entries:
@@ -474,6 +481,24 @@ function customOneLiner(msg: CustomMessage | HookMessage, transform?: ToolIOTran
 		default:
 			return `[${msg.customType}] ${previewLine(contentToText(msg.content), transform)}`;
 	}
+}
+
+/**
+ * The user's own words behind a user-invoked `/skill:` prompt: the draft as
+ * submitted, or `/skill:<name> <args>` for sessions recorded before it was kept.
+ * The message content is the skill body with the request at its end, so a
+ * one-line preview shows only the skill header and drops the request.
+ */
+function userSkillRequest(msg: CustomMessage | HookMessage): string | undefined {
+	if (msg.customType !== SKILL_PROMPT_MESSAGE_TYPE || (msg as CustomMessage).attribution !== "user") return undefined;
+	const details = (msg.details ?? {}) as Partial<SkillPromptDetails>;
+	if (typeof details.name !== "string" || !details.name) return undefined;
+	const submitted = typeof details.prompt === "string" ? details.prompt.trim() : "";
+	const args = typeof details.args === "string" ? details.args.trim() : "";
+	const request = submitted || (args ? `/skill:${details.name} ${args}` : `/skill:${details.name}`);
+	return typeof details.path === "string" && details.path
+		? `${request}\n(skill instructions: ${details.path})`
+		: request;
 }
 
 /**
@@ -645,6 +670,15 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 						);
 					}
 				} else {
+					const skillRequest = userSkillRequest(custom);
+					if (skillRequest !== undefined) {
+						if (opts?.watchedRoles) {
+							pushWatchedRole("**user**:", skillRequest);
+						} else {
+							lines.push("## user", "", skillRequest, "");
+						}
+						break;
+					}
 					lines.push(customOneLiner(custom, opts?.transformExpandedToolIO), "");
 				}
 				lastWatchedLabel = undefined;

@@ -235,9 +235,9 @@ export class CredentialPool implements CredentialsApi {
 		};
 	}
 
-	bump(reason: string): void {
+	bump(reason: string, options?: { memoryOnly?: boolean }): void {
 		this.#generation += 1;
-		this.#store.acknowledgeLocalChanges?.();
+		if (!options?.memoryOnly) this.#store.acknowledgeLocalChanges?.();
 		for (const listener of Array.from(this.#generationListeners)) {
 			try {
 				listener(this.#generation);

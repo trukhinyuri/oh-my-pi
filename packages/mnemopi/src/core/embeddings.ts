@@ -15,7 +15,8 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { EmbeddingModel } from "fastembed";
-import { loadFastembed, withEmbedSessionBudget } from "./fastembed-runtime";
+import { fastembedModelDir } from "./fastembed-model-cache";
+import { loadFastembed, withBatchLongestPadding, withEmbedSessionBudget } from "./fastembed-runtime";
 import {
 	type EmbeddingOutput,
 	getMnemopiRuntimeOptions,
@@ -109,12 +110,15 @@ export async function quarantineCorruptModelFile(message: string, cacheDir?: str
  * embedding thread budget ({@link withEmbedSessionBudget}); it is off again by
  * the time this returns, and never touches a session built from anywhere else,
  * so a consumer sharing the same onnxruntime copy keeps its own defaults.
+ *
+ * The model it returns pads each batch only to its longest text
+ * ({@link withBatchLongestPadding}) rather than to the model's limit.
  */
 export async function defaultLocalModelInitializer(options: LocalModelInitOptions): Promise<LocalEmbeddingModel> {
 	const cacheDir = options.cacheDir ?? getFastembedCacheDir();
 	const initOptions = options.cacheDir === undefined ? { ...options, cacheDir } : options;
 	const { FlagEmbedding } = await loadFastembed();
-	return withEmbedSessionBudget(cacheDir, async () => {
+	const model = await withEmbedSessionBudget(cacheDir, async () => {
 		try {
 			return await FlagEmbedding.init(initOptions);
 		} catch (error) {
@@ -125,6 +129,7 @@ export async function defaultLocalModelInitializer(options: LocalModelInitOption
 			throw error;
 		}
 	});
+	return withBatchLongestPadding(model, fastembedModelDir(options.model, cacheDir));
 }
 
 function activeEmbeddingOptions() {
@@ -304,15 +309,18 @@ export function embeddingDimFor(modelName: string): number {
 }
 
 /** Drain an embedding stream (a custom provider or fastembed) into a `Float32Array` matrix. */
-async function collectMatrix(batches: EmbeddingOutput): Promise<EmbeddingMatrix> {
+async function collectMatrix(batches: EmbeddingOutput, signal?: AbortSignal): Promise<EmbeddingMatrix> {
+	signal?.throwIfAborted();
 	const rows: Vector[] = [];
 	for await (const batch of batches) {
+		signal?.throwIfAborted();
 		withLoopPhase("mnemopi.embed", () => {
 			for (const row of batch) {
 				rows.push(new Float32Array(row));
 			}
 		});
 	}
+	signal?.throwIfAborted();
 	return rows;
 }
 
@@ -402,14 +410,15 @@ function logEmbeddingRejection(status: number, body: string): void {
 	});
 }
 
-async function embedApi(texts: readonly string[]): Promise<EmbeddingMatrix | null> {
+async function embedApi(texts: readonly string[], signal?: AbortSignal): Promise<EmbeddingMatrix | null> {
+	signal?.throwIfAborted();
 	const size = embeddingBatchSize();
 	if (texts.length <= size) {
-		return embedApiBatch(texts);
+		return embedApiBatch(texts, signal);
 	}
 	const matrix: EmbeddingMatrix = [];
 	for (let offset = 0; offset < texts.length; offset += size) {
-		const part = await embedApiBatch(texts.slice(offset, offset + size));
+		const part = await embedApiBatch(texts.slice(offset, offset + size), signal);
 		if (part === null) {
 			return null;
 		}
@@ -418,7 +427,8 @@ async function embedApi(texts: readonly string[]): Promise<EmbeddingMatrix | nul
 	return matrix;
 }
 
-async function embedApiBatch(texts: readonly string[]): Promise<EmbeddingMatrix | null> {
+async function embedApiBatch(texts: readonly string[], signal?: AbortSignal): Promise<EmbeddingMatrix | null> {
+	signal?.throwIfAborted();
 	const baseUrl = embeddingBaseUrl();
 	const allowRemote = activeEmbeddingOptions()?.allowRemote;
 	if (allowRemote?.(baseUrl) === false) return null;
@@ -434,40 +444,48 @@ async function embedApiBatch(texts: readonly string[]): Promise<EmbeddingMatrix 
 		// rotation) when `apiKey` is a resolver. The 429 backoff stays inside
 		// the attempt via fetchWithRetry. An empty static key attempts without
 		// an Authorization header (local/proxy setups).
-		const response = await withAuth(apiKey, async key => {
-			const headers: Record<string, string> = {
-				"Content-Type": "application/json",
-				...getOpenRouterHeaders(),
-			};
-			if (key !== "") {
-				headers.Authorization = `Bearer ${key}`;
-			}
-			const res = await fetchWithRetry(`${baseUrl.replace(/\/+$/, "")}/embeddings`, {
-				method: "POST",
-				headers,
-				body,
-				signal: AbortSignal.timeout(30000),
-				maxAttempts: 3,
-				defaultDelayMs: attempt => 2 ** attempt * 1000,
-				fetch: (input, init) => {
-					if (allowRemote?.(baseUrl) === false) throw new Error("Remote embedding provider is not allowed");
-					return fetch(input, init);
-				},
-			});
-			if (res.status === 401) {
-				// Keep the provider's denial text: the log can only show what the error carries.
-				const detail = (await res.text().catch(() => "")).trim();
-				throw new ProviderHttpError(detail || "mnemopi embedding request unauthorized (401)", 401, {
-					headers: res.headers,
+		const response = await withAuth(
+			apiKey,
+			async key => {
+				signal?.throwIfAborted();
+				const headers: Record<string, string> = {
+					"Content-Type": "application/json",
+					...getOpenRouterHeaders(),
+				};
+				if (key !== "") {
+					headers.Authorization = `Bearer ${key}`;
+				}
+				const res = await fetchWithRetry(`${baseUrl.replace(/\/+$/, "")}/embeddings`, {
+					method: "POST",
+					headers,
+					body,
+					signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
+					maxAttempts: 3,
+					defaultDelayMs: attempt => 2 ** attempt * 1000,
+					fetch: (input, init) => {
+						if (allowRemote?.(baseUrl) === false) throw new Error("Remote embedding provider is not allowed");
+						return fetch(input, init);
+					},
 				});
-			}
-			return res;
-		});
+				signal?.throwIfAborted();
+				if (res.status === 401) {
+					// Keep the provider's denial text: the log can only show what the error carries.
+					const detail = (await res.text().catch(() => "")).trim();
+					throw new ProviderHttpError(detail || "mnemopi embedding request unauthorized (401)", 401, {
+						headers: res.headers,
+					});
+				}
+				return res;
+			},
+			signal ? { signal } : undefined,
+		);
+		signal?.throwIfAborted();
 		if (!response.ok) {
 			logEmbeddingRejection(response.status, await response.text().catch(() => ""));
 			return null;
 		}
 		const data = (await response.json()) as { data?: Array<{ embedding: number[] }> };
+		signal?.throwIfAborted();
 		return withLoopPhase("mnemopi.embed", () => {
 			const { data: rows } = data;
 			// A short or long matrix would stamp vectors onto the wrong memories.
@@ -478,6 +496,7 @@ async function embedApiBatch(texts: readonly string[]): Promise<EmbeddingMatrix 
 			return rows.map(row => new Float32Array(row.embedding));
 		});
 	} catch (error) {
+		signal?.throwIfAborted();
 		const status = extractHttpStatusFromError(error);
 		if (status === undefined) {
 			logger.debug("mnemopi embedding request failed", { error: String(error) });
@@ -565,7 +584,8 @@ export function availableApi(): boolean {
 	return embeddingKeyConfigured();
 }
 
-export async function embedQuery(text: string): Promise<Vector | null> {
+export async function embedQuery(text: string, signal?: AbortSignal): Promise<Vector | null> {
+	signal?.throwIfAborted();
 	if (text === "" || embeddingsDisabled()) {
 		return null;
 	}
@@ -574,7 +594,8 @@ export async function embedQuery(text: string): Promise<Vector | null> {
 	if (cached !== undefined) {
 		return cached;
 	}
-	const vectors = await embed([text]);
+	const vectors = await embed([text], signal);
+	signal?.throwIfAborted();
 	const vector = vectors?.[0] ?? null;
 	if (vector !== null) {
 		queryCache.set(key, vector);
@@ -582,7 +603,8 @@ export async function embedQuery(text: string): Promise<Vector | null> {
 	return vector;
 }
 
-export async function embed(texts: readonly string[]): Promise<EmbeddingMatrix | null> {
+export async function embed(texts: readonly string[], signal?: AbortSignal): Promise<EmbeddingMatrix | null> {
+	signal?.throwIfAborted();
 	if (texts.length === 0 || embeddingsDisabled()) {
 		return null;
 	}
@@ -592,21 +614,23 @@ export async function embed(texts: readonly string[]): Promise<EmbeddingMatrix |
 	if (activeProvider !== undefined) {
 		if (options?.allowRemote?.("") === false) return null;
 		try {
-			return await collectMatrix(await activeProvider.embed(texts));
+			return await collectMatrix(await activeProvider.embed(texts), signal);
 		} catch {
+			signal?.throwIfAborted();
 			return null;
 		}
 	}
 	if (providerOverride !== null) {
 		if (options?.allowRemote?.("") === false) return null;
 		try {
-			return await collectMatrix(await providerOverride.embed(texts));
+			return await collectMatrix(await providerOverride.embed(texts), signal);
 		} catch {
+			signal?.throwIfAborted();
 			return null;
 		}
 	}
 	if (isApiModel(defaultModel())) {
-		return embedApi(texts);
+		return embedApi(texts, signal);
 	}
 	if (texts.length === 1) {
 		const key = queryCacheKey(texts[0] ?? "");
@@ -616,11 +640,15 @@ export async function embed(texts: readonly string[]): Promise<EmbeddingMatrix |
 		}
 	}
 	const model = await getLocalModel();
+	// Model loading can be shared by another owner. Do not cancel that load, but
+	// a cancelled caller must not start inference after its client lease is released.
+	signal?.throwIfAborted();
 	if (model === null || activeEmbeddingOptions()?.allowLocal?.() === false) {
 		return null;
 	}
 	try {
-		const vectors = await withLoopPhase("mnemopi.embed", () => collectMatrix(model.embed([...texts])));
+		const vectors = await withLoopPhase("mnemopi.embed", () => collectMatrix(model.embed([...texts]), signal));
+		signal?.throwIfAborted();
 		if (vectors.length === 1) {
 			const vector = vectors[0];
 			if (vector !== undefined) {
@@ -629,6 +657,7 @@ export async function embed(texts: readonly string[]): Promise<EmbeddingMatrix |
 		}
 		return vectors;
 	} catch (error) {
+		signal?.throwIfAborted();
 		logger[mnemopiDebugEnabled() ? "warn" : "debug"]("mnemopi: local embedding failed", {
 			textCount: texts.length,
 			error: String(error),

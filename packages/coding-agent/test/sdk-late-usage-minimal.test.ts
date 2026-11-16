@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -14,6 +14,33 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 const SOURCE = "sdk-late-usage-minimal-test";
 type TaggedMessage = AssistantMessage & { [kUsageLimitRequestProvider]?: string };
 const cleanups: Array<() => unknown> = [];
+
+/**
+ * The fork's catalog authority admits a request for a discovered provider only for a row the registry
+ * publishes at that endpoint. A scripted mock row is published the way an extension provider publishes
+ * its own models, so the request passes the same check as a catalog row.
+ */
+function publishMockRow(registry: ModelRegistry, model: Model<Api>): void {
+	registry.registerProvider(model.provider, {
+		baseUrl: model.baseUrl,
+		apiKey: "test-key",
+		api: model.api,
+		models: [
+			{
+				id: model.id,
+				name: model.name,
+				api: model.api,
+				baseUrl: model.baseUrl,
+				reasoning: model.reasoning,
+				input: model.input,
+				cost: model.cost,
+				// Mock and helper rows always carry their limits; the defaults only satisfy the nullable type.
+				contextWindow: model.contextWindow ?? 200_000,
+				maxTokens: model.maxTokens ?? 32_768,
+			},
+		],
+	});
+}
 
 afterEach(async () => {
 	vi.restoreAllMocks();
@@ -53,6 +80,7 @@ describe("SDK delayed quota error after a provider switch", () => {
 					return { stopReason: "error", errorMessage: lateError };
 				},
 			});
+			publishMockRow(registry, oldModel);
 			const { session } = await createAgentSession({
 				cwd: root.path(),
 				agentDir: root.path(),
@@ -135,6 +163,8 @@ describe("SDK delayed quota error after a provider switch", () => {
 				return { content: ["recovered"], stopReason: "stop" };
 			},
 		});
+		publishMockRow(registry, oldModel);
+		publishMockRow(registry, selectedModel);
 		const { session } = await createAgentSession({
 			cwd: root.path(),
 			agentDir: root.path(),

@@ -3,7 +3,22 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { findFreeCdpPort, waitForCdp } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import { type ChildProcess, ptree } from "@oh-my-pi/pi-utils";
-import { ensureChromiumExecutable } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+import {
+	chromiumSpawnEnv,
+	chromiumSpawnEnvOverride,
+	ensureChromiumExecutable,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+
+// Node/Bun `os.tmpdir()` checks `TMPDIR || TMP || TEMP`, while Chromium's
+// `base::GetTempDir` (`base/files/file_util_posix.cc`) only checks `TMPDIR`
+// and falls back to `/tmp`. Moving an overlong `TMPDIR` to `TMP` keeps
+// `os.tmpdir()` inside the test sandbox while preventing direct
+// `puppeteer.launch()` calls in suites from aborting Chromium on
+// `process_singleton_posix.cc` (`Socket path too long`).
+if (process.platform !== "win32" && Object.keys(chromiumSpawnEnvOverride()).length > 0 && process.env.TMPDIR) {
+	process.env.TMP ||= process.env.TMPDIR;
+	delete process.env.TMPDIR;
+}
 
 /**
  * Whether the Chromium puppeteer resolves can actually execute on this host.
@@ -53,7 +68,7 @@ export async function chromiumCdpAvailable(executable: string, timeoutMs = 5000)
 				`--remote-debugging-port=${port}`,
 				"about:blank",
 			],
-			{ stdin: "ignore", detached: true, subreaper: true },
+			{ stdin: "ignore", detached: true, subreaper: true, env: chromiumSpawnEnv() as Record<string, string> },
 		);
 		const exitedEarly = new AbortController();
 		child.exited.then(

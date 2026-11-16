@@ -3,6 +3,7 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { ApprovalDialogComponent } from "@oh-my-pi/pi-tui/overlays/approval-dialog";
 import { AskDialogComponent } from "@oh-my-pi/pi-tui/overlays/ask-dialog";
 import { HookEditorComponent } from "@oh-my-pi/pi-tui/overlays/hook-editor";
+import { PlanReviewOverlay } from "@oh-my-pi/pi-tui/overlays/plan-review-overlay";
 import { TreeSelectorComponent } from "@oh-my-pi/pi-tui/overlays/tree-selector";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
@@ -115,6 +116,8 @@ async function createContext() {
 		isBashRunning: false,
 		isEvalRunning: false,
 		extensionRunner: undefined,
+		customCommands: [],
+		promptTemplates: [],
 		prompt,
 		queuedMessageCount: 0,
 		abort,
@@ -196,6 +199,8 @@ async function createContext() {
 			},
 		} as InteractiveModeContext["keybindings"],
 		locallySubmittedUserSignatures: new Set<string>(),
+		skillCommands: new Map(),
+		fileSlashCommands: new Map(),
 		isKnownSlashCommand: () => false,
 		recordLocalSubmission(this: InteractiveModeContext, text: string, imageCount = 0) {
 			if (this.isKnownSlashCommand(text)) return () => {};
@@ -710,6 +715,24 @@ describe("InputController keybinding setup", () => {
 		expect(ctx.locallySubmittedUserSignatures.has("plain idle submit\u00000")).toBe(true);
 		// Idle submit calls prompt() with no streamingBehavior (images forwarded, undefined here).
 		expect(spies.prompt).toHaveBeenCalledWith("plain idle submit", { images: undefined });
+	});
+
+	it("surfaces and restores a builtin slash command failure on Enter", async () => {
+		const { InputController, ctx, editor, spies } = await createContext();
+		const handleNewCommand = vi.spyOn(ctx, "handleNewCommand").mockImplementationOnce(async () => {
+			expect(editor.getText()).toBe("");
+			throw new Error("new session failed");
+		});
+		editor.setText("/new");
+		const controller = new InputController(ctx);
+		controller.setupEditorSubmitHandler();
+
+		await expect(editor.onSubmit?.("/new")).resolves.toBeUndefined();
+
+		expect(handleNewCommand).toHaveBeenCalledTimes(1);
+		expect(spies.showError).toHaveBeenCalledWith("new session failed");
+		expect(editor.getText()).toBe("/new");
+		expect(spies.prompt).not.toHaveBeenCalled();
 	});
 
 	it("surfaces and recovers from an idle follow-up dispatch failure", async () => {
@@ -1648,5 +1671,98 @@ describe("InputController global tool-output expand (ctrl+o)", () => {
 
 		expect(dispatchInput(listeners, "\x0f")).toEqual({ consume: true });
 		expect(ctx.toolOutputExpanded).toBe(true);
+	});
+});
+
+describe("InputController overlay image paste routing (Ctrl+V, Wayland empty paste, wrapper containers)", () => {
+	let settingsState: SettingsTestState | undefined;
+	let tempDir: TempDir;
+
+	beforeAll(async () => {
+		await initTheme(false);
+	});
+
+	beforeEach(async () => {
+		settingsState = beginSettingsTest();
+		await Settings.init({ inMemory: true });
+		tempDir = await TempDir.create("@omp-overlay-paste-");
+	});
+
+	afterEach(async () => {
+		restoreSettingsTestState(settingsState);
+		settingsState = undefined;
+		await tempDir.remove();
+	});
+
+	it("routes Ctrl+V, empty Wayland bracketed paste, and handleImagePathPaste to AskDialog, PlanReviewOverlay, and wrapper containers without leaking to ctx.editor", async () => {
+		const context = await createContext();
+		Object.assign(context.ctx, {
+			sessionManager: {
+				getCwd: () => tempDir.path(),
+				getArtifactsDir: () => tempDir.path(),
+				getSessionId: () => "session",
+			},
+		});
+		const pngBytes = Buffer.from(TINY_PNG, "base64");
+		const screenshotPath = tempDir.join("screen.png");
+		await Bun.write(screenshotPath, pngBytes);
+
+		const controller = new context.InputController(context.ctx, {
+			readImage: async () => ({ data: pngBytes, mimeType: "image/png" }),
+			readText: async () => "",
+			readMacFileUrls: async () => [],
+		});
+		const pasteSpy = vi.spyOn(controller, "handleImagePaste");
+		controller.setupKeyHandlers();
+		const listeners = registeredInputListeners(context.spies.addInputListener);
+
+		// 1. AskDialog wrapped inside a parent container (tests #resolveFocusedPasteTarget unwrapping + handleImagePathPaste!)
+		const onAskSubmit = vi.fn();
+		const askDialog = new AskDialogComponent(
+			[{ id: "q1", question: "Paste screenshot?", options: [{ label: "Option A" }] }],
+			{ onSubmit: onAskSubmit, onCancel: () => {}, onPrompt: async () => undefined },
+			{ autoInlineOther: true },
+		);
+		context.setFocused({ children: [askDialog], render: (w: number) => askDialog.render(w), invalidate: () => {} });
+
+		expect(dispatchInput(listeners, "\x16")).toEqual({ consume: true });
+		await pasteSpy.mock.results.at(-1)?.value;
+		await controller.handleImagePathPaste(screenshotPath);
+		expect(context.editor.getText()).toBe("");
+		expect(context.editor.pendingImages).toHaveLength(0);
+		askDialog.handleInput("\n");
+		expect(onAskSubmit).toHaveBeenCalledTimes(1);
+		expect(onAskSubmit.mock.calls[0][0].results[0].customInput).toContain("[Image #1");
+		expect(onAskSubmit.mock.calls[0][0].results[0].customInput).toContain("[Image #2");
+		expect(onAskSubmit.mock.calls[0][0].results[0].customInputImages).toHaveLength(2);
+
+		// 2. PlanReviewOverlay receiving empty Wayland bracketed paste (\x1b[200~\x1b[201~)
+		const onPlanResult = vi.fn();
+		const planOverlay = new PlanReviewOverlay(
+			"# Plan\n\n## Step 1\nDetails\n\n## Step 2\nMore",
+			{ promptTitle: "next", options: ["Approve and execute", "Refine plan"] },
+			{ onPick: () => {}, onResult: onPlanResult, onCancel: () => {} },
+		);
+		planOverlay.render(80);
+		planOverlay.handleInput("\t"); // -> toc
+		planOverlay.handleInput("a"); // -> annotate
+		context.setFocused(planOverlay);
+
+		expect(dispatchInput(listeners, "\x1b[200~\x1b[201~")).toEqual({ consume: true });
+		await pasteSpy.mock.results.at(-1)?.value;
+		expect(context.editor.getText()).toBe("");
+		expect(context.editor.pendingImages).toHaveLength(0);
+		planOverlay.handleInput("\r"); // save annotation
+		planOverlay.selectOption("Refine plan");
+		expect(onPlanResult).toHaveBeenCalledTimes(1);
+		expect(onPlanResult.mock.calls[0][0].images).toHaveLength(1);
+
+		// 3. Non-PasteTarget modal overlay refuses Ctrl+V and handleImagePathPaste cleanly instead of leaking into ctx.editor
+		context.setFocused({ render: () => ["modal"], invalidate: () => {} });
+		expect(dispatchInput(listeners, "\x16")).toEqual({ consume: true });
+		await controller.handleImagePathPaste(screenshotPath);
+		expect(context.editor.getText()).toBe("");
+		expect(context.editor.pendingImages).toHaveLength(0);
+		expect(context.ctx.showStatus).toHaveBeenCalledWith("Image paste is not supported in this prompt");
 	});
 });

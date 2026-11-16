@@ -259,6 +259,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		noteDisplayableThinkingContent: vi.fn(() => false),
 		proseOnlyThinking: true,
 		transcriptMessageComponents: new WeakMap(),
+		advisorReviewStates: new WeakMap(),
 		pendingTools: new Map(),
 		pendingBashComponents: [],
 		bashComponent: undefined,

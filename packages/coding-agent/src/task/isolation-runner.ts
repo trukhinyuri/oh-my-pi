@@ -28,6 +28,9 @@ import isolationSummaryTemplate from "../prompts/tools/isolation-summary.md" wit
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { AgentRegistry } from "../registry/agent-registry";
 import { readSnapshot } from "../commit/selective/journal";
+import { canonicalizeGitPatchPrefixes, validateNestedRepoRelativePath, validatePatchPaths } from "../remote/run-spec";
+import { tryRunRemoteSubprocess } from "../thread/executor-routing";
+import { isMainThread } from "../thread/identity";
 import type { FileChangeReport, ToolSession } from "../tools";
 import { generateCommitMessage } from "../utils/commit-message-generator";
 import { patchSectionPaths, splitPatchSections } from "../utils/git-diff-paths";
@@ -96,6 +99,30 @@ function rememberAgentArtifacts(result: SingleResult): SingleResult {
 		nestedPatchPaths: result.nestedPatchPaths,
 	});
 	return { ...result, isolated: true };
+}
+
+/**
+ * Assemble a local `SingleResult` from a remote worker's result and its persisted
+ * patch artifacts so {@link mergeIsolatedChanges} can merge it unchanged.
+ */
+export function singleResultFromRemote(
+	result: SingleResult,
+	patchPath: string | undefined,
+	opts?: {
+		hasRootChanges?: boolean;
+		nestedPatches?: NestedRepoPatch[];
+		nestedPatchPaths?: string[];
+		outputPath?: string;
+	},
+): SingleResult {
+	return rememberAgentArtifacts({
+		...result,
+		...(patchPath !== undefined ? { patchPath } : {}),
+		...(opts?.hasRootChanges !== undefined ? { hasRootChanges: opts.hasRootChanges } : {}),
+		...(opts?.nestedPatches !== undefined ? { nestedPatches: opts.nestedPatches } : {}),
+		...(opts?.nestedPatchPaths !== undefined ? { nestedPatchPaths: opts.nestedPatchPaths } : {}),
+		...(opts?.outputPath !== undefined ? { outputPath: opts.outputPath } : {}),
+	});
 }
 
 /**
@@ -185,9 +212,10 @@ export function makeIsolationCommitMessage(session: ToolSession): BuildCommitMes
 export interface IsolatedRunOptions {
 	/**
 	 * Base run options handed to the subagent subprocess. This helper sets
-	 * `worktree`, clears prepared/path extension preloads and custom-tool paths
-	 * (isolated runs re-discover inside the worktree), and forwards everything
-	 * else unchanged.
+	 * `worktree` and clears custom-tool paths (isolated runs re-discover them
+	 * inside the worktree). Prepared extensions are forwarded: in-memory
+	 * factories have no path to re-discover, and restricted children rely on
+	 * them for inherited policy hooks. Everything else is forwarded unchanged.
 	 */
 	baseOptions: ExecutorOptions;
 	/** Context returned by {@link prepareIsolationContext}. */
@@ -227,10 +255,25 @@ export async function persistNestedPatches(
 	artifactsDir: string,
 	agentId: string,
 	nestedPatches: readonly NestedRepoPatch[],
+	options: {
+		/**
+		 * The patches are this host's own capture of its isolated workspace, not a remote peer's: a real filename may
+		 * hold control characters (see {@link validatePatchPaths}). Remote patches keep the strict default.
+		 */
+		localDiff?: boolean;
+	} = {},
 ): Promise<string[]> {
 	const saved: string[] = [];
 	try {
 		for (const [index, nestedPatch] of nestedPatches.entries()) {
+			const relViolation = validateNestedRepoRelativePath(nestedPatch.relativePath);
+			if (relViolation) {
+				throw new Error(`Invalid nestedPatch[${index}].relativePath: ${relViolation}`);
+			}
+			const patchViolation = validatePatchPaths(nestedPatch.patch, undefined, { localDiff: options.localDiff });
+			if (patchViolation) {
+				throw new Error(`Invalid nestedPatch[${index}] (${nestedPatch.relativePath}): ${patchViolation}`);
+			}
 			const destination = path.join(
 				artifactsDir,
 				`${agentId}.nested-${index}-${nestedPatch.relativePath.replace(/[^a-zA-Z0-9._-]/g, "_") || "root"}.patch`,
@@ -276,7 +319,7 @@ async function writeIsolationPatch(
 	const delta = await changes.delta();
 	const patchPath = path.join(artifactsDir, `${agentId}.patch`);
 	await Bun.write(patchPath, delta.rootPatch);
-	const nestedPatchPaths = await persistNestedPatches(artifactsDir, agentId, delta.nestedPatches);
+	const nestedPatchPaths = await persistNestedPatches(artifactsDir, agentId, delta.nestedPatches, { localDiff: true });
 	return {
 		artifacts: {
 			patchPath,
@@ -567,15 +610,24 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		return releasePromise;
 	};
 	try {
+		if (opts.baseOptions.host !== undefined && isMainThread()) {
+			const remoteResult = await tryRunRemoteSubprocess(opts.baseOptions, {
+				repoRoot: opts.context.repoRoot,
+				artifactsDir: opts.artifactsDir,
+			});
+			if (remoteResult !== undefined) {
+				opts.onSubprocessResult?.(remoteResult);
+				return remoteResult;
+			}
+		}
 		workspace = await opts.openWorkspace(opts.context.repoRoot, opts.agentId);
 		const isolationDir = workspace.dir;
 		const runChanges = await trackChanges(workspace, opts.context.repoRoot);
 		changes = runChanges;
 		const result = await runSubprocess({
 			...opts.baseOptions,
+			host: undefined,
 			worktree: isolationDir,
-			preloadedExtensionPaths: undefined,
-			preloadedPreparedExtensions: undefined,
 			preloadedCustomToolPaths: undefined,
 			onCleanupDeferred: completion => {
 				deferredCleanup = completion;
@@ -659,6 +711,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					opts.artifactsDir,
 					opts.agentId,
 					commitResult?.nestedPatches ?? [],
+					{ localDiff: true },
 				);
 				return rememberAgentArtifacts({
 					...result,
@@ -793,9 +846,47 @@ export async function mergeIsolatedChanges(opts: IsolationMergeOptions): Promise
 					mergedBranchForNestedPatches: false,
 				};
 			}
-			const canApplyNestedOnly =
-				!result.branchName && result.exitCode === 0 && !result.aborted && (result.nestedPatches?.length ?? 0) > 0;
-			if (!result.branchName || result.exitCode !== 0 || result.aborted) {
+			if (result.branchName && result.exitCode === 0 && !result.aborted) {
+				const mergeResult = await mergeTaskBranches(repoRoot, [
+					{
+						branchName: result.branchName,
+						taskId: result.id,
+						description: result.description,
+						baseSha: result.branchBaseSha,
+					},
+				]);
+				const mergedBranchForNestedPatches = mergeResult.merged.includes(result.branchName);
+				const changesApplied = mergeResult.failed.length === 0;
+				const hadAnyChanges = changesApplied && mergeResult.merged.length > 0;
+
+				let summary: string;
+				if (changesApplied) {
+					summary = hadAnyChanges ? `\n\nMerged branch: ${result.branchName}` : "\n\nNo changes to apply.";
+				} else {
+					// The nested patches are skipped when the branch did not merge; name
+					// their files so the parent can recover them alongside the branch.
+					summary = renderIsolationSummary({
+						kind: "branch-merge-failed",
+						branchName: result.branchName,
+						conflict: mergeResult.conflict,
+						nestedPatchPaths: result.nestedPatchPaths,
+					});
+				}
+
+				// Clean up the merged branch (keep failed ones for manual resolution)
+				if (changesApplied) {
+					await cleanupTaskBranches(repoRoot, [result.branchName]);
+				}
+				return { summary, changesApplied, hadAnyChanges, mergedBranchForNestedPatches };
+			}
+			// If branch mode produced no branch AND has no root patch path to fall back to,
+			// either apply nested-only patches (if succeeded) or report no changes.
+			if (!result.patchPath || result.exitCode !== 0 || result.aborted) {
+				const canApplyNestedOnly =
+					!result.branchName &&
+					result.exitCode === 0 &&
+					!result.aborted &&
+					(result.nestedPatches?.length ?? 0) > 0;
 				return {
 					summary: canApplyNestedOnly
 						? "\n\nNo root changes to apply; nested repository patches captured."
@@ -805,41 +896,12 @@ export async function mergeIsolatedChanges(opts: IsolationMergeOptions): Promise
 					mergedBranchForNestedPatches: canApplyNestedOnly,
 				};
 			}
-			const mergeResult = await mergeTaskBranches(repoRoot, [
-				{
-					branchName: result.branchName,
-					taskId: result.id,
-					description: result.description,
-					baseSha: result.branchBaseSha,
-				},
-			]);
-			const mergedBranchForNestedPatches = mergeResult.merged.includes(result.branchName);
-			const changesApplied = mergeResult.failed.length === 0;
-			const hadAnyChanges = changesApplied && mergeResult.merged.length > 0;
-
-			let summary: string;
-			if (changesApplied) {
-				summary = hadAnyChanges ? `\n\nMerged branch: ${result.branchName}` : "\n\nNo changes to apply.";
-			} else {
-				// The nested patches are skipped when the branch did not merge; name
-				// their files so the parent can recover them alongside the branch.
-				summary = renderIsolationSummary({
-					kind: "branch-merge-failed",
-					branchName: result.branchName,
-					conflict: mergeResult.conflict,
-					nestedPatchPaths: result.nestedPatchPaths,
-				});
-			}
-
-			// Clean up the merged branch (keep failed ones for manual resolution)
-			if (changesApplied) {
-				await cleanupTaskBranches(repoRoot, [result.branchName]);
-			}
-			return { summary, changesApplied, hadAnyChanges, mergedBranchForNestedPatches };
+			// Otherwise (e.g. a remote worker run that returned `result.patchPath` instead of a local branch),
+			// fall through to patch application below so remote edits are applied and verified in branch mode too.
 		}
 
-		// Patch mode: apply the patch from a successful run. A failed or
-		// aborted run has nothing to apply and must not block the result.
+		// Patch mode (or branch-mode fallback when a remote worker returned a patch artifact):
+		// apply the patch from a successful run. A failed or aborted run has nothing to apply.
 		let changesApplied: boolean;
 		let hadAnyChanges: boolean;
 		const succeeded = result.exitCode === 0 && !result.error && !result.aborted;
@@ -855,7 +917,26 @@ export async function mergeIsolatedChanges(opts: IsolationMergeOptions): Promise
 				changesApplied = true;
 				hadAnyChanges = false;
 			} else {
-				const normalized = patchText.endsWith("\n") ? patchText : `${patchText}\n`;
+				const rawNormalized = patchText.endsWith("\n") ? patchText : `${patchText}\n`;
+				const normalized = canonicalizeGitPatchPrefixes(rawNormalized);
+				// The artifact is this host's own `git diff` of its workspace, or a remote peer's patch that
+				// `runOnRemoteWorker` already refused on receipt when any path held a control character; so, like
+				// `applyNestedPatches`, a real local filename with one (git C-quotes it) applies here.
+				const patchViolation = validatePatchPaths(normalized, repoRoot, { localDiff: true });
+				if (patchViolation) {
+					return {
+						summary: renderIsolationSummary({
+							kind: "merge-error",
+							error: `Refused unsafe patch paths: ${patchViolation}`,
+							branchName: result.branchName,
+							rootPatchPath: result.patchPath,
+							nestedPatchPaths: result.nestedPatchPaths,
+						}),
+						changesApplied: false,
+						hadAnyChanges: false,
+						mergedBranchForNestedPatches: false,
+					};
+				}
 				const touched = opts.recordFileChange
 					? await Promise.all(
 							patchPaths(normalized).map(async file => {
@@ -882,9 +963,18 @@ export async function mergeIsolatedChanges(opts: IsolationMergeOptions): Promise
 			}
 		}
 
+		const hasNestedPatches = (result.nestedPatches?.length ?? 0) > 0;
+		const mergedBranchForNestedPatches =
+			mergeMode === "branch" && changesApplied && (hadAnyChanges || hasNestedPatches);
 		let summary: string;
 		if (changesApplied) {
-			summary = hadAnyChanges ? "\n\nApplied patches: yes" : "\n\nNo changes to apply.";
+			if (hadAnyChanges) {
+				summary = "\n\nApplied patches: yes";
+			} else if (mergedBranchForNestedPatches && hasNestedPatches) {
+				summary = "\n\nNo root changes to apply; nested repository patches captured.";
+			} else {
+				summary = "\n\nNo changes to apply.";
+			}
 		} else {
 			// Nested apply is skipped when the root patch did not apply; the
 			// persisted nested patches are the parent's only pointer to that work.
@@ -894,7 +984,12 @@ export async function mergeIsolatedChanges(opts: IsolationMergeOptions): Promise
 				nestedPatchPaths: result.nestedPatchPaths,
 			});
 		}
-		return { summary, changesApplied, hadAnyChanges, mergedBranchForNestedPatches: false };
+		return {
+			summary,
+			changesApplied,
+			hadAnyChanges: hadAnyChanges || (mergedBranchForNestedPatches && hasNestedPatches),
+			mergedBranchForNestedPatches,
+		};
 	} catch (mergeErr) {
 		return {
 			summary: renderIsolationSummary({

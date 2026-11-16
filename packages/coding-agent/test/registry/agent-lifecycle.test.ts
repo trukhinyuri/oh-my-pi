@@ -6,7 +6,7 @@ import { AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } from "@oh-my-pi/p
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionHandle } from "@oh-my-pi/pi-coding-agent/session/agent-session-handle";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { MAX_TIMER_DELAY_MS, TempDir } from "@oh-my-pi/pi-utils";
 
 interface SessionStub {
 	session: AgentSession;
@@ -155,6 +155,41 @@ describe("AgentLifecycleManager", () => {
 		vi.advanceTimersByTime(TTL);
 		await flushAsync();
 		expect(registry.get("2-Sub")?.status).toBe("parked");
+		expect(stub.disposeCalls()).toBe(1);
+	});
+
+	it("a TTL beyond the 32-bit timer range parks only once it has fully elapsed", async () => {
+		vi.useFakeTimers();
+		// About 833 hours: a single setTimeout of this length overflows and fires in ~1 ms.
+		const longTtl = 3_000_000_000;
+		const stub = makeSessionStub();
+		registerIdleSub("Long-TTL-Sub", stub.session);
+		lifecycle.adopt("Long-TTL-Sub", { idleTtlMs: longTtl });
+
+		vi.advanceTimersByTime(TTL);
+		await flushAsync();
+		expect(registry.get("Long-TTL-Sub")?.status).toBe("idle");
+
+		// Past the first timer slice: still idle.
+		vi.advanceTimersByTime(MAX_TIMER_DELAY_MS);
+		await flushAsync();
+		expect(registry.get("Long-TTL-Sub")?.status).toBe("idle");
+
+		// Running disarms the pending slice; idle re-arms the whole TTL.
+		registry.setStatus("Long-TTL-Sub", "running");
+		vi.advanceTimersByTime(longTtl);
+		await flushAsync();
+		expect(registry.get("Long-TTL-Sub")?.status).toBe("running");
+		expect(stub.disposeCalls()).toBe(0);
+
+		registry.setStatus("Long-TTL-Sub", "idle");
+		vi.advanceTimersByTime(longTtl - 1);
+		await flushAsync();
+		expect(registry.get("Long-TTL-Sub")?.status).toBe("idle");
+
+		vi.advanceTimersByTime(1);
+		await flushAsync();
+		expect(registry.get("Long-TTL-Sub")?.status).toBe("parked");
 		expect(stub.disposeCalls()).toBe(1);
 	});
 

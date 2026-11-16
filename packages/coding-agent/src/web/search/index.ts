@@ -14,7 +14,8 @@ import { cfgOffline } from "../../config/auxiliary-model-policy";
 import { ModelRegistry } from "../../config/model-registry";
 import { type RoleChainCandidate, resolveModelRoleValue, resolveRoleChain } from "../../config/model-resolver";
 import { roleCandidatePool } from "../../config/model-roles";
-import { settings, type Settings } from "../../config/settings";
+import { settings as globalSettings, type Settings } from "../../config/settings";
+import { getModelPresetExecutionScope, modelPresetRequestTier } from "../../config/model-preset-execution";
 import type { CustomTool, CustomToolContext } from "../../extensibility/custom-tools/types";
 import webSearchSystemPrompt from "../../prompts/system/web-search.md" with { type: "text" };
 import webSearchDescription from "../../prompts/tools/web-search.md" with { type: "text" };
@@ -41,7 +42,11 @@ import {
 	type SearchResultDetails,
 } from "./types";
 
-import { cfgProvidersAntigravityEndpoint, cfgProvidersWebSearchTimeoutSeconds } from "../../session/settings";
+import {
+	cfgProvidersAntigravityEndpoint,
+	cfgProvidersWebSearchTimeoutSeconds,
+	cfgWebSearchSnippetMaxChars,
+} from "../../session/settings";
 
 /** Web search tool parameters schema */
 export const webSearchSchema = type({
@@ -60,7 +65,7 @@ export interface SearchQueryParams extends SearchToolParams {
 }
 
 /** Format response for LLM consumption. `notes` lead the output (e.g. relaxed-constraint warnings). */
-function formatForLLM(response: SearchResponse, notes: readonly string[] = []): string {
+export function formatForLLM(response: SearchResponse, notes: readonly string[] = [], maxChars = 240): string {
 	const parts: string[] = [];
 	for (const note of notes) {
 		parts.push(`Note: ${note}`);
@@ -79,7 +84,7 @@ function formatForLLM(response: SearchResponse, notes: readonly string[] = []): 
 		const agePart = age ? ` (${age})` : "";
 		parts.push(`[${i + 1}] ${src.title}${agePart}\n    ${src.url}`);
 		if (src.snippet) {
-			parts.push(`    ${truncate(src.snippet, 240)}`);
+			parts.push(`    ${maxChars === 0 ? src.snippet : truncate(src.snippet, maxChars)}`);
 		}
 	}
 
@@ -90,7 +95,7 @@ function formatForLLM(response: SearchResponse, notes: readonly string[] = []): 
 			const title = citation.title || citation.url;
 			parts.push(`[${i + 1}] ${title}\n    ${citation.url}`);
 			if (citation.citedText) {
-				parts.push(`    ${truncate(citation.citedText, 240)}`);
+				parts.push(`    ${maxChars === 0 ? citation.citedText : truncate(citation.citedText, maxChars)}`);
 			}
 		}
 	}
@@ -105,8 +110,8 @@ function formatForLLM(response: SearchResponse, notes: readonly string[] = []): 
 
 	if (response.searchQueries && response.searchQueries.length > 0) {
 		parts.push(`Search queries: ${response.searchQueries.length}`);
-		for (const query of response.searchQueries.slice(0, 3)) {
-			parts.push(`- ${truncate(query, 120)}`);
+		for (const query of maxChars === 0 ? response.searchQueries : response.searchQueries.slice(0, 3)) {
+			parts.push(`- ${maxChars === 0 ? query : truncate(query, Math.floor(maxChars / 2))}`);
 		}
 	}
 
@@ -151,10 +156,10 @@ function hasRenderableSearchContent(response: SearchResponse): boolean {
 interface ExecuteSearchOptions {
 	authStorage: AuthStorage;
 	modelRegistry?: ModelRegistry;
+	settings?: Settings;
 	sessionId?: string;
 	/** The session's active model; `web/hosted` searches through it. */
 	sessionModel?: Model<Api>;
-	settings?: Settings;
 	signal?: AbortSignal;
 }
 
@@ -187,7 +192,11 @@ function expandHostedCandidate(
  * or prepend {@link xaiModelChain} when the chain has none. Unchanged without
  * xAI credentials.
  */
-function preferXAI(chain: RoleChainCandidate[], modelRegistry: ModelRegistry): RoleChainCandidate[] {
+function preferXAI(
+	chain: RoleChainCandidate[],
+	modelRegistry: ModelRegistry,
+	settings: Settings,
+): RoleChainCandidate[] {
 	const xai = chain.filter(candidate => candidate.model.webSearch === "xai");
 	if (xai.length > 0) return [...xai, ...chain.filter(candidate => candidate.model.webSearch !== "xai")];
 	return [...xaiModelChain(modelRegistry, settings).map(model => ({ model, explicit: false })), ...chain];
@@ -215,11 +224,13 @@ async function executeSearch(
 	options: ExecuteSearchOptions,
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
 	const { authStorage, sessionId, signal } = options;
+	const settings = options.settings ?? globalSettings;
+	getModelPresetExecutionScope(settings)?.assertRole("web");
 	const modelRegistry = options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings });
 	const pool = roleCandidatePool("web", settings, modelRegistry);
 	const candidates = params.model
 		? (() => {
-				const resolved = resolveModelRoleValue(params.model, pool, { settings });
+				const resolved = resolveModelRoleValue(params.model, pool, { settings, role: "web" });
 				return resolved.model
 					? [{ model: resolved.model, explicit: true, thinkingLevel: resolved.thinkingLevel }]
 					: [];
@@ -232,7 +243,7 @@ async function executeSearch(
 		settings,
 	);
 	// Only xAI reaches X posts; X-only queries try it first even when the role prefers another engine.
-	if (!params.model && targetsX(parsedQuery)) expanded = preferXAI(expanded, modelRegistry);
+	if (!params.model && targetsX(parsedQuery)) expanded = preferXAI(expanded, modelRegistry, settings);
 	// General engines index HN threads sparsely and late; a query whose every
 	// `site:` is Hacker News (with or without a path) tries the HN Search API first.
 	const hnOnly =
@@ -262,7 +273,7 @@ async function executeSearch(
 	let lastProvider: { id: string; label: string } | undefined;
 	let failedResponseProvider: SearchResponse["provider"] = "none";
 	for (const candidate of expanded) {
-		if (cfgOffline.get(options.settings ?? settings)) {
+		if (cfgOffline.get(settings)) {
 			const activeProvider = options.sessionModel?.provider;
 			// Search-only catalog entries use the synthetic "web" provider; their
 			// backend is not the session's model endpoint, so do not infer a match.
@@ -279,6 +290,9 @@ async function executeSearch(
 		lastProvider = candidateMeta;
 		try {
 			const model = candidate.model;
+			// Apply policy after hosted/X-specific expansion, before even constructing an inference provider.
+			getModelPresetExecutionScope(settings)?.tier(model);
+			modelPresetRequestTier(modelRegistry, model);
 			if (isHostedPlaceholder(model)) {
 				if (!candidate.explicit) continue;
 				throw new Error("The session model has no web search grounding.");
@@ -355,7 +369,11 @@ async function executeSearch(
 			}
 
 			const failed = failureDetails(failures);
-			const text = formatForLLM(finalResponse, [...fallbackNotes(failed, provider), ...constraintNotes]);
+			const text = formatForLLM(
+				finalResponse,
+				[...fallbackNotes(failed, provider), ...constraintNotes],
+				cfgWebSearchSnippetMaxChars.get(settings),
+			);
 
 			return {
 				content: [{ type: "text" as const, text }],
@@ -374,7 +392,7 @@ async function executeSearch(
 	}
 
 	if (availableProviderCount === 0 && failures.length === 0) {
-		const message = cfgOffline.get(options.settings ?? settings)
+		const message = cfgOffline.get(settings)
 			? "No web search backend is available on the active model's provider under --offline."
 			: params.model
 				? `No web search model matches selector "${params.model}".`
@@ -414,9 +432,9 @@ export async function runSearchQuery(
 	options: {
 		authStorage?: AuthStorage;
 		modelRegistry?: ModelRegistry;
+		settings?: Settings;
 		sessionId?: string;
 		sessionModel?: Model<Api>;
-		settings?: Settings;
 		signal?: AbortSignal;
 	} = {},
 ): Promise<{ content: Array<{ type: "text"; text: string }>; details: SearchResultDetails }> {
@@ -429,9 +447,9 @@ export async function runSearchQuery(
 		return await executeSearch("cli-web-search", params, {
 			authStorage,
 			modelRegistry: options.modelRegistry,
+			settings: options.settings,
 			sessionId: options.sessionId,
 			sessionModel: options.sessionModel,
-			settings: options.settings,
 			signal: options.signal,
 		});
 	} finally {
@@ -489,9 +507,9 @@ export class WebSearchTool implements AgentTool<typeof webSearchSchema, SearchRe
 		return executeSearch(_toolCallId, params, {
 			authStorage,
 			modelRegistry: this.#session.modelRegistry,
+			settings: this.#session.settings,
 			sessionId,
 			sessionModel: this.#session.getActiveModel?.(),
-			settings: this.#session.settings,
 			signal,
 		});
 	}
@@ -517,6 +535,7 @@ export const webSearchCustomTool: CustomTool<typeof webSearchSchema, SearchResul
 		return executeSearch(toolCallId, params, {
 			authStorage,
 			modelRegistry: ctx.modelRegistry,
+			settings: ctx.settings,
 			sessionId,
 			sessionModel: ctx.model,
 			signal,

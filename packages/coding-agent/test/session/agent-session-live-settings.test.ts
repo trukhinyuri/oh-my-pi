@@ -22,6 +22,7 @@ import { cfgTtsrEnabled } from "@oh-my-pi/pi-coding-agent/export/ttsr-settings";
 import { cfgToolsFormat } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { cfgInterruptMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgSteeringMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgSteeringRestartPendingRequest } from "@oh-my-pi/pi-coding-agent/modes/settings";
 
 describe("AgentSession live settings", () => {
 	const tempDirs: string[] = [];
@@ -90,6 +91,7 @@ describe("AgentSession live settings", () => {
 		cfgTopP.set(settings, -1);
 		cfgSteeringMode.set(settings, "all");
 		cfgInterruptMode.set(settings, "wait");
+		cfgSteeringRestartPendingRequest.set(settings, "pre-output");
 		cfgOmitThinking.set(settings, true);
 		cfgTierOpenai.set(settings, "priority");
 		await Promise.resolve();
@@ -98,6 +100,7 @@ describe("AgentSession live settings", () => {
 		expect(live.agent.topP).toBeUndefined();
 		expect(live.steeringMode).toBe("all");
 		expect(live.interruptMode).toBe("wait");
+		expect(live.agent.getSteeringRestart()).toBe("pre-output");
 		expect(live.agent.hideThinkingSummary).toBe(true);
 		expect(live.serviceTierByFamily.openai).toBe("priority");
 		// Exactly one transcript entry: the watch applies the tier once.

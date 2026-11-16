@@ -750,6 +750,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 		signal: AbortSignal | undefined,
 		timeoutMs: number,
 		label: string,
+		filename?: string,
 	): Promise<void> {
 		const controller = new AbortController();
 		const cleanups: Array<() => void> = [];
@@ -773,6 +774,7 @@ export abstract class BaseKernel<TExecuteOptions extends KernelExecuteOptions = 
 				signal: controller.signal,
 				silent: true,
 				storeHistory: false,
+				filename,
 			} as TExecuteOptions);
 			if (result.cancelled) {
 				// Asked for: the caller's signal or this step's own budget. Its reason says which.

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { Agent, type AgentEvent, validateAgentToolArguments } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentEvent, type AgentMessage, validateAgentToolArguments } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { convertOpenAICodexResponsesTools } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { Model, Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
@@ -9,7 +9,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { buildOutputValidator } from "@oh-my-pi/pi-coding-agent/tools/output-schema-validator";
-import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
+import { resolveYieldReportText, YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { buildWorkPoolOutputSchema } from "../../src/task/workpool-yield";
 import { yieldSectionShapes } from "../../src/task/yield-assembly";
 import { assembleYieldResult } from "@oh-my-pi/pi-tui/tools/task-yield-assembly";
@@ -1934,5 +1934,91 @@ describe("YieldTool", () => {
 				data: { $ref: "different" },
 			} as never),
 		).rejects.toThrow("Output does not match schema");
+	});
+	it("shows strict-stripped limits on the field the model fills while the validator still enforces them", async () => {
+		// Recorded schema shape (VerifyOvhPlan session): strict sanitization dropped
+		// `maxLength`/`minItems` from the wire schema, so models overflowed fields
+		// whose limits they could not see next to the field.
+		const tool = new YieldTool(
+			createSession({
+				outputSchema: {
+					type: "object",
+					additionalProperties: false,
+					required: ["verdicts"],
+					properties: {
+						verdicts: {
+							type: "array",
+							minItems: 1,
+							items: {
+								type: "object",
+								additionalProperties: false,
+								required: ["detail"],
+								properties: { detail: { type: "string", description: "Why", maxLength: 9 } },
+							},
+						},
+					},
+				},
+			}),
+		);
+		expect(tool.strict).toBe(true);
+		const full = toRecord((getDataSchema(toRecord(tool.parameters)).anyOf as unknown[])[0]);
+		const verdicts = toRecord(toRecord(full.properties).verdicts);
+		const detail = toRecord(toRecord(toRecord(verdicts.items).properties).detail);
+		expect(verdicts.minItems).toBeUndefined();
+		expect(verdicts.description).toBe("(minItems: 1)");
+		expect(detail.maxLength).toBeUndefined();
+		expect(detail.description).toBe("Why (maxLength: 9)");
+		await expect(tool.execute("call-overflow", { data: { verdicts: [{ detail: "0123456789" }] } })).rejects.toThrow(
+			/verdicts\/0\/detail: must be at most 9 characters/,
+		);
+		const ok = await tool.execute("call-fits", { data: { verdicts: [{ detail: "012345678" }] } });
+		expect(ok.details).toMatchObject({ status: "success", data: { verdicts: [{ detail: "012345678" }] } });
+	});
+});
+
+describe("resolveYieldReportText", () => {
+	const report = (text: string) =>
+		({
+			role: "assistant",
+			content: [{ type: "text", text }],
+			stopReason: "stop",
+		}) as unknown as AgentMessage;
+	const reminder = {
+		role: "developer",
+		content: [{ type: "text", text: "<system-reminder>\nLast turn had no tool call.\n</system-reminder>" }],
+	} as unknown as AgentMessage;
+	const yieldTurn = {
+		role: "assistant",
+		content: [
+			{ type: "thinking", thinking: "" },
+			{ type: "toolCall", id: "y1", name: "yield", arguments: { type: "result" } },
+		],
+		stopReason: "toolUse",
+	} as unknown as AgentMessage;
+
+	it("hands back the report written before hidden harness context instead of refusing a thinking-only yield", () => {
+		// Recorded AuthProbe / ScoutOmpApiAndPromptCorpus order: report, idle reminder,
+		// hidden `epistemic-hypothesis-contract`, then `yield {type:"result"}`.
+		const hidden = {
+			role: "custom",
+			customType: "epistemic-hypothesis-contract",
+			content: "contract",
+			display: false,
+			attribution: "agent",
+		} as unknown as AgentMessage;
+		expect(resolveYieldReportText([report("PROBE OK"), reminder, hidden, yieldTurn], "y1")).toBe("PROBE OK");
+	});
+
+	it("still refuses when a visible message separates the report from the yield", () => {
+		const user = { role: "user", content: "New instruction", timestamp: 0 } as unknown as AgentMessage;
+		const visible = {
+			role: "custom",
+			customType: "irc:incoming",
+			content: "peer note",
+			display: true,
+			attribution: "agent",
+		} as unknown as AgentMessage;
+		expect(resolveYieldReportText([report("old"), user, yieldTurn], "y1")).toBeUndefined();
+		expect(resolveYieldReportText([report("old"), visible, yieldTurn], "y1")).toBeUndefined();
 	});
 });

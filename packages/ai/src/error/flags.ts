@@ -218,6 +218,23 @@ export function isCodexSteerRejection(message: { api?: Api; errorMessage?: strin
 	);
 }
 
+/** `stopDetails.category` of a refusal whose notice a provider's output filter put in place of the model's answer. */
+export const OUTPUT_FILTER_REFUSAL_CATEGORY = "output_filter";
+
+/**
+ * A turn a provider's output filter ended by swapping the model's answer for a
+ * canned notice (Cloud Code Assist: "This request was blocked by Gemini's
+ * filters."). The notice is the service's verdict, not the model's own
+ * refusal, so another admitted model is a fresh chance.
+ */
+export function isOutputFilterRefusal(message: Pick<AssistantMessage, "stopReason" | "stopDetails">): boolean {
+	return (
+		message.stopReason === "error" &&
+		message.stopDetails?.type === "refusal" &&
+		message.stopDetails.category === OUTPUT_FILTER_REFUSAL_CATEGORY
+	);
+}
+
 /**
  * Transport-failure wording that marks an error transient. Covers
  * diagnostics forwarded verbatim by gateways/proxies in other runtimes, e.g.
@@ -228,7 +245,7 @@ export function isCodexSteerRejection(message: { api?: Api; errorMessage?: strin
  * text they replaced.
  */
 export const TRANSIENT_TRANSPORT_PATTERN =
-	/\b(?:no[_ -]?capacity|(?:high|peak)[ _-]?demand|(?:at|over|insufficient)[ _-]?capacity|capacity[ _-]?(?:exceeded|exhausted)|peak[ _-]?load)\b|overloaded|provider.?returned.?error|rate.?limit|too many requests|auth-gateway\s+5\d{2}(?=[:\s]|$)|\b(?:429|500|502|503|504)\b|service.?unavailable|temporar(?:y|ily)[ _-]?unavailable|server.?error|internal.?error|retry your request|network.?error|connection.?error|connection.?refused|unable.?to.?connect\.\s*is the computer able to access the url\?|other side closed|use of closed network connection|fetch failed|upstream.?connect|upstream.?request.?failed|reset before headers|socket hang up|timed? out|timeout|terminated|retry delay|stream stall|no error details in response|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)|nghttp2_(?:internal_error|refused_stream)|stream closed with error code nghttp2_(?:internal_error|refused_stream)|\bE(?:TIMEOUT|NOTFOUND|NETUNREACH|HOSTUNREACH)\b|\bFailedToOpenSocket\b|no internet connection|couldn.?t reach|couldn.?t connect to|tls certificate verification failed|malformed.?function.?call/i;
+	/\b(?:no[_ -]?capacity|(?:high|peak)[ _-]?demand|(?:at|over|insufficient)[ _-]?capacity|capacity[ _-]?(?:exceeded|exhausted)|peak[ _-]?load)\b|overloaded|provider.?returned.?error|rate.?limit|too many requests|auth-gateway\s+5\d{2}(?=[:\s]|$)|\b(?:429|500|502|503|504)\b|service.?unavailable|temporar(?:y|ily)[ _-]?unavailable|server.?error|internal.?error|retry your request|network.?error|connection.?error|connection.?refused|unable.?to.?connect\.\s*is the computer able to access the url\?|other side closed|use of closed network connection|fetch failed|upstream.?connect|upstream.?request.?failed|reset before headers|socket hang up|timed? out|timeout|terminated|retry delay|stream stall|no error details in response|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)|nghttp2_(?:internal_error|refused_stream)|stream closed with error code nghttp2_(?:internal_error|refused_stream)|\bE(?:TIMEOUT|NOTFOUND|NETUNREACH|HOSTUNREACH|AI_AGAIN)\b|\bFailedToOpenSocket\b|no internet connection|couldn.?t reach|couldn.?t connect to|tls certificate verification failed|malformed.?function.?call/i;
 const AUTH_FAILURE_PATTERN =
 	/\b(?:401|403|unauthorized|forbidden|authentication|auth[_ ]?unavailable|no auth available|(?:invalid|no)[_ ]?api[_ ]?key)\b/i;
 const MALFORMED_FUNCTION_CALL_PATTERN =
@@ -238,13 +255,14 @@ const EMPTY_RESPONSE_PATTERN = /\bthought-only response without final output\b/i
 /** Gemini's MALFORMED_RESPONSE finish is a backend fault: the same request can succeed. Kept narrow so
  *  other "malformed response" errors (e.g. an image API's) stay terminal. */
 const MALFORMED_RESPONSE_FINISH_PATTERN = /\bfinish reason:\s*MALFORMED_RESPONSE\b/i;
-const CONTENT_FILTER_PATTERN = /\b(?:incomplete:\s*)?content_filter\b/i;
-const ACCOUNT_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber/i;
+const CONTENT_FILTER_PATTERN = /\b(?:incomplete:\s*)?content_filter(?:ed)?\b|\bblocked by content filters\b/i;
+const CYBER_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber/i;
 export const ANTHROPIC_ACCOUNT_POLICY_PATTERN =
 	/\b(?:oauth_not_allowed_for_organization|permission_error)\b|\bOAuth authentication is currently not allowed for this organization\b/i;
 
 /** Whether an error message represents an Anthropic account-scoped permission/policy denial. */
 export function isAnthropicAccountPolicyText(text: string, provider?: string, statusArg?: number): boolean {
+	if (isContentBlockedText(text)) return false;
 	if (provider !== undefined && provider !== "anthropic") return false;
 	const statusCandidate = statusArg ?? (text ? status({ message: text }) : undefined);
 	if (statusCandidate !== undefined && statusCandidate !== 403) return false;
@@ -270,6 +288,7 @@ const CURSOR_PLAN_POLICY_MARKER_PATTERN = /\bERROR_RATE_LIMITED_CHANGEABLE\b/i;
 const CURSOR_PLAN_POLICY_PATTERN = /\bNamed models unavailable\b|\bModel unavailable on\b|\bFree plans can only use\b/i;
 
 function isCursorPlanPolicyText(text: string): boolean {
+	if (isContentBlockedText(text)) return false;
 	return CURSOR_PLAN_POLICY_MARKER_PATTERN.test(text) && CURSOR_PLAN_POLICY_PATTERN.test(text);
 }
 
@@ -284,6 +303,7 @@ function normalizeCodexChatGPTAccountPolicyModel(modelId: string | undefined): s
 }
 
 function codexChatGPTAccountPolicyModelFromText(text: string): string | undefined {
+	if (isContentBlockedText(text)) return undefined;
 	const modelId = CODEX_CHATGPT_ACCOUNT_MODEL_POLICY_PATTERN.exec(text)?.[1]?.trim();
 	return normalizeCodexChatGPTAccountPolicyModel(modelId) === undefined ? undefined : modelId;
 }
@@ -622,9 +642,68 @@ function isProviderFinishErrorText(text: string): boolean {
 }
 
 function isContentBlockedText(text: string): boolean {
-	return CONTENT_FILTER_PATTERN.test(text);
+	return CONTENT_FILTER_PATTERN.test(text) || CYBER_POLICY_PATTERN.test(text);
 }
 
+/**
+ * Whether an error, AssistantMessage, or text string carries provider safety or
+ * content-filter refusal evidence (`cyber_policy`, `content_filter`, or
+ * `stopDetails.type === "content_filter"`). Safety refusals fail closed and
+ * always take precedence over account-policy or quota retry signals.
+ */
+export function hasSafetyRefusalEvidence(error: unknown): boolean {
+	if (typeof error === "string") return isContentBlockedText(error);
+	const seen = new Set<object>();
+	let link: unknown = error;
+	while (link !== undefined && link !== null) {
+		if (typeof link === "string") {
+			return isContentBlockedText(link);
+		}
+		if (typeof link !== "object") break;
+		if (seen.has(link)) break;
+		seen.add(link);
+
+		if (
+			"errorId" in link &&
+			typeof link.errorId === "number" &&
+			is(link.errorId, Flag.ContentBlocked) &&
+			!is(link.errorId, Flag.AccountPolicy)
+		) {
+			return true;
+		}
+		if ("code" in link && typeof link.code === "string" && isContentBlockedText(link.code)) {
+			return true;
+		}
+		if ("stopDetails" in link && typeof link.stopDetails === "object" && link.stopDetails !== null) {
+			if ("type" in link.stopDetails && link.stopDetails.type === "content_filter") {
+				return true;
+			}
+			if (
+				"explanation" in link.stopDetails &&
+				typeof link.stopDetails.explanation === "string" &&
+				isContentBlockedText(link.stopDetails.explanation)
+			) {
+				return true;
+			}
+		}
+		if ("message" in link && typeof link.message === "string" && isContentBlockedText(link.message)) {
+			return true;
+		}
+		if ("errorMessage" in link && typeof link.errorMessage === "string" && isContentBlockedText(link.errorMessage)) {
+			return true;
+		}
+		if (
+			"errorClassificationMessage" in link &&
+			typeof link.errorClassificationMessage === "string" &&
+			isContentBlockedText(link.errorClassificationMessage)
+		) {
+			return true;
+		}
+
+		link = "cause" in link ? link.cause : undefined;
+	}
+	return false;
+}
 function matchesOverflowText(text: string): boolean {
 	return OVERFLOW_PATTERNS.some(p => p.test(text)) || OVERFLOW_NO_BODY_PATTERN.test(text);
 }
@@ -660,17 +739,21 @@ function classifyText(
 		if (isProviderFinishErrorText(errorMessage)) kinds |= Flag.ProviderFinishError;
 		if (EMPTY_RESPONSE_PATTERN.test(errorMessage)) kinds |= Flag.EmptyResponse | Flag.Transient;
 		if (MALFORMED_RESPONSE_FINISH_PATTERN.test(errorMessage)) kinds |= Flag.Transient;
-		if (isContentBlockedText(errorMessage)) kinds |= Flag.ContentBlocked;
+		const safetyBlocked = isContentBlockedText(errorMessage);
+		if (safetyBlocked) kinds |= Flag.ContentBlocked;
 
 		if (
-			ACCOUNT_POLICY_PATTERN.test(errorMessage) ||
-			isCodexChatGPTAccountPolicyText(errorMessage, provider, modelId) ||
-			(provider === "cursor" && isCursorPlanPolicyText(errorMessage))
+			!safetyBlocked &&
+			(isCodexChatGPTAccountPolicyText(errorMessage, provider, modelId) ||
+				(provider === "cursor" && isCursorPlanPolicyText(errorMessage)))
 		) {
 			kinds |= Flag.AccountPolicy | Flag.ContentBlocked;
 		}
-		if (isAnthropicAccountPolicyText(errorMessage, provider, statusClean)) {
+		if (!safetyBlocked && isAnthropicAccountPolicyText(errorMessage, provider, statusClean)) {
 			kinds |= Flag.AccountPolicy;
+		}
+		if (safetyBlocked) {
+			kinds = (kinds | Flag.ContentBlocked) & ~Flag.AccountPolicy;
 		}
 		if (isAuthFailureText(errorMessage)) kinds |= Flag.AuthFailed;
 		const cleanMessage = errorMessage;
@@ -782,11 +865,20 @@ export function classify(error: unknown, api?: Api): number {
 				kinds |= (link as { errorId: number }).errorId & KIND_MASK;
 			}
 			if ("code" in link && typeof link.code === "string") {
-				if (ACCOUNT_POLICY_PATTERN.test(link.code)) {
-					kinds |= Flag.AccountPolicy | Flag.ContentBlocked;
+				if (CYBER_POLICY_PATTERN.test(link.code) || CONTENT_FILTER_PATTERN.test(link.code)) {
+					kinds |= Flag.ContentBlocked;
 				} else if (ANTHROPIC_ACCOUNT_POLICY_PATTERN.test(link.code)) {
 					kinds |= Flag.AccountPolicy;
 				}
+			}
+			if (
+				"stopDetails" in link &&
+				typeof link.stopDetails === "object" &&
+				link.stopDetails !== null &&
+				"type" in link.stopDetails &&
+				link.stopDetails.type === "content_filter"
+			) {
+				kinds |= Flag.ContentBlocked;
 			}
 		}
 
@@ -847,24 +939,63 @@ export function classify(error: unknown, api?: Api): number {
 		}
 
 		let linkMessage: string | undefined;
+		let linkClassificationMessage: string | undefined;
+		let linkProvider: string | undefined;
+		let linkModel: string | undefined;
 		if (link instanceof Error) {
 			linkMessage = link.message;
 		} else if (typeof link === "string") {
 			linkMessage = link;
 		} else if (typeof link === "object") {
+			if ("errorClassificationMessage" in link && typeof link.errorClassificationMessage === "string") {
+				linkClassificationMessage = link.errorClassificationMessage;
+			}
 			if ("message" in link && typeof link.message === "string") {
 				linkMessage = link.message;
 			} else if ("errorMessage" in link && typeof link.errorMessage === "string") {
 				linkMessage = link.errorMessage;
 			}
+			if ("provider" in link && typeof link.provider === "string") {
+				linkProvider = link.provider;
+			}
+			if ("model" in link && typeof link.model === "string") {
+				linkModel = link.model;
+			}
 		}
 
 		const linkStatus = status(link);
-		const textId = classifyText(linkMessage, linkStatus ?? governingTerminalStatus, causeTokenEvidence, api);
+		const primaryText = linkClassificationMessage ?? linkMessage;
+		const textId = classifyText(
+			primaryText,
+			linkStatus ?? governingTerminalStatus,
+			causeTokenEvidence,
+			api,
+			linkProvider,
+			linkModel,
+		);
 		kinds |= textId & KIND_MASK;
+		if (
+			linkClassificationMessage !== undefined &&
+			linkMessage !== undefined &&
+			linkClassificationMessage !== linkMessage
+		) {
+			const fallbackTextId = classifyText(
+				linkMessage,
+				linkStatus ?? governingTerminalStatus,
+				causeTokenEvidence,
+				api,
+				linkProvider,
+				linkModel,
+			);
+			kinds |= fallbackTextId & KIND_MASK;
+		}
 		if (isTerminalClientErrorStatus(linkStatus)) governingTerminalStatus = linkStatus;
 
 		link = typeof link === "object" && "cause" in link ? (link as { cause: unknown }).cause : undefined;
+	}
+
+	if (hasSafetyRefusalEvidence(error)) {
+		kinds = (kinds | Flag.ContentBlocked) & ~Flag.AccountPolicy;
 	}
 
 	return kinds !== 0 ? create(kinds) : (status(error) ?? 0);
@@ -891,12 +1022,18 @@ export function isAccountPolicyError(error: unknown, api?: Api): boolean {
  */
 function codexChatGPTAccountPolicyModel(error: unknown, depth = 0): string | undefined {
 	if (depth > 6) return undefined;
+	if (depth === 0 && hasSafetyRefusalEvidence(error)) return undefined;
 	if (typeof error === "string") return codexChatGPTAccountPolicyModelFromText(error);
 	if (!error || typeof error !== "object") return undefined;
+	const errorClassificationMessage =
+		"errorClassificationMessage" in error && typeof error.errorClassificationMessage === "string"
+			? error.errorClassificationMessage
+			: undefined;
 	const errorMessage =
 		"errorMessage" in error && typeof error.errorMessage === "string" ? error.errorMessage : undefined;
 	const message = "message" in error && typeof error.message === "string" ? error.message : undefined;
 	const direct =
+		(errorClassificationMessage ? codexChatGPTAccountPolicyModelFromText(errorClassificationMessage) : undefined) ??
 		(errorMessage ? codexChatGPTAccountPolicyModelFromText(errorMessage) : undefined) ??
 		(message ? codexChatGPTAccountPolicyModelFromText(message) : undefined);
 	if (direct !== undefined) return direct;
@@ -905,6 +1042,7 @@ function codexChatGPTAccountPolicyModel(error: unknown, depth = 0): string | und
 
 /** Whether the exact Codex entitlement denial applies to this provider and requested model. */
 function isCodexChatGPTAccountPolicyError(error: unknown, provider: string, modelId: string | undefined): boolean {
+	if (hasSafetyRefusalEvidence(error)) return false;
 	const deniedModel = codexChatGPTAccountPolicyModel(error);
 	const deniedIdentity = normalizeCodexChatGPTAccountPolicyModel(deniedModel);
 	const requestedIdentity = normalizeCodexChatGPTAccountPolicyModel(modelId);
@@ -914,6 +1052,7 @@ function isCodexChatGPTAccountPolicyError(error: unknown, provider: string, mode
 /** Model id from Anthropic's HTTP 404 model-not-found envelope, not a thread or endpoint failure. */
 function anthropicModelNotFoundId(error: unknown, depth = 0): string | undefined {
 	if (depth > 6 || !error || typeof error !== "object") return undefined;
+	if (depth === 0 && hasSafetyRefusalEvidence(error)) return undefined;
 	const message =
 		"errorMessage" in error && typeof error.errorMessage === "string"
 			? error.errorMessage
@@ -953,8 +1092,16 @@ function isAnthropicModelNotFoundError(error: unknown, provider: string, modelId
 /** Whether Cursor returned a non-retryable plan entitlement denial for this account. */
 function isCursorPlanAccountPolicyError(error: unknown, provider: string, depth = 0): boolean {
 	if (provider !== "cursor" || depth > 6) return false;
+	if (depth === 0 && hasSafetyRefusalEvidence(error)) return false;
 	if (typeof error === "string") return isCursorPlanPolicyText(error);
 	if (!error || typeof error !== "object") return false;
+	if (
+		"errorClassificationMessage" in error &&
+		typeof error.errorClassificationMessage === "string" &&
+		isCursorPlanPolicyText(error.errorClassificationMessage)
+	) {
+		return true;
+	}
 	if (
 		"errorMessage" in error &&
 		typeof error.errorMessage === "string" &&
@@ -971,8 +1118,10 @@ function isCursorPlanAccountPolicyError(error: unknown, provider: string, depth 
  * (Codex ChatGPT-account entitlement, Cursor plan, Anthropic model-not-found
  * 404), or 0. A denial that names a model must match `provider` and the
  * requested `modelId`, so provider-controlled text cannot block another model.
+ * Safety-refusal evidence always wins: such a rejection is never a model denial.
  */
 export function modelEntitlementDenialKinds(error: unknown, provider: string, modelId: string | undefined): number {
+	if (hasSafetyRefusalEvidence(error)) return 0;
 	if (isCodexChatGPTAccountPolicyError(error, provider, modelId) || isCursorPlanAccountPolicyError(error, provider)) {
 		return Flag.AccountPolicy | Flag.ContentBlocked;
 	}
@@ -1068,6 +1217,7 @@ export function classifyMessage(message: {
 	api?: Api;
 	provider?: string;
 	model?: string;
+	stopDetails?: { type?: string } | null;
 	errorId?: number;
 	errorMessage?: string;
 	errorClassificationMessage?: string;
@@ -1088,6 +1238,9 @@ export function classifyMessage(message: {
 	);
 
 	let kinds = ((existingId ?? 0) | textId) & KIND_MASK;
+	if (hasSafetyRefusalEvidence(message)) {
+		kinds = (kinds | Flag.ContentBlocked) & ~Flag.AccountPolicy;
+	}
 	// Two-phase finalization: drop stale status-inferred payload bit when final text proves token overflow (#9235).
 	if (
 		currentStatus === 413 &&
@@ -1194,9 +1347,13 @@ const STREAM_EVENT_ORDER_PATTERN = /stream event order|before message_start/i;
  * Strings (persisted `stopDetails.explanation`/`errorMessage` diagnostics) are matched with the
  * stricter {@link STREAM_PARSE_DIAGNOSTIC_PATTERN} — bare "truncated"/"end of file" text is too
  * low-signal to trust once detached from a live transport `Error`, which keeps the broad pattern.
+ *
+ * A {@link ProviderHttpError} is never a stream-parse failure: its message quotes the provider's
+ * error body (including the bounded-drain truncation marker), and its status decides retryability.
  */
 export function isTransientStreamParseError(error: unknown): boolean {
 	if (typeof error === "string") return STREAM_PARSE_DIAGNOSTIC_PATTERN.test(error);
+	if (error instanceof ProviderHttpError) return false;
 	return error instanceof Error && STREAM_PARSE_TRUNCATION_PATTERN.test(error.message);
 }
 
@@ -1212,7 +1369,7 @@ export function isTransientStreamParseError(error: unknown): boolean {
  * non-terminal status treat it as transient (#11805).
  */
 const STREAM_DROP_PATTERN =
-	/stream disconnected before completion|(?:stream|websocket) closed before response\.completed|stream was interrupted|stream ended before (?:terminal (?:chunk|completion event)|message_(?:start|delta|stop))|socket disconnected before secure tls connection/i;
+	/stream disconnected before completion|(?:stream|websocket) closed before response\.completed|stream was interrupted|stream ended before (?:terminal (?:chunk|completion event)|message_(?:start|delta|stop))|stream ended without a finish reason|stream closed before a (?:finish_reason|terminal response event)|socket disconnected before secure tls connection/i;
 
 /**
  * Transport stream-drop diagnostic (see {@link STREAM_DROP_PATTERN}). Unlike

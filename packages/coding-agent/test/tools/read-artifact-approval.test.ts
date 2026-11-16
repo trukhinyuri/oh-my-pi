@@ -49,6 +49,7 @@ describe("artifact reads through session approval", () => {
 					"async.enabled": false,
 					"bash.autoBackground.enabled": false,
 					"bashInterceptor.enabled": false,
+					"tools.outputMaxColumns": 768,
 				}),
 				model: getBundledModel("openai", "gpt-4o-mini"),
 				bindProcessState: false,

@@ -101,7 +101,7 @@ export const rpcCommands: readonly RpcCommandSpec[] = [
 	{
 		name: "goal",
 		doc: "Read or change goal mode with the lifecycle of the interactive `/goal` command.",
-		params: { op: "GoalOp", "objective?": "string", "token_budget?": "number.integer" },
+		params: { op: "GoalOp", "objective?": "string", "token_budget?": "number.integer", "checks?": "string[]" },
 		result: "GoalResult",
 	},
 	{

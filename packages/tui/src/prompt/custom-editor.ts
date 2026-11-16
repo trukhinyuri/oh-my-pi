@@ -599,6 +599,11 @@ export class CustomEditor extends Editor {
 		super.restoreHistoryState(restore);
 	}
 
+	override setText(text: string): void {
+		if (text.length === 0) this.#lastUserKeyAtMs = 0;
+		super.setText(text);
+	}
+
 	/** Replace the composer draft with a restored historical prompt: re-attaches the message's
 	 *  images, collapses stored `[Image #N, WxH]` markers back into compact chip tokens (so the
 	 *  chips band and atomic deletion return), and re-materializes `file://` links so the tokens
@@ -1521,6 +1526,7 @@ export class CustomEditor extends Editor {
 	onFocusAgent?: (id: string) => void;
 
 	#spaceHoldSnapshot: { revision: number; line: number; col: number } | undefined;
+	#lastUserKeyAtMs = 0;
 
 	/** Configurable push-to-talk; set its `handler` to enable it. It is a text-composition gesture, so
 	 *  it stays out of Vim's Normal/Visual modes (where the space bar is the `l` motion), away from an
@@ -1652,7 +1658,18 @@ export class CustomEditor extends Editor {
 		return this.spaceHold.shouldRoute(data);
 	}
 
+	/** Whether `data` belongs to an active or configured push-to-talk hold on this editor. */
+	matchesPushToTalkInput(data: string): boolean {
+		return this.spaceHold.matchesInput(data);
+	}
+
+	/** Monotonic timestamp (`performance.now()`, or `0` before the first user key) of the latest user keystroke. */
+	getLastUserKeyAtMs(): number {
+		return this.#lastUserKeyAtMs;
+	}
+
 	override handleInput(data: string): void {
+		if (!data.startsWith("\x1b[<")) this.#lastUserKeyAtMs = performance.now();
 		// Serialize behind any in-flight async paste so a trailing Enter / follow-up key can't
 		// submit before the clipboard image reaches `pendingImages` (Codex PR #3602 review).
 		if (this.#pasteInFlight > 0) {
@@ -1683,68 +1700,7 @@ export class CustomEditor extends Editor {
 			return;
 		}
 
-		// Space-hold push-to-talk runs before editor shortcuts so a reserved binding can never
-		// delete, move, submit, or invoke an app action while the gesture is enabled.
-		const spaceHoldText = getSpaceHoldText(data, canonical);
-		const priorSnapshot = this.#spaceHoldSnapshot;
-		if (priorSnapshot) {
-			const cursor = this.getCursor();
-			if (
-				this.textRevision !== priorSnapshot.revision ||
-				cursor.line !== priorSnapshot.line ||
-				cursor.col !== priorSnapshot.col
-			) {
-				this.spaceHold.process(undefined);
-				this.#spaceHoldSnapshot = undefined;
-			}
-		}
-
-		switch (this.spaceHold.process(canonical, spaceHoldText?.length ?? 0)) {
-			case "type": {
-				const text = spaceHoldText!;
-				const beforeCursor = this.getCursor();
-				const beforeLine = this.getLines()[beforeCursor.line] ?? "";
-				const beforeRevision = this.textRevision;
-				this.typeCharacter(text);
-				this.#collapseSkillTokens();
-				this.#collapseModelMentions();
-				this.#normalizeQueuePrefix(hadBareQueuePrefix);
-
-				const afterCursor = this.getCursor();
-				const afterLine = this.getLines()[afterCursor.line] ?? "";
-				const noInsertion =
-					this.textRevision === beforeRevision &&
-					afterCursor.line === beforeCursor.line &&
-					afterCursor.col === beforeCursor.col &&
-					afterLine === beforeLine;
-				const literalInsertion =
-					afterCursor.line === beforeCursor.line &&
-					afterCursor.col === beforeCursor.col + text.length &&
-					afterLine === beforeLine.slice(0, beforeCursor.col) + text + beforeLine.slice(beforeCursor.col);
-				if (noInsertion) {
-					this.spaceHold.recordTyped(0);
-				} else if (literalInsertion) {
-					this.spaceHold.recordTyped(text.length);
-				} else {
-					// Typing hooks rewrote the candidate (e.g. autocorrect/inline replacement).
-					// Commit that edit and start a fresh cadence rather than deleting its suffix later.
-					this.spaceHold.process(undefined);
-					this.#spaceHoldSnapshot = undefined;
-					return;
-				}
-				const cursor = this.getCursor();
-				this.#spaceHoldSnapshot = {
-					revision: this.textRevision,
-					line: cursor.line,
-					col: cursor.col,
-				};
-				return;
-			}
-			case "swallow":
-				return;
-		}
-		this.#spaceHoldSnapshot = undefined;
-
+		if (this.#routeSpaceHoldInput(data, canonical, hadBareQueuePrefix)) return;
 		// Left-arrow on an empty editor: surface for the agent-hub double-tap
 		// gesture. Plain "left" only — modified arrows and any in-text cursor
 		// movement fall through to normal handling.
@@ -1985,6 +1941,8 @@ export class CustomEditor extends Editor {
 	 */
 	handleDraftEdit(data: string): void {
 		// Same serialization as handleInput: keys typed behind an image paste wait for it.
+		// Guard-routed keys (e.g. an ignored Enter or a Backspace emptying the draft) must not
+		// self-renew the 600ms idle guard; non-empty draft text already keeps the guard blocked.
 		if (this.#pasteInFlight > 0) {
 			this.#pendingInput.push({ draft: data });
 			return;
@@ -1998,7 +1956,16 @@ export class CustomEditor extends Editor {
 		// standalone editor with no callback clears its own text.
 		const parsed = parseKey(data);
 		const canonical = parsed !== undefined ? canonicalKeyId(parsed) : undefined;
+		if (
+			canonical !== undefined &&
+			getKeybindings().matchesCanonical(canonical, "tui.input.submit") &&
+			dictationHoldsDraft(this.composerState().dictation)
+		) {
+			return;
+		}
+		if (this.#routeSpaceHoldInput(data, canonical, undefined)) return;
 		if (canonical !== undefined && this.#matchesAction(canonical, "app.clear")) {
+			this.#lastUserKeyAtMs = 0;
 			if (this.onClear) this.onClear();
 			else this.setText("");
 			return;
@@ -2008,6 +1975,71 @@ export class CustomEditor extends Editor {
 			return;
 		}
 		this.#forwardInput(data);
+	}
+
+	/** Space-hold push-to-talk pipeline shared by {@link handleInput} and {@link handleDraftEdit}.
+	 *  Runs before editor shortcuts so a reserved binding never deletes, moves, submits, or invokes an app action. */
+	#routeSpaceHoldInput(data: string, canonical: string | undefined, hadBareQueuePrefix: boolean | undefined): boolean {
+		const spaceHoldText = getSpaceHoldText(data, canonical);
+		const priorSnapshot = this.#spaceHoldSnapshot;
+		if (priorSnapshot) {
+			const cursor = this.getCursor();
+			if (
+				this.textRevision !== priorSnapshot.revision ||
+				cursor.line !== priorSnapshot.line ||
+				cursor.col !== priorSnapshot.col
+			) {
+				this.spaceHold.process(undefined);
+				this.#spaceHoldSnapshot = undefined;
+			}
+		}
+
+		switch (this.spaceHold.process(canonical, spaceHoldText?.length ?? 0)) {
+			case "type": {
+				const text = spaceHoldText!;
+				const beforeCursor = this.getCursor();
+				const beforeLine = this.getLines()[beforeCursor.line] ?? "";
+				const beforeRevision = this.textRevision;
+				this.typeCharacter(text);
+				this.#collapseSkillTokens();
+				this.#collapseModelMentions();
+				if (hadBareQueuePrefix !== undefined) this.#normalizeQueuePrefix(hadBareQueuePrefix);
+
+				const afterCursor = this.getCursor();
+				const afterLine = this.getLines()[afterCursor.line] ?? "";
+				const noInsertion =
+					this.textRevision === beforeRevision &&
+					afterCursor.line === beforeCursor.line &&
+					afterCursor.col === beforeCursor.col &&
+					afterLine === beforeLine;
+				const literalInsertion =
+					afterCursor.line === beforeCursor.line &&
+					afterCursor.col === beforeCursor.col + text.length &&
+					afterLine === beforeLine.slice(0, beforeCursor.col) + text + beforeLine.slice(beforeCursor.col);
+				if (noInsertion) {
+					this.spaceHold.recordTyped(0);
+				} else if (literalInsertion) {
+					this.spaceHold.recordTyped(text.length);
+				} else {
+					// Typing hooks rewrote the candidate (e.g. autocorrect/inline replacement).
+					// Commit that edit and start a fresh cadence rather than deleting its suffix later.
+					this.spaceHold.process(undefined);
+					this.#spaceHoldSnapshot = undefined;
+					return true;
+				}
+				const cursor = this.getCursor();
+				this.#spaceHoldSnapshot = {
+					revision: this.textRevision,
+					line: cursor.line,
+					col: cursor.col,
+				};
+				return true;
+			}
+			case "swallow":
+				return true;
+		}
+		this.#spaceHoldSnapshot = undefined;
+		return false;
 	}
 
 	/** Base text-editing pipeline, then snap any skill or model token the keystroke just completed. */

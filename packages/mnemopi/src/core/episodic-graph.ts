@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { withLoopPhase } from "@oh-my-pi/pi-utils";
 import { closeQuietly, type DatabasePath, openDatabase, transaction } from "../db";
 
 export interface Gist {
@@ -143,10 +144,9 @@ function nowIso(): string {
 	return new Date().toISOString();
 }
 
-function partitionByLiveness(rows: readonly MemoryLivenessRow[], live: Set<string>, retired: Set<string>): void {
+function collectLiveMemoryIds(rows: readonly MemoryLivenessRow[], live: Set<string>): void {
 	for (const row of rows) {
 		if (row.live === 1) live.add(row.id);
-		else retired.add(row.id);
 	}
 }
 
@@ -277,11 +277,11 @@ const CONTENT_STOPWORDS = new Set([
 ]);
 
 function contentTokenSet(text: string): Set<string> {
-	const out = new Set<string>();
-	for (const match of text.toLocaleLowerCase().matchAll(/[\p{L}\p{N}_-]+/gu)) {
-		const token = match[0] ?? "";
-		if (token.length < 3 || CONTENT_STOPWORDS.has(token)) continue;
-		out.add(token);
+	// A token set needs no capture arrays, indices or per-occurrence filtering.
+	// Deduplicate first so repeated transcript words pay the stopword lookup once.
+	const out = new Set(text.toLocaleLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? []);
+	for (const token of out) {
+		if (token.length < 3 || CONTENT_STOPWORDS.has(token)) out.delete(token);
 	}
 	return out;
 }
@@ -308,6 +308,7 @@ export class EpisodicGraph {
 	readonly db: Database;
 	readonly dbPath: DatabasePath;
 	readonly ownsConnection: boolean;
+	#preparedTokens: Map<string, { content: string; tokens: Set<string> }> | undefined;
 
 	constructor(options: EpisodicGraphOptions = {}) {
 		this.dbPath = options.dbPath ?? ":memory:";
@@ -535,6 +536,40 @@ export class EpisodicGraph {
 		const right = this.memoryFeatures(targetMemoryId);
 		return this.scoreFeatures(left, right);
 	}
+	/**
+	 * Prepare expensive lexical features without publishing graph writes or holding a
+	 * SQLite transaction across an await. The commit callback stays synchronous.
+	 * Cached rows are checked against their current full text, so interleaved retain,
+	 * edits, expiry or another connection's commits cannot apply stale link scores.
+	 */
+	async withPreparedMemoryLinks<T>(commit: () => T, signal?: AbortSignal, phase = "mnemopi.consolidate"): Promise<T> {
+		signal?.throwIfAborted();
+		if (this.db.inTransaction) return commit();
+		const prepared = new Map<string, { content: string; tokens: Set<string> }>();
+		const ids = withLoopPhase(phase, () => this.knownMemoryIds(""));
+		let offset = 0;
+		while (offset < ids.length) {
+			signal?.throwIfAborted();
+			withLoopPhase(phase, () => {
+				const deadline = performance.now() + 8;
+				do {
+					const id = ids[offset++];
+					const content = this.memoryContent(id, nowIso());
+					prepared.set(id, { content, tokens: contentTokenSet(content) });
+				} while (offset < ids.length && performance.now() < deadline);
+			});
+			if (offset < ids.length && !this.db.inTransaction) await Bun.sleep(0);
+		}
+		signal?.throwIfAborted();
+		const previous = this.#preparedTokens;
+		this.#preparedTokens = prepared;
+		try {
+			return commit();
+		} finally {
+			this.#preparedTokens = previous;
+		}
+	}
+
 	ingestMemory(content: string, memoryId: string, options: IngestOptions = {}): IngestResult {
 		const sessionId = options.sessionId ?? "default";
 		const linkExisting = options.linkExisting ?? true;
@@ -572,7 +607,9 @@ export class EpisodicGraph {
 				const sourceTokens = contentTokenSet(content);
 				for (const otherId of previousMemoryIds) {
 					const otherContent = this.memoryContent(otherId, timestamp);
-					const lexicalScore = Math.round(jaccard(sourceTokens, contentTokenSet(otherContent)) * 1000) / 1000;
+					const prepared = this.#preparedTokens?.get(otherId);
+					const otherTokens = prepared?.content === otherContent ? prepared.tokens : contentTokenSet(otherContent);
+					const lexicalScore = Math.round(jaccard(sourceTokens, otherTokens) * 1000) / 1000;
 					let wroteCtxEdge = false;
 					if (lexicalScore >= minLinkScore) {
 						const edge = {
@@ -696,7 +733,7 @@ export class EpisodicGraph {
 		const now = nowIso();
 		const ids = new Set<string>();
 		const live = new Set<string>();
-		const retired = new Set<string>();
+		let beamBacked = false;
 		const gistRows = this.db
 			.query("SELECT DISTINCT memory_id FROM gists WHERE memory_id IS NOT NULL AND memory_id != ?")
 			.all(exclude) as { memory_id: string }[];
@@ -705,7 +742,8 @@ export class EpisodicGraph {
 			const workingRows = this.db
 				.query(`SELECT id, ${LIVE_MEMORY_SQL} AS live FROM working_memory WHERE id != ?`)
 				.all(now, exclude) as MemoryLivenessRow[];
-			partitionByLiveness(workingRows, live, retired);
+			beamBacked = true;
+			collectLiveMemoryIds(workingRows, live);
 		} catch {
 			// Standalone graph stores do not have Beam memory tables.
 		}
@@ -713,22 +751,31 @@ export class EpisodicGraph {
 			const episodicRows = this.db
 				.query(`SELECT id, ${LIVE_MEMORY_SQL} AS live FROM episodic_memory WHERE id != ?`)
 				.all(now, exclude) as MemoryLivenessRow[];
-			partitionByLiveness(episodicRows, live, retired);
+			beamBacked = true;
+			collectLiveMemoryIds(episodicRows, live);
 		} catch {
 			// Standalone graph stores do not have Beam memory tables.
 		}
+		// A gist is enrichment, not a live identity in a Beam-backed store.
+		// Keep the existing gist-first ordering, but never relink a deleted source.
+		if (beamBacked) {
+			for (const id of ids) {
+				if (!live.has(id)) ids.delete(id);
+			}
+		}
 		for (const id of live) ids.add(id);
-		for (const id of retired) if (!live.has(id)) ids.delete(id);
 		return [...ids];
 	}
 
 	private memoryContent(memoryId: string, now: string): string {
+		let beamBacked = false;
 		try {
 			const working = this.db
 				.query(`SELECT content FROM working_memory WHERE id = ? AND ${LIVE_MEMORY_SQL}`)
 				.get(memoryId, now) as {
 				content: string;
 			} | null;
+			beamBacked = true;
 			if (working !== null) return working.content;
 		} catch {
 			// Standalone EpisodicGraph users may not have Beam tables.
@@ -739,10 +786,12 @@ export class EpisodicGraph {
 				.get(memoryId, now) as {
 				content: string;
 			} | null;
+			beamBacked = true;
 			if (episodic !== null) return episodic.content;
 		} catch {
 			// Fall through to graph-local gist text.
 		}
+		if (beamBacked) return "";
 		const gist = this.db.query("SELECT text FROM gists WHERE memory_id = ?").get(memoryId) as {
 			text: string;
 		} | null;

@@ -251,9 +251,19 @@ agent.followUp({
 Steering messages are checked after each tool call by default. Set `interruptMode` to `"wait"` to defer
 steering until the current turn completes.
 
-Hosts can use `setQueuedMessageGrouping((previous, next) => boolean)` to keep adjacent companion
-records and their prompt together in `one-at-a-time` mode. Without a grouping predicate, records
-remain separate. `replaceQueue("steering" | "followUp", messages)` replaces only the selected queue.
+Hosts can use `setQueuedMessageGrouping((previous, next, queue) => boolean)` to deliver adjacent
+records together in `one-at-a-time` mode, for example companion records with their prompt, or
+consecutive user steers; `queue` is `"steering"` or `"followUp"`. Without a grouping predicate,
+records remain separate. `replaceQueue("steering" | "followUp", messages)` replaces only the
+selected queue.
+
+A steer otherwise waits for the next boundary, which on providers without live steering is the end
+of the whole model response. `steeringRestart: "pre-output"` (or `setSteeringRestart`) cancels a
+request that has produced no content block yet when user-sourced steering arrives and the provider
+is not listening for live steering, and re-issues it with the steering appended. The cancelled
+request records no assistant message and emits no message events (its `start` is held until the
+first content block); restarts are capped at three per run. The default `"off"`
+keeps steering at the boundary; the cancelled request's input may still be billed by the provider.
 
 ## Custom Message Types
 

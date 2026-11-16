@@ -281,70 +281,6 @@
 		"waitForSelector",
 		"screenshot",
 	];
-	// `console()` and `errors()` answer `{ entries, nextSeq, dropped }`; array methods, `length` and
-	// iteration on it say to read `.entries` instead of failing with "is not a function" or `undefined`.
-	const arrayMembers = [
-		"slice",
-		"filter",
-		"map",
-		"forEach",
-		"find",
-		"findLast",
-		"some",
-		"every",
-		"reduce",
-		"at",
-		"includes",
-		"join",
-		"flatMap",
-		"sort",
-		"toSorted",
-		"reverse",
-		"concat",
-		"indexOf",
-		"findIndex",
-		"copyWithin",
-		"fill",
-		"findLastIndex",
-		"flat",
-		"keys",
-		"lastIndexOf",
-		"pop",
-		"push",
-		"reduceRight",
-		"shift",
-		"splice",
-		"toReversed",
-		"toSpliced",
-		"unshift",
-		"values",
-		"with",
-	];
-	const captureResult = (method, result) => {
-		if (result === null || typeof result !== "object" || !Array.isArray(result.entries)) return result;
-		const readEntries = member =>
-			new TypeError(
-				`tab.${method}() returns { entries, nextSeq, dropped }, not an array, so it has no ${member}; read its entries: (await tab.${method}()).entries${member.startsWith(".") ? member : ""}`,
-			);
-		for (const member of arrayMembers) {
-			Object.defineProperty(result, member, {
-				value: () => {
-					throw readEntries(`.${member}()`);
-				},
-			});
-		}
-		Object.defineProperty(result, "length", {
-			get: () => {
-				throw readEntries(".length");
-			},
-		});
-		Object.defineProperty(result, Symbol.iterator, {
-			value: () => {
-				throw readEntries("iterator");
-			},
-		});
-		return result;
-	};
 	const makeElement = (name, handleMethod, handleArgs) => {
 		const element = {};
 		const renderedArgs = handleArgs.map(value => JSON.stringify(value)).join(", ");
@@ -370,6 +306,70 @@
 		}
 		return Object.freeze(frame);
 	};
+	// Playwright names agents reach for on a tab, and what omp (Puppeteer) offers instead. Only these
+	// names throw; every other missing name stays `undefined` as on any plain object.
+	const PLAYWRIGHT_ONLY = {
+		waitForTimeout:
+			"wait with a predicate — tab.waitForSelector(sel), tab.waitForText(text), tab.waitForUrl(url) or wait(fn) — or, for a plain pause, await new Promise(r => setTimeout(r, ms))",
+		getByText: 'tab.click("text/…") / tab.text("text/…") (puppeteer text selector), or tab.observe() and tab.id(n)',
+		getByRole:
+			'tab.click(\'role/button[name="…"]\') or tab.click("aria/…") (puppeteer selectors), or tab.observe() and tab.id(n)',
+		getByLabel: 'tab.fill("label/…", value) (puppeteer label selector), or tab.observe() and tab.id(n)',
+		getByPlaceholder: 'tab.fill("placeholder/…", value), or tab.observe() and tab.id(n)',
+		getByTestId: 'tab.click("testid/…") (puppeteer testid selector)',
+		locator:
+			'a selector string passed straight to the helper — tab.click("css or text/… or aria/…"), tab.count(sel), tab.waitForSelector(sel) — or tab.run(async ({ page }) => page.locator(sel)…) for Puppeteer\'s own Locator',
+		setViewportSize: "tab.emulate({ viewport: { width, height } })",
+		insertText: "tab.type(selector, text) or tab.fill(selector, text)",
+		textContent: "tab.text(selector)",
+		innerText: "tab.text(selector)",
+		innerHTML: "tab.html(selector)",
+		inputValue: "tab.value(selector)",
+		getAttribute: "tab.attr(selector, name)",
+		waitForLoadState:
+			"tab.waitForSelector(sel) / tab.waitForText(text) / tab.waitForUrl(url), or tab.goto(url, { waitUntil })",
+		waitForURL: "tab.waitForUrl(urlOrPattern)",
+		waitForFunction: "tab.waitFor(fn) or wait(fn)",
+		waitForEvent:
+			"tab.waitForDownload() for downloads; tab.run(async ({ page }) => page.waitForNavigation()) for navigation",
+		bringToFront: "nothing — omp drives the tab in the background and never raises it",
+		setContent:
+			"tab.goto('data:text/html,…') or tab.evaluate(html => { document.documentElement.innerHTML = html }, html)",
+		$: "tab.run(async ({ page }) => page.$(sel)), or tab.text(sel)/tab.attr(sel, name)/tab.evaluate(...)",
+		$$: "tab.run(async ({ page }) => page.$$(sel)), or tab.count(sel)",
+	};
+	const PASS_THROUGH_NAMES = new Set(["then", "catch", "finally", "toJSON", "inspect", "constructor", "valueOf"]);
+	const withPlaywrightTrap = (name, tab) =>
+		new Proxy(tab, {
+			get(target, prop, receiver) {
+				if (typeof prop === "symbol" || PASS_THROUGH_NAMES.has(prop) || prop in target) {
+					return Reflect.get(target, prop, receiver);
+				}
+				const instead = PLAYWRIGHT_ONLY[prop];
+				if (instead !== undefined) {
+					throw new TypeError(
+						`tab.${prop} does not exist on omp's tab ${JSON.stringify(name)} (it is a Playwright API; omp's tab is Puppeteer-based) — use ${instead}`,
+					);
+				}
+				return undefined;
+			},
+		});
+	// `tab.console()` / `tab.errors()` as the array of entries agents expect (`.filter`, `.slice`, `.length`),
+	// with the capture's `entries`, `nextSeq` and `dropped` kept as non-enumerable fields of that array. It
+	// serialises as the host sent it, so a printed capture still shows `nextSeq` and how many entries were dropped.
+	const asEntryArray = value => {
+		if (!value || typeof value !== "object" || !Array.isArray(value.entries)) return value;
+		const entries = value.entries;
+		const { nextSeq, dropped } = value;
+		Object.defineProperties(entries, {
+			entries: { value: entries, enumerable: false },
+			nextSeq: { value: nextSeq, enumerable: false },
+			dropped: { value: dropped, enumerable: false },
+			toJSON: { value: () => ({ entries: [...entries], nextSeq, dropped }), enumerable: false },
+		});
+		return entries;
+	};
+	const ARRAY_RESULT_METHODS = new Set(["console", "errors"]);
 	const makeTab = name => {
 		const tab = {};
 		Object.defineProperty(tab, "name", { value: name, enumerable: true });
@@ -377,11 +377,9 @@
 		for (const method of directMethods) {
 			tab[method] = (...args) => callValue(name, [{ method, args: encodeArgs("tab helper argument", args) }]);
 		}
-		for (const method of ["console", "errors"]) {
-			tab[method] = (...args) =>
-				callValue(name, [{ method, args: encodeArgs("tab helper argument", args) }]).then(result =>
-					captureResult(method, result),
-				);
+		for (const method of ARRAY_RESULT_METHODS) {
+			tab[method] = async (...args) =>
+				asEntryArray(await callValue(name, [{ method, args: encodeArgs("tab helper argument", args) }]));
 		}
 		tab.id = id => makeElement(name, "id", encodeArgs("tab helper argument", [id]));
 		tab.ref = id => makeElement(name, "ref", encodeArgs("tab helper argument", [id]));
@@ -437,7 +435,7 @@
 			const opts = validateOptions("tab.close", options);
 			await invoke("close", { ...opts, name });
 		};
-		return Object.freeze(tab);
+		return withPlaywrightTrap(name, Object.freeze(tab));
 	};
 	globalThis.browser = Object.freeze({
 		async open(options) {
@@ -463,6 +461,38 @@
 		async targets(options) {
 			const details = await invoke("targets", validateOptions("browser.targets", options));
 			return Array.isArray(details.value) ? details.value : [];
+		},
+		async target(matcher, options) {
+			const kind =
+				typeof matcher === "string"
+					? "string"
+					: matcher instanceof RegExp
+						? "regexp"
+						: typeof matcher === "function"
+							? "function"
+							: "other";
+			if (kind === "other") {
+				throw new TypeError(
+					'browser.target() expects a url/title substring, a RegExp, or a predicate (target => boolean): browser.target("mail.google.com")',
+				);
+			}
+			const targets = await this.targets(options);
+			const describe = target =>
+				`${JSON.stringify(target.title ?? "")} ${target.url ?? ""} (target ${target.target})`;
+			const matches = targets.filter(target => {
+				if (kind === "function") return Boolean(matcher(target));
+				const haystacks = [target.url ?? "", target.title ?? ""];
+				return kind === "string" ? haystacks.some(h => h.includes(matcher)) : haystacks.some(h => matcher.test(h));
+			});
+			if (matches.length === 1) return matches[0];
+			const shown = (matches.length > 1 ? matches : targets).slice(0, 12).map(describe);
+			const list = shown.length > 0 ? `:\n  ${shown.join("\n  ")}` : "";
+			const more = (matches.length > 1 ? matches : targets).length - shown.length;
+			throw new Error(
+				matches.length === 0
+					? `browser.target(${String(matcher)}) matched none of ${targets.length} target(s)${list}${more > 0 ? `\n  … ${more} more` : ""}`
+					: `browser.target(${String(matcher)}) matched ${matches.length} targets; narrow it to one${list}${more > 0 ? `\n  … ${more} more` : ""}`,
+			);
 		},
 		async close(options) {
 			await invoke("close", validateOptions("browser.close", options));

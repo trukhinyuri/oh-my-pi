@@ -1,8 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ToolSession } from "../sdk";
-import { DEFAULT_MAX_LINES, truncateHead } from "@oh-my-pi/pi-tui/tools/streaming-output";
-import { applyListLimit } from "@oh-my-pi/pi-tui/tools/list-limit";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { resolveReadPath } from "./path-utils";
 import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
 import { prependSuffixResolutionNotice, toReadTruncationStats } from "./read-format";
@@ -95,6 +94,8 @@ export async function resolveSqliteReadPath(
 export async function readSqlite(
 	resolvedSqlitePath: ResolvedSqliteReadPath,
 	signal?: AbortSignal,
+	unlimited = false,
+	allocateArtifact?: ToolSession["allocateOutputArtifact"],
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	throwIfAborted(signal);
 
@@ -115,28 +116,35 @@ export async function readSqlite(
 
 		switch (selector.kind) {
 			case "list": {
-				const listLimit = applyListLimit(listTables(db), { limit: 500 });
-				const output = prependSuffixResolutionNotice(
-					renderTableList(listLimit.items),
-					resolvedSqlitePath.suffixResolution,
-				);
-				const truncation = truncateHead(output, { maxLines: Number.MAX_SAFE_INTEGER });
-				details.truncation = truncation.truncated ? toReadTruncationStats(truncation) : undefined;
+				const tables = listTables(db);
+				const items = tables.slice(selector.offset, selector.offset + 500);
+				const nextOffset = selector.offset + items.length;
+				const more = nextOffset < tables.length;
+				const listing =
+					renderTableList(items, unlimited) +
+					(more ? `\n[More tables; append ?offset=${nextOffset} to the database path to continue]` : "");
+				const output = prependSuffixResolutionNotice(listing, resolvedSqlitePath.suffixResolution);
 				const resultBuilder = toolResult<ReadToolDetails>(details)
-					.text(truncation.content)
 					.sourcePath(resolvedSqlitePath.absolutePath)
-					.limits({ resultLimit: listLimit.meta.resultLimit?.reached });
-				if (truncation.truncated) {
-					resultBuilder.truncation(truncation, { direction: "head" });
-				}
+					.limits({ resultLimit: more ? { reached: items.length, suggestion: null } : undefined });
+				const truncation = await resultBuilder.boundedText(output, {
+					maxBytes: DEFAULT_MAX_BYTES,
+					toolName: "read",
+					allocateArtifact,
+				});
+				details.truncation = truncation.truncated ? toReadTruncationStats(truncation) : undefined;
 				return resultBuilder.done();
 			}
 			case "schema": {
 				const sampleRows = queryRows(db, selector.table, { limit: selector.sampleLimit, offset: 0 });
-				let output = renderSchema(getTableSchema(db, selector.table), {
-					columns: sampleRows.columns,
-					rows: sampleRows.rows,
-				});
+				let output = renderSchema(
+					getTableSchema(db, selector.table),
+					{
+						columns: sampleRows.columns,
+						rows: sampleRows.rows,
+					},
+					unlimited,
+				);
 				if (sampleRows.rows.length < sampleRows.totalCount) {
 					const remaining = sampleRows.totalCount - sampleRows.rows.length;
 					output += `\n[${remaining} more rows; append :${selector.table}?limit=20&offset=${sampleRows.rows.length} to the database path to continue]`;
@@ -164,7 +172,7 @@ export async function readSqlite(
 						.done();
 				}
 				return toolResult<ReadToolDetails>(details)
-					.text(prependSuffixResolutionNotice(renderRow(row), resolvedSqlitePath.suffixResolution))
+					.text(prependSuffixResolutionNotice(renderRow(row, unlimited), resolvedSqlitePath.suffixResolution))
 					.sourcePath(resolvedSqlitePath.absolutePath)
 					.done();
 			}
@@ -181,6 +189,7 @@ export async function readSqlite(
 								dbPath: resolvedSqlitePath.absolutePath,
 								where: selector.where,
 								order: selector.order,
+								unlimited,
 							}),
 							resolvedSqlitePath.suffixResolution,
 						),
@@ -196,6 +205,7 @@ export async function readSqlite(
 					limit: result.rows.length || DEFAULT_MAX_LINES,
 					table: "query",
 					dbPath: resolvedSqlitePath.absolutePath,
+					unlimited,
 				});
 				if (result.truncated && selector.page) {
 					const next = new URLSearchParams({

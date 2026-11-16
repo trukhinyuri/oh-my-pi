@@ -305,8 +305,8 @@ describe("Tool Results with Images", () => {
 		);
 	});
 
-	describe.skipIf(!e2eApiKey("MISTRAL_API_KEY"))("Mistral Provider (pixtral-12b)", () => {
-		const llm = getBundledModel("mistral", "pixtral-12b");
+	describe.skipIf(!e2eApiKey("MISTRAL_API_KEY"))("Mistral Provider (mistral-small-2603)", () => {
+		const llm = getBundledModel("mistral", "mistral-small-2603");
 
 		it(
 			"should handle tool result with only image",

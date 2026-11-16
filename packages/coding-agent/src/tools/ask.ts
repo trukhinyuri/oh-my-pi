@@ -20,6 +20,7 @@ import {
 	fieldContexts,
 	fieldQuestions,
 	fieldError,
+	type FormAnswer,
 	formAnswers,
 	type HtmlFormData,
 	type OptionNote,
@@ -38,7 +39,12 @@ import { theme } from "@oh-my-pi/pi-tui/theme";
 import type { AskToolDetails } from "@oh-my-pi/pi-tui/tools/ask";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { isRecord, prompt, untilAborted } from "@oh-my-pi/pi-utils";
-import type { ExtensionUIContext, ExtensionUIDialogOptions, ExtensionUISelectItem } from "../extensibility/extensions";
+import type {
+	ExtensionFormDialogResult,
+	ExtensionUIContext,
+	ExtensionUIDialogOptions,
+	ExtensionUISelectItem,
+} from "../extensibility/extensions";
 import { askTimeoutMs, cfgAskNotify } from "../modes/settings";
 import askDescription from "../prompts/tools/ask.md" with { type: "text" };
 import askHeadlessForkMessage from "../prompts/tools/ask-headless-fork.md" with { type: "text" };
@@ -348,8 +354,25 @@ async function askFieldByField(
 // Tool Class
 // =============================================================================
 
+const MAX_ASK_HISTORY_STACK = 32;
+
+export interface AskNavigationDetails extends AskToolDetails {
+	navigation?: "back" | "defer";
+	previousQuestion?: string;
+	deferredRemaining?: number;
+	deferredCount?: number;
+	deferredQuestions?: string[];
+}
+
+/**
+ * What a form surface may report beside the form data: Back (`← Назад`) to the previous ask, Defer
+ * (`Отложить`) of some or all of the form's fields, and the operator's active decision time on this
+ * dialog. Optional throughout: a surface that reports none of it submits as before.
+ */
+type AskFormNavigation = Pick<ExtensionFormDialogResult, "navigation" | "operatorElapsedMs">;
+
 /** Asks the user to fill in one HTML form and returns the submitted form data. */
-export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
+export class AskTool implements AgentTool<typeof askSchema, AskNavigationDetails> {
 	readonly name = "ask";
 	readonly approval = "read" as const;
 	readonly label = "Ask";
@@ -365,12 +388,55 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 	readonly concurrency = "exclusive";
 	readonly loadMode = "discoverable";
 
+	/** Answered asks, newest last, for Back: the form, its first question and the answer summary the model got. */
+	#historyStack: Array<{ html: string; question: string; summary: string; timestamp: number }> = [];
+	/** Deferred fields (by `name`) still to re-ask before the final step. */
+	#deferredQueue: Array<{ id: string; question: string }> = [];
+	#accumulatedOperatorMs = 0;
+	#stageStartedAtMs: number | undefined;
+
 	constructor(private readonly session: ToolSession) {}
 
 	readonly description = prompt.render(askDescription);
 
 	static createIf(session: ToolSession): AskTool | null {
 		return (session.canPromptUser ?? session.hasUI) || session.advertiseHeadlessAsk ? new AskTool(session) : null;
+	}
+
+	/** Total accumulated active operator decision time (ms) across rich ask dialogs in this session. */
+	getOperatorElapsedMs(): number {
+		return this.#accumulatedOperatorMs;
+	}
+
+	/**
+	 * Record a submitted form for Back and drop the deferred fields it answered (by name, or by the same
+	 * question text when the model re-asked under another name); a queue left over is appended as a reminder.
+	 */
+	#finalizeSubmittedResponse(html: string, answers: readonly FormAnswer[], baseResponseText: string): string {
+		if (this.#deferredQueue.length > 0) {
+			const answeredIds = new Set<string>();
+			const answeredTexts = new Set<string>();
+			for (const item of answers) {
+				if (item.answer.trim() === "") continue;
+				answeredIds.add(item.name);
+				answeredTexts.add(item.question.trim());
+			}
+			this.#deferredQueue = this.#deferredQueue.filter(
+				d => !answeredIds.has(d.id) && !answeredTexts.has(d.question.trim()),
+			);
+		}
+		this.#historyStack.push({
+			html,
+			question: answers[0]?.question ?? "",
+			summary: baseResponseText,
+			timestamp: Date.now(),
+		});
+		if (this.#historyStack.length > MAX_ASK_HISTORY_STACK) {
+			this.#historyStack.splice(0, this.#historyStack.length - MAX_ASK_HISTORY_STACK);
+		}
+		if (this.#deferredQueue.length === 0) return baseResponseText;
+		const labels = this.#deferredQueue.map(d => d.id).join(", ");
+		return `${baseResponseText}\n[Deferred queue: ${this.#deferredQueue.length} pending — remember to revisit before final step: ${labels}]`;
 	}
 
 	/** Send terminal notification when ask tool is waiting for input */
@@ -391,9 +457,9 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 		_toolCallId: string,
 		params: AskParams,
 		signal?: AbortSignal,
-		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
+		_onUpdate?: AgentToolUpdateCallback<AskNavigationDetails>,
 		context?: AgentToolContext,
-	): Promise<AgentToolResult<AskToolDetails>> {
+	): Promise<AgentToolResult<AskNavigationDetails>> {
 		// Headless fallback
 		if (!context?.hasUI || !context.ui) {
 			// A headless fork (`/tan`) keeps `ask` advertised only to share the parent's
@@ -445,12 +511,23 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 			vocalizer.speak(named.map(field => questions.get(field) ?? field.name).join("\n"));
 		}
 
-		let answered: { data: HtmlFormData; notes?: OptionNote[]; timedOut?: boolean } | undefined;
+		// Back/Defer navigation and the operator's decision timer span this session's asks (fork: ask Back/Defer stack).
+		const stageStartedAtMs = (this.#stageStartedAtMs ??= Date.now());
+		const previousEntry = this.#historyStack.at(-1);
+		const navigationOptions = {
+			canGoBack: this.#historyStack.length > 0,
+			previousStepLabel: previousEntry?.question.trim() || undefined,
+			allowDefer: true,
+			deferredCount: this.#deferredQueue.length,
+			priorOperatorElapsedMs: this.#accumulatedOperatorMs,
+			stageStartedAtMs,
+		};
+		let answered: ({ data: HtmlFormData; notes?: OptionNote[]; timedOut?: boolean } & AskFormNavigation) | undefined;
 		try {
 			if (extensionUi.formDialog) {
 				const formDialog = extensionUi.formDialog.bind(extensionUi);
 				answered = await untilAborted(dialogSignal, () =>
-					formDialog(params.html, { timeout, signal: dialogSignal }),
+					formDialog(params.html, { timeout, signal: dialogSignal, ...navigationOptions }),
 				);
 			} else {
 				answered = await askFieldByField(extensionUi, form, timeout, dialogSignal);
@@ -460,10 +537,61 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 			throw error;
 		}
 		if (!answered) return cancelAsk();
+		if (typeof answered.operatorElapsedMs === "number") {
+			this.#accumulatedOperatorMs += Math.max(0, answered.operatorElapsedMs);
+		}
+
+		const answers = formAnswers(form, answered.data);
+		if (answered.navigation?.kind === "back") {
+			const prev = this.#historyStack.pop();
+			const prevQuestion = prev?.question || answers[0]?.question || "";
+			const prevSummary = prev?.summary ?? "(none)";
+			return {
+				content: [
+					{
+						type: "text",
+						text: `User navigated BACK (← Назад) to revisit the previous question "${prevQuestion}" (previous answer: ${prevSummary}). Re-ask that question with their previous selection pre-noted and recompute any downstream steps that depend on it.`,
+					},
+				],
+				details: {
+					answers: [],
+					navigation: "back",
+					previousQuestion: prev?.question,
+					deferredRemaining: this.#deferredQueue.length,
+				},
+			};
+		}
+		if (answered.navigation?.kind === "defer") {
+			const wanted = answered.navigation.fields;
+			const matched = wanted?.length ? named.filter(field => wanted.includes(field.name!)) : [];
+			const targets = matched.length > 0 ? matched : named;
+			for (const field of targets) {
+				const entry = { id: field.name!, question: questions.get(field) ?? field.name! };
+				const existingIdx = this.#deferredQueue.findIndex(d => d.id === entry.id);
+				if (existingIdx >= 0) this.#deferredQueue[existingIdx] = entry;
+				else this.#deferredQueue.push(entry);
+			}
+			const deferredPrimary = targets[0];
+			const deferredQuestion = deferredPrimary ? (questions.get(deferredPrimary) ?? deferredPrimary.name!) : "";
+			return {
+				content: [
+					{
+						type: "text",
+						text: `User deferred this question ("${deferredQuestion}") for later (${this.#deferredQueue.length} deferred in queue). Proceed to the next independent question now, and re-ask all deferred questions before final confirmation.`,
+					},
+				],
+				details: {
+					answers: [],
+					navigation: "defer",
+					deferredCount: this.#deferredQueue.length,
+					deferredQuestions: this.#deferredQueue.map(d => d.question),
+				},
+			};
+		}
 
 		const notes = answered.notes?.length ? answered.notes : undefined;
 		const details: AskToolDetails = {
-			answers: formAnswers(form, answered.data),
+			answers,
 			...(notes ? { notes } : {}),
 			...(answered.timedOut ? { timedOut: true } : {}),
 		};
@@ -472,6 +600,9 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 			json: JSON.stringify(answered.data, null, 2),
 			notes: notes?.map(note => ({ ...note, text: note.text.replace(/\s+/g, " ").trim() })),
 		});
-		return { content: [{ type: "text", text }], details };
+		return {
+			content: [{ type: "text", text: this.#finalizeSubmittedResponse(params.html, answers, text) }],
+			details,
+		};
 	}
 }

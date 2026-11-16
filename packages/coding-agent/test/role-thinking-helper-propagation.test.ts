@@ -49,7 +49,7 @@ describe("role thinking helper propagation", () => {
 		expect(message).toBe("fix scope handling");
 		expect(completeSimpleMock.mock.calls[0]?.[2]).toMatchObject({
 			reasoning: Effort.Minimal,
-			maxTokens: 1024,
+			maxTokens: 8192,
 		});
 	});
 
@@ -67,7 +67,7 @@ describe("role thinking helper propagation", () => {
 		const message = await generateCommitMessage(`diff --git a/x b/x\n+change\n`, registry as never, settings);
 		expect(message).toBe("fix qwen title budget");
 		expect(completeSimpleMock.mock.calls[0]?.[2]).toMatchObject({
-			maxTokens: 1024,
+			maxTokens: 8192,
 		});
 	});
 

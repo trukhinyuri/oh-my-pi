@@ -145,10 +145,10 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | `--approval-mode <mode>`   | Override `tools.approvalMode` for this session (`always-ask`, `always-ask-cached`, `write`, or `yolo`). See [approval mode](./approval-mode.md).                                                     |
 | `--auto-approve`, `--yolo` | Force yolo tier approval; explicit tool/user policies and provider safety checks still apply.                                                                                                        |
 | `--advisor`                | Enable the advisor runtime (passively reviews each turn and injects notes). See [advisor / watchdog](./advisor-watchdog.md).                                                                         |
-| `--wait-async`             | Print mode: before exiting, wait for this run's background jobs and start another turn in the same session with each result (`async.printWake`). See [Headless / print mode](#headless--print-mode). |
+| `--wait-async`             | Print mode: before exiting, wait for owned background jobs and scheduled wait timers, waking the same session with each result (`async.printWake`). See [Headless / print mode](#headless--print-mode). |
 | `--max-time <duration>`    | Stop the session after this duration (e.g. `600`, `10m`, `1h`).                                                                                                                                      |
 | `--motion <mode>`          | Animation preset: `full` (default), `reduced` (250 ms spinners, no shimmer or blink/fade) or `none` (static spinners and title). Streaming text is unaffected; see `--max-fps`. Overrides `tui.motion` and `PI_MOTION` for this run.                  |
-| `--spinner-interval <ms>`  | Milliseconds between spinner frames, terminal title included (default `80`; `0` = static). Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run.                                                                                  |
+| `--spinner-interval <ms>`  | Milliseconds between spinner frames (default `80`; `0` = static). The terminal title is floored at 1 s. Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run.                                                                     |
 | `--max-fps <n>`            | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo keeps 30 fps. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run.                                                                          |
 | `--warn-cost <usd>`        | Warn once when the session's spend, subagents included, reaches this many USD. Overrides `session.warnCost`.                                                                                         |
 | `--max-cost <usd>`         | Stop sending model requests once the session's spend reaches this many USD; a request already in flight can carry spend past it. Overrides `session.maxCost`.                                        |
@@ -217,7 +217,7 @@ Related flags for headless runs:
 - `--mode json` — emit structured events instead of rendered text.
 - `--no-title` — skip title auto-generation (also `PI_NO_TITLE`).
 - `--max-time <duration>` — bound the run.
-- `--wait-async` — keep the run alive for its background jobs (below).
+- `--wait-async` — keep the run alive for its background jobs and scheduled wait timers (below).
 - `--warn-cost <usd>` / `--max-cost <usd>` — warn at, or stop sending model requests from, a spend.
 
 Print mode is single-shot by default: once its prompts are answered it disposes
@@ -225,9 +225,12 @@ the session, which cancels background jobs the run started (`bash` or `task`
 calls the model ran asynchronously). With `--wait-async` (or
 `async.printWake: true`) it instead waits for them; each job's result is
 delivered to the same session as it is in the TUI, starting another turn, and a
-turn may start further jobs. The run exits once no owned job or undelivered
-result remains, and text mode prints the answer of the last turn. Bound
-unattended runs with `--max-time`.
+turn may start further jobs. Scheduled `wait` timers also keep this drain alive
+until their wake turns finish. Without this option, timed waits hold short delays
+inside the current turn (up to `retry.maxDelayMs`) and refuse longer ones rather
+than schedule a wake that exit would lose. The run exits once no owned job,
+pending timer or undelivered result remains, and text mode prints the answer of
+the last turn. Bound unattended runs with `--max-time`.
 
 ```sh
 # Start a long build in the background, then react to its result in the same session

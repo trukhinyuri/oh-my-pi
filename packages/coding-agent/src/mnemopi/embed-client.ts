@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { isFastembedModelCached } from "@oh-my-pi/pi-mnemopi/core/fastembed-model-cache";
-import { getFastembedCacheDir, getMnemopiEmbedRuntimeDir, logger, VERSION } from "@oh-my-pi/pi-utils";
+import { getFastembedCacheDir, getMnemopiEmbedRuntimeDir, logger } from "@oh-my-pi/pi-utils";
 import { MNEMOPI_EMBED_SERVER_WORKER_ARG } from "../cli/worker-selectors";
 import { trackDownload } from "../downloads/activity";
 import {
@@ -26,7 +26,9 @@ import {
 	workerEnvFromParent,
 } from "../subprocess/worker-client";
 import {
+	MNEMOPI_EMBED_CACHE_DIR_ENV,
 	MNEMOPI_EMBED_MODEL_ENV,
+	MNEMOPI_EMBED_PROTOCOL_TAG,
 	MNEMOPI_EMBED_SOCKET_ENV,
 	MNEMOPI_EMBED_TAG_ENV,
 	type MnemopiEmbedCall,
@@ -128,16 +130,26 @@ export function spawnMnemopiEmbedWorker(): MnemopiEmbedWorkerHandle {
 	);
 }
 
+/** Canonical cache identity shared by endpoint names, worker keys, launch environments and requests. */
+export function resolveMnemopiEmbedCacheDir(cacheDir: string | undefined): string {
+	return path.resolve(cacheDir ?? getFastembedCacheDir());
+}
+
 /** Shared-server name for one (model, cache dir): the model id plus a hash of the resolved cache dir. */
 export function mnemopiEmbedServerName(model: MnemopiEmbedModelId, cacheDir: string): string {
-	return `${model}-${Bun.hash.crc32(path.resolve(cacheDir)).toString(16).padStart(8, "0")}`;
+	return `${model}-${Bun.hash.crc32(resolveMnemopiEmbedCacheDir(cacheDir)).toString(16).padStart(8, "0")}`;
 }
 
 /** How to start the shared embedding server for `model`; `env` overlays the inherited environment. @internal */
-export function mnemopiEmbedLaunch(model: MnemopiEmbedModelId, env: Record<string, string> = {}): SharedWorkerLaunch {
+export function mnemopiEmbedLaunch(
+	model: MnemopiEmbedModelId,
+	cacheDir: string | undefined,
+	env: Record<string, string> = {},
+): SharedWorkerLaunch {
+	const resolvedCacheDir = resolveMnemopiEmbedCacheDir(cacheDir);
 	return {
 		label: `mnemopi embed server for ${model}`,
-		tag: VERSION,
+		tag: MNEMOPI_EMBED_PROTOCOL_TAG,
 		spawn(endpoint, logPath) {
 			const command = resolveWorkerSpawnCmd(MNEMOPI_EMBED_SERVER_WORKER_ARG);
 			// The server never loads onnxruntime itself; its child gets the
@@ -146,7 +158,8 @@ export function mnemopiEmbedLaunch(model: MnemopiEmbedModelId, env: Record<strin
 				...env,
 				[MNEMOPI_EMBED_SOCKET_ENV]: endpoint,
 				[MNEMOPI_EMBED_MODEL_ENV]: model,
-				[MNEMOPI_EMBED_TAG_ENV]: VERSION,
+				[MNEMOPI_EMBED_CACHE_DIR_ENV]: resolvedCacheDir,
+				[MNEMOPI_EMBED_TAG_ENV]: MNEMOPI_EMBED_PROTOCOL_TAG,
 			});
 			return Promise.resolve(spawnDetached(command.cmd, command.cwd, serverEnv, logPath));
 		},
@@ -154,10 +167,10 @@ export function mnemopiEmbedLaunch(model: MnemopiEmbedModelId, env: Record<strin
 }
 
 /** Lazily reach (or spawn) the shared embedding server for (model, cacheDir). */
-function connectMnemopiEmbedServer(model: MnemopiEmbedModelId, cacheDir: string | undefined): MnemopiEmbedWorkerHandle {
-	const name = mnemopiEmbedServerName(model, cacheDir ?? getFastembedCacheDir());
+function connectMnemopiEmbedServer(model: MnemopiEmbedModelId, cacheDir: string): MnemopiEmbedWorkerHandle {
+	const name = mnemopiEmbedServerName(model, cacheDir);
 	return new LazyWorkerHandle<MnemopiEmbedServerRequest, MnemopiEmbedServerResponse>(() =>
-		connectSharedWorker(mnemopiEmbedLaunch(model), getMnemopiEmbedRuntimeDir(), name),
+		connectSharedWorker(mnemopiEmbedLaunch(model, cacheDir), getMnemopiEmbedRuntimeDir(), name),
 	);
 }
 
@@ -199,18 +212,28 @@ export class MnemopiEmbedClient {
 	#workers = new Map<string, KeyedWorker>();
 	#pending = new Map<string, PendingRequest>();
 	#nextRequestId = 0;
-	#connect: (model: MnemopiEmbedModelId, cacheDir: string | undefined) => MnemopiEmbedWorkerHandle;
+	#connect: (model: MnemopiEmbedModelId, cacheDir: string) => MnemopiEmbedWorkerHandle;
 	#requestTimeoutMs: number;
+	#leases = 0;
 
 	constructor(
-		connect: (
-			model: MnemopiEmbedModelId,
-			cacheDir: string | undefined,
-		) => MnemopiEmbedWorkerHandle = connectMnemopiEmbedServer,
+		connect: (model: MnemopiEmbedModelId, cacheDir: string) => MnemopiEmbedWorkerHandle = connectMnemopiEmbedServer,
 		requestTimeoutMs: number = EMBED_REQUEST_TIMEOUT_MS,
 	) {
 		this.#connect = connect;
 		this.#requestTimeoutMs = requestTimeoutMs;
+	}
+
+	/** Keep shared transports alive until the last session completes its bounded teardown. */
+	acquireLease(): () => Promise<void> {
+		this.#leases++;
+		let released: Promise<void> | undefined;
+		return () => {
+			// terminate() detaches the current transports synchronously, before its
+			// first await; a lease acquired during that await uses fresh transports.
+			released ??= --this.#leases === 0 ? this.terminate() : Promise.resolve();
+			return released;
+		};
 	}
 
 	/**
@@ -223,29 +246,31 @@ export class MnemopiEmbedClient {
 		model: MnemopiEmbedModelId,
 		cacheDir: string | undefined,
 	): Promise<MnemopiSubprocessEmbeddingModel | null> {
+		const resolvedCacheDir = resolveMnemopiEmbedCacheDir(cacheDir);
 		// fastembed exposes no byte progress; any missing model file means this
 		// init downloads it.
-		const cached = await isFastembedModelCached(model, cacheDir ?? getFastembedCacheDir());
+		const cached = await isFastembedModelCached(model, resolvedCacheDir);
 		const tracker = cached ? undefined : trackDownload(model.replace(/^fast-/, ""), { detail: "downloading" });
-		const error = await this.load(model, cacheDir);
+		const error = await this.load(model, resolvedCacheDir);
 		if (error !== undefined) {
 			tracker?.fail(error);
 			logger.debug("mnemopi-embed: init failed", { model, error });
 			return null;
 		}
 		tracker?.done();
-		return { embed: (texts, batchSize) => this.#streamEmbed(model, cacheDir, texts, batchSize) };
+		return { embed: (texts, batchSize) => this.#streamEmbed(model, resolvedCacheDir, texts, batchSize) };
 	}
 
 	/** Load the model on its transport; resolves `undefined` once ready, else the failure text. Not bounded by the request timeout. */
 	async load(model: MnemopiEmbedModelId, cacheDir: string | undefined): Promise<string | undefined> {
-		const key = workerKey(model, cacheDir);
+		const resolvedCacheDir = resolveMnemopiEmbedCacheDir(cacheDir);
+		const key = workerKey(model, resolvedCacheDir);
 		const id = String(++this.#nextRequestId);
 		const { promise, resolve } = Promise.withResolvers<string | undefined>();
 		try {
-			const worker = this.#ensureWorker(key, model, cacheDir);
+			const worker = this.#ensureWorker(key, model, resolvedCacheDir);
 			this.#addPending(id, { kind: "init", key, resolve });
-			worker.handle.send({ type: "init", id, model, cacheDir });
+			worker.handle.send({ type: "init", id, model, cacheDir: resolvedCacheDir });
 			return await promise;
 		} catch (error) {
 			return error instanceof Error ? error.message : String(error);
@@ -261,8 +286,9 @@ export class MnemopiEmbedClient {
 		texts: string[],
 		batchSize: number | undefined,
 	): Promise<number[][]> {
-		const key = workerKey(model, cacheDir);
-		const worker = this.#ensureWorker(key, model, cacheDir);
+		const resolvedCacheDir = resolveMnemopiEmbedCacheDir(cacheDir);
+		const key = workerKey(model, resolvedCacheDir);
+		const worker = this.#ensureWorker(key, model, resolvedCacheDir);
 		const id = String(++this.#nextRequestId);
 		const { promise, resolve } = Promise.withResolvers<number[][] | Error>();
 		this.#addPending(id, { kind: "embed", key, resolve });
@@ -271,7 +297,7 @@ export class MnemopiEmbedClient {
 			// re-established between two embeds on the same cached wrapper would
 			// otherwise reach a fresh child that never saw `init`. The child's
 			// `ensureLoaded` is idempotent, so steady-state embeds pay nothing.
-			worker.handle.send({ type: "embed", id, model, cacheDir, texts, batchSize });
+			worker.handle.send({ type: "embed", id, model, cacheDir: resolvedCacheDir, texts, batchSize });
 			const result = await this.#awaitRequest(key, promise);
 			if (result instanceof Error) throw result;
 			return result;
@@ -286,8 +312,9 @@ export class MnemopiEmbedClient {
 		this.#workers.clear();
 		for (const pending of this.#pending.values()) settle(pending, "mnemopi embed worker terminated");
 		this.#pending.clear();
+		// Detach every old generation before any termination can yield to a new lease.
+		for (const worker of workers) worker.unsubscribe();
 		for (const worker of workers) {
-			worker.unsubscribe();
 			try {
 				await worker.handle.terminate();
 			} catch {
@@ -332,13 +359,20 @@ export class MnemopiEmbedClient {
 		yield await this.embed(model, cacheDir, texts, batchSize);
 	}
 
-	#ensureWorker(key: string, model: MnemopiEmbedModelId, cacheDir: string | undefined): KeyedWorker {
+	#ensureWorker(key: string, model: MnemopiEmbedModelId, cacheDir: string): KeyedWorker {
 		const existing = this.#workers.get(key);
 		if (existing) return existing;
 		const handle = this.#connect(model, cacheDir);
-		const unsubscribeMessage = handle.onMessage(message => this.#handleMessage(message));
-		const unsubscribeError = handle.onError(error => this.#handleWorkerError(key, error));
-		const worker: KeyedWorker = {
+		// Registration may call back synchronously before the worker is published.
+		let worker: KeyedWorker | undefined = undefined;
+		const unsubscribeMessage = handle.onMessage(message => {
+			if (worker && this.#workers.get(key) === worker) this.#handleMessage(message);
+		});
+		const unsubscribeError = handle.onError(error => {
+			// An already-queued old callback must not drop a replacement under the same key.
+			if (worker && this.#workers.get(key) === worker) this.#handleWorkerError(key, error);
+		});
+		worker = {
 			handle,
 			refed: false,
 			unsubscribe: () => {
@@ -436,9 +470,9 @@ export class MnemopiEmbedClient {
 	}
 }
 
-/** Map key of one (model, cache dir) transport. */
-function workerKey(model: MnemopiEmbedModelId, cacheDir: string | undefined): string {
-	return `${model}\u0000${cacheDir ?? ""}`;
+/** Map key of one (model, canonical cache dir) transport. */
+function workerKey(model: MnemopiEmbedModelId, cacheDir: string): string {
+	return `${model}\u0000${cacheDir}`;
 }
 
 /** Fail a pending request with `reason`. */
@@ -450,9 +484,9 @@ function settle(pending: PendingRequest, reason: string): void {
 /** This process's embedding client; every (model, cache dir) goes through its machine-shared server. */
 export const mnemopiEmbedClient = new MnemopiEmbedClient();
 
-/** Drop this process's server connections; the servers keep serving other omp processes until idle. */
-export async function shutdownMnemopiEmbedClient(): Promise<void> {
-	await mnemopiEmbedClient.terminate();
+/** Lease this process's shared client; servers serving other processes are never stopped. */
+export function acquireMnemopiEmbedClient(): () => Promise<void> {
+	return mnemopiEmbedClient.acquireLease();
 }
 
 /** Distribution smoke test: the onnxruntime child ping/pongs over IPC, and the shared server answers its tagged ping. */
@@ -462,5 +496,5 @@ export async function smokeTestMnemopiEmbedWorker({
 	timeoutMs?: number;
 } = {}): Promise<void> {
 	await smokeTestWorker(wrapSubprocess(createMnemopiEmbedSubprocess()), "mnemopi embed worker", timeoutMs);
-	await smokeTestSharedWorker(mnemopiEmbedLaunch("smoke"), getMnemopiEmbedRuntimeDir(), "smoke", timeoutMs);
+	await smokeTestSharedWorker(mnemopiEmbedLaunch("smoke", undefined), getMnemopiEmbedRuntimeDir(), "smoke", timeoutMs);
 }

@@ -302,6 +302,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			if (absent) notes.push("JSON path not found");
 		}
 
+		const ownerRef = registry.get(outputId);
+		if (ownerRef?.home) {
+			notes.push(`Home: ${ownerRef.home}`);
+		}
 		return {
 			url: url.href,
 			content,
@@ -349,7 +353,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 			content,
 			contentType: "text/markdown",
 			size: Buffer.byteLength(content, "utf-8"),
-			notes: [`No published output; progress from ${source} (${ref.status})`],
+			notes: [`No published output; progress from ${source} (${ref.status}${ref.home ? `, ${ref.home}` : ""})`],
 			shape: "document",
 		};
 	}

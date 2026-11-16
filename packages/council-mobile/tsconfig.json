@@ -1,0 +1,11 @@
+{
+	"extends": "../tsconfig.workspace.json",
+	"include": ["src", "scripts", "../desktop/src/council/assets.d.ts"],
+	"compilerOptions": {
+		"jsx": "react-jsx",
+		"lib": ["ES2024", "DOM", "DOM.Iterable"],
+		"noEmit": true,
+		"types": ["bun", "react", "react-dom"],
+		"noUncheckedSideEffectImports": false
+	}
+}

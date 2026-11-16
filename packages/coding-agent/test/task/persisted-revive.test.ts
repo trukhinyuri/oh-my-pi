@@ -3,6 +3,9 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse, type MockResponseSource } from "@oh-my-pi/pi-ai/providers/mock";
+import * as ai from "@oh-my-pi/pi-ai";
+import * as classifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
+import { updateModelPresetExecution } from "@oh-my-pi/pi-coding-agent/config/model-preset-execution";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -272,6 +275,178 @@ afterEach(async () => {
 });
 
 describe("persisted subagent revival", () => {
+	it.each(["revive", "reopen", "switch"] as const)(
+		"preserves a spawned auto child's High ceiling through %s and subsequent controller steps",
+		async mode => {
+			const cwd = makeTempDir("@pi-bounded-auto-revive-");
+			const id = `bounded-auto-${mode}`;
+			const model = {
+				...createMockModel({ id, reasoning: true, handler: () => ({ content: ["done"] }) }),
+				api: "openai-completions" as const,
+				thinking: { mode: "effort" as const, efforts: [Effort.Low, Effort.High, Effort.Max] },
+			};
+			vi.spyOn(ai, "streamSimple").mockImplementation((target, context, options) =>
+				model.stream(target, context, options),
+			);
+			const auth = await AuthStorage.create(":memory:");
+			auth.keys.setRuntime("mock", "test-key");
+			const registry = new ModelRegistry(auth, path.join(cwd, "models.yml"));
+			vi.spyOn(registry, "find").mockImplementation((provider, name) =>
+				provider === "mock" && name === id ? model : undefined,
+			);
+			vi.spyOn(registry, "getAll").mockReturnValue([model]);
+			vi.spyOn(registry, "getAvailable").mockReturnValue([model]);
+			const settings = Settings.isolated({
+				"task.isolation.enabled": false,
+				"task.maxEffort": "max",
+				"compaction.enabled": false,
+				"todo.enabled": false,
+				"providers.autoThinkingMinEffort": "low",
+				modelRoles: { default: `mock/${id}:auto` },
+			});
+			updateModelPresetExecution(settings, {
+				policy: {
+					allowedModels: [`mock/${id}`],
+					aaIntelligence: {
+						version: 1,
+						minimumExclusive: 50,
+						snapshot: {
+							id: "bounded-auto-fixture",
+							fetchedAt: 123456,
+							sourceUrl: "https://artificialanalysis.ai/models",
+							rawSha256: "a".repeat(64),
+							rawArtifact: "fixture/full-aa.json",
+							methodology: "fixture",
+							referenceLabel: "fixture",
+						},
+						models: {
+							[`mock/${id}`]: Object.fromEntries(
+								[Effort.Low, Effort.High, Effort.Max].map(effort => [
+									effort,
+									{
+										aaModelId: `aa-${effort}`,
+										aaSlug: `model-${effort}`,
+										aaEffort: effort,
+										intelligenceIndex: 60,
+									},
+								]),
+							),
+						},
+					},
+				},
+				thinking: { mode: "auto", autoMinEffort: Effort.Low, autoMaxEffort: Effort.Max },
+			});
+			const classify = vi.spyOn(classifier, "classifyDifficulty").mockResolvedValue(Effort.Max);
+			const realCreate = sdkModule.createAgentSession;
+			const sessions: AgentSession[] = [];
+			let spawnedFile: string | undefined;
+			vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+				const created = await realCreate({
+					...options,
+					agentDir: cwd,
+					disableExtensionDiscovery: true,
+					skills: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					rules: [],
+					preloadedCustomToolPaths: [],
+					enableMCP: false,
+					enableLsp: false,
+					skipPythonPreflight: true,
+					autoTitle: false,
+					cacheWarming: false,
+					bindProcessState: false,
+				});
+				sessions.push(created.session);
+				spawnedFile ??= created.session.sessionFile ?? undefined;
+				return created;
+			});
+			try {
+				const result = await executorModule.runSubprocess({
+					cwd,
+					agent: {
+						name: "task",
+						description: "test",
+						systemPrompt: "test",
+						source: "bundled",
+						model: [`mock/${id}:high`],
+						tools: [],
+					},
+					task: "Diagnose the failure.",
+					index: 0,
+					id,
+					settings,
+					modelRegistry: registry,
+					authStorage: auth,
+					enableLsp: false,
+					artifactsDir: cwd,
+				});
+				expect({ exitCode: result.exitCode, error: result.error, stderr: result.stderr }).toEqual({
+					exitCode: 0,
+					error: undefined,
+					stderr: "",
+				});
+				expect(spawnedFile).toBeDefined();
+				const spawned = sessions[0]!;
+				expect(spawned.isAutoThinking).toBe(true);
+				expect(model.calls.length).toBeGreaterThan(0);
+				expect(new Set(model.calls.map(call => call.options?.reasoning))).toEqual(new Set([Effort.High]));
+				await spawned.sessionManager.flush();
+				await spawned.dispose();
+				AgentRegistry.global().unregister(id);
+				const recorded = await SessionManager.open(spawnedFile!);
+				expect(recorded.getEntries().find(entry => entry.type === "session_init")).toMatchObject({
+					thinkingLevelCeiling: Effort.High,
+				});
+				await recorded.close();
+				const before = classify.mock.calls.length;
+				const requestsBefore = model.calls.length;
+				let restored: AgentSession;
+				if (mode === "revive") {
+					const ref = AgentRegistry.global().register({ ...createRef(spawnedFile!), id });
+					const revive = await createFactory(cwd, undefined, {
+						settings,
+						authStorage: auth,
+						modelRegistry: registry,
+					})(ref);
+					if (!revive) throw new Error("Expected a reviver");
+					restored = localSession(await revive(ref));
+				} else {
+					({ session: restored } = await sdkModule.createAgentSession({
+						cwd,
+						model,
+						settings: settings.overlay(),
+						authStorage: auth,
+						modelRegistry: registry,
+						sessionManager:
+							mode === "reopen"
+								? await SessionManager.open(spawnedFile!)
+								: SessionManager.create(cwd, path.join(cwd, "other")),
+						toolNames: [],
+					}));
+					if (mode === "switch") {
+						expect(await restored.switchSession(spawnedFile!, { onCwdChange: async () => true })).toBe(true);
+					}
+				}
+				expect(restored.isAutoThinking).toBe(true);
+				await restored.prompt("Investigate the next failure.");
+				await restored.waitForIdle();
+				await restored.prompt("Inspect the new evidence.");
+				await restored.waitForIdle();
+				expect(classify.mock.calls.length).toBeGreaterThan(before);
+				expect(model.calls.length).toBeGreaterThan(requestsBefore);
+				expect(new Set(model.calls.slice(requestsBefore).map(call => call.options?.reasoning))).toEqual(
+					new Set([Effort.High]),
+				);
+			} finally {
+				await Promise.all(sessions.map(session => session.dispose()));
+				AgentRegistry.global().unregister(id);
+				auth.close();
+			}
+		},
+	);
+
 	it("initializes the extension runtime on cold revival so tool_call handlers are not fail-closed blocked", async () => {
 		const cwd = makeTempDir("@pi-revive-ext-init-");
 		const sessionFile = await createPersistedSession(cwd);
@@ -1482,6 +1657,59 @@ describe("persisted subagent revival", () => {
 			"openai/gpt-4o-mini",
 		]);
 	});
+
+	for (const savedPolicy of [
+		{ default: ["openai-codex/gpt-6.1-sol:auto", "openai-codex/gpt-6.1-terra:auto"] },
+		null,
+	]) {
+		it(`cold-revives the spawn's ${savedPolicy ? "preset" : "original"} policy after a parent switch`, async () => {
+			const cwd = makeTempDir("@pi-revive-preset-policy-");
+			const sol = "openai-codex/gpt-6.1-sol";
+			const terra = "openai-codex/gpt-6.1-terra";
+			const luna = "openai-codex/gpt-6.1-luna";
+			const globalChains = { default: [luna], [sol]: [luna], [terra]: [luna] };
+			const parentRoles = { default: sol };
+			const parent = Settings.isolated({
+				modelRoles: parentRoles,
+				activeModelPreset: savedPolicy ? "legacy" : "fast",
+				modelPresets: {
+					legacy: { modelRoles: parentRoles },
+					fast: { modelRoles: parentRoles, fallbackChains: { default: [terra] } },
+				},
+				"retry.fallbackChains": globalChains,
+			});
+			const sessionFile = await createPersistedSession(cwd, false, "task", undefined, {
+				retryFallback: { primary: sol, chain: savedPolicy?.default ?? [luna], policy: savedPolicy },
+			});
+			let childSettings: Settings | undefined;
+			vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+				childSettings = options?.settings;
+				return { session: createRevivedSession([]).session } as CreateAgentSessionResult;
+			});
+			const ref = createRef(sessionFile);
+			const reviver = await createFactory(cwd, undefined, { settings: parent })(ref);
+			if (!reviver) throw new Error("Expected a persisted reviver");
+			await reviver(ref);
+			if (!childSettings) throw new Error("Expected restored child settings");
+			if (savedPolicy) expect(childSettings.getRetryFallbackPolicy()).toMatchObject(savedPolicy);
+			else expect(childSettings.getRetryFallbackPolicy()).toBeUndefined();
+			const model = getBundledModel("openai-codex", "gpt-6.1-sol");
+			const context: RetryFallbackResolutionContext = {
+				chains: getRetryFallbackChains(childSettings),
+				fallbackTargetsOnly: childSettings.getRetryFallbackPolicy() !== undefined,
+				getModelRole: role => childSettings!.getModelRole(role),
+				modelLookup: {
+					find: (provider, id) => (provider === model.provider && id === model.id ? model : undefined),
+					hasProvider: () => true,
+				},
+			};
+			const key = resolveRetryFallbackChainKey(context, sol, model);
+			if (!key) throw new Error("Expected restored fallback ownership");
+			expect(findRetryFallbackCandidates(context, key, sol, model).map(candidate => candidate.raw)).toEqual([
+				savedPolicy ? `${terra}:auto` : luna,
+			]);
+		});
+	}
 
 	it("installs an IRC wake monitor that emits cold-revive lifecycle frames on the shared bus", async () => {
 		AgentRegistry.resetGlobalForTests();

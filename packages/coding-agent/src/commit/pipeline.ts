@@ -9,7 +9,7 @@ import { runChangelogFlow } from "./changelog";
 import { formatConventionalCommit } from "./conventional/normalization";
 import { type GeneratedGitCommit, generateGitCommit } from "./conventional/service";
 import { abortOnGitFailure, pushOrAbort } from "./execute";
-import { resolvePrimaryModel } from "./model-selection";
+import { bindCommitModelPreset, resolvePrimaryModel, scopeCommitModelRegistry } from "./model-selection";
 import type { CommitCommandArgs } from "./types";
 
 /** Execute the agentic commit flow or the exact deterministic legacy flow. */
@@ -69,17 +69,20 @@ async function runLegacyCommitCommand(args: CommitCommandArgs): Promise<void> {
 
 async function updateChangelog(cwd: string, args: CommitCommandArgs): Promise<void> {
 	const settings = await Settings.init({ cwd });
+	bindCommitModelPreset(settings);
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	try {
-		const registry = new ModelRegistry(authStorage);
-		await registry.refresh();
-		await loadCliExtensionProviders(registry, settings, cwd);
+		const inventory = new ModelRegistry(authStorage);
+		await inventory.refresh();
+		await loadCliExtensionProviders(inventory, settings, cwd);
+		const registry = scopeCommitModelRegistry(settings, inventory);
 		const primary = await resolvePrimaryModel(args.model, settings, registry);
 		await runChangelogFlow({
 			cwd,
 			model: primary.model,
 			apiKey: primary.apiKey,
 			thinkingLevel: primary.thinkingLevel,
+			policy: { registry, settings, ...primary.policy },
 			stagedFiles: await vcs.requireGit(cwd).changedFiles({ cached: true }),
 			dryRun: false,
 			maxDiffChars: cfgCommitChangelogMaxDiffChars.get(settings),

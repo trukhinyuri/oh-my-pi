@@ -321,6 +321,104 @@ addEventListener("keyup", event => log.push("keyup:" + event.key), true);
 		});
 	}, 40_000);
 });
+describe.skipIf(!CHROMIUM_AVAILABLE)("browser fill text entry", () => {
+	test("enters a 2000-character value into an input and a textarea with one text insertion each", async () => {
+		const browserHandle = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
+		if (!("browser" in browserHandle)) throw new Error("Expected a Puppeteer browser");
+		const page = await browserHandle.browser.newPage();
+		try {
+			// Evaluations here run in an isolated world, so the page records its events on the elements.
+			await page.setContent(
+				'<input id="field" value="stale"><textarea id="area">stale</textarea><script>for (const el of document.querySelectorAll("#field, #area")) el.addEventListener("input", e => { el.dataset.inputs = (el.dataset.inputs || "") + e.inputType + ","; });</script>',
+			);
+			// Code points of several widths, so a per-key entry would show as many events as code points.
+			const value = "Ünïcødé 😀 line\u00a0".repeat(125).slice(0, 2000);
+			expect(value).toHaveLength(2000);
+			// puppeteer sends `Input.insertText` for sendCharacter and `Input.dispatchKeyEvent` for type/press.
+			const sent: string[] = [];
+			const keyboard = page.keyboard;
+			const originals = {
+				sendCharacter: keyboard.sendCharacter.bind(keyboard),
+				type: keyboard.type.bind(keyboard),
+				press: keyboard.press.bind(keyboard),
+			};
+			keyboard.sendCharacter = async text => {
+				sent.push(`Input.insertText:${text.length}`);
+				return await originals.sendCharacter(text);
+			};
+			keyboard.type = async (text, options) => {
+				sent.push(`Input.dispatchKeyEvent:${text}`);
+				return await originals.type(text, options);
+			};
+			keyboard.press = async (key, options) => {
+				sent.push(`Input.dispatchKeyEvent:${key}`);
+				return await originals.press(key, options);
+			};
+			for (const id of ["field", "area"]) {
+				sent.length = 0;
+				const handle = await page.$(`#${id}`);
+				if (!handle) throw new Error(`Expected #${id}`);
+				const start = performance.now();
+				await fillViaHandle(handle, value);
+				expect(performance.now() - start, id).toBeLessThan(1_000);
+				expect(sent, id).toEqual(["Input.insertText:2000"]);
+				const readBack = await handle.evaluate(el => {
+					// The page callback cannot name DOM types here; both elements carry a `value`.
+					const field = el as unknown as { value: string; dataset: { inputs?: string } };
+					return { value: field.value, inputs: field.dataset.inputs };
+				});
+				expect(readBack.value, id).toBe(value);
+				// The page saw one `input` event for the fill: the insertion, not one per character.
+				expect(readBack.inputs, id).toBe("insertText,");
+				await handle.dispose();
+			}
+		} finally {
+			await page.close().catch(() => undefined);
+			if (browserHandle.browser.connected) await releaseBrowser(browserHandle, { kill: true });
+		}
+	}, 30_000);
+});
+
+describe.skipIf(!CHROMIUM_AVAILABLE)("browser click through a null-dropping transport", () => {
+	// The Chrome relay drops null-valued properties from evaluate arguments (measured 2026-11-06: `{ previous:
+	// null, a: 1 }` arrived as `{ a: 1 }`); a click must still land when its page code sees them missing.
+	test("clicks an element when evaluate arguments arrive without their null fields", async () => {
+		const browserHandle = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
+		if (!("browser" in browserHandle)) throw new Error("Expected a Puppeteer browser");
+		const page = await browserHandle.browser.newPage();
+		try {
+			await page.setContent(
+				'<button id="b" onclick="this.dataset.clicks = String(Number(this.dataset.clicks || 0) + 1)">Go</button>',
+			);
+			const handle = await page.$("#b");
+			if (!handle) throw new Error("Expected #b");
+			// Test seam: ElementHandle.evaluate's overloads cannot be replaced by a rest-args wrapper as typed.
+			const patchable = handle as unknown as { evaluate: (...args: unknown[]) => Promise<unknown> };
+			const evaluate = patchable.evaluate.bind(handle);
+			const dropNulls = (value: unknown): unknown =>
+				value && typeof value === "object" && !Array.isArray(value)
+					? Object.fromEntries(Object.entries(value).filter(([, v]) => v !== null))
+					: value;
+			let evalCount = 0;
+			patchable.evaluate = (fn, ...args) => {
+				evalCount++;
+				return evaluate(fn, ...args.map(dropNulls));
+			};
+			await clickElement(handle, "click #b");
+			expect(evalCount).toBe(1);
+			const clicks = await page.$eval("#b", el => {
+				// Page callbacks cannot name DOM types here; the button carries a dataset.
+				const button = el as unknown as { dataset: { clicks?: string } };
+				return button.dataset.clicks;
+			});
+			expect(clicks).toBe("1");
+			await handle.dispose();
+		} finally {
+			await page.close().catch(() => undefined);
+			if (browserHandle.browser.connected) await releaseBrowser(browserHandle, { kill: true });
+		}
+	}, 30_000);
+});
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser interaction parity", () => {
 	test("clicks a link that wraps across two lines on the link, not on its paragraph, on puppeteer and Tern", async () => {
 		const session = makeSession();
@@ -405,7 +503,7 @@ return { open, covered, clicked: await tab.evaluate(() => window.clicked), tern 
 			);
 			expect(valueFrom<unknown>(result)).toEqual({
 				open: "clicked",
-				covered: 'tab.click("pierce/#covered-inner") blocked: covered by <div#overlay>',
+				covered: 'tab.click("pierce/#covered-inner") blocked: covered by <div#overlay> (selector: #overlay)',
 				clicked: ["open-inner"],
 				tern: { open: "ok", covered: "<div#overlay>" },
 			});
@@ -497,7 +595,9 @@ return {
 }`,
 				timeout: 10,
 			});
-			expect(valueFrom<string>(blocked)).toBe('tab.click("#covered") blocked: covered by <div#overlay>');
+			expect(valueFrom<string>(blocked)).toBe(
+				'tab.click("#covered") blocked: covered by <div#overlay> (selector: #overlay)',
+			);
 			await call("evaluate", ["document.querySelector('#overlay').remove()"]);
 			await call("click", ["#covered"]);
 
@@ -2195,7 +2295,9 @@ try { await tab.click("#vol"); return "clicked"; } catch (caught) { return Strin
 				context,
 			);
 			const error = valueFrom<string>(result);
-			expect(error).toContain("timed out");
+			// omp-ng's zero-match watchdog ends the re-lookup at its fail-fast window instead of
+			// spending the whole call timeout (upstream 911143f256 asserted "timed out").
+			expect(error).toContain('tab.click("#vol") failed fast after');
 			expect(error).toContain("selector currently matches no elements");
 			expect(error).not.toContain("detached");
 		} finally {

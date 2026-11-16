@@ -154,4 +154,135 @@ describe("AuthStorage session account restrictions", () => {
 		expect(storage.sessions.pin(PROVIDER, "session", accountA.credentialId)).toBe(false);
 		expect(await storage.keys.get(PROVIDER, "session")).toBe("access-b");
 	});
+
+	test("an exclusion-only list admits an account added after the restriction was installed", async () => {
+		await storage.credentials.set(PROVIDER, [oauthCredential("a"), oauthCredential("b")]);
+		const [accountA, accountB] = storage.oauth.accounts(PROVIDER);
+		if (!accountA || !accountB) throw new Error("expected stored accounts");
+		storage.sessions.restrict(PROVIDER, "session", ["!account:acc-a"]);
+
+		expect(await storage.keys.get(PROVIDER, "session")).toBe("access-b");
+		expect(storage.sessions.permits(PROVIDER, "session", accountA.credentialId)).toBe(false);
+		expect(storage.sessions.pin(PROVIDER, "session", accountA.credentialId)).toBe(false);
+
+		// Disabling b leaves the excluded a as the only account: fail closed, never borrow it.
+		expect(await storage.credentials.disable(accountB.credentialId, "test")).toBe(true);
+		await expect(storage.keys.get(PROVIDER, "session")).rejects.toThrow(
+			`No API key for provider: ${PROVIDER} (session session is restricted to its OAuth account pool and none of those accounts is available)`,
+		);
+		expect(exchanged).not.toContain("access-a");
+
+		// An account logged in later is admitted without a new restrict call.
+		await storage.credentials.upsert(PROVIDER, oauthCredential("c"));
+		expect(await storage.keys.get(PROVIDER, "session")).toBe("access-c");
+		const accountC = storage.oauth.accounts(PROVIDER).find(account => account.accountId === "acc-c");
+		if (!accountC) throw new Error("expected stored account c");
+		expect(storage.sessions.permits(PROVIDER, "session", accountC.credentialId)).toBe(true);
+		expect(storage.sessions.permits(PROVIDER, "session", accountA.credentialId)).toBe(false);
+	});
+
+	test("a mixed list is its listed accounts minus its exclusions, and an exclusion-only list still skips API keys", async () => {
+		await storage.credentials.set(PROVIDER, [
+			oauthCredential("a"),
+			oauthCredential("b"),
+			oauthCredential("c"),
+			{ type: "api_key", key: "stored-key" },
+		]);
+		const [accountA, accountB, accountC] = storage.oauth.accounts(PROVIDER);
+		if (!accountA || !accountB || !accountC) throw new Error("expected stored accounts");
+		storage.keys.setRuntime(PROVIDER, "runtime-key");
+		// Listed b, excluded a: only b is admitted (c was never listed, a is excluded either way).
+		storage.sessions.restrict(PROVIDER, "mixed", ["account:acc-b", "!account:acc-a"]);
+		storage.sessions.restrict(PROVIDER, "exclusions", ["!account:acc-a", "!account:acc-b", "!account:acc-c"]);
+		storage.sessions.restrict(PROVIDER, "empty", []);
+
+		expect(await storage.keys.get(PROVIDER, "mixed")).toBe("access-b");
+		expect(storage.sessions.permits(PROVIDER, "mixed", accountA.credentialId)).toBe(false);
+		expect(storage.sessions.permits(PROVIDER, "mixed", accountB.credentialId)).toBe(true);
+		expect(storage.sessions.permits(PROVIDER, "mixed", accountC.credentialId)).toBe(false);
+		// Every account excluded: nothing is admitted, and no key of another kind steps in.
+		for (const sessionId of ["exclusions", "empty"]) {
+			await expect(storage.keys.get(PROVIDER, sessionId)).rejects.toThrow(
+				`No API key for provider: ${PROVIDER} (session ${sessionId} is restricted to its OAuth account pool`,
+			);
+		}
+		expect(await storage.keys.get(PROVIDER, "unrestricted")).toBe("runtime-key");
+	});
+
+	test("rejects a malformed entry instead of widening the session, and keeps the earlier restriction", async () => {
+		await storage.credentials.set(PROVIDER, [oauthCredential("a"), oauthCredential("b")]);
+		const [accountA, accountB] = storage.oauth.accounts(PROVIDER);
+		if (!accountA || !accountB) throw new Error("expected stored accounts");
+		storage.sessions.restrict(PROVIDER, "session", ["account:acc-a"]);
+
+		const malformed: [list: string[], message: string][] = [
+			[["!"], 'an exclusion needs an identity key after "!"'],
+			[["! account:acc-a"], "has surrounding whitespace"],
+			[["account:acc-a "], "has surrounding whitespace"],
+			[["!!account:acc-a"], 'doubles the "!" prefix'],
+			[[""], "an identity key must be non-empty"],
+			[["account:acc-a", "!account:acc-a"], '"account:acc-a" is both listed and excluded'],
+			[["!*"], 'cannot exclude the "*" wildcard'],
+			[["*", "!*"], 'cannot exclude the "*" wildcard'],
+			[[" *"], "has surrounding whitespace"],
+			[["*", "account:acc-a", "!account:acc-a"], '"account:acc-a" is both listed and excluded'],
+		];
+		for (const [list, message] of malformed) {
+			expect(() => storage.sessions.restrict(PROVIDER, "session", list)).toThrow(message);
+			expect(() => storage.sessions.restrict(PROVIDER, "fresh", list)).toThrow(message);
+		}
+		// The earlier restriction stands; the session that never restricted stays unrestricted.
+		expect(storage.sessions.permits(PROVIDER, "session", accountA.credentialId)).toBe(true);
+		expect(storage.sessions.permits(PROVIDER, "session", accountB.credentialId)).toBe(false);
+		expect(storage.sessions.permits(PROVIDER, "fresh", accountB.credentialId)).toBe(true);
+	});
+
+	test('"*" admits every stored account, including one added later, and still never falls through to API keys', async () => {
+		await storage.credentials.set(PROVIDER, [oauthCredential("a"), { type: "api_key", key: "stored-key" }]);
+		storage.keys.setRuntime(PROVIDER, "runtime-key");
+		storage.sessions.restrict(PROVIDER, "session", ["*"]);
+
+		expect(await storage.keys.get(PROVIDER, "session")).toBe("access-a");
+		await storage.credentials.upsert(PROVIDER, oauthCredential("b"));
+		for (const account of storage.oauth.accounts(PROVIDER, "session")) {
+			expect(storage.sessions.permits(PROVIDER, "session", account.credentialId)).toBe(true);
+		}
+		expect(storage.oauth.accounts(PROVIDER, "session").map(account => account.accountId)).toEqual(["acc-a", "acc-b"]);
+
+		// Both OAuth accounts gone: fail closed rather than use the stored or runtime key.
+		for (const account of storage.oauth.accounts(PROVIDER, "session")) {
+			await storage.credentials.disable(account.credentialId, "test");
+		}
+		await expect(storage.keys.get(PROVIDER, "session")).rejects.toThrow(
+			`No API key for provider: ${PROVIDER} (session session is restricted to its OAuth account pool and none of those accounts is available)`,
+		);
+		expect(await storage.keys.get(PROVIDER, "unrestricted")).toBe("runtime-key");
+	});
+
+	test('the compat list ["*", "!k", a, b] admits a later account and never k', async () => {
+		await storage.credentials.set(PROVIDER, [oauthCredential("k"), oauthCredential("a"), oauthCredential("b")]);
+		const [accountK, accountA, accountB] = storage.oauth.accounts(PROVIDER);
+		if (!accountK || !accountA || !accountB) throw new Error("expected stored accounts");
+		// Older builds read only the allow entries a and b; this build reads all-except-k.
+		storage.sessions.restrict(PROVIDER, "session", ["*", "!account:acc-k", "account:acc-a", "account:acc-b"]);
+
+		expect(storage.sessions.permits(PROVIDER, "session", accountK.credentialId)).toBe(false);
+		expect(storage.sessions.permits(PROVIDER, "session", accountA.credentialId)).toBe(true);
+		expect(storage.sessions.permits(PROVIDER, "session", accountB.credentialId)).toBe(true);
+		expect(storage.sessions.pin(PROVIDER, "session", accountK.credentialId)).toBe(false);
+
+		await storage.credentials.upsert(PROVIDER, oauthCredential("c"));
+		const accountC = storage.oauth.accounts(PROVIDER).find(account => account.accountId === "acc-c");
+		if (!accountC) throw new Error("expected stored account c");
+		expect(storage.sessions.permits(PROVIDER, "session", accountC.credentialId)).toBe(true);
+
+		// Disable everything but k: k is still never served.
+		for (const account of [accountA, accountB, accountC]) {
+			await storage.credentials.disable(account.credentialId, "test");
+		}
+		await expect(storage.keys.get(PROVIDER, "session")).rejects.toThrow(
+			"restricted to its OAuth account pool and none of those accounts is available",
+		);
+		expect(exchanged).not.toContain("access-k");
+	});
 });

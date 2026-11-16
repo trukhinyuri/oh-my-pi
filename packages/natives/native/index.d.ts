@@ -519,15 +519,15 @@ export declare class PipeStreams {
  */
 export declare class PowerAssertion {
   /**
-   * Acquire a power assertion. Unsupported platforms return a no-op handle
-   * so callers can stay cross-platform.
+   * Acquire off the JavaScript thread. Resolves to the owned handle;
+   * unsupported platforms resolve to a no-op handle.
    */
-  static start(options?: PowerAssertionOptions | undefined | null): PowerAssertion
+  static start(options?: PowerAssertionOptions | undefined | null): Promise<PowerAssertion>
   /**
-   * Release every assertion held by this handle. Safe to call multiple
-   * times; subsequent calls are a no-op.
+   * Release off the JavaScript thread. Ownership is moved before the task
+   * is queued, so concurrent/repeated stop calls cannot release twice.
    */
-  stop(): void
+  stop(): Promise<void>
 }
 
 /** Stable process reference. */
@@ -1411,6 +1411,12 @@ export interface AxTextSelection {
    */
   focused: boolean
 }
+
+/**
+ * Batch bitwise Hamming distances from `query` to `count` contiguous rows of
+ * `stride` bytes in `matrix`.
+ */
+export declare function binaryVectorDistances(query: Uint8Array, matrix: Uint8Array, stride: number, count: number, dimBits?: number | undefined | null): Uint32Array
 
 export interface BlockParseOptions {
   /** Source code to parse. */
@@ -2456,6 +2462,12 @@ export interface GrepOptions {
    * reached.
    */
   maxCountPerFile?: number
+  /**
+   * Retrieve source-limit provenance strictly after this exact native path.
+   * Repeat all other query options unchanged; matches/counts are unaffected.
+   * Each page reflects the filesystem when queried, not a retained snapshot.
+   */
+  sourceLimitsAfter?: string
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /** Timeout in milliseconds for the operation. */
@@ -2503,14 +2515,69 @@ export interface GrepResult {
   filesSearched: number
   /** Whether the limit/offset stopped the search early. */
   limitReached?: boolean
-  /** Number of files skipped because they exceed the size limit. */
+  /** Number of oversized files that could not be read (not prefix scans). */
   skippedOversized?: number
+  /**
+   * Up to 1024 incomplete sources, ordered by UTF-8 path bytes. Present even
+   * when empty, including onMatches searches; independent of match output.
+   */
+  sourceLimits?: Array<GrepSourceLimit>
+  /**
+   * Total incomplete sources before provenance paging, including selected
+   * directories whose traversal failed. Does not count deferred/unvisited
+   * files. Always present; represented as a JS number without u32
+   * saturation.
+   */
+  sourceLimitsTotal?: number
+  /**
+   * More provenance remains: repeat the same query with this exact cursor
+   * in sourceLimitsAfter. No provenance identities are silently dropped.
+   */
+  sourceLimitsNext?: string
   /**
    * Paths, relative to the search root, of files skipped as binary although
    * their content matches; search one as an explicit path to read it as text.
    */
   binaryMatches?: Array<string>
 }
+
+/** Incomplete source coverage, even if the source produced zero matches. */
+export interface GrepSourceLimit {
+  /** Same spelling as GrepMatch.path; may identify an unreadable directory. */
+  path: string
+  /** Why the source cannot be treated as fully searched. */
+  kind: GrepSourceLimitKind
+  /**
+   * Exclusive prefix byte boundary supplied to the scanner; zero if
+   * unreadable. A separate match limit can stop scanning within this
+   * window.
+   */
+  searchedBytes: number
+  /**
+   * First source line to read to recover unsearched content, overlapping a
+   * cut final line; one if the scanner may have stopped earlier.
+   */
+  nextLine?: number
+}
+
+/** Why a source was not searched in full. */
+export declare enum GrepSourceLimitKind {
+  /** Only a bounded byte prefix was supplied to the scanner. */
+  Bytes = 'bytes',
+  /** Opening/reading a file or listing a selected directory failed. */
+  Unreadable = 'unreadable'
+}
+
+/**
+ * Bitwise Hamming distance between two packed binary vectors.
+ *
+ * When `dim_bits` is `None`, compares across `max(a.len(), b.len())` bytes
+ * (treating missing tail bytes as `0u8`, matching TS `hammingDistance`).
+ * When `dim_bits` is `Some(dim)`, compares the first `dim` bits (matching TS
+ * `hammingDistanceForDimension`, masking the high `dim & 7` bits of byte
+ * `dim >> 3`).
+ */
+export declare function hammingDistanceBits(a: Uint8Array, b: Uint8Array, dimBits?: number | undefined | null): number
 
 /**
  * Count canonical hashline op header shapes (`PUT N.=M:`, `CUT N*`, …) in
@@ -4387,7 +4454,10 @@ export interface VcsStatusSummary {
 /** One blob or symlink of a tree listing. */
 export interface VcsTreeEntry {
   path: string
-  /** Octal git mode as `git ls-tree` prints it: `100644`, `100755`, or `120000`. */
+  /**
+   * Octal git mode as `git ls-tree` prints it: `100644`, `100755`, or
+   * `120000`.
+   */
   mode: string
 }
 

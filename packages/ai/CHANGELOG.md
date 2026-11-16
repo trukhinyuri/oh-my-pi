@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Added
+
+- Adaptive request concurrency: provider requests pass a per-account and per-provider AIMD gate (`adaptiveConcurrency`): a 429/overload halves that scope's in-flight limit and honours Retry-After, successes regrow it, over-limit requests queue instead of failing. Placement under `loadBalance` also prefers the account with fewer requests in flight in this process.
+- `AuthStorageOptions.loadBalance`: least-loaded credential assignment for new sessions across every process sharing the credential store (off by default in the library); concurrent sessions over N healthy accounts land on N distinct accounts instead of hash collisions or all on the top-ranked one, then stay on their account.
+- Native Mistral media runners: `mistral-embeddings` (`/v1/embeddings` with `output_dimension`; text input only), `mistral-transcriptions` (multipart `/v1/audio/transcriptions` with only Mistral's fields; `verbose_json` requests segment timestamps; `speaker_id` becomes `speaker`) and `mistral-speech` (`/v1/audio/speech` with a required `voice_id`; JSON `audio_data` decoded from base64). `embed`, `transcribeAudio`, `synthesizeSpeech` and the auth gateway dispatch them; `isEmbeddingApi`/`isTranscriptionApi` join `isSpeechApi`. Options a Mistral wire does not define (token-id input, `user`, `prompt`, speech `language`/`speed`/`instructions`/`sampleRate`/`bitRate`, AAC) are rejected as `ValidationError` (gateway 400) rather than dropped.
+
+### Fixed
+
+- Native Mistral discovery preserves published context limits, aliases and explicit capabilities; hosted reasoning and tool replay follow Mistral's wire format. Distinct tool-call ids that truncate to the same nine-character Mistral id (DeepSeek/GLM `chatcmpl-tool-…`) now replay as distinct wire ids, each result paired with its own call. A failed Vibe key exchange reports only its status, numeric `error_code` and `Retry-After`, never arbitrary response text or key material, and is never retried automatically.
+- Anthropic model-entitlement failures rotate only eligible siblings; quota healing preserves independent exhausted windows and credential scope.
+- Codex stale encrypted-reasoning recovery and Gemini malformed-output retries retain bounded replay and refusal boundaries.
+- A Cloud Code Assist (Antigravity / Gemini CLI) response that its output filter replaced with "This request was blocked by Gemini's filters…" now ends as a refusal (`stopDetails.type: "refusal"`, `category: "output_filter"`, `AIError.isOutputFilterRefusal`) instead of "stream ended without a finish reason". The notice is held back while it streams, so it is never rendered or kept as model output, and the request is not replayed on the same model or endpoint.
+- Anthropic requests for an account-gated model (Claude Mythos) are served only by the accounts whose roster lists it: selection, rotation and availability no longer fall back to an unlisted account that answers `404 not_found_error`, even when every listed account is rate-limited. Anthropic account keys are qualified by organization, so a personal plan and a Team seat sharing one account uuid are told apart. Codex and Antigravity account lists stay a preference.
+- Discovery publication preserves expired-but-renewable OAuth authority and pins the complete usable set of the winning API-key pool without changing rotation, cooldowns, or session restrictions. Command-backed members are resolved before publication; cache-only peeks use only completed host-cache results and never execute unresolved commands.
+- Cold discovery cannot attest a fallback ahead of an untried renewable OAuth account; a fallback already selected after an actual OAuth failure remains usable.
+- Failed or empty command-backed pool entries no longer disable usable siblings. Sessions selecting a failed entry remain keyless rather than falling back, and recovered outputs require new catalog publication before use.
+- Truncated reasoning with whitespace-only text no longer replays as a surviving assistant turn; meaningful text and valid tool calls remain available for continuation.
+- Temporary DNS failures (`EAI_AGAIN`) now use the same bounded retry and configured fallback policy as other transient network failures.
+- Native Anthropic compaction summaries retain controls inside the kept history so later requests replay those turns unchanged, avoid duplicate tool additions, and restore requested effort after the kept turns.
+- Compaction policy and Factory Droid thinking-history checks no longer initialize the full Anthropic provider.
+- Retained-control metadata applies only when its native compaction block actually replays; provider switches, unsupported endpoints, unsigned summaries, and disabled native replay keep every active tool available.
 ### Fixed
 
 - Fixed Mistral (and other OpenAI-compatible) 429s reporting a zero `x-ratelimit-limit-*` allowance being retried for minutes; they now fail on the first request with an error naming the header and suggesting a model or plan switch ([#19300](https://github.com/can1357/oh-my-pi/issues/19300))

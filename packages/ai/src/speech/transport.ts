@@ -11,12 +11,17 @@ export class SpeechApiError extends AIError.ProviderHttpError {
 	override readonly name = "SpeechApiError";
 }
 
+/**
+ * POST a JSON speech request. OpenAI and xAI answer with raw audio bytes; a
+ * wire that wraps the audio in JSON passes `readAudio` to decode the body.
+ */
 export async function postSpeechRequest(
 	model: Model<Api>,
 	path: string,
 	payload: Record<string, unknown>,
 	format: SpeechFormat,
 	options: SpeechOptions,
+	readAudio?: (response: Response) => Promise<Uint8Array>,
 ): Promise<SpeechResult> {
 	const timeoutSignal = AbortSignal.timeout(SPEECH_TIMEOUT_MS);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
@@ -47,12 +52,13 @@ export async function postSpeechRequest(
 					},
 				);
 			}
-			return new Uint8Array(await response.arrayBuffer());
+			return readAudio ? readAudio(response) : new Uint8Array(await response.arrayBuffer());
 		},
 		{ signal },
 	);
-	// Speech endpoints return only audio bytes. OpenRouter exposes a generation id,
-	// but neither it nor the OpenAI/xAI wires report token or billable-unit usage.
+	// Non-streamed speech responses carry only audio. OpenRouter exposes a
+	// generation id, but none of the OpenAI/xAI/Mistral wires report token or
+	// billable-unit usage.
 	const usage: Usage = {
 		input: 0,
 		output: 0,

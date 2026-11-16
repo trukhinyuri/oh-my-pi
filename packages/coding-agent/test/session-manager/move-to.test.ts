@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { readOwnedSessionArtifact } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-artifacts";
 import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
@@ -790,11 +791,33 @@ describe("SessionManager.moveTo", () => {
 		expect(await fsp.readFile(path.join(homeArtifactsDir, `${id}.bash.log`), "utf8")).toBe(
 			"written by a stale writer",
 		);
-		expect((await fsp.readdir(homeArtifactsDir)).sort()).toEqual([`${id}.bash.log`, "Sub", "unique.md"]);
+		// The record is rebased past the stale id instead of attributing it.
+		expect((await fsp.readdir(homeArtifactsDir)).sort()).toEqual([
+			".artifact-owner.json",
+			`${id}.bash.log`,
+			"Sub",
+			"unique.md",
+		]);
 		expect(await fsp.readFile(path.join(homeArtifactsDir, "Sub", "same.md"), "utf8")).toBe("home copy");
 		expect((await fsp.readdir(awayArtifactsDir)).sort()).toEqual([`${id}.bash.log`, "Sub"]);
 		expect(await fsp.readFile(path.join(awayArtifactsDir, `${id}.bash.log`), "utf8")).toBe("written while away");
 		expect(await fsp.readdir(path.join(awayArtifactsDir, "Sub"))).toEqual(["same.md"]);
+
+		// The live card for the away capture named `{id, S}`; the stale bytes now at
+		// that id are not S's, so a pinned read is refused, and the next allocation
+		// is issued past the stale id and attributed.
+		expect(await session.getArtifactOwnerSessionId(id)).toBeNull();
+		await expect(
+			readOwnedSessionArtifact(session, {
+				sessionId: "protocol-handle",
+				artifactId: id,
+				ifOwnerSessionId: session.getSessionId(),
+			}),
+		).rejects.toThrow("Artifact ownership cannot be established for this session.");
+		const next = (await session.saveArtifact("after merge", "bash"))!;
+		expect(Number(next)).toBeGreaterThan(Number(id));
+		expect(await session.getArtifactOwnerSessionId(next)).toBe(session.getSessionId());
+		expect(await session.getArtifactOwnerSessionId(id)).toBeNull();
 	});
 
 	it("treats the same artifact id under a different tool suffix as a collision", async () => {
@@ -808,7 +831,7 @@ describe("SessionManager.moveTo", () => {
 		await session.moveTo(cwdA);
 
 		expect(await session.getArtifactPath(id)).toBe(path.join(homeArtifactsDir, `${id}.read.log`));
-		expect(await fsp.readdir(homeArtifactsDir)).toEqual([`${id}.read.log`]);
+		expect((await fsp.readdir(homeArtifactsDir)).sort()).toEqual([".artifact-owner.json", `${id}.read.log`]);
 		expect(await fsp.readdir(awayArtifactsDir)).toEqual([`${id}.bash.log`]);
 	});
 
@@ -875,7 +898,11 @@ describe("SessionManager.moveTo", () => {
 			readdirSpy.mockRestore();
 		}
 
-		expect((await fsp.readdir(homeArtifactsDir)).sort()).toEqual([`${id}.read.log`, "stale.md"]);
+		expect((await fsp.readdir(homeArtifactsDir)).sort()).toEqual([
+			".artifact-owner.json",
+			`${id}.read.log`,
+			"stale.md",
+		]);
 		expect(await session.getArtifactPath(id)).toBe(path.join(homeArtifactsDir, `${id}.read.log`));
 		expect(await fsp.readdir(awayArtifactsDir)).toEqual([`${id}.bash.log`]);
 	});
@@ -936,8 +963,32 @@ describe("SessionManager.moveTo", () => {
 		}
 
 		expect(session.getSessionFile()!.slice(0, -6)).toBe(homeArtifactsDir);
-		expect((await fsp.readdir(homeArtifactsDir)).sort()).toEqual(["stale.md", "unique.md"]);
+		expect((await fsp.readdir(homeArtifactsDir)).sort()).toEqual([".artifact-owner.json", "stale.md", "unique.md"]);
 		expect(await fsp.readdir(awayArtifactsDir)).toEqual([`${id}.bash.log`]);
+	});
+
+	it("rebases the ownership boundary when a returning bucket already has a record", async () => {
+		const { session, homeArtifactsDir, awayArtifactsDir } = await sessionAwayFromHome();
+		const id = (await session.saveArtifact("written while away", "bash"))!;
+		const owner = session.getSessionId();
+		expect(await session.getArtifactOwnerSessionId(id)).toBe(owner);
+		await fsp.writeFile(
+			path.join(homeArtifactsDir, ".artifact-owner.json"),
+			JSON.stringify({ version: 1, ownerSessionId: owner, ownedFrom: 0 }),
+		);
+
+		await session.moveTo(cwdA);
+
+		expect(session.getSessionFile()!.slice(0, -6)).toBe(homeArtifactsDir);
+		expect(fs.existsSync(awayArtifactsDir)).toBe(false);
+		expect((await fsp.readdir(homeArtifactsDir)).sort()).toEqual([".artifact-owner.json", `${id}.bash.log`]);
+		expect(JSON.parse(await fsp.readFile(path.join(homeArtifactsDir, ".artifact-owner.json"), "utf8"))).toEqual({
+			version: 1,
+			ownerSessionId: owner,
+			ownedFrom: Number(id) + 1,
+		});
+		// Two boundaries are not combined: everything merged stays unattributed.
+		expect(await session.getArtifactOwnerSessionId(id)).toBeNull();
 	});
 
 	it("keeps the no-replace guarantee when hard links are unavailable", async () => {

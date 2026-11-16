@@ -4,10 +4,12 @@ import {
 	getProjectDir,
 	isEnoent,
 	normalizePathForComparison,
+	logger,
 	parseFrontmatter,
 	prompt,
 	relativePathWithinNormalizedRoot,
 } from "@oh-my-pi/pi-utils";
+import { LineMatcher } from "@oh-my-pi/pi-natives";
 import {
 	isValidManagedSkillName,
 	MANAGED_SKILLS_PROVIDER_ID,
@@ -34,6 +36,7 @@ import {
 import { allowsSkillTokens, SKILL_TOKEN_RE } from "@oh-my-pi/pi-tui/prompt/skill-tokens";
 import autoloadTemplate from "../prompts/skills/autoload.md" with { type: "text" };
 import userInvocationTemplate from "../prompts/skills/user-invocation.md" with { type: "text" };
+import userInvocationAdditionalTemplate from "../prompts/skills/user-invocation-additional.md" with { type: "text" };
 import { SKILLSHARE_PROVIDER_ID } from "../discovery/skillshare";
 import type { SkillPromptDetails } from "../session/messages";
 import { expandTilde } from "../tools/path-utils";
@@ -60,6 +63,18 @@ export interface Skill {
 	 * every `skill://` resource access must realpath-resolve within it.
 	 */
 	containRoot?: string;
+	/**
+	 * Frontmatter `triggers`: validated pattern sources matched case-insensitively
+	 * against user-authored prompt text (see `skills.triggers` and
+	 * {@link skillActivationMatcher}). Absent when the skill declares none.
+	 */
+	triggers?: string[];
+	/**
+	 * Frontmatter `wraps`: per exact tool name, validated pattern sources matched
+	 * against that tool's call input (see `skills.wrapNudge`). Absent when the
+	 * skill declares none.
+	 */
+	wraps?: Map<string, string[]>;
 	/** Source metadata for display */
 	_source?: SourceMeta;
 }
@@ -248,6 +263,136 @@ export function isNameClaimedByAuthoredSkill(name: string): boolean {
 	);
 }
 
+/** Activation metadata a skill declares in frontmatter (`triggers`, `wraps`). */
+export type SkillActivation = Pick<Skill, "triggers" | "wraps">;
+
+/** Patterns kept per `triggers` list or `wraps` tool entry; the rest are dropped with a warning. */
+export const SKILL_ACTIVATION_PATTERNS_PER_KEY = 16;
+/** Longest accepted activation pattern source, in characters. */
+export const SKILL_ACTIVATION_PATTERN_MAX_LENGTH = 256;
+
+/** Compiled activation patterns by final source; patterns come from skill files and stay few. */
+const activationMatchers = new Map<string, LineMatcher>();
+
+/**
+ * Native matcher for one activation pattern, compiled once per source.
+ * Patterns use the Rust `regex` syntax, whose engine runs in time linear in
+ * the input for every pattern, so a skill file cannot stall matching with
+ * catastrophic backtracking; look-around and backreferences do not compile.
+ * Input is matched line by line. `ignoreCase` prefixes `(?i)`. Throws on an
+ * invalid pattern.
+ */
+export function skillActivationMatcher(source: string, ignoreCase: boolean): LineMatcher {
+	const key = ignoreCase ? `(?i)${source}` : source;
+	let matcher = activationMatchers.get(key);
+	if (!matcher) {
+		matcher = new LineMatcher([key]);
+		activationMatchers.set(key, matcher);
+	}
+	return matcher;
+}
+
+/**
+ * Validate a skill's `triggers` and `wraps` frontmatter. Every pattern must
+ * compile with {@link skillActivationMatcher}: `triggers` case-insensitively
+ * (prompt text), `wraps` case-sensitively (tool input). A malformed or
+ * oversized entry becomes a warning and is skipped; the skill still loads.
+ * `rawWraps` is the `wraps` value read with exact keys (see
+ * {@link rawWrapsByPath}); without it the normalized frontmatter is used.
+ * Undeclared keys add no fields, so every other frontmatter key keeps its
+ * existing meaning.
+ */
+export function skillActivationFromFrontmatter(
+	frontmatter: SkillFrontmatter | undefined,
+	skillPath: string,
+	warnings: SkillWarning[],
+	rawWraps?: unknown,
+): SkillActivation {
+	const activation: SkillActivation = {};
+	if (!frontmatter) return activation;
+	const warn = (message: string) => warnings.push({ skillPath, message });
+	if (frontmatter.triggers !== undefined) {
+		const triggers = validateSkillPatterns(frontmatter.triggers, true, "triggers", warn);
+		if (triggers.length > 0) activation.triggers = triggers;
+	}
+	const declaredWraps = rawWraps ?? frontmatter.wraps;
+	if (declaredWraps !== undefined) {
+		if (declaredWraps === null || typeof declaredWraps !== "object" || Array.isArray(declaredWraps)) {
+			warn(`"wraps" must map tool names to patterns`);
+		} else {
+			const wraps = new Map<string, string[]>();
+			for (const [toolName, raw] of Object.entries(declaredWraps)) {
+				const patterns = validateSkillPatterns(raw, false, `wraps.${toolName}`, warn);
+				if (patterns.length > 0) wraps.set(toolName, patterns);
+			}
+			if (wraps.size > 0) activation.wraps = wraps;
+		}
+	}
+	return activation;
+}
+
+function validateSkillPatterns(
+	raw: unknown,
+	ignoreCase: boolean,
+	field: string,
+	warn: (message: string) => void,
+): string[] {
+	const sources = typeof raw === "string" ? [raw] : Array.isArray(raw) ? raw : undefined;
+	if (!sources) {
+		warn(`"${field}" must be a pattern string or a list of pattern strings`);
+		return [];
+	}
+	if (sources.length > SKILL_ACTIVATION_PATTERNS_PER_KEY) {
+		warn(`"${field}" keeps the first ${SKILL_ACTIVATION_PATTERNS_PER_KEY} of ${sources.length} patterns`);
+	}
+	const patterns: string[] = [];
+	for (const source of sources.slice(0, SKILL_ACTIVATION_PATTERNS_PER_KEY)) {
+		if (typeof source !== "string" || source.length === 0) {
+			warn(`"${field}" skips a pattern that is not a non-empty string`);
+			continue;
+		}
+		if (source.length > SKILL_ACTIVATION_PATTERN_MAX_LENGTH) {
+			warn(`"${field}" skips a pattern longer than ${SKILL_ACTIVATION_PATTERN_MAX_LENGTH} characters`);
+			continue;
+		}
+		try {
+			skillActivationMatcher(source, ignoreCase);
+			patterns.push(source);
+		} catch (error) {
+			const reason = (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim();
+			warn(`"${field}" skips invalid pattern ${JSON.stringify(source)}: ${reason}`);
+		}
+	}
+	return patterns;
+}
+
+/**
+ * `wraps` keys are tool names, which frontmatter key normalization camelCases
+ * (`my-tool` → `myTool`). Re-read each file that declares `wraps` with raw
+ * keys so the map keeps exact names; skills without `wraps` cost nothing.
+ */
+async function rawWrapsByPath(
+	skills: Iterable<{ path: string; frontmatter?: SkillFrontmatter }>,
+): Promise<Map<string, unknown>> {
+	const raw = new Map<string, unknown>();
+	const declaring = [...skills].filter(skill => skill.frontmatter?.wraps !== undefined);
+	await Promise.all(
+		declaring.map(async skill => {
+			try {
+				const text = await Bun.file(skill.path).text();
+				raw.set(
+					skill.path,
+					parseFrontmatter(text, { source: skill.path, level: "off", rawKeys: true }).frontmatter.wraps,
+				);
+			} catch (error) {
+				// The file changed or vanished since the scan: the normalized map still applies.
+				logger.debug("Could not re-read skill wraps with exact keys", { path: skill.path, error: String(error) });
+			}
+		}),
+	);
+	return raw;
+}
+
 export interface LoadSkillsFromDirOptions {
 	/** Directory to scan for skills */
 	dir: string;
@@ -269,6 +414,8 @@ export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Prom
 		},
 	);
 
+	const warnings: SkillWarning[] = (result.warnings ?? []).map(message => ({ skillPath: options.dir, message }));
+	const rawWraps = await rawWrapsByPath(result.items);
 	return {
 		skills: result.items.map(capSkill => ({
 			name: capSkill.name,
@@ -278,9 +425,10 @@ export async function loadSkillsFromDir(options: LoadSkillsFromDirOptions): Prom
 			source: options.source,
 			...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
 			hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
+			...skillActivationFromFrontmatter(capSkill.frontmatter, capSkill.path, warnings, rawWraps.get(capSkill.path)),
 			_source: capSkill._source,
 		})),
-		warnings: (result.warnings ?? []).map(message => ({ skillPath: options.dir, message })),
+		warnings,
 	};
 }
 
@@ -360,6 +508,8 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	/** Admission per registered skill name; identical raw name + body collapses silently. */
 	const admitted = new Map<string, AdmittedBody>();
 	const collisionWarnings: SkillWarning[] = [];
+	/** Malformed `triggers`/`wraps` entries; the skill still loads without them. */
+	const activationWarnings: SkillWarning[] = [];
 
 	// Check if skill name matches any of the include patterns
 	function matchesIncludePatterns(name: string): boolean {
@@ -448,6 +598,9 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 		return name;
 	}
 
+	// `wraps` with exact tool-name keys, for provider and managed skills that declare it.
+	const rawWraps = await rawWrapsByPath(result.all);
+
 	// Batch resolve all real paths in parallel
 	const realPaths = await Promise.all(
 		filteredSkills.map(async capSkill => {
@@ -477,6 +630,12 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			source: `${capSkill._source.provider}:${capSkill.level}`,
 			...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
 			hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
+			...skillActivationFromFrontmatter(
+				capSkill.frontmatter,
+				capSkill.path,
+				activationWarnings,
+				rawWraps.get(capSkill.path),
+			),
 			_source: capSkill._source,
 		};
 		if (admit(skill, capSkill.content, capSkill.frontmatter, skillNamespace(capSkill)) !== undefined)
@@ -498,6 +657,11 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			return { expandedDir, scanResult };
 		}),
 	);
+	for (const [skillPath, wraps] of await rawWrapsByPath(
+		customDirectoryResults.flatMap(({ scanResult }) => scanResult.items),
+	)) {
+		rawWraps.set(skillPath, wraps);
+	}
 
 	const allCustomSkills: Array<{
 		skill: Skill;
@@ -520,6 +684,12 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 					source: "custom:user",
 					...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
 					hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
+					...skillActivationFromFrontmatter(
+						capSkill.frontmatter,
+						capSkill.path,
+						activationWarnings,
+						rawWraps.get(capSkill.path),
+					),
 					_source: { ...capSkill._source, providerName: "Custom" },
 				},
 				path: capSkill.path,
@@ -603,6 +773,12 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 			source: `${capSkill._source.provider}:${capSkill.level}`,
 			...(capSkill.containRoot !== undefined && { containRoot: capSkill.containRoot }),
 			hide: capSkill.frontmatter?.hide === true || capSkill.frontmatter?.disableModelInvocation === true,
+			...skillActivationFromFrontmatter(
+				capSkill.frontmatter,
+				capSkill.path,
+				activationWarnings,
+				rawWraps.get(capSkill.path),
+			),
 			_source: capSkill._source,
 		});
 		realPathSet.add(resolvedPath);
@@ -622,7 +798,11 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 	skills.sort((a, b) => compareSkillOrder(a.name, a.filePath, b.name, b.filePath));
 	return {
 		skills,
-		warnings: [...(result.warnings ?? []).map(w => ({ skillPath: "", message: w })), ...collisionWarnings],
+		warnings: [
+			...(result.warnings ?? []).map(w => ({ skillPath: "", message: w })),
+			...collisionWarnings,
+			...activationWarnings,
+		],
 	};
 }
 
@@ -796,56 +976,107 @@ export function getSkillSlashCommandName(skill: Pick<Skill, "name">): string {
 }
 
 /**
- * Parsed `/skill:<name>` invocation: either at the start of the draft (the
- * traditional slash-command position) or as a `/skill:<name>` token embedded
- * mid-prompt. For the mid-prompt form the surrounding prose is threaded
- * through as `args` so the skill sees the full user request.
+ * Parsed skill invocation: the registered skills a draft invokes, either with a
+ * leading run of `/skill:<name>` tokens (and, when enabled, bare `/<name>`
+ * aliases) or with one `/skill:<name>` token embedded mid-prompt. The prose
+ * outside the tokens is threaded through as `args` so each skill sees the full
+ * user request.
  */
 export interface ParsedSkillInvocation {
-	/** Bare skill name without the leading `skill:` prefix. */
-	name: string;
-	/** User-supplied arguments (everything outside the `/skill:<name>` token). */
+	/** Registered skill names in order, deduplicated; every recognized leading token is loaded. */
+	names: string[];
+	/** User-supplied arguments: the text after the leading run (byte for byte, trimmed), or the prose around a mid-prompt token. */
 	args: string;
-	/** The draft as submitted (trimmed), token in place — drives the transcript layout. */
+	/** The draft as submitted (trimmed), leading aliases written as `/skill:<name>` — drives the transcript layout. */
 	prompt: string;
+	/** A `/skill:<name>` token in the leading run naming no registered skill; it ends the run and stays in `args`. */
+	unknown: string[];
 }
 
+/** Registry lookups {@link parseSkillInvocations} resolves tokens against. */
+export interface SkillInvocationResolver {
+	/** Whether `name` (without the `skill:` prefix) is a registered skill. */
+	isSkill(name: string): boolean;
+	/**
+	 * Enables bare `/<name>` aliases in the leading run. Returns true when `name`
+	 * belongs to a slash command (builtin, extension, custom or file command, or
+	 * prompt template): commands always win, so such a token stays literal. Omit
+	 * to disable aliases.
+	 */
+	isCommand?: (name: string) => boolean;
+}
+
+/** A bare alias name: one path segment, never `skill:`-prefixed. */
+const BARE_ALIAS_NAME_RE = /^[^/:]+$/;
+
 /**
- * Detect a `/skill:<name>` invocation in a user draft.
+ * Detect the skills a user draft invokes.
  *
- * Returns `undefined` when the text contains no skill token. Otherwise:
- *   - Leading form (`/skill:foo bar baz`): name=`foo`, args=`bar baz`.
- *   - Mid-prompt form (`fix the bug /skill:foo focus on auth`): name=`foo`,
- *     args=`fix the bug focus on auth` — the surrounding prose collapsed
- *     into a single args string.
- *
- * Mid-prompt detection is gated by {@link allowsSkillTokens}.
+ * Returns `undefined` when the draft invokes no registered skill. Otherwise:
+ *   - Leading run (`/skill:a /skill:b /think do X`): the whitespace-separated
+ *     tokens at the very start of the draft, each a registered `/skill:<name>`
+ *     or (with {@link SkillInvocationResolver.isCommand}) a bare alias of a
+ *     registered skill no command owns. The run ends at the first other word or
+ *     an unknown skill; everything from there on is `args`, unchanged. A single
+ *     leading token parses exactly as it always did.
+ *   - Mid-prompt form (`fix the bug /skill:foo focus on auth`): only the first
+ *     `/skill:<name>` token, when registered; args=`fix the bug focus on auth`.
+ *     Gated by {@link allowsSkillTokens}; bare aliases are never read mid-prompt.
  */
-export function parseSkillInvocation(text: string): ParsedSkillInvocation | undefined {
-	const trimmedStart = text.trimStart();
-	const prompt = trimmedStart.trimEnd();
-	if (trimmedStart.startsWith("/skill:")) {
-		const spaceIndex = trimmedStart.search(/\s/);
-		const name =
-			spaceIndex === -1 ? trimmedStart.slice("/skill:".length) : trimmedStart.slice("/skill:".length, spaceIndex);
-		if (!name) return undefined;
-		const args = spaceIndex === -1 ? "" : trimmedStart.slice(spaceIndex + 1).trim();
-		return { name, args, prompt };
+export function parseSkillInvocations(
+	text: string,
+	resolver: SkillInvocationResolver,
+): ParsedSkillInvocation | undefined {
+	const prompt = text.trim();
+	const names: string[] = [];
+	const unknown: string[] = [];
+	let canonical = "";
+	let cursor = 0;
+	let start = 0;
+	while (start < prompt.length) {
+		const whitespace = prompt.slice(start).search(/\s/);
+		const end = whitespace === -1 ? prompt.length : start + whitespace;
+		const token = prompt.slice(start, end);
+		let name: string;
+		if (token.startsWith("/skill:")) {
+			name = token.slice("/skill:".length);
+			if (!name || !resolver.isSkill(name)) {
+				if (name) unknown.push(name);
+				break;
+			}
+		} else {
+			name = token.slice(1);
+			const alias =
+				token.startsWith("/") &&
+				BARE_ALIAS_NAME_RE.test(name) &&
+				resolver.isCommand !== undefined &&
+				resolver.isSkill(name) &&
+				!resolver.isCommand(name);
+			if (!alias) break;
+		}
+		if (!names.includes(name)) names.push(name);
+		canonical += `${prompt.slice(cursor, start)}/skill:${name}`;
+		cursor = end;
+		start = end;
+		while (start < prompt.length && /\s/.test(prompt[start])) start++;
 	}
-	if (!allowsSkillTokens(trimmedStart)) return undefined;
+	if (names.length > 0) {
+		return { names, args: prompt.slice(cursor).trim(), prompt: canonical + prompt.slice(cursor), unknown };
+	}
+
+	// Mid-prompt: the first embedded `/skill:<name>` token only, the surrounding prose collapsed.
+	if (prompt.startsWith("/") || !allowsSkillTokens(prompt)) return undefined;
 	SKILL_TOKEN_RE.lastIndex = 0;
-	const match = SKILL_TOKEN_RE.exec(text);
-	if (!match) return undefined;
+	const match = SKILL_TOKEN_RE.exec(prompt);
+	if (!match || !resolver.isSkill(match[2])) return undefined;
 	const tokenStart = match.index + match[1].length;
-	const tokenEnd = match.index + match[0].length;
-	const name = match[2];
-	const before = text.slice(0, tokenStart).trimEnd();
-	const after = text.slice(tokenEnd).trimStart();
+	const before = prompt.slice(0, tokenStart).trimEnd();
+	const after = prompt.slice(match.index + match[0].length).trimStart();
 	const args = [before, after]
 		.filter(part => part.length > 0)
 		.join(" ")
 		.trim();
-	return { name, args, prompt };
+	return { names: [match[2]], args, prompt, unknown: [] };
 }
 
 export type SkillInvocationKind = "user" | "autoload";
@@ -956,4 +1187,53 @@ export async function buildSkillPromptMessage(
 ): Promise<BuiltSkillPromptMessage> {
 	const loaded = await loadSkillPrompt(skill, source);
 	return renderSkillPromptMessage(loaded.skill, input, loaded.body, invocation);
+}
+
+/**
+ * Append the further skills of one user message to its first skill's rendered prompt. Each one is
+ * announced as also invoked, with its body and skill directory; the user's arguments stay on the
+ * first skill. `details.additional` lists them for the transcript.
+ */
+export function appendAdditionalSkillPrompts(
+	first: BuiltSkillPromptMessage,
+	additional: readonly LoadedSkillPrompt[],
+): BuiltSkillPromptMessage {
+	if (additional.length === 0) return first;
+	const sections = [first.message];
+	const details: NonNullable<SkillPromptDetails["additional"]> = [];
+	for (const { skill, body } of additional) {
+		sections.push(
+			prompt.render(userInvocationAdditionalTemplate, { name: skill.name, body, baseDir: skill.baseDir }).trim(),
+		);
+		details.push({ name: skill.name, path: skill.filePath, lineCount: body ? body.split("\n").length : 0 });
+	}
+	return { message: sections.join("\n\n"), details: { ...first.details, additional: details } };
+}
+
+/** Builds the first skill's user prompt with the session's model-mention authorization. */
+export interface UserSkillPromptBuilder extends SkillRediscoverySource {
+	buildUserSkillPrompt(
+		skill: Pick<Skill, "name" | "filePath" | "baseDir">,
+		input: SkillPromptInput,
+	): Promise<BuiltSkillPromptMessage>;
+}
+
+/**
+ * Load every skill one user message invoked, in order, into one prompt: the first through
+ * `builder.buildUserSkillPrompt` with the user's arguments, the rest as additional skills
+ * ({@link appendAdditionalSkillPrompts}). Stale skills are read from their rediscovered
+ * replacements ({@link loadSkillPrompt}).
+ */
+export async function buildUserSkillInvocationPrompt(
+	builder: UserSkillPromptBuilder,
+	skills: readonly Pick<Skill, "name" | "filePath" | "baseDir">[],
+	input: SkillPromptInput,
+): Promise<BuiltSkillPromptMessage> {
+	const [first, ...rest] = skills;
+	if (!first) throw new Error("No skill to invoke");
+	const [built, additional] = await Promise.all([
+		builder.buildUserSkillPrompt(first, input),
+		Promise.all(rest.map(skill => loadSkillPrompt(skill, builder))),
+	]);
+	return appendAdditionalSkillPrompts(built, additional);
 }

@@ -152,6 +152,7 @@ export function shouldStageNodeModulesAddon({ platform, isCompiledBinary, native
  *   addonFilenames: string[];
  *   isCompiledBinary: boolean;
  *   stageFromNodeModules?: boolean;
+ *   embeddedOnly?: boolean;
  *   nativeDir: string;
  *   leafPackageDir?: string | null;
  *   execDir: string;
@@ -164,12 +165,16 @@ export function resolveLoaderCandidates({
 	addonFilenames,
 	isCompiledBinary,
 	stageFromNodeModules = false,
+	embeddedOnly = false,
 	nativeDir,
 	leafPackageDir = null,
 	execDir,
 	versionedDir,
 	userDataDir,
 }) {
+	// An embedded build may only load its own content-addressed payloads.
+	// A same-release legacy or neighboring addon is not a generation fallback.
+	if (isCompiledBinary && embeddedOnly) return addonFilenames.map(filename => path.join(versionedDir, filename));
 	const baseReleaseCandidates = addonFilenames.flatMap(filename => [
 		path.join(nativeDir, filename),
 		path.join(execDir, filename),
@@ -226,8 +231,12 @@ const NATIVE_CACHE_CLEANUP_GRACE_MS = 10 * 60_000;
  */
 export function prepareNativeVersionDir(versionedDir) {
 	fs.mkdirSync(versionedDir, { recursive: true });
-	const now = new Date();
-	fs.utimesSync(versionedDir, now, now);
+	try {
+		const now = new Date();
+		fs.utimesSync(versionedDir, now, now);
+	} catch {
+		// A readable existing cache remains usable when activity metadata is read-only.
+	}
 }
 
 /**
@@ -257,6 +266,43 @@ export function cleanupStaleNativeVersions({ nativesDir, currentVersion }) {
 			removed.push(targetPath);
 		} catch {
 			// Stale caches are opportunistic cleanup only.
+		}
+	}
+	return removed;
+}
+
+const EMBEDDED_CACHE_FILENAME = /^pi_natives\.(?:linux|darwin|win32)-(?:x64|arm64)(?:-(?:modern|baseline))?\.[0-9a-f]{64}\.node$/;
+const EMBEDDED_TEMP_DIRECTORY = /^pi_natives\.(?:linux|darwin|win32)-(?:x64|arm64)(?:-(?:modern|baseline))?\.[0-9a-f]{64}\.node\.tmp\.[A-Za-z0-9]{6}$/;
+
+/**
+ * Reclaim inactive embedded generations of the current release. Keep every
+ * variant in this manifest and fresh files from overlapping starts. Unlink,
+ * never truncate: mapped POSIX files remain valid; Windows locks defer cleanup.
+ *
+ * @param {{ versionedDir: string; files: { filename: string }[] }} input
+ * @returns {string[]}
+ */
+export function cleanupStaleEmbeddedAddons({ versionedDir, files }) {
+	const removed = [];
+	const current = new Set(files.map(file => file.filename));
+	let entries;
+	try {
+		entries = fs.readdirSync(versionedDir, { withFileTypes: true });
+	} catch {
+		return removed;
+	}
+	for (const entry of entries) {
+		const staleFile = entry.isFile() && !current.has(entry.name) && EMBEDDED_CACHE_FILENAME.test(entry.name);
+		const abandonedTemp = entry.isDirectory() && EMBEDDED_TEMP_DIRECTORY.test(entry.name);
+		if (!staleFile && !abandonedTemp) continue;
+		const targetPath = path.join(versionedDir, entry.name);
+		try {
+			if (Date.now() - fs.statSync(targetPath).mtimeMs < NATIVE_CACHE_CLEANUP_GRACE_MS) continue;
+			if (abandonedTemp) fs.rmSync(targetPath, { recursive: true, force: true });
+			else fs.unlinkSync(targetPath);
+			removed.push(targetPath);
+		} catch {
+			// In-use Windows files and read/delete failures are retried next launch.
 		}
 	}
 	return removed;
@@ -435,18 +481,20 @@ function resolveCpuVariant(override) {
 	return result.variant;
 }
 
-function selectEmbeddedAddonFile(selectedVariant) {
-	if (!embeddedAddon) return null;
-	const defaultFile = embeddedAddon.files.find(file => file.variant === "default") || null;
-	if (process.arch !== "x64") return defaultFile || embeddedAddon.files[0] || null;
-	if (selectedVariant === "modern") {
-		return (
-			embeddedAddon.files.find(file => file.variant === "modern") ||
-			embeddedAddon.files.find(file => file.variant === "baseline") ||
-			null
-		);
+/**
+ * Select only payloads the current binary embeds, in lazy fallback order.
+ * @param {{ files: import("./embedded-addon.js").EmbeddedAddonFile[]; arch: string; variant: string | null }} input
+ */
+export function selectEmbeddedAddonFiles({ files, arch, variant }) {
+	if (arch !== "x64") {
+		const file = files.find(file => file.variant === "default") || files[0];
+		return file ? [file] : [];
 	}
-	return embeddedAddon.files.find(file => file.variant === "baseline") || null;
+	const variants = variant === "modern" ? ["modern", "baseline"] : ["baseline"];
+	return variants.flatMap(variant => {
+		const file = files.find(file => file.variant === variant);
+		return file ? [file] : [];
+	});
 }
 
 function isSafeEmbeddedAddonFilename(filename) {
@@ -465,17 +513,19 @@ function isEmbeddedAddonFileCurrent(targetPath, file) {
 }
 
 function writeEmbeddedAddonFile(targetPath, content) {
-	const tempPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
+	// Workers share a PID and may extract in the same millisecond. An exclusive
+	// temporary directory prevents either writer truncating the other's inode.
+	const tempDir = fs.mkdtempSync(`${targetPath}.tmp.`);
+	const tempPath = path.join(tempDir, "addon.node");
 	try {
 		fs.writeFileSync(tempPath, content, { mode: 0o755 });
 		fs.renameSync(tempPath, targetPath);
-	} catch (err) {
+	} finally {
 		try {
-			fs.unlinkSync(tempPath);
+			fs.rmSync(tempDir, { recursive: true, force: true });
 		} catch {
-			// Best-effort cleanup only.
+			// Best-effort cleanup only; later generation cleanup can retry.
 		}
-		throw err;
 	}
 }
 
@@ -488,18 +538,34 @@ export function extractEmbeddedAddons({ files, targetDir }) {
 	const writtenPaths = [];
 	for (const file of files) {
 		const targetPath = path.join(targetDir, file.filename);
-		if (isEmbeddedAddonFileCurrent(targetPath, file)) continue;
+		if (isEmbeddedAddonFileCurrent(targetPath, file)) {
+			// Protect a reused generation from the same grace-based cleanup as a
+			// freshly extracted file; this never reads or rewrites addon bytes.
+			try {
+				const now = new Date();
+				fs.utimesSync(targetPath, now, now);
+			} catch {
+				// Activity accounting must not reject an otherwise readable cache.
+			}
+			continue;
+		}
 		const content = Bun.zstdDecompressSync(fs.readFileSync(file.zstdPath));
 		if (content.length !== file.size) {
 			throw new Error(`Embedded addon size mismatch for ${file.filename}: expected ${file.size}, got ${content.length}`);
 		}
-		writeEmbeddedAddonFile(targetPath, content);
-		writtenPaths.push(targetPath);
+		try {
+			writeEmbeddedAddonFile(targetPath, content);
+			writtenPaths.push(targetPath);
+		} catch (err) {
+			// Another starter may have published this exact content-addressed
+			// file and locked it on Windows before our rename.
+			if (!isEmbeddedAddonFileCurrent(targetPath, file)) throw err;
+		}
 	}
 	return writtenPaths;
 }
 
-function maybeExtractEmbeddedAddon(ctx, errors, file = selectEmbeddedAddonFile(ctx.selectedVariant)) {
+function maybeExtractEmbeddedAddon(ctx, errors, file) {
 	if (!ctx.isCompiledBinary || !embeddedAddon) return null;
 	if (embeddedAddon.platformTag !== ctx.platformTag || embeddedAddon.version !== ctx.packageVersion) return null;
 	if (!file) return null;
@@ -892,6 +958,13 @@ function configureGrammarDir(bindings, nativesDir) {
 function buildHelpMessage(ctx) {
 	if (ctx.isCompiledBinary) {
 		const expectedPaths = ctx.addonFilenames.map(filename => `  ${path.join(ctx.versionedDir, filename)}`).join("\n");
+		if (ctx.embeddedFiles) {
+			return (
+				`The compiled binary should extract its embedded generation:\n${expectedPaths}\n\n` +
+				`Check that ${ctx.versionedDir} is writable, then re-run or reinstall this binary. ` +
+				"Other same-release addons are not substitutes for its embedded payload."
+			);
+		}
 		const downloadHints = ctx.addonFilenames
 			.map(filename => {
 				const downloadUrl = `https://github.com/can1357/oh-my-pi/releases/latest/download/${filename}`;
@@ -958,13 +1031,22 @@ export function initLoaderContext(overrides = {}) {
 	});
 
 	const selectedVariant = resolveCpuVariant(getVariantOverride());
-	const addonFilenames = getAddonFilenames({ tag: platformTag, arch: process.arch, variant: selectedVariant });
+	const embeddedFiles =
+		isCompiledBinary && embeddedAddon
+			? embeddedAddon.platformTag === platformTag && embeddedAddon.version === packageVersion
+				? selectEmbeddedAddonFiles({ files: embeddedAddon.files, arch: process.arch, variant: selectedVariant })
+				: []
+			: null;
+	const addonFilenames = embeddedFiles
+		? embeddedFiles.map(file => file.filename)
+		: getAddonFilenames({ tag: platformTag, arch: process.arch, variant: selectedVariant });
 	const addonLabel = selectedVariant ? `${platformTag} (${selectedVariant})` : platformTag;
 
 	const candidates = resolveLoaderCandidates({
 		addonFilenames,
 		isCompiledBinary,
 		stageFromNodeModules,
+		embeddedOnly: embeddedFiles !== null,
 		nativeDir,
 		leafPackageDir,
 		execDir,
@@ -989,6 +1071,7 @@ export function initLoaderContext(overrides = {}) {
 		stageFromNodeModules,
 		selectedVariant,
 		addonFilenames,
+		embeddedFiles,
 		addonLabel,
 		candidates,
 		isWorkspaceLoad,
@@ -1002,20 +1085,15 @@ export function loadNative() {
 	const require_ = createRequire(import.meta.url);
 
 	const errors = [];
-	const embeddedCandidate = maybeExtractEmbeddedAddon(ctx, errors);
-	const stagedCandidate = embeddedCandidate ? null : maybeStageNodeModulesAddon(ctx, errors);
-	const prepended = [embeddedCandidate, stagedCandidate].filter(c => typeof c === "string");
-	const runtimeCandidates = prepended.length > 0 ? [...prepended, ...ctx.candidates] : ctx.candidates;
-	const fallbackEmbeddedFile =
-		ctx.selectedVariant === "modern" && embeddedAddon
-			? embeddedAddon.files.find(file => file.variant === "baseline")
-			: null;
-	const fallbackEmbeddedPath = fallbackEmbeddedFile && path.join(ctx.versionedDir, fallbackEmbeddedFile.filename);
+	const stagedCandidate = maybeStageNodeModulesAddon(ctx, errors);
+	const runtimeCandidates = stagedCandidate ? [stagedCandidate, ...ctx.candidates] : ctx.candidates;
+	if (ctx.embeddedFiles?.length && embeddedAddon) {
+		cleanupStaleEmbeddedAddons({ versionedDir: ctx.versionedDir, files: embeddedAddon.files });
+	}
 
 	for (const candidate of runtimeCandidates) {
-		if (fallbackEmbeddedFile && candidate === fallbackEmbeddedPath) {
-			maybeExtractEmbeddedAddon(ctx, errors, fallbackEmbeddedFile);
-		}
+		const embeddedFile = ctx.embeddedFiles?.find(file => path.join(ctx.versionedDir, file.filename) === candidate);
+		if (embeddedFile && !maybeExtractEmbeddedAddon(ctx, errors, embeddedFile)) continue;
 		try {
 			startupMarker(`native:require:${path.basename(candidate)}`);
 			const bindings = require_(candidate);
@@ -1024,7 +1102,7 @@ export function loadNative() {
 			configureGrammarDir(bindings, ctx.nativesDir);
 			loadedAddon = describeLoadedAddon(bindings, candidate, ctx);
 			reportStaleWorkspaceAddon(ctx, loadedAddon);
-	        cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
+			cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
 			startupMarker("native:loadNative:done");
 			return bindings;
 		} catch (err) {

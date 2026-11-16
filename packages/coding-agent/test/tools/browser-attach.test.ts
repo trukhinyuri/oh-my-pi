@@ -26,6 +26,7 @@ import {
 	waitForMainFrame,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import {
+	chromiumSpawnEnv,
 	ensureChromiumExecutable,
 	loadPuppeteer,
 	RENDERER_PRIORITY_ARGS,
@@ -239,7 +240,7 @@ describe("pickElectronTarget", () => {
 					`--user-data-dir=${root}`,
 					`--remote-debugging-port=${port}`,
 				],
-				{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+				{ stdin: "ignore", stdout: "ignore", stderr: "ignore", env: chromiumSpawnEnv() },
 			);
 			const session = makeSession();
 			const prelude = createBrowserPrelude(session);
@@ -467,41 +468,49 @@ describe("pickElectronTarget", () => {
 		}
 	});
 
-	test.skipIf(process.platform !== "linux")("reuses Chromium launched through a distro wrapper", async () => {
-		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-browser-wrapper-"));
-		const wrapper = path.join(root, "google-chrome");
-		const target = path.join(root, "chrome");
-		const profile = path.join(root, "profile");
-		const cdp = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("{}") });
-		await Bun.write(target, Bun.file(process.execPath));
-		await fs.chmod(target, 0o755);
-		await Bun.write(wrapper, '#!/bin/bash\nHERE="$(dirname "$0")"\nexec -a "$0" "$HERE/chrome" "$@"\n');
-		await fs.chmod(wrapper, 0o755);
-		const child = Bun.spawn(
-			[
-				wrapper,
-				"--eval",
-				'process.stdout.write("ready\\n"); await Bun.stdin.text()',
-				`--user-data-dir=${profile}`,
-				`--remote-debugging-port=${cdp.port}`,
-			],
-			{ stdin: "pipe", stdout: "pipe", stderr: "ignore" },
-		);
-		const readiness = child.stdout.getReader();
-		await readiness.read();
-		readiness.releaseLock();
-		try {
-			expect(await findReusableCdp(wrapper, { appArgs: [`--user-data-dir=${profile}`] })).toEqual({
-				cdpUrl: `http://127.0.0.1:${cdp.port}`,
-				pid: child.pid,
-			});
-		} finally {
-			child.kill();
-			await child.exited;
-			cdp.stop(true);
-			await fs.rm(root, { recursive: true, force: true });
-		}
-	});
+	test.skipIf(process.platform !== "linux").each([false, true])(
+		"reuses Chromium through distro wrappers (nested=%s)",
+		async nested => {
+			const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-browser-wrapper-"));
+			const wrapper = path.join(root, "google-chrome");
+			const target = path.join(root, "chrome");
+			const launcher = nested ? path.join(root, "google-chrome-stable") : wrapper;
+			const profile = path.join(root, "profile");
+			const cdp = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("{}") });
+			await Bun.write(target, Bun.file(process.execPath));
+			await fs.chmod(target, 0o755);
+			await Bun.write(wrapper, '#!/bin/bash\nHERE="$(dirname "$0")"\nexec -a "$0" "$HERE/chrome" "$@"\n');
+			await fs.chmod(wrapper, 0o755);
+			if (nested) {
+				await Bun.write(launcher, `#!/bin/bash\nexec "${wrapper}" "$@"\n`);
+				await fs.chmod(launcher, 0o755);
+			}
+			const child = Bun.spawn(
+				[
+					launcher,
+					"--eval",
+					'process.stdout.write("ready\\n"); await Bun.stdin.text()',
+					`--user-data-dir=${profile}`,
+					`--remote-debugging-port=${cdp.port}`,
+				],
+				{ stdin: "pipe", stdout: "pipe", stderr: "ignore" },
+			);
+			const readiness = child.stdout.getReader();
+			await readiness.read();
+			readiness.releaseLock();
+			try {
+				expect(await findReusableCdp(launcher, { appArgs: [`--user-data-dir=${profile}`] })).toEqual({
+					cdpUrl: `http://127.0.0.1:${cdp.port}`,
+					pid: child.pid,
+				});
+			} finally {
+				child.kill();
+				await child.exited;
+				cdp.stop(true);
+				await fs.rm(root, { recursive: true, force: true });
+			}
+		},
+	);
 
 	test.skipIf(process.platform === "win32")(
 		"reuses Chromium started by a compiled launcher through its profile lock",
@@ -577,7 +586,7 @@ describe("pickElectronTarget", () => {
 			];
 			const child = Bun.spawn(
 				[exe, ...flags, `--user-data-dir=${borrowedProfile}`, `--remote-debugging-port=${port}`],
-				{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+				{ stdin: "ignore", stdout: "ignore", stderr: "ignore", env: chromiumSpawnEnv() },
 			);
 			const session = makeSession();
 			const prelude = createBrowserPrelude(session);
@@ -704,7 +713,7 @@ describe("pickElectronTarget", () => {
 					`--user-data-dir=${root}`,
 					`--remote-debugging-port=${port}`,
 				],
-				{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+				{ stdin: "ignore", stdout: "ignore", stderr: "ignore", env: chromiumSpawnEnv() },
 			);
 			const session = makeSession();
 			const prelude = createBrowserPrelude(session);

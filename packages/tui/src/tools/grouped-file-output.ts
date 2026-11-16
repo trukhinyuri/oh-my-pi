@@ -17,6 +17,7 @@ import { FILE_NAME_COLOR, formatMoreItems, formatStyledPath, replaceTabs } from 
 import { highlightCode, isHighlightLanguage, type Theme, type ThemeColor } from "../theme/theme";
 import { formatHashlineHeader, HASHLINE_TAG_SUFFIX_RE } from "./hashline-format";
 import { fileRow } from "./native-view";
+import { sliceByColumn, visibleWidth, wrapTextWithAnsi } from "../utils";
 
 // =============================================================================
 // Grouped file output (grep / ast-grep / ast-edit / lsp diagnostics)
@@ -446,6 +447,42 @@ export function fitGroupsToBudget(
 }
 
 /**
+ * Wrap a bounded viewport without silently cutting wide paths or source rows.
+ * Recovery text is outside the row budget, so even a single huge row cannot
+ * push the continuation off screen. The original result remains owned by the
+ * transcript (/copy); this helper never changes the captured payload.
+ */
+export function wrapGroupedViewport(
+	rows: readonly string[],
+	width: number,
+	maxRows: number,
+	continuation: string,
+): string[] {
+	if (width <= 0) return [];
+	const output: string[] = [];
+	let hidden = false;
+	for (const row of rows) {
+		if (output.length >= maxRows) {
+			hidden = true;
+			break;
+		}
+		// Avoid wrapping an arbitrarily large captured line into an unbounded
+		// array. This prefix is a viewport only, never a replacement payload.
+		const clipped = visibleWidth(row) > width * maxRows;
+		const prefix = clipped ? sliceByColumn(row, 0, width * maxRows, true) : row;
+		const wrapped = visibleWidth(prefix) <= width ? [prefix] : wrapTextWithAnsi(prefix, width);
+		const room = maxRows - output.length;
+		output.push(...wrapped.slice(0, room));
+		if (clipped || wrapped.length > room) {
+			hidden = true;
+			break;
+		}
+	}
+	if (hidden) output.push(...wrapTextWithAnsi(continuation, width));
+	return output;
+}
+
+/**
  * Split line indices into blank-line-separated groups, mirroring
  * `splitGroupsByBlankLine`: when any blank line is present, break on runs of
  * blanks; otherwise return a single group of the non-empty lines. Returning
@@ -721,11 +758,11 @@ export function describeGroupedOutput(
 
 	const flushLines = () => {
 		const target = current?.children ?? loose;
-		const block = numberedCode(numbered, { path: current?.path });
+		const block = numberedCode(numbered, { path: current?.path, wrap: true });
 		if (block) target.push(block);
 		numbered = [];
 		if (plain.length > 0) {
-			target.push(keyed(code(plain.join("\n")), `p${target.length}`));
+			target.push(keyed(code(plain.join("\n"), { wrap: true }), `p${target.length}`));
 			plain = [];
 		}
 	};

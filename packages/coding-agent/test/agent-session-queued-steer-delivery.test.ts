@@ -24,7 +24,11 @@ import type { PromptTemplate } from "@oh-my-pi/pi-coding-agent/config/prompt-tem
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { tryRunRpcSkillCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
-import { cfgMagicKeyword, cfgMagicKeywordsEnabled } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import {
+	cfgMagicKeyword,
+	cfgMagicKeywordsEnabled,
+	cfgSteeringCoalesceUser,
+} from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, type CustomMessage, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -1264,6 +1268,8 @@ describe("AgentSession queued steer delivery", () => {
 			]);
 			session.setSteeringMode("one-at-a-time");
 			session.setFollowUpMode("one-at-a-time");
+			// Isolate companion grouping: with steering.coalesceUser both user prompts would share one turn.
+			cfgSteeringCoalesceUser.set(session.settings, false);
 			const companion: AgentMessage = {
 				role: "custom",
 				customType: "image-attachment-description",

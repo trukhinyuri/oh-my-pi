@@ -33,12 +33,32 @@ describe("createAgentSession Factory server-side fallback", () => {
 		vi.spyOn(globalThis, "fetch").mockImplementation(asGlobalFetch(captureFetch(captured, chunks)));
 		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
 		authStorage.keys.setRuntime("factory-droid", WORKOS_TOKEN);
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		modelRegistry.registerProvider(model.provider, {
+			baseUrl: model.baseUrl,
+			apiKey: WORKOS_TOKEN,
+			api: model.api,
+			models: [
+				{
+					id: model.id,
+					name: model.name,
+					api: model.api,
+					baseUrl: model.baseUrl,
+					reasoning: model.reasoning,
+					input: model.input,
+					cost: model.cost,
+					// Mock and helper rows always carry their limits; the defaults only satisfy the nullable type.
+					contextWindow: model.contextWindow ?? 200_000,
+					maxTokens: model.maxTokens ?? 32_768,
+				},
+			],
+		});
 		const { session } = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			modelRegistry,
 			settings: Settings.isolated({ "compaction.enabled": false, "models.offline": offline }),
 			model,
 			disableServerSideFallback: disabled,

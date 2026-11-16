@@ -21,7 +21,7 @@ import {
 	truncateToWidth,
 	visibleWidth,
 } from "../index";
-import { adjustHsv, formatNumber, getProjectDir, hexToRgb, rgbToHex } from "@oh-my-pi/pi-utils";
+import { adjustHsv, formatNumber, getProjectDir, hexToRgb, isBunTestRuntime, rgbToHex } from "@oh-my-pi/pi-utils";
 import type {
 	ActiveRepoContext,
 	StatusAccountIdentity as OAuthAccountIdentity,
@@ -589,6 +589,8 @@ interface ActiveMeter {
 const EMPTY_MESSAGES: readonly AgentMessage[] = [];
 const STATUS_USAGE_START_DELAY_MS = 0;
 const STATUS_USAGE_REFRESH_TIMEOUT_MS = 2_000;
+const STATUS_USAGE_REFRESH_INTERVAL_MS = 5 * 60_000;
+export const USAGE_REFRESH_JITTER_MS = Math.floor((process.pid % 37) * 800);
 
 function isContextSegment(segment: StatusLineSegmentId): boolean {
 	return segment === "context_pct" || segment === "context_total";
@@ -785,6 +787,8 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 	#loopModeStatus: SegmentContext["loopMode"] = null;
 	#goalModeStatus: { enabled: boolean; paused: boolean } | null = null;
 	#vibeModeStatus: { enabled: boolean } | null = null;
+	#multitaskModeStatus: { enabled: boolean } | null = null;
+	#psiModeStatus: { enabled: boolean } | null = null;
 	#vimStatus: SegmentContext["vim"] = null;
 	/**
 	 * Injected aggregator that returns the aggregate tok/s of this session's
@@ -1212,6 +1216,20 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 		const next = status ?? null;
 		if (this.#vibeModeStatus === next || this.#vibeModeStatus?.enabled === next?.enabled) return;
 		this.#vibeModeStatus = next;
+		this.#invalidateStatusLineRenderCache();
+	}
+
+	setMultitaskModeStatus(status: { enabled: boolean } | undefined): void {
+		const next = status ?? null;
+		if (this.#multitaskModeStatus === next || this.#multitaskModeStatus?.enabled === next?.enabled) return;
+		this.#multitaskModeStatus = next;
+		this.#invalidateStatusLineRenderCache();
+	}
+
+	setPsiModeStatus(status: { enabled: boolean } | undefined): void {
+		const next = status ?? null;
+		if (this.#psiModeStatus === next || this.#psiModeStatus?.enabled === next?.enabled) return;
+		this.#psiModeStatus = next;
 		this.#invalidateStatusLineRenderCache();
 	}
 
@@ -2154,13 +2172,15 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			this.#cachedUsageContextKey = usageContextKey;
 		}
 		if (this.#usageInFlight || this.#usageStartTimer) return;
-		if (this.#usageFetchedAt > 0 && now - this.#usageFetchedAt < 5 * 60_000) return;
+		const jitterMs = isBunTestRuntime() ? 0 : USAGE_REFRESH_JITTER_MS;
+		if (this.#usageFetchedAt > 0 && now - this.#usageFetchedAt < STATUS_USAGE_REFRESH_INTERVAL_MS + jitterMs) return;
 		if (!this.host.canFetchUsageReports(session)) return;
 		this.#usageInFlight = true;
+		const startDelayMs = this.#usageFetchedAt > 0 ? jitterMs : STATUS_USAGE_START_DELAY_MS;
 		this.#usageStartTimer = setTimeout(() => {
 			this.#usageStartTimer = null;
 			void this.#runUsageRefresh(session);
-		}, STATUS_USAGE_START_DELAY_MS);
+		}, startDelayMs);
 	}
 
 	async #runUsageRefresh(session: TSession): Promise<void> {
@@ -2722,6 +2742,8 @@ export class StatusLineComponent<TSession extends StatusLineSession = StatusLine
 			goalMode: this.#goalModeStatus,
 			goalStatusInFooter: this.#goalModeStatus ? this.host.goalStatusInFooter(this.session) : false,
 			vibeMode: this.#vibeModeStatus,
+			multitaskMode: this.#multitaskModeStatus,
+			psiMode: this.#psiModeStatus,
 			vim: this.#vimStatus,
 			collab: this.#collabStatus,
 			stream: this.#streamStatus,

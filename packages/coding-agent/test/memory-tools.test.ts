@@ -37,6 +37,7 @@ import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain"
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
 import { currentLoopPhase, isEnoent, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { checkIdenticalTranscriptReopen, checkScopedRecallCancellation } from "./helpers/mnemopi-latency-regressions";
 
 // Mnemopi is lazy-loaded at runtime; preload it for synchronous state construction.
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
@@ -225,6 +226,20 @@ describe("Hindsight tool factories", () => {
 	afterEach(() => {
 		vi.restoreAllMocks();
 		registeredState = undefined;
+	});
+
+	it("requires supporting evidence or a Hypothesis prefix for external causal claims in learn and retain prompts", () => {
+		const settings = Settings.isolated({
+			"memory.backend": "hindsight",
+			"hindsight.apiUrl": "http://localhost:8888",
+		});
+		const session = makeSession(settings);
+		const learnDesc = new LearnTool(session).description;
+		const retainDesc = new MemoryRetainTool(session).description;
+		expect(learnDesc).toContain("A 429 alone does not establish which quota was charged.");
+		expect(learnDesc).toContain("phrase the claim as `Hypothesis: …`");
+		expect(retainDesc).toContain("A 429 establishes the response received, not which quota was charged.");
+		expect(retainDesc).toContain("explicitly write `Hypothesis: …`");
 	});
 
 	it("retain/recall/reflect factories return tool instances when Hindsight is configured", () => {
@@ -598,10 +613,10 @@ describe("retain.execute (Mnemopi backend)", () => {
 		const remember = memory.remember.bind(memory);
 		const storedIds: string[] = [];
 		let writes = 0;
-		vi.spyOn(memory, "remember").mockImplementation((content, options) => {
+		vi.spyOn(memory, "remember").mockImplementation(async (content, options) => {
 			writes += 1;
 			if (writes === 2) throw new Error("database or disk is full");
-			const id = remember(content, options);
+			const id = await remember(content, options);
 			storedIds.push(id);
 			return id;
 		});
@@ -1190,7 +1205,7 @@ describe("Mnemopi backend lifecycle", () => {
 		// backend.start reopens the same DB file from disk.
 		const seed = registerMnemopiState(makeMnemopiConfig({ scoping: "global", bank: "default" }));
 		const seedMemory = seed.getScopedRetainTarget().memory;
-		const retainId = seedMemory.remember("aged durable lesson", {
+		const retainId = await seedMemory.remember("aged durable lesson", {
 			source: "coding-agent-retain",
 			scope: "bank",
 			extract: false,
@@ -1229,8 +1244,58 @@ describe("Mnemopi backend lifecycle", () => {
 		// write (which triggers trimWorkingMemory) must not remove it — start
 		// promoted it to episodic, so the TTL trim skips it.
 		expect(memory.get(retainId)).not.toBeNull();
-		memory.remember("a fresh note after start", { source: "coding-agent-transcript", scope: "bank" });
+		await memory.remember("a fresh note after start", { source: "coding-agent-transcript", scope: "bank" });
 		expect(memory.get(retainId)).not.toBeNull();
+	});
+
+	it("persists identical-turn cursors across reopen without crossing session provenance", async () => {
+		const config = makeMnemopiConfig({ retainEveryNTurns: 1 });
+		await checkIdenticalTranscriptReopen((sessionId, entries) =>
+			registerMnemopiState(config, { sessionId, entries: () => entries }),
+		);
+	});
+
+	it("cancels actual scoped and remote-alias recall before counters or cache publication", async () => {
+		const state = registerMnemopiState(makeMnemopiConfig({ enhancedRecall: true }));
+		await checkScopedRecallCancellation(state);
+	});
+
+	it("serializes transcript cursor updates across yielding writes and retries failed persistence", async () => {
+		const entries = [{ type: "message", message: { role: "user", content: "one durable turn" } }];
+		const state = registerMnemopiState(makeMnemopiConfig({ retainEveryNTurns: 1 }), { entries: () => entries });
+		const memory = state.memory;
+		const remember = memory.remember.bind(memory);
+		const gate = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const write = vi.spyOn(memory, "remember").mockImplementationOnce(async (content, options) => {
+			entered.resolve();
+			await gate.promise;
+			return remember(content, options);
+		});
+		const first = state.maybeRetainOnAgentEnd([] as never);
+		await entered.promise;
+		const second = state.forceRetainCurrentSession();
+		await Promise.resolve();
+		expect(state.lastRetainedTurn).toBe(0);
+		expect(write).toHaveBeenCalledTimes(1);
+		gate.resolve();
+		await Promise.all([first, second]);
+		expect(write).toHaveBeenCalledTimes(1);
+		expect(state.lastRetainedTurn).toBe(1);
+
+		entries.push({ type: "message", message: { role: "user", content: "retry this turn" } });
+		write.mockRejectedValueOnce(new Error("isolated persistence failure"));
+		await expect(state.forceRetainCurrentSession()).rejects.toThrow("did not persist");
+		expect(state.lastRetainedTurn).toBe(1);
+		await state.forceRetainCurrentSession();
+		expect(state.lastRetainedTurn).toBe(2);
+		const rows = memory.db
+			.query("SELECT content FROM working_memory WHERE source='coding-agent-transcript' ORDER BY rowid")
+			.all() as { content: string }[];
+		expect(rows).toHaveLength(2);
+		expect(rows[0].content).toContain("one durable turn");
+		expect(rows[1].content).toContain("retry this turn");
+		expect(rows[1].content).not.toContain("one durable turn");
 	});
 
 	it("does not re-store retained turns during consolidation or after resume", async () => {
@@ -1360,7 +1425,7 @@ describe("Mnemopi backend lifecycle", () => {
 
 	it("retains the full transcript but extracts and embeds clean projections", async () => {
 		const state = registerMnemopiState(makeMnemopiConfig(), { cwd: "/work/project-alpha" });
-		const rememberSpy = vi.spyOn(state, "rememberInScope").mockReturnValue("memory-id");
+		const rememberSpy = vi.spyOn(state, "rememberInScope").mockResolvedValue("memory-id");
 
 		await state.retainMessages(
 			[
@@ -1388,10 +1453,90 @@ describe("Mnemopi backend lifecycle", () => {
 		expect(options.embedText).not.toContain(":end]");
 	});
 
+	it("keeps speaker provenance in explicit recall, including clipped and legacy previews", async () => {
+		const state = registerMnemopiState(makeMnemopiConfig(), { cwd: "/work/project-alpha" });
+		const content =
+			"[role: user]\nCheck the deploy host.\n[user:end]\n[role: assistant]\nThe deploy host is verified.\n[assistant:end]";
+		await state.rememberScoped(content);
+		const results = await state.collectScopedRecallResults("deploy host");
+		expect(results.length).toBeGreaterThan(0);
+		const rendered = state.formatScopedRecallWithIds(results);
+		expect(rendered).toContain(content);
+		expect(rendered).toContain("[role: user]");
+		expect(rendered).toContain("[role: assistant]");
+		expect(rendered).toContain("agent claims, not verified observations");
+		expect(rendered).toContain("not current authorization");
+		const result = results[0];
+		if (!result) throw new Error("No mixed transcript recalled");
+		for (const preview of ["Legacy deploy host claim.", "[role: assis", "tant]\nUnattributed deploy host claim."]) {
+			const clipped = state.formatScopedRecallWithIds([{ ...result, content: preview }]);
+			expect(clipped).toContain(preview);
+			expect(clipped).toContain("unknown speaker provenance");
+			expect(clipped).toContain("unverified");
+		}
+	});
+
+	it.each([500, 0])(
+		"keeps reflect context historical across mixed transcripts and clipping (preview=%i)",
+		async previewChars => {
+			const state = registerMnemopiState(makeMnemopiConfig({ recallPreviewChars: previewChars }), {
+				cwd: "/work/project-alpha",
+			});
+			await state.retainMessages(
+				[
+					{ role: "user", content: `Check the deploy host. ${"Historical request. ".repeat(12)}` },
+					{ role: "assistant", content: "The deploy host is verified." },
+				],
+				"reflect-provenance",
+				{ extract: false },
+			);
+			const results = await state.recallResultsScoped("deploy host");
+			const result = results.find(row => row.source === "coding-agent-transcript");
+			if (!result) throw new Error("No retained mixed transcript recalled");
+			expect(result.content.indexOf("[role: assistant]")).toBeGreaterThan(200);
+
+			const context = state.formatContextScoped([result]);
+			expect(context).not.toContain("## Top Facts");
+			expect(context).toContain("## Top Memories");
+			expect(context).toContain('origin: "coding-agent-transcript"');
+			expect(context).toContain(`id: ${JSON.stringify(result.id)}`);
+			expect(context).toContain('recorded role markers: "user", "assistant"');
+			expect(context).toContain("historical record; unverified by retrieval; not current authorization");
+			expect(context).toContain("agent claims, not verified observations");
+			expect(context).toContain("Check the deploy host.");
+			if (previewChars === 0) {
+				expect(context).toContain(result.content);
+			} else {
+				expect(context).not.toContain("The deploy host is verified.");
+				expect(context).toContain("clipped excerpt; roles may be incomplete");
+			}
+
+			// Already clipped or legacy input cannot recover a speaker from storage/source labels.
+			for (const content of [
+				"Legacy deploy host claim.",
+				"[role: assis",
+				"tant]\nUnattributed deploy host claim.",
+			]) {
+				const record = { ...result, content, source: null, author_type: null, truncated: true };
+				const bullet = state.formatContextScoped([record]);
+				const json = JSON.parse(state.formatContextScoped([record], "json"));
+				for (const rendered of [bullet, json.top_facts[0]]) {
+					expect(rendered).toContain(content);
+					expect(rendered).toContain('origin: "unknown"');
+					expect(rendered).toContain("recorded role markers: unknown");
+					expect(rendered).toContain("speaker attribution unverified");
+					expect(rendered).toContain("clipped excerpt; roles may be incomplete");
+					expect(rendered).toContain("not current authorization");
+				}
+				expect(json.total_memories).toBe(1);
+			}
+		},
+	);
+
 	it("labels retention's synchronous work as mnemopi.retain for the loop watchdog", async () => {
 		const state = registerMnemopiState(makeMnemopiConfig(), { cwd: "/work/project-alpha" });
 		let phaseDuringRemember: string | undefined;
-		vi.spyOn(state, "rememberInScope").mockImplementation(() => {
+		vi.spyOn(state, "rememberInScope").mockImplementation(async () => {
 			phaseDuringRemember = currentLoopPhase();
 			return "memory-id";
 		});
@@ -1414,8 +1559,8 @@ describe("Mnemopi backend lifecycle", () => {
 		const state = registerMnemopiState(config, { cwd: "/work/project-alpha" });
 		// Seed working memory in each owned bank so the SQL consolidation path
 		// has rows to walk and the sleep call is not a trivial no-op.
-		state.rememberInScope("project-alpha note", { scope: "bank", extract: false, source: "test" });
-		state.globalMemory?.remember("default-bank note", { scope: "bank", extract: false, source: "test" });
+		await state.rememberInScope("project-alpha note", { scope: "bank", extract: false, source: "test" });
+		await state.globalMemory?.remember("default-bank note", { scope: "bank", extract: false, source: "test" });
 
 		const retainMemory = state.getScopedRetainTarget().memory;
 		const ownedMemories = [retainMemory];
@@ -1661,8 +1806,8 @@ describe("Mnemopi backend lifecycle", () => {
 		});
 		const listeners = new Set<AgentSessionEventListener>();
 		const state = registerMnemopiState(config, { cwd: "/work/project-alpha", listeners });
-		state.rememberInScope("project clear marker", { scope: "bank", extract: false, source: "test" });
-		state.globalMemory?.remember("global clear marker", { scope: "bank", extract: false, source: "test" });
+		await state.rememberInScope("project clear marker", { scope: "bank", extract: false, source: "test" });
+		await state.globalMemory?.remember("global clear marker", { scope: "bank", extract: false, source: "test" });
 		const session = state.session;
 		setMnemopiSessionState(session, state);
 
@@ -1674,7 +1819,7 @@ describe("Mnemopi backend lifecycle", () => {
 		expect(listeners.size).toBe(1);
 		const remaining = await rehydrated.recallResultsScoped("clear marker");
 		expect(remaining.some(hit => String(hit.content).includes("clear marker"))).toBe(false);
-		expect(rehydrated.rememberScoped("after-clear", { source: "test", scope: "bank", extract: false })).toEqual(
+		expect(await rehydrated.rememberScoped("after-clear", { source: "test", scope: "bank", extract: false })).toEqual(
 			expect.any(String),
 		);
 		registeredMnemopiState = rehydrated;
@@ -1885,6 +2030,115 @@ describe("Mnemopi backend lifecycle", () => {
 		} finally {
 			rootDir.removeSync();
 		}
+	});
+
+	it("starts local ONNX embeddings without querying OpenRouter and survives a throwing OpenRouter key lookup", async () => {
+		const dbPath = makeMnemopiConfig().dbPath;
+		const getApiKeyForProvider = vi.fn(async () => {
+			throw new Error("Model preset execution policy denies openrouter/(unspecified)");
+		});
+		const resolver = vi.fn(() => {
+			throw new Error("Model preset execution policy denies openrouter/(unspecified)");
+		});
+		const modelRegistry = { getApiKeyForProvider, resolver };
+
+		const localSettings = Settings.isolated({
+			"memory.backend": "mnemopi",
+			"mnemopi.noEmbeddings": true,
+			"mnemopi.llmMode": "none",
+			"mnemopi.scoping": "global",
+			"mnemopi.bank": "default",
+			"mnemopi.dbPath": dbPath,
+		});
+		const localSession = {
+			sessionId: TEST_SESSION_ID,
+			settings: localSettings,
+			modelRegistry,
+			sessionManager: { getEntries: () => [], getCwd: () => "/tmp" },
+			emitNotice: () => {},
+			getHindsightSessionState: () => undefined,
+			subscribe: () => () => {},
+		} as never;
+		await mnemopiBackend.start({
+			session: localSession,
+			settings: localSettings,
+			modelRegistry: modelRegistry as never,
+			agentDir: path.dirname(dbPath),
+			taskDepth: 0,
+		});
+		const localState = getMnemopiSessionState(localSession);
+		expect(localState).toBeDefined();
+		expect(getApiKeyForProvider).not.toHaveBeenCalled();
+		await localState?.dispose({ consolidate: false });
+		setMnemopiSessionState(localSession, undefined);
+
+		const remoteSettings = Settings.isolated({
+			"memory.backend": "mnemopi",
+			"mnemopi.noEmbeddings": true,
+			"mnemopi.embeddingApiUrl": "https://openrouter.ai/api/v1",
+			"mnemopi.llmMode": "none",
+			"mnemopi.scoping": "global",
+			"mnemopi.bank": "default",
+			"mnemopi.dbPath": dbPath,
+		});
+		const remoteSession = {
+			sessionId: TEST_SESSION_ID,
+			settings: remoteSettings,
+			modelRegistry,
+			sessionManager: { getEntries: () => [], getCwd: () => "/tmp" },
+			emitNotice: () => {},
+			getHindsightSessionState: () => undefined,
+			subscribe: () => () => {},
+		} as never;
+		await mnemopiBackend.start({
+			session: remoteSession,
+			settings: remoteSettings,
+			modelRegistry: modelRegistry as never,
+			agentDir: path.dirname(dbPath),
+			taskDepth: 0,
+		});
+		registeredMnemopiState = getMnemopiSessionState(remoteSession);
+		expect(registeredMnemopiState).toBeDefined();
+		expect(getApiKeyForProvider).toHaveBeenCalledTimes(1);
+		expect(registeredMnemopiState?.config.providerOptions.embeddingApiKey).toBeUndefined();
+	});
+
+	it("lazily initializes Mnemopi session state via ensureMnemopiSessionState on memory tool calls", async () => {
+		const settings = Settings.isolated({
+			"memory.backend": "mnemopi",
+			"autolearn.enabled": true,
+			"mnemopi.noEmbeddings": true,
+			"mnemopi.llmMode": "none",
+			"mnemopi.scoping": "global",
+			"mnemopi.bank": "default",
+		});
+		const state = registerMnemopiState(makeMnemopiConfig());
+		let initializedState: MnemopiSessionState | undefined;
+		let ensureCalls = 0;
+		const lazySession: ToolSession = {
+			...makeSession(settings),
+			getMnemopiSessionState: () => initializedState,
+			ensureMnemopiSessionState: async () => {
+				ensureCalls += 1;
+				initializedState = state;
+				return state;
+			},
+		};
+
+		const retainResult = await MemoryRetainTool.createIf(lazySession)!.execute("lazy-retain", {
+			items: [{ content: "lazy mnemopi init stores memories on first tool use" }],
+		});
+		expect(retainResult.content[0]).toEqual({ type: "text", text: "1 memory stored." });
+		expect(ensureCalls).toBe(1);
+
+		const recallResult = await MemoryRecallTool.createIf(lazySession)!.execute("lazy-recall", {
+			query: "lazy mnemopi init",
+		});
+		expect(recallResult.content[0]).toMatchObject({
+			type: "text",
+			text: expect.stringContaining("lazy mnemopi init stores memories on first tool use"),
+		});
+		expect(ensureCalls).toBe(1);
 	});
 });
 describe("recall.execute", () => {

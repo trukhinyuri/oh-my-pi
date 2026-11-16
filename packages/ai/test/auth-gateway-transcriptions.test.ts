@@ -17,6 +17,15 @@ const UPSTREAM_RESULT = {
 	words: [{ word: "Hello", start: 0, end: 0.4 }],
 	usage: { input_tokens: 8, output_tokens: 3, total_tokens: 11, cost: 0.0025, seconds: 4.25 },
 };
+const MISTRAL_RESULT = {
+	model: "voxtral-mini-transcribe-3-0",
+	text: "Hello from audio.",
+	language: "en",
+	segments: [
+		{ type: "transcription_segment", start: 0, end: 4.25, text: "Hello from audio.", speaker_id: "speaker_0" },
+	],
+	usage: { prompt_tokens: 8, completion_tokens: 3, total_tokens: 11, prompt_audio_seconds: 4.25 },
+};
 
 interface UpstreamRequest {
 	url: string;
@@ -25,6 +34,8 @@ interface UpstreamRequest {
 	responseFormat: string | File | null;
 	language: string | File | null;
 	timestampGranularities: Array<string | File>;
+	nativeTimestampGranularities: Array<string | File>;
+	fields: string[];
 	fileName: string;
 	mimeType: string;
 	audio: Uint8Array;
@@ -64,9 +75,16 @@ async function boot(): Promise<Harness> {
 	const storage = await AuthStorage.create(path.join(dir, "auth.db"));
 	storage.keys.setRuntime("openai", "openai-secret");
 	storage.keys.setRuntime("openrouter", "openrouter-secret");
+	storage.keys.setRuntime("mistral", "mistral-secret");
 	const direct = transcriptionModel("openai", "whisper-1");
 	const routed = transcriptionModel("openrouter", "openai/whisper-large-v3");
 	const local = transcriptionModel("local", "whisper-small", "local-inference", "local://inference");
+	const mistral = transcriptionModel(
+		"mistral",
+		"voxtral-mini-transcribe-3-0",
+		"mistral-transcriptions",
+		"https://api.mistral.ai/v1",
+	);
 	const upstream: UpstreamRequest[] = [];
 	const fetchImpl: FetchImpl = async (input, init) => {
 		if (!(init?.body instanceof FormData)) throw new Error("Expected upstream multipart body");
@@ -79,11 +97,13 @@ async function boot(): Promise<Harness> {
 			responseFormat: init.body.get("response_format"),
 			language: init.body.get("language"),
 			timestampGranularities: init.body.getAll("timestamp_granularities[]"),
+			nativeTimestampGranularities: init.body.getAll("timestamp_granularities"),
+			fields: [...init.body.keys()].sort(),
 			fileName: file.name,
 			mimeType: file.type,
 			audio: new Uint8Array(await file.arrayBuffer()),
 		});
-		return Response.json(UPSTREAM_RESULT);
+		return Response.json(init.body.get("model") === mistral.id ? MISTRAL_RESULT : UPSTREAM_RESULT);
 	};
 	const handle = startAuthGateway({
 		bind: "127.0.0.1:0",
@@ -93,6 +113,7 @@ async function boot(): Promise<Harness> {
 			if (id === direct.id || id === `openai/${direct.id}`) return direct;
 			if (id === routed.id || id === `openrouter/${routed.id}`) return routed;
 			if (id === local.id || id === `local/${local.id}`) return local;
+			if (id === `mistral/${mistral.id}`) return mistral;
 			return undefined;
 		},
 		version: "test",
@@ -245,5 +266,62 @@ describe("auth-gateway POST /v1/audio/transcriptions", () => {
 		});
 		expect(unknown.status).toBe(404);
 		expect(harness.upstream).toHaveLength(0);
+	});
+
+	it("serves Mistral transcription models on the native form and rejects a prompt as a client error", async () => {
+		harness = await boot();
+		const observed: Array<{ provider: string; model: string; usage: { input: number; output: number } }> = [];
+		vi.spyOn(harness.storage.usage, "observe").mockImplementation(entry => observed.push(entry));
+		const form = (prompt?: string) => {
+			const body = new FormData();
+			body.append("model", "mistral/voxtral-mini-transcribe-3-0");
+			body.append("file", new File([AUDIO], "speech.wav", { type: "audio/wav" }));
+			body.append("language", "en");
+			body.append("response_format", "verbose_json");
+			if (prompt !== undefined) body.append("prompt", prompt);
+			return body;
+		};
+		const response = await fetch(`${harness.url}/v1/audio/transcriptions`, {
+			method: "POST",
+			headers: gatewayHeaders(),
+			body: form(),
+		});
+		expect(response.status).toBe(200);
+		expect(await response.json()).toEqual({
+			text: MISTRAL_RESULT.text,
+			language: "en",
+			segments: [{ ...MISTRAL_RESULT.segments[0], speaker: "speaker_0" }],
+			usage: { input_tokens: 8, output_tokens: 3, total_tokens: 11, cost: 0, seconds: 4.25 },
+		});
+		expect(harness.upstream).toHaveLength(1);
+		expect(harness.upstream[0]).toMatchObject({
+			url: "https://api.mistral.ai/v1/audio/transcriptions",
+			authorization: "Bearer mistral-secret",
+			model: "voxtral-mini-transcribe-3-0",
+			responseFormat: null,
+			language: "en",
+			fileName: "speech.wav",
+			fields: ["file", "language", "model", "timestamp_granularities"],
+			timestampGranularities: [],
+			nativeTimestampGranularities: ["segment"],
+		});
+		expect(harness.upstream[0]?.audio).toEqual(AUDIO);
+		expect(observed).toHaveLength(1);
+		expect(observed[0]).toMatchObject({
+			provider: "mistral",
+			model: "voxtral-mini-transcribe-3-0",
+			usage: { input: 8, output: 3 },
+		});
+
+		const prompted = await fetch(`${harness.url}/v1/audio/transcriptions`, {
+			method: "POST",
+			headers: gatewayHeaders(),
+			body: form("Names: Trukhin"),
+		});
+		expect(prompted.status).toBe(400);
+		expect(await prompted.json()).toMatchObject({
+			error: { code: 400, type: "invalid_request_error", message: "mistral-transcriptions does not support prompt" },
+		});
+		expect(harness.upstream).toHaveLength(1);
 	});
 });

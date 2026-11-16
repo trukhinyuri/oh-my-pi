@@ -44,6 +44,7 @@ export class ConflictProtocolHandler implements ProtocolHandler {
 			size: Buffer.byteLength(region.text, "utf-8"),
 			sourcePath: region.absolutePath,
 			sourceStartLine: region.startLine,
+			sourceText: region.sourceText,
 		};
 	}
 

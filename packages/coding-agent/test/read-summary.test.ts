@@ -401,14 +401,14 @@ describe("read summary", () => {
 		// Same bytes requested as TypeScript, then as Python (e.g. a symlink
 		// read through a `.py` lexical path): the second call must not reuse
 		// the cached TypeScript summary.
-		const first = await readSummary.trySummarize(session, fixture, size, undefined, code, fixture);
+		const first = await readSummary.trySummarize(session, fixture, size, undefined, { text: code }, fixture);
 		expect(first?.parsed && first?.elided).toBe(true);
 		const second = await readSummary.trySummarize(
 			session,
 			fixture,
 			size,
 			undefined,
-			code,
+			{ text: code },
 			path.join(tmpDir, "mod.py"),
 		);
 		expect(second).not.toBe(first);

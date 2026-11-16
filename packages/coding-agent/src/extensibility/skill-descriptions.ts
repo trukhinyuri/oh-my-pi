@@ -13,8 +13,10 @@ import {
 	postmortem,
 	prompt,
 } from "@oh-my-pi/pi-utils";
+import { createAuxiliaryRequestPolicy } from "../auto-thinking/completion";
 import type { ModelRegistry } from "../config/model-registry";
 import {
+	formatModelString,
 	resolveConfiguredModelPatterns,
 	resolveProviderModelReference,
 	resolveRoleChain,
@@ -23,6 +25,7 @@ import {
 import type { Settings } from "../config/settings";
 import { CostCapError, type CostGateApi } from "../session/cost-gate";
 import compressDescriptionPrompt from "../prompts/skills/compress-description.md" with { type: "text" };
+import { cfgRetryModelFallback } from "../session/settings";
 import { Semaphore } from "../task/parallel";
 import type { Skill } from "./skills";
 
@@ -40,20 +43,32 @@ const compressionSlots = new Semaphore(4);
 
 /** Background compression through a fast model; the model key scopes cached unusable answers. */
 export interface SkillDescriptionCompressor {
-	/** `provider/id` of the model the next request would use; `undefined` when none is available. */
-	modelKey(): string | undefined;
-	/** @throws on transport failures, missing models or credentials, and non-`stop` completions. */
-	compress(name: string, description: string, request: string): Promise<string>;
+	/**
+	 * `provider/id` of the model the next request would use; `undefined` when none is available.
+	 * @throws when every fast model's accounts are blocked or out of quota.
+	 */
+	modelKey(): string | undefined | Promise<string | undefined>;
+	/**
+	 * Compress with `model`, the key {@link modelKey} returned; picks again when it is omitted or no longer resolves.
+	 * @throws on transport failures, missing models or credentials, and non-`stop` completions.
+	 */
+	compress(name: string, description: string, request: string, model?: string): Promise<string>;
 }
 
 /** A completed request exhausted its output budget, rather than failing in transit. */
 class SkillDescriptionLengthError extends Error {}
 
+/** No request was sent: the credential layer reports every fast model's accounts as blocked or out of quota. */
+class SkillDescriptionModelsBlockedError extends Error {}
+
 /**
  * Resolve the fast role for each background request the way `/models` shows it — configured `smol`,
  * the inherited `default` when `smol` is unset, then the built-in chain — before a configured `tiny`.
- * Never uses the session's foreground model. `getCostGate` returns the session tree's gate per request,
- * following it across new sessions and switches; each provider attempt is admitted and metered there.
+ * A model whose stored accounts the credential layer reports as depleted (blocked, as after a usage-limit
+ * reply, or spent per their usage report) is skipped for the next one until the block or quota window
+ * ends; with `retry.modelFallback` off only the first model is used. Never uses the session's
+ * foreground model. `getCostGate` returns the session tree's gate per request, following it across new
+ * sessions and switches; each provider attempt is admitted and metered there.
  */
 export function createSkillDescriptionCompressor(
 	registry: ModelRegistry,
@@ -64,7 +79,7 @@ export function createSkillDescriptionCompressor(
 		getCostGate?: () => CostGateApi | undefined;
 	} = {},
 ): SkillDescriptionCompressor {
-	const select = (): Model<Api> | undefined => {
+	const exactCandidate = (): Model<Api> | undefined => {
 		// The first exact provider/id match wins before every other matching phase.
 		// Resolve only that provider when possible: rendering uncached skill hints
 		// must not expand unrelated account catalogs for every background request.
@@ -85,19 +100,67 @@ export function createSkillDescriptionCompressor(
 				if (exact) return exact;
 			}
 		}
+	};
+	const candidates = (): Model<Api>[] => {
 		const available = registry.getAvailable();
-		return (
-			resolveRoleChain("smol", settings, available)[0]?.model ??
-			resolveRoleSelection(["tiny"], settings, available)?.model
-		);
+		const models = resolveRoleChain("smol", settings, available).map(candidate => candidate.model);
+		const tiny = resolveRoleSelection(["tiny"], settings, available)?.model;
+		if (tiny && !models.some(model => formatModelString(model) === formatModelString(tiny))) models.push(tiny);
+		return cfgRetryModelFallback.get(settings) === false ? models.slice(0, 1) : models;
+	};
+	// The pool check the session runs before it falls back to another model; unknown usage fails open.
+	const isDepleted = async (model: Model<Api>): Promise<boolean> => {
+		try {
+			const health = await registry.authStorage.health.model(model.provider, {
+				modelId: model.id,
+				baseUrl: model.baseUrl,
+				sessionId: options.sessionId,
+				reserveFraction: 0,
+			});
+			return health.state === "depleted";
+		} catch (error) {
+			logger.debug("Skill description model usage check failed", {
+				model: formatModelString(model),
+				error: String(error),
+			});
+			return false;
+		}
+	};
+	const select = async (): Promise<Model<Api> | undefined> => {
+		const exact = exactCandidate();
+		if (exact) {
+			if (!(await isDepleted(exact))) return exact;
+			if (cfgRetryModelFallback.get(settings) === false) {
+				throw new SkillDescriptionModelsBlockedError(
+					`Every fast model's accounts are blocked or out of quota: ${formatModelString(exact)}`,
+				);
+			}
+		}
+		const exactKey = exact ? formatModelString(exact) : undefined;
+		const models = candidates();
+		for (const model of models) {
+			if (exactKey !== undefined && formatModelString(model) === exactKey) continue;
+			if (!(await isDepleted(model))) return model;
+		}
+		if (models.length > 0) {
+			throw new SkillDescriptionModelsBlockedError(
+				`Every fast model's accounts are blocked or out of quota: ${models.map(formatModelString).join(", ")}`,
+			);
+		}
+		return undefined;
+	};
+	const findCandidate = (selected: string): Model<Api> | undefined => {
+		const exact = exactCandidate();
+		if (exact && formatModelString(exact) === selected) return exact;
+		return candidates().find(candidate => formatModelString(candidate) === selected);
 	};
 	return {
-		modelKey() {
-			const model = select();
-			return model ? `${model.provider}/${model.id}` : undefined;
+		async modelKey() {
+			const model = await select();
+			return model ? formatModelString(model) : undefined;
 		},
-		async compress(_name, _description, request) {
-			const model = select();
+		async compress(_name, _description, request, selected) {
+			const model = (selected === undefined ? undefined : findCandidate(selected)) ?? (await select());
 			if (!model) throw new Error("No smol or tiny model available");
 			const apiKey = await registry.getApiKey(model, options.sessionId);
 			if (!apiKey) throw new Error(`No credential for ${model.provider}/${model.id}`);
@@ -113,24 +176,34 @@ export function createSkillDescriptionCompressor(
 				refused.abort(error);
 				throw error;
 			};
+			// The request runs under the role it was drawn from: the smol chain, or the appended tiny model.
+			const key = formatModelString(model);
+			const inSmol = resolveRoleChain("smol", settings, registry.getAvailable()).some(
+				candidate => formatModelString(candidate.model) === key,
+			);
+			const prepare = createAuxiliaryRequestPolicy({
+				registry,
+				settings,
+				role: inSmol ? "smol" : "tiny",
+				effort: "clamp",
+			});
+			const context = { messages: [{ role: "user" as const, content: request, timestamp: Date.now() }] };
 			let response: AssistantMessage;
 			try {
+				const requestOptions = await prepare(model, context, {
+					apiKey: registry.resolver(model, options.sessionId),
+					sessionId: options.sessionId,
+					maxTokens: 1024,
+					disableReasoning: true,
+					temperature: 0,
+					signal: AbortSignal.any([AbortSignal.timeout(30_000), refused.signal]),
+					beforeDispatch: gate ? refuseAttempt : undefined,
+					fetch: gate ? transportFetch(model, undefined, refuseAttempt) : undefined,
+				});
 				response = await instrumentedCompleteSimple(
 					model,
-					{
-						messages: [{ role: "user", content: request, timestamp: Date.now() }],
-					},
-					{
-						apiKey: registry.resolver(model, options.sessionId),
-						sessionId: options.sessionId,
-						maxTokens: 1024,
-						disableReasoning: true,
-						temperature: 0,
-						signal: AbortSignal.any([AbortSignal.timeout(30_000), refused.signal]),
-						beforeDispatch: gate ? refuseAttempt : undefined,
-						fetch: gate ? transportFetch(model, undefined, refuseAttempt) : undefined,
-						onAttempt: message => gate?.record(message.usage.cost.total),
-					},
+					context,
+					{ ...requestOptions, onAttempt: message => gate?.record(message.usage.cost.total) },
 					{ telemetry: options.getTelemetry?.(), oneshotKind: "skill_description" },
 				);
 			} catch (error) {
@@ -387,6 +460,7 @@ export class SkillDescriptionStore {
 export class SkillDescriptionCatalog {
 	readonly #store: SkillDescriptionStore | undefined;
 	readonly #compress?: SkillDescriptionCompressor;
+	readonly #fullDescriptions: boolean;
 	readonly #snapshot = new Map<string, string>();
 	/** Misses rendered before {@link startCompression}; `undefined` once compression runs. */
 	#deferred: Map<string, Skill> | undefined;
@@ -401,15 +475,20 @@ export class SkillDescriptionCatalog {
 			store?: SkillDescriptionStore;
 			compress?: SkillDescriptionCompressor;
 			deferCompression?: boolean;
+			fullDescriptions?: boolean;
 		} = {},
 	) {
-		this.#store = options.store ?? sharedSkillDescriptionStore();
+		this.#fullDescriptions = options.fullDescriptions === true;
+		this.#store = this.#fullDescriptions ? undefined : (options.store ?? sharedSkillDescriptionStore());
 		this.#compress = options.compress;
-		if (options.deferCompression) this.#deferred = new Map();
+		if (!this.#fullDescriptions && options.deferCompression) this.#deferred = new Map();
 	}
 
 	/** Read the session's frozen prompt hints without starting new model work. */
 	snapshot(skills: readonly Skill[]): Array<Skill & { description: string }> {
+		if (this.#fullDescriptions) {
+			return skills.map(skill => ({ ...skill, description: skill.description.replace(/\s+/g, " ").trim() }));
+		}
 		return skills.map(skill => ({
 			...skill,
 			description: this.#snapshot.get(keyFor(skill)) ?? previewSkillDescription(skill.description),
@@ -417,6 +496,7 @@ export class SkillDescriptionCatalog {
 	}
 
 	render(skills: readonly Skill[]): Array<Skill & { description: string }> {
+		if (this.#fullDescriptions) return this.snapshot(skills);
 		if (skills.length === 0) return [];
 		const store = this.#store;
 		const misses = new Map<string, Skill>();
@@ -503,7 +583,9 @@ async function compressSkill(
 			if (store.isClosing) return;
 			// Unusable answers are remembered per model: that model is not asked again, a newly selected one is.
 			// Re-resolved because the role can change while this job waits behind running requests.
-			const model = compressor.modelKey();
+			const model = await compressor.modelKey();
+			// Picking the model may wait on a usage check; closing may have begun meanwhile.
+			if (store.isClosing) return;
 			const unusable = model === undefined ? undefined : unusableKey(key, model);
 			if (unusable !== undefined && store.get(unusable) !== undefined) return;
 			const request = prompt.render(compressDescriptionPrompt, {
@@ -512,7 +594,7 @@ async function compressSkill(
 			});
 			let result: string | null = null;
 			try {
-				result = validCompression(await compressor.compress(skill.name, skill.description, request));
+				result = validCompression(await compressor.compress(skill.name, skill.description, request, model));
 			} catch (error) {
 				if (!(error instanceof SkillDescriptionLengthError)) throw error;
 			}
@@ -530,6 +612,11 @@ async function compressSkill(
 			compressionSlots.release();
 		}
 	} catch (error) {
-		logger.warn("Skill description compression failed", { skill: skill.name, error: String(error) });
+		if (error instanceof SkillDescriptionModelsBlockedError) {
+			// Nothing was sent; a later session asks again once a fast model's block or quota window ends.
+			logger.debug("Skill description compression skipped", { skill: skill.name, reason: error.message });
+		} else {
+			logger.warn("Skill description compression failed", { skill: skill.name, error: String(error) });
+		}
 	}
 }

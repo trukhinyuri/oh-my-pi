@@ -37,12 +37,15 @@ import {
 	validateAgentToolArguments,
 } from "@oh-my-pi/pi-agent-core";
 import { type Tool as AiTool, jsonSchemaToTypeScript, toolWireSchema } from "@oh-my-pi/pi-ai";
+import { sanitizeToolErrorDetails } from "@oh-my-pi/pi-ai/utils/http-inspector";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { schemaDeclaresIntentField } from "../utils/tool-schema";
 import { resolveToolWireName } from "../utils/tool-wire-name";
 import { stripXdUrlPrefix, XD_URL_PREFIX } from "@oh-my-pi/pi-tui/tools/xd-url";
 import { truncateHeadBytes } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { resolveToolTier, type ToolTier } from "./approval";
 import type { Tool, ToolSession } from "./index";
+import { inspectToolBlocker } from "./blocker";
 import { renderError, ToolAbortError } from "./tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 
@@ -450,8 +453,10 @@ export async function dispatchXdevTool(
 	context?: AgentToolContext,
 ): Promise<{ result: AgentToolResult<unknown>; xdev: XdevDispatch }> {
 	let xdev: XdevDispatch = { tool: name, mode: "execute" };
+	let canonicalName = name;
 	try {
 		const canonical = resolveRequiredXdevTool(state, name);
+		canonicalName = canonical.name;
 
 		if (HELP_CONTENT_RE.test(content)) {
 			return {
@@ -496,6 +501,16 @@ export async function dispatchXdevTool(
 				}
 			: undefined;
 		const result = await executable.execute(toolCallId, validated as never, signal, innerOnUpdate, executionContext);
+		const blocker = inspectToolBlocker({
+			toolName: canonical.name,
+			isError: result.isError === true || (isRecord(result.details) && result.details.isError === true),
+			text: result.content
+				.filter(block => block.type === "text")
+				.map(block => block.text)
+				.join("\n"),
+			details: result.details,
+		});
+		if (blocker) result.details = { ...(isRecord(result.details) ? result.details : {}), blocker };
 		return { result, xdev: { ...xdev, inner: result.details } };
 	} catch (error) {
 		if (
@@ -505,12 +520,16 @@ export async function dispatchXdevTool(
 		) {
 			throw error;
 		}
+		const blocker = inspectToolBlocker({ toolName: canonicalName, isError: true, error });
+		const inner = isRecord(error) && isRecord(error.details) ? sanitizeToolErrorDetails(error.details) : undefined;
+		const details = blocker ? { ...(isRecord(inner) ? inner : {}), blocker } : inner;
 		return {
 			result: {
 				content: [{ type: "text", text: renderError(error) }],
 				isError: true,
+				...(details !== undefined ? { details } : {}),
 			},
-			xdev,
+			xdev: { ...xdev, ...(details !== undefined ? { inner: details } : {}) },
 		};
 	}
 }

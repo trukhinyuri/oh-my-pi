@@ -69,7 +69,7 @@ pub(crate) trait Sink: Send + Sync + 'static {
 	/// One worker's state, kept across the directories it settles (buffers,
 	/// scanners).
 	type State: Send + 'static;
-	/// Kept entries are stored, so every entry path goes to the arena.
+	/// Kept entry paths are stored in the arena after visiting.
 	const COLLECTS: bool;
 	/// Batches carry the directory they were listed from, when the walk may
 	/// keep handles open, so consumers can open files relative to it.
@@ -773,6 +773,9 @@ impl<K: Sink> Ctx<K> {
 	/// halted. Unreadable directories are reported.
 	async fn chain(&self, st: &mut Scratch<K::State>, mut job: Job) {
 		loop {
+			// Native listings may complete synchronously, so explicitly let other
+			// tasks (including cancellation timers) run between directories.
+			tokio::task::coop::consume_budget().await;
 			if self.shared.halted() {
 				break;
 			}
@@ -958,7 +961,11 @@ impl<K: Sink> Ctx<K> {
 		}
 		let mut collected = 0usize;
 		let mut held: Option<Arc<Held>> = None;
-		for record in listing.records() {
+		for (index, record) in listing.records().iter().enumerate() {
+			// Bound synchronous work even when a single listing is very large.
+			if index % 256 == 0 {
+				tokio::task::coop::consume_budget().await;
+			}
 			if self.shared.halted() {
 				break;
 			}
@@ -977,7 +984,7 @@ impl<K: Sink> Ctx<K> {
 				mtime = Some(info.stamp.mtime);
 			}
 			let is_dir = file_type == FileType::Dir;
-			let kept = (K::COLLECTS || (is_dir && descend)).then(|| {
+			let kept = (is_dir && descend).then(|| {
 				if rel.is_empty() {
 					arena.push(&[name])
 				} else {
@@ -1011,9 +1018,8 @@ impl<K: Sink> Ctx<K> {
 				Action::SkipDir => continue,
 				Action::Skip => {},
 				Action::Continue => {
-					if K::COLLECTS
-						&& let Some(bytes) = kept
-					{
+					if K::COLLECTS {
+						let bytes = kept.unwrap_or_else(|| arena.push(&[path]));
 						let stored = Stored {
 							path: bytes,
 							file_type: entry.file_type,

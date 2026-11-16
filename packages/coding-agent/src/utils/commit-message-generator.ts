@@ -4,10 +4,11 @@
  */
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
-import { completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 
+import { createPolicyCompletion } from "../auto-thinking/completion";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
@@ -16,13 +17,13 @@ import commitSystemPrompt from "../prompts/system/commit-message-system.md" with
 import { concreteThinkingLevel, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
 
 const COMMIT_SYSTEM_PROMPT = prompt.render(commitSystemPrompt);
-const MAX_DIFF_CHARS = 4000;
+const MAX_DIFF_CHARS = 32000;
 // Cover the "backend ignores `disableReasoning`" case unconditionally: the
 // static `model.reasoning` catalog flag can't distinguish a thinking model
 // declared `reasoning: false` (e.g. Qwen3 served locally via llama.cpp) from
 // one that never emits thinking. `maxTokens` is a hard cap — non-thinking
 // completions still return in a handful of tokens (issue #4355).
-const COMMIT_MAX_TOKENS = 1024;
+const COMMIT_MAX_TOKENS = 8192;
 
 /** File patterns that should be excluded from commit message generation diffs. */
 const NOISE_SUFFIXES = [".lock", ".lockb", "-lock.json", "-lock.yaml"];
@@ -111,9 +112,10 @@ export async function generateCommitMessage(
 
 		try {
 			const maxTokens = COMMIT_MAX_TOKENS;
+			const complete = createPolicyCompletion({ registry, settings, role: "smol" });
 			const response = await retryTransientCompletion(
 				() =>
-					completeSimple(
+					complete(
 						candidate.model,
 						{
 							systemPrompt: [COMMIT_SYSTEM_PROMPT],

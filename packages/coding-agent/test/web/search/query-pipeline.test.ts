@@ -13,6 +13,8 @@ import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/provider
 import * as provider from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchProviderId, SearchResponse, SearchSource } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
+import { updateModelPresetExecution } from "@oh-my-pi/pi-coding-agent/config/model-preset-execution";
+import { xaiModelChain } from "@oh-my-pi/pi-coding-agent/web/search/providers/xai";
 
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 
@@ -97,6 +99,41 @@ describe("web search directive pipeline", () => {
 
 		expect(result.details.response.provider).toBe(expectedProvider);
 	});
+
+	it.each(["tern site:x.com", "from:jack tern"])(
+		"keeps strict-free search inside its session policy after X expansion: %s",
+		async query => {
+			// Global settings deliberately disagree: this request must use the local session's public role.
+			const context = await stubRoleProvider("brave", async () => ({ provider: "brave", sources: SOURCES }));
+			context.authStorage.keys.setRuntime("xai", "test-xai-key");
+			const sessionSettings = Settings.isolated({ modelRoles: { web: "web/public" } });
+			updateModelPresetExecution(sessionSettings, {
+				policy: { allowedModels: ["web/public"], vettedFreeModels: ["web/public"], freeOnly: true },
+				fallbackChains: { web: [] },
+			});
+			expect(xaiModelChain(context.modelRegistry, sessionSettings).length).toBeGreaterThan(0);
+			const grounded = vi
+				.spyOn(provider, "getGroundedSearchProvider")
+				.mockRejectedValue(new Error("Forbidden hosted provider construction"));
+			context.getProvider.mockImplementation(async id => {
+				expect(id).toBe("public");
+				return {
+					id: "public",
+					label: "Public",
+					isAvailable: () => true,
+					isExplicitlyAvailable: () => true,
+					search: async () => ({
+						provider: "public",
+						sources: [{ title: "Post", url: "https://x.com/jack/status/20" }],
+					}),
+				};
+			});
+			const result = await runSearchQuery({ query }, { ...context, settings: sessionSettings });
+			expect(result.details.response.provider).toBe("public");
+			expect(context.getProvider).toHaveBeenCalledWith("public");
+			expect(grounded).not.toHaveBeenCalled();
+		},
+	);
 
 	it.each<[string, SearchQueryParams, SearchProviderId]>([
 		[

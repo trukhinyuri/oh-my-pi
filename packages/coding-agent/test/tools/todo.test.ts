@@ -229,6 +229,66 @@ describe("TodoTool operations", () => {
 		expect(statuses(quoted.details?.phases)).toEqual(["completed", "completed", "completed", "abandoned"]);
 	});
 
+	it("resolves a task referenced with ASCII arrows, without its critical marker, or with other spacing/case", async () => {
+		const tool = new TodoTool(createSession());
+		await tool.execute("call-1", {
+			op: "init",
+			list: [
+				{
+					phase: "Work",
+					items: [
+						"◆ Collect requirements → registry with sources",
+						"Compare with market → matrix with primary sources",
+						"Design install — gates with tests",
+					],
+				},
+			],
+		});
+		const statuses = (phases: TodoPhase[] | undefined) => phases?.[0]?.tasks.map(task => task.status);
+
+		// Recorded failure (stats.db, 10–15.11): 200 of 216 todo "not found" errors were `->` vs `→`.
+		const arrow = await tool.execute("call-2", { op: "done", task: "Collect requirements -> registry with sources" });
+		expect(arrow.isError).not.toBe(true);
+		expect(statuses(arrow.details?.phases)).toEqual(["completed", "in_progress", "pending"]);
+
+		const marker = await tool.execute("call-3", {
+			op: "done",
+			task: "compare with  market -> matrix with primary sources",
+		});
+		expect(marker.isError).not.toBe(true);
+		expect(statuses(marker.details?.phases)).toEqual(["completed", "completed", "in_progress"]);
+
+		const dash = await tool.execute("call-4", { op: "drop", task: "◆ Design install - gates with tests" });
+		expect(dash.isError).not.toBe(true);
+		expect(statuses(dash.details?.phases)).toEqual(["completed", "completed", "abandoned"]);
+
+		// The stored text is unchanged.
+		expect(dash.details?.phases[0]?.tasks.map(task => task.content)).toEqual([
+			"◆ Collect requirements → registry with sources",
+			"Compare with market → matrix with primary sources",
+			"Design install — gates with tests",
+		]);
+	});
+
+	it("keeps an ambiguous normalized task reference as not found", async () => {
+		const tool = new TodoTool(createSession());
+		await tool.execute("call-1", {
+			op: "init",
+			list: [
+				{ phase: "A", items: ["◆ Ship it → tests green"] },
+				{ phase: "B", items: ["Ship it -> tests green"] },
+			],
+		});
+		const ambiguous = await tool.execute("call-2", { op: "done", task: "ship it → TESTS green" });
+		expect(ambiguous.isError).toBe(true);
+		const text = ambiguous.content.find(part => part.type === "text");
+		expect(text?.type === "text" && text.text).toContain("not found");
+		// Exact text still wins over the normalized fallback.
+		const exact = await tool.execute("call-3", { op: "done", task: "Ship it -> tests green" });
+		expect(exact.isError).not.toBe(true);
+		expect(exact.details?.phases.map(phase => phase.tasks[0]?.status)).toEqual(["in_progress", "completed"]);
+	});
+
 	it("rejects a task array with a missing entry, or more than one task to start, without changing state", async () => {
 		const tool = new TodoTool(createSession());
 		await tool.execute("call-1", { op: "init", list: [{ phase: "A", items: ["a1", "a2", "a3"] }] });

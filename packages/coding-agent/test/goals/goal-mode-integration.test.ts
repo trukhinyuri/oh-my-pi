@@ -7,6 +7,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { GoalTool } from "@oh-my-pi/pi-coding-agent/goals/tools/goal-tool";
+import { cfgGoalRequireChecks, cfgGoalVerifier, cfgGoalUserAcceptance } from "@oh-my-pi/pi-coding-agent/goals/settings";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -192,14 +193,84 @@ describe("InteractiveMode goal mode integration", () => {
 		expect(harness.session.getGoalModeState()?.goal.status).toBe("active");
 	});
 
-	it("never submits a startup objective when plan mode blocks goal activation", async () => {
+	it("composes a CLI goal with multitask mode entered by multitask.defaultOnStartup", async () => {
+		const prompt = vi.spyOn(harness.session, "prompt").mockResolvedValue(true);
+		await harness.mode.handleMultitaskModeCommand("on");
+		expect(harness.mode.multitaskModeEnabled).toBe(true);
+
+		await harness.mode.startGoalAtStartup("Inspect the importer");
+
+		expect(harness.mode.multitaskModeEnabled).toBe(true);
+		expect(harness.mode.goalModeEnabled).toBe(true);
+		expect(harness.session.getGoalModeState()?.goal.status).toBe("active");
+		expect(prompt).toHaveBeenCalledWith("Inspect the importer", { streamingBehavior: "steer" });
+	});
+
+	it("freezes scripts relative to the AgentSession cwd when the user starts a goal", async () => {
+		await Bun.write(harness.tempDir.join("verify.sh"), "test -s output\n");
+		await harness.mode.handleGoalModeCommand("Ship\n```acceptance\nbash verify.sh\n```");
+		expect(harness.session.getGoalModeState()?.goal.acceptance).toMatchObject({
+			source: "objective",
+			checks: ["bash verify.sh"],
+			scriptHashes: { "verify.sh": new Bun.CryptoHasher("sha256").update("test -s output\n").digest("hex") },
+		});
+	});
+
+	it("manages and displays acceptance checks while active and paused", async () => {
+		await Bun.write(harness.tempDir.join("verify.sh"), "test -s output\n");
+		await harness.mode.handleGoalModeCommand("Ship");
+		const status = vi.spyOn(harness.mode, "showStatus");
+		const error = vi.spyOn(harness.mode, "showError");
+		vi.spyOn(harness.mode, "showHookEditor").mockResolvedValue("bash verify.sh");
+		vi.spyOn(harness.mode, "showHookConfirm").mockResolvedValue(true);
+		await harness.mode.handleGoalModeCommand("checks set");
+		await harness.mode.handleGoalModeCommand("checks add test -f output");
+		expect(harness.session.getGoalModeState()?.goal.acceptance?.checks).toEqual(["bash verify.sh", "test -f output"]);
+		await harness.mode.handleGoalModeCommand("show");
+		expect(status.mock.calls.at(-1)?.[0]).toContain("bash verify.sh");
+		const before = harness.session.getGoalModeState()?.goal.acceptance?.scriptHashes["verify.sh"];
+		await Bun.write(harness.tempDir.join("verify.sh"), "test -e output\n");
+		await harness.mode.handleGoalModeCommand("pause");
+		await harness.mode.handleGoalModeCommand("checks refreeze");
+		expect(harness.session.getGoalModeState()?.goal.acceptance?.scriptHashes["verify.sh"]).not.toBe(before);
+		await harness.mode.handleGoalModeCommand("checks add true");
+		expect(error).toHaveBeenCalled();
+		expect(harness.session.getGoalModeState()?.goal.acceptance?.checks).toEqual(["bash verify.sh", "test -f output"]);
+		await harness.mode.handleGoalModeCommand("checks clear");
+		expect(harness.session.getGoalModeState()?.goal.acceptance).toBeUndefined();
+		await harness.mode.handleGoalModeCommand("checks");
+		expect(status.mock.calls.at(-1)?.[0]).toContain("No acceptance checks registered.");
+	});
+
+	it("lists only hashed scripts for mixed checks without claiming whole-check tamper protection", async () => {
+		await Bun.write(harness.tempDir.join("verify.sh"), "test -s output\n");
+		await Bun.write(harness.tempDir.join("nested.sh"), "test -s nested-output\n");
+		await harness.mode.handleGoalModeCommand("Ship");
+		await harness.mode.handleGoalModeCommand(
+			"checks add bash verify.sh && bash -c './nested.sh && test -f nested-output' && bun test x",
+		);
+		await harness.mode.handleGoalModeCommand("checks add bun test y");
+		const status = vi.spyOn(harness.mode, "showStatus");
+		await harness.mode.handleGoalModeCommand("checks");
+		const displayed = status.mock.calls.at(-1)?.[0] ?? "";
+		const [mixed, indirect] = displayed.split("\n- ").slice(1);
+		expect(mixed).toContain("tamper protection: only the listed scripts");
+		expect(mixed).toContain("  verify.sh:");
+		expect(mixed).not.toContain("  nested.sh:");
+		expect(indirect).toContain("tamper protection: none");
+		expect(displayed).not.toContain("protected");
+	});
+
+	it("creates a suspended goal without submitting a startup turn while plan mode is active", async () => {
 		harness.mode.planModeEnabled = true;
 		const prompt = vi.spyOn(harness.session, "prompt").mockResolvedValue(true);
 
 		await harness.mode.startGoalAtStartup("Inspect the importer");
 
 		expect(harness.mode.goalModeEnabled).toBe(false);
-		expect(harness.session.getGoalModeState()).toBeUndefined();
+		expect(harness.mode.goalModeSuspended).toBe(true);
+		expect(harness.session.getGoalModeState()?.enabled).toBe(false);
+		expect(harness.session.getGoalModeState()?.goal.objective).toBe("Inspect the importer");
 		expect(prompt).not.toHaveBeenCalled();
 	});
 
@@ -609,24 +680,71 @@ describe("InteractiveMode goal mode integration", () => {
 		await fourthWaiter.inputPromise;
 	});
 
-	it("refuses /goal while plan mode is active", async () => {
-		const showWarning = vi.spyOn(harness.mode, "showWarning");
-		harness.mode.planModeEnabled = true;
+	it("creates a suspended goal while plan mode is active and activates it on plan exit", async () => {
+		await harness.mode.handlePlanModeCommand();
+		expect(harness.mode.planModeEnabled).toBe(true);
 
 		await harness.mode.handleGoalModeCommand("Ship the release");
 
-		expect(showWarning).toHaveBeenCalledWith("Exit plan mode first.");
-		expect(harness.session.getGoalModeState()).toBeUndefined();
+		expect(harness.mode.goalModeSuspended).toBe(true);
+		expect(harness.mode.goalModeEnabled).toBe(false);
+		expect(harness.session.getGoalModeState()?.enabled).toBe(false);
+		expect(harness.session.getGoalModeState()?.goal.objective).toBe("Ship the release");
+
+		await harness.mode.handlePlanModeCommand();
+		expect(harness.mode.planModeEnabled).toBe(false);
+		expect(harness.mode.goalModeSuspended).toBe(false);
+		expect(harness.mode.goalModeEnabled).toBe(true);
+		expect(harness.session.getGoalModeState()?.enabled).toBe(true);
 	});
 
-	it("refuses /plan while goal mode is active", async () => {
+	it("suspends an active goal while /plan is entered, allows /goal drop while suspended, and resumes when /plan exits", async () => {
 		await harness.mode.handleGoalModeCommand("Ship the release");
-		const showWarning = vi.spyOn(harness.mode, "showWarning");
+		expect(harness.mode.goalModeEnabled).toBe(true);
 
 		await harness.mode.handlePlanModeCommand();
 
-		expect(showWarning).toHaveBeenCalledWith("Exit goal mode first.");
+		expect(harness.mode.planModeEnabled).toBe(true);
+		expect(harness.mode.goalModeSuspended).toBe(true);
+		expect(harness.mode.goalModeEnabled).toBe(false);
+		expect(harness.session.getGoalModeState()?.enabled).toBe(false);
+
+		await harness.mode.handlePlanModeCommand();
 		expect(harness.mode.planModeEnabled).toBe(false);
+		expect(harness.mode.goalModeSuspended).toBe(false);
+		expect(harness.mode.goalModeEnabled).toBe(true);
+		expect(harness.session.getGoalModeState()?.enabled).toBe(true);
+
+		// Complete paused -> none (3rd /plan), then re-enter active /plan (4th /plan) so goal suspends again!
+		await harness.mode.handlePlanModeCommand();
+		expect(harness.mode.planModePaused).toBe(false);
+		await harness.mode.handlePlanModeCommand();
+		expect(harness.mode.planModeEnabled).toBe(true);
+		expect(harness.mode.goalModeSuspended).toBe(true);
+		vi.spyOn(harness.mode, "showHookConfirm").mockResolvedValue(true);
+		await harness.mode.handleGoalModeCommand("drop");
+		expect(harness.mode.goalModeSuspended).toBe(false);
+		expect(harness.session.getGoalModeState()).toBeUndefined();
+	});
+
+	it("starts /goal active and fires automatic continuation when plan mode was exited into paused state", async () => {
+		await harness.mode.handlePlanModeCommand();
+		expect(harness.mode.planModeEnabled).toBe(true);
+		// Second /plan exits active plan mode into paused plan (`planModePaused === true, planModeEnabled === false`).
+		await harness.mode.handlePlanModeCommand();
+		expect(harness.mode.planModeEnabled).toBe(false);
+		expect(harness.mode.planModePaused).toBe(true);
+
+		await harness.mode.handleGoalModeCommand("Ship after paused plan");
+		expect(harness.mode.goalModeSuspended).toBe(false);
+		expect(harness.mode.goalModeEnabled).toBe(true);
+		expect(harness.session.getGoalModeState()?.enabled).toBe(true);
+
+		vi.useFakeTimers();
+		const waiter = await armInputWaiter(harness.mode);
+		vi.advanceTimersByTime(850);
+		await waiter.inputPromise;
+		expect(waiter.getResolvedInput()?.text).toContain("Ship after paused plan");
 	});
 
 	it("rejects a new /goal objective while paused", async () => {
@@ -700,7 +818,11 @@ describe("InteractiveMode goal mode integration", () => {
 	});
 
 	it("returns the completion report from the goal tool and exits goal mode before the next turn rebuild", async () => {
+		cfgGoalRequireChecks.set(harness.settings, true);
+		cfgGoalVerifier.set(harness.settings, "off");
+		cfgGoalUserAcceptance.set(harness.settings, "off");
 		await harness.mode.handleGoalModeCommand("Ship the release");
+		await harness.mode.handleGoalModeCommand("checks add test -d .");
 		await harness.mode.handleGoalModeCommand("budget 50");
 		const appendCustomEntry = vi.spyOn(harness.session.sessionManager, "appendCustomEntry");
 		const goalTool = (await createTools(harness.toolSession, harness.session.getActiveToolNames())).find(
@@ -710,7 +832,7 @@ describe("InteractiveMode goal mode integration", () => {
 			throw new Error("Expected goal tool to be active");
 		}
 
-		const result = await goalTool.execute("call-1", { op: "complete" });
+		const result = await goalTool.execute("call-1", { op: "complete", evidence: "Release verified." });
 		const completionText = JSON.stringify(result.content);
 
 		expect(result.details?.completionBudgetReport).toBe(
@@ -741,6 +863,11 @@ describe("InteractiveMode goal mode integration", () => {
 				objective: "Ship the release",
 				tokenBudget: 50,
 				tokensUsed: 0,
+				acceptance: expect.objectContaining({ source: "user", checks: ["test -d ."] }),
+				completion: expect.objectContaining({
+					outcome: "complete",
+					checks: [expect.objectContaining({ exitCode: 0 })],
+				}),
 			}),
 		);
 

@@ -1259,6 +1259,16 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
+	listCachePrefix(prefix: string, minExpiresAtSec: number): Array<{ key: string; value: string }> {
+		const nowSec = Math.floor(Date.now() / 1000);
+		const rows: Array<{ key: string; value: string }> = [];
+		for (const [key, entry] of this.#cache) {
+			if (!key.startsWith(prefix) || entry.expiresAtSec < minExpiresAtSec || entry.expiresAtSec <= nowSec) continue;
+			rows.push({ key, value: entry.value });
+		}
+		return rows;
+	}
+
 	cleanExpiredCache(): void {
 		const nowSec = Math.floor(Date.now() / 1000);
 		for (const [key, entry] of this.#cache) {

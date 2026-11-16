@@ -1,3 +1,30 @@
+import {
+	appendTeleprompterUtterance,
+	evaluateDraftConcernAllSides,
+	fastTranslateInstant,
+	formatTeleprompterWidgetLines,
+	getSessionPriorityStatus,
+	getTeleprompterState,
+	getTranslateModeState,
+	leaderCommand,
+	loadCoordinatorProfile,
+	loadLiveCoordinatorSnapshot,
+	normalizeSessionPriorityTier,
+	PRIORITY_TIER_SPECS,
+	parseAndExecuteTranslateCommand,
+	resolveRecipientLengthCeiling,
+	runCoordinatorSlashCommand,
+	runCoordinatorTuiPipeline,
+	setPendingTranslateGhostSuggestion,
+	setSessionPriority,
+	setTeleprompterState,
+	SUPPORTED_TRANSLATE_LANGUAGES,
+} from "../coordinator-mode";
+import { buildUserSkillInvocationPrompt } from "../extensibility/skills";
+import { SKILL_PROMPT_MESSAGE_TYPE } from "../session/messages";
+
+let cachedCoordAutocompleteDesc = "";
+let cachedCoordAutocompleteAtMs = 0;
 import { clearSubmittedText, runWithDetachedDraft } from "./helpers/draft";
 import * as path from "node:path";
 import { AgentBusyError } from "@oh-my-pi/pi-agent-core";
@@ -10,11 +37,14 @@ import {
 	type ResolveCliModelResult,
 } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
+import { overlayAdmission } from "../modes/mode-composition";
 import {
 	applyModelPreset,
 	deleteModelPreset,
 	formatModelPresetSwitch,
 	getModelPresetNames,
+	getModelPreset,
+	modelPresetReadback,
 	isCleanModelPresetSwitch,
 	isValidModelPresetName,
 	modelPresetSavedMessage,
@@ -29,7 +59,6 @@ import type { AgentSession } from "../session/agent-session";
 import { CLI_THINKING_LEVELS, getConfiguredThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
 import { commandConsumed, errorMessage, usage } from "./helpers/parse";
-import { handleSecurityCommand } from "./helpers/security";
 import type { SlashCommandSpec } from "./types";
 
 import {
@@ -44,11 +73,59 @@ import { cfgPrewalkFrom, cfgPrewalkInto, cfgSkillful } from "../session/settings
 import { formatSlowModeResetClock } from "../session/anthropic-slow-mode";
 import { cfgExtendedContext } from "../session/context-settings";
 import { cfgGoalEnabled } from "../goals/settings";
+import { cfgMultitaskEnabled } from "../multitask-mode/settings";
 import { cfgPlanEnabled } from "../plan-mode/settings";
+import { cfgPsiEnabled } from "../psi-mode/settings";
+import { cfgOperatorGuardReconBudgetSeconds } from "../operator-guard/settings";
 
 export function refreshStatusLine(ctx: InteractiveModeContext): void {
 	ctx.statusLine.invalidate();
 	ctx.ui.requestRender();
+}
+
+/**
+ * `/skill:forecast <situation>`; without a situation, bare `/skill:forecast` — the skill's stage 0
+ * then takes the top decision card from the coordinator queue or asks which decision to forecast.
+ */
+export function forecastSkillPrompt(args: string): string {
+	const situation = args.trim();
+	return situation ? `/skill:forecast ${situation}` : "/skill:forecast";
+}
+
+export function formatDiscussKickoffPrompt(topic: string, reconBudgetSeconds = 45): string {
+	const budgetLabel =
+		Number.isFinite(reconBudgetSeconds) && reconBudgetSeconds > 0 ? `≤${reconBudgetSeconds}s` : "bounded";
+	return [
+		"<co-design-request>",
+		topic.trim(),
+		"</co-design-request>",
+		"",
+		`Interactive co-design (/discuss, T2 triage) is active: run ${budgetLabel} read-only reconnaissance first, verify premises against primary code/docs (\`premiseCheck\`: \`"sound"\` or \`"challenged"\` with \`Исход А\` vs \`Исход Б\` and \`evidenceLocator\`), step through open design choices interactively via \`ask\`, and clear \`operator_guard(op="intake")\` before any write or mutating execution.`,
+	].join("\n");
+}
+
+async function applyDiscussSlashCommand(
+	session: AgentSession,
+	rawArgs: string,
+): Promise<{ status: string; prompt?: string }> {
+	const topic = rawArgs.trim();
+	if (!topic) {
+		const nextActive = !(session.operatorGuard?.discussActive ?? false);
+		session.operatorGuard?.setDiscussMode(nextActive);
+		await session.reconcileBuiltinTools?.({ refreshPrompt: false });
+		return {
+			status: nextActive
+				? "Interactive co-design (/discuss) enabled — T2 Premise Check & step-by-step AskDialog active"
+				: "Interactive co-design (/discuss) disabled",
+		};
+	}
+	session.operatorGuard?.setDiscussMode(true, topic);
+	await session.reconcileBuiltinTools?.({ refreshPrompt: false });
+	const reconSec = session.settings ? cfgOperatorGuardReconBudgetSeconds.get(session.settings) : 45;
+	return {
+		status: "Interactive co-design (/discuss) enabled — T2 Premise Check & step-by-step AskDialog active",
+		prompt: formatDiscussKickoffPrompt(topic, reconSec),
+	};
 }
 
 /**
@@ -232,6 +309,53 @@ export function formatTokenCount(value: number): string {
 	return value.toLocaleString();
 }
 
+export const PSI_SUBCOMMANDS = [
+	{ name: "on", description: "Enable Ψ scenario mode" },
+	{ name: "off", description: "Disable Ψ scenario mode" },
+	{ name: "status", description: "Show Ψ scenario mode and active scenario status" },
+	{
+		name: "simulate",
+		description: "Model the clauses as a causal chain and compute the outcome exactly from sourced inputs",
+		usage: "<clause -> clause ...>",
+	},
+	{
+		name: "whatif",
+		description: "Recompute the scenario under the intervention do(X=0|1)",
+		usage: "<do(nodeId=0|1)>",
+	},
+	{
+		name: "hypothesize",
+		description: "Condition on X=0|1 or apply sourced Jeffrey soft evidence",
+		usage: "<nodeId=0|1|clear|prob source=… tag=O|C|D>",
+	},
+	{
+		name: "gather",
+		description: "Dispatch scout/researcher probes for every unsourced input",
+	},
+	{
+		name: "paths",
+		description: "Render outcome, joint configurations, sensitivity and makespan",
+	},
+	{
+		name: "commit",
+		description: "Write the scenario plan to local://PSI_SCENARIO.md and execute it in Multitask mode",
+	},
+	{
+		name: "benchmark",
+		description:
+			"Out-of-sample k-fold benchmark of the exact engine against baselines (fixture provenance unchecked)",
+	},
+] as const;
+
+/** `/concern` subcommands: one per leader of the user's coordinator profile (generic roles without one). */
+function concernLeaderSubcommands(): Array<{ name: string; description: string; usage: string }> {
+	return loadCoordinatorProfile().leadership.map(l => ({
+		name: leaderCommand(l),
+		description: `Evaluate draft against ${l.role ? `${l.role} ` : ""}${l.label}'s ${resolveRecipientLengthCeiling(l.key)}-char profile`,
+		usage: "[text]",
+	}));
+}
+
 export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "security",
@@ -252,7 +376,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			{ name: "compare", description: "Compare finding lineage across two scans" },
 			{ name: "disposition", description: "Set a finding disposition with rationale" },
 		],
-		handle: handleSecurityCommand,
+		handle: async (command, runtime) => {
+			// Lazy import breaks the builtin-modes -> security/coordinator -> sdk -> builtin-registry -> builtin-modes TDZ cycle.
+			const { handleSecurityCommand } = await import("./helpers/security");
+			return handleSecurityCommand(command, runtime);
+		},
 	},
 	{
 		name: "settings",
@@ -282,6 +410,420 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 	},
 	{
+		name: "coordinator",
+		aliases: ["coord"],
+		icon: "compass",
+		description:
+			"Proactive Coordinator HUD (Generalized cμ + Whittle SLA Radar, Two-Stage Fast-Ack & 6-Gate Anti-Slop Verifier)",
+		acpDescription: "Render live Coordinator HUD, Whittle SLA queue, Fast-Ack & 6-Gate Anti-Slop status",
+		acpInputHint:
+			"[status|rank|fast-ack|verify <text>|concern [text]|style [text]|translate [lang] [text]|metrics|priority [tier]|situations|trabajo|работа|карьера|финансы|личное|семья]",
+		inlineHint:
+			"[status|rank|fast-ack|verify <text>|concern [text]|style [text]|translate [lang] [text]|metrics|priority|situations|работа|карьера|финансы|личное|семья]",
+		subcommandOptional: true,
+		subcommands: [
+			{ name: "status", description: "Show live Coordinator HUD, top decision card & 6-Gate status (<5ms SWR)" },
+			{ name: "rank", description: "Rank active obligations via Generalized cμ + Whittle SLA Hazard" },
+			{ name: "fast-ack", description: "Preview <60s Stage-1 Fast-Ack + Stage-2 background DAG", usage: "[id]" },
+			{
+				name: "verify",
+				description: "Run 6-Gate Anti-Slop Verifier & auto-repair on outbound text",
+				usage: "<text>",
+			},
+			{
+				name: "concern",
+				description:
+					"5D Critical Concern Evaluator (Stakeholder Psychology, f=0 Facts, Goals W1/W2/P5, 2nd-Order Risks, Voice)",
+				usage: "[draft or concern note]",
+			},
+			{
+				name: "style",
+				description: "Style score of a draft (heuristic, not an outcome forecast)",
+				usage: "[custom draft]",
+			},
+			{
+				name: "translate",
+				description:
+					"Universal Translator (RU ↔ EN auto-detect or explicit target lang: nl, de, es, fr, en, ru, off)",
+				usage: "[lang|off] [text]",
+			},
+			{
+				name: "metrics",
+				description: "Show real TTFQ, next-question wait, lookahead hit rate, prep duration & decision seconds",
+			},
+			{
+				name: "priority",
+				description: "Inspect or set session CPU priority tier (measured fast/slow cores)",
+				usage: "[realtime|high|normal|low|background]",
+			},
+			{ name: "situations", description: "Verify 8-Situation Proactive Coordinator Method Matrix" },
+			{ name: "работа", description: "Filter Coordinator HUD to work domain" },
+			{ name: "trabajo", description: "Filter Coordinator HUD to work domain" },
+			{ name: "карьера", description: "Filter Coordinator HUD to career & HR brand domain" },
+			{ name: "финансы", description: "Filter Coordinator HUD to finance domain" },
+			{ name: "личное", description: "Filter Coordinator HUD to personal & epistemic truth domain" },
+			{ name: "семья", description: "Filter Coordinator HUD to family domain" },
+		],
+		getTuiAutocompleteDescription: () => {
+			const now = Date.now();
+			if (!cachedCoordAutocompleteDesc || now - cachedCoordAutocompleteAtMs > 5_000) {
+				const snap = loadLiveCoordinatorSnapshot();
+				cachedCoordAutocompleteDesc = `Coordinator: ${snap.activeRankedCount} active · ${snap.staleE23Count} E-23`;
+				cachedCoordAutocompleteAtMs = now;
+			}
+			return cachedCoordAutocompleteDesc;
+		},
+		handle: async (command, runtime) => {
+			const hud = runCoordinatorSlashCommand(command.args);
+			await runtime.output(hud);
+			return commandConsumed();
+		},
+		handleTui: async (command, runtime) => {
+			const rawArgs = command.args.trim();
+			const firstTok = (rawArgs.split(/\s+/)[0] ?? "").toLowerCase();
+			await runtime.ctx.setModeOverlay("multitask", true, { silent: true });
+			refreshStatusLine(runtime.ctx);
+			clearSubmittedText(runtime);
+
+			if (
+				firstTok === "verify" ||
+				firstTok === "fast-ack" ||
+				firstTok === "fastack" ||
+				firstTok === "rank" ||
+				firstTok === "metrics" ||
+				firstTok === "telemetry" ||
+				firstTok === "priority" ||
+				firstTok === "prio" ||
+				firstTok === "rt" ||
+				firstTok === "situations" ||
+				firstTok === "matrix" ||
+				firstTok === "translate" ||
+				firstTok === "tr" ||
+				firstTok === "перевод" ||
+				firstTok === "concern" ||
+				firstTok === "consern" ||
+				firstTok === "сомнение" ||
+				firstTok === "critique" ||
+				firstTok === "style" ||
+				firstTok === "forecast" ||
+				firstTok === "simulate" ||
+				firstTok === "прогноз" ||
+				firstTok === "исходы" ||
+				firstTok === "status"
+			) {
+				const out = runCoordinatorSlashCommand(rawArgs)
+					.replace(/^#{1,6}\s+/gm, "")
+					.replace(/\*\*([^*]+)\*\*/g, "$1")
+					.replace(/`([^`]+)`/g, "$1");
+				runtime.ctx.showStatus(out);
+				runtime.ctx.updateActiveQuestionBanner?.();
+				return;
+			}
+
+			runtime.ctx.updateActiveQuestionBanner?.();
+			await runCoordinatorTuiPipeline(runtime.ctx, rawArgs);
+			runtime.ctx.updateActiveQuestionBanner?.();
+		},
+	},
+	{
+		name: "priority",
+		aliases: ["prio", "rt"],
+		icon: "rocket",
+		description:
+			"Set or inspect session CPU priority on the measured fast/slow cores (realtime | high | normal | low | background)",
+		acpDescription: "Set or inspect session CPU priority on the measured fast/slow cores",
+		acpInputHint: "[realtime|high|normal|low|background|status]",
+		inlineHint: "[realtime|high|normal|low|background|status]",
+		allowArgs: true,
+		subcommandOptional: true,
+		subcommands: [
+			{
+				name: "realtime",
+				description: `Pin target worker to ${PRIORITY_TIER_SPECS.realtime.detail}`,
+			},
+			{
+				name: "high",
+				description: `Pin target worker to ${PRIORITY_TIER_SPECS.high.detail}`,
+			},
+			{
+				name: "normal",
+				description: PRIORITY_TIER_SPECS.normal.detail,
+			},
+			{
+				name: "low",
+				description: PRIORITY_TIER_SPECS.low.detail,
+			},
+			{
+				name: "background",
+				description: PRIORITY_TIER_SPECS.background.detail,
+			},
+			{
+				name: "status",
+				description: "Show current session CPU affinity, nice value & UI shield status",
+			},
+		],
+		getTuiAutocompleteDescription: () => {
+			const st = getSessionPriorityStatus();
+			return `Priority: ${st.tier.toUpperCase()} (${st.cpuAffinityList}) · UI cores free=${st.uiShieldProtected ? "ON" : "OFF"}`;
+		},
+		handle: async (command, runtime) => {
+			const arg = command.args.trim().toLowerCase();
+			const out = runCoordinatorSlashCommand(`priority ${arg || "status"}`);
+			await runtime.output(out);
+			return commandConsumed();
+		},
+		handleTui: (command, runtime) => {
+			clearSubmittedText(runtime);
+			const arg = command.args.trim().toLowerCase();
+			const st =
+				!arg || arg === "status"
+					? getSessionPriorityStatus()
+					: setSessionPriority({
+							tier: normalizeSessionPriorityTier(arg),
+						});
+			runtime.ctx.showStatus(
+				`⚡ Session Priority: ${st.tier.toUpperCase()} · Cores [${st.cpuAffinityList}] · UI cores free=${st.uiShieldProtected ? "ON" : "OFF"} · nice=${st.niceValue}`,
+			);
+			runtime.ctx.updateActiveQuestionBanner?.();
+			refreshStatusLine(runtime.ctx);
+		},
+	},
+	{
+		name: "translate",
+		aliases: ["tr", "transtate", "traslate", "перевод"],
+		icon: "globe",
+		description:
+			"Universal Translator — Sticky RU ↔ EN auto-translation or explicit target language (nl, de, es, fr, en, ru, it, pt, zh, ja, uk, hy, off)",
+		acpDescription: "Toggle sticky translation mode (RU ↔ EN or target language) or translate text immediately",
+		acpInputHint: "[auto|en|ru|nl|de|es|fr|it|pt|zh|ja|uk|hy|off] [text]",
+		inlineHint: "[auto|en|ru|nl|de|es|fr|it|pt|zh|ja|uk|hy|off] [text]",
+		allowArgs: true,
+		subcommandOptional: true,
+		subcommands: SUPPORTED_TRANSLATE_LANGUAGES.map(opt => ({
+			name: opt.code,
+			description: opt.description,
+			...(opt.code !== "off" ? { usage: "[text]" } : {}),
+		})),
+		getTuiAutocompleteDescription: () => {
+			const st = getTranslateModeState();
+			if (!st.enabled) return "🌐 Translate: OFF";
+			const dir = st.targetLang === "auto" ? "RU↔EN" : `→${st.targetLang.toUpperCase()}`;
+			return `🌐 Translate: ON (${dir})`;
+		},
+		handle: async (command, runtime) => {
+			const parsed = await fastTranslateInstant(command.args);
+			if (parsed.mode === "toggle_off") {
+				setPendingTranslateGhostSuggestion(undefined);
+				await runtime.output("🌐 Translate Mode: OFF (sticky translation disabled).");
+				return commandConsumed();
+			}
+			if (parsed.mode === "toggle_on") {
+				const dir = parsed.targetLang === "auto" ? "RU ↔ EN" : `→ ${parsed.targetLang.toUpperCase()}`;
+				await runtime.output(
+					`🌐 Translate Mode: ON (${dir} — всё что напишешь дальше переводится автоматически; /translate off чтобы выключить).`,
+				);
+				return commandConsumed();
+			}
+			await runtime.output(
+				`🌐 Перевод [${parsed.detectedSourceLang.toUpperCase()}→${parsed.resolvedTargetLang.toUpperCase()}] (Tab вставить): ${parsed.translatedText}`,
+			);
+			return commandConsumed();
+		},
+		handleTui: async (command, runtime) => {
+			clearSubmittedText(runtime);
+			const rawArgs = command.args.trim();
+			const parsed = await fastTranslateInstant(rawArgs);
+			const uiWithWidget = runtime.ctx.ui as unknown as {
+				setWidget?: (
+					key: string,
+					lines: string[] | undefined,
+					opts?: { placement?: "aboveEditor" | "belowEditor" },
+				) => void;
+			};
+			if (parsed.mode === "toggle_off") {
+				setPendingTranslateGhostSuggestion(undefined);
+				runtime.ctx.setHookWidget?.("omp-translate-ghost", undefined, { placement: "belowEditor" });
+				uiWithWidget.setWidget?.("omp-translate-ghost", undefined, { placement: "belowEditor" });
+				runtime.ctx.showStatus("🌐 Translate Mode: OFF (автоперевод выключен)");
+				runtime.ctx.updateActiveQuestionBanner?.();
+				refreshStatusLine(runtime.ctx);
+				return;
+			}
+			if (parsed.mode === "toggle_on") {
+				const dir = parsed.targetLang === "auto" ? "RU ↔ EN" : `→ ${parsed.targetLang.toUpperCase()}`;
+				runtime.ctx.showStatus(
+					`🌐 Translate Mode: ON (${dir} — всё что напишешь дальше переводится автоматически)`,
+				);
+				runtime.ctx.updateActiveQuestionBanner?.();
+				refreshStatusLine(runtime.ctx);
+				return;
+			}
+			setPendingTranslateGhostSuggestion(parsed.translatedText);
+			const ghostBanner = `🌐 Перевод [${parsed.detectedSourceLang.toUpperCase()}→${parsed.resolvedTargetLang.toUpperCase()}] (Tab вставить): ${parsed.translatedText}`;
+			const grayLine = `\x1b[38;2;142;150;164m${ghostBanner}\x1b[0m`;
+			runtime.ctx.setHookWidget?.("omp-translate-ghost", [grayLine], { placement: "belowEditor" });
+			uiWithWidget.setWidget?.("omp-translate-ghost", [grayLine], { placement: "belowEditor" });
+			runtime.ctx.showStatus(ghostBanner);
+			runtime.ctx.updateActiveQuestionBanner?.(parsed.sourceText);
+			refreshStatusLine(runtime.ctx);
+		},
+	},
+	{
+		name: "transcribe",
+		aliases: ["teleprompter", "subtitles", "суфлер"],
+		icon: "globe",
+		description:
+			"🎙️ Bilingual Teleprompter / Суфлёр — Rolling 4–5 utterance live meeting subtitle block (Bold Black on Orange-Yellow translation + Muted Gray original)",
+		acpDescription: "Toggle Bilingual Teleprompter widget above editor or append a spoken utterance",
+		acpInputHint: "[on|off|clear|<spoken text>]",
+		inlineHint: "[on|off|clear|<spoken text>]",
+		allowArgs: true,
+		subcommandOptional: true,
+		subcommands: [
+			{ name: "on", description: "Mount Bilingual Teleprompter block above the editor" },
+			{ name: "off", description: "Hide Bilingual Teleprompter block" },
+			{ name: "clear", description: "Clear rolling utterance buffer" },
+		],
+		getTuiAutocompleteDescription: () => {
+			const st = getTeleprompterState();
+			return st.enabled ? `🎙️ Teleprompter: ON (${st.entries.length}/5 реплик)` : "🎙️ Teleprompter: OFF";
+		},
+		handle: async (command, runtime) => {
+			const arg = command.args.trim();
+			const lower = arg.toLowerCase();
+			if (lower === "off" || lower === "выкл") {
+				setTeleprompterState({ enabled: false });
+				await runtime.output("🎙️ Teleprompter: OFF");
+				return commandConsumed();
+			}
+			if (lower === "clear") {
+				setTeleprompterState({ enabled: true, clear: true });
+				await runtime.output(formatTeleprompterWidgetLines().join("\n"));
+				return commandConsumed();
+			}
+			if (!arg || lower === "on") {
+				setTeleprompterState({ enabled: true });
+				await runtime.output(formatTeleprompterWidgetLines().join("\n"));
+				return commandConsumed();
+			}
+			await appendTeleprompterUtterance(arg);
+			await runtime.output(formatTeleprompterWidgetLines().join("\n"));
+			return commandConsumed();
+		},
+		handleTui: async (command, runtime) => {
+			clearSubmittedText(runtime);
+			const arg = command.args.trim();
+			const lower = arg.toLowerCase();
+			const uiWithWidget = runtime.ctx.ui as unknown as {
+				setWidget?: (
+					key: string,
+					lines: string[] | undefined,
+					opts?: { placement?: "aboveEditor" | "belowEditor" },
+				) => void;
+			};
+			if (lower === "off" || lower === "выкл") {
+				setTeleprompterState({ enabled: false });
+				runtime.ctx.setHookWidget?.("omp-teleprompter", undefined, { placement: "aboveEditor" });
+				uiWithWidget.setWidget?.("omp-teleprompter", undefined, { placement: "aboveEditor" });
+				runtime.ctx.showStatus("🎙️ Суфлёр / Teleprompter выключен");
+				refreshStatusLine(runtime.ctx);
+				return;
+			}
+			if (lower === "clear") {
+				setTeleprompterState({ enabled: true, clear: true });
+			} else if (!arg || lower === "on") {
+				setTeleprompterState({ enabled: true });
+			} else {
+				await appendTeleprompterUtterance(arg);
+			}
+			const lines = formatTeleprompterWidgetLines();
+			runtime.ctx.setHookWidget?.("omp-teleprompter", lines, { placement: "aboveEditor" });
+			uiWithWidget.setWidget?.("omp-teleprompter", lines, { placement: "aboveEditor" });
+			runtime.ctx.showStatus(`🎙️ Суфлёр активен (${getTeleprompterState().entries.length}/5 реплик)`);
+			refreshStatusLine(runtime.ctx);
+		},
+	},
+	{
+		name: "concern",
+		aliases: ["consern", "сомнение", "critique"],
+		icon: "eye",
+		description:
+			"🤔 5D Critical Concern Evaluator — evaluates draft across Stakeholder Psychology, f=0 Provenance, Goals W1/W2/K1/P5, 2nd-Order Risks & Brevity Ceiling",
+		acpDescription: "Critically evaluate outbound draft or option from all 5 sides and synthesize upgraded text",
+		acpInputHint: "[draft text or concern note]",
+		inlineHint: "[draft text or concern note]",
+		allowArgs: true,
+		subcommandOptional: true,
+		// Getter: leaders come from the user's coordinator profile, read when the menu is built.
+		get subcommands() {
+			return concernLeaderSubcommands();
+		},
+		getTuiAutocompleteDescription: () => "🤔 Concern: 5D разбор со всех сторон + лучший вариант",
+		handle: async (command, runtime) => {
+			const out = runCoordinatorSlashCommand(`concern ${command.args}`);
+			await runtime.output(out);
+			return commandConsumed();
+		},
+		handleTui: (command, runtime) => {
+			clearSubmittedText(runtime);
+			const report = evaluateDraftConcernAllSides({
+				text: command.args.trim() || "Checking cluster status and will update soon.",
+				userConcernNote: command.args.trim() || undefined,
+			});
+			runtime.ctx.showStatus(
+				`🤔 Concern · оценка стиля (эвристика, не прогноз исхода): ${Math.round(report.pAcceptBefore * 100)}/100 · ${report.dimensions.filter(d => d.score < 90).length}/5 замечаний${report.upgradedText !== report.originalText ? ` · 💡 Стилевая правка: ${report.upgradedText}` : ""}`,
+			);
+			runtime.ctx.updateActiveQuestionBanner?.();
+			refreshStatusLine(runtime.ctx);
+		},
+	},
+	{
+		name: "forecast",
+		aliases: ["simulate", "прогноз", "исходы"],
+		icon: "stats",
+		description: "Decision forecast: options, horizons, value of information (skill://forecast)",
+		acpDescription: "Decision forecast: options, horizons, value of information (skill://forecast)",
+		acpInputHint: "<situation or decision>",
+		inlineHint: "<situation or decision>",
+		allowArgs: true,
+		getTuiAutocompleteDescription: () => "📈 Прогноз решения: варианты, горизонты, ценность информации",
+		handle: async (command, runtime) => {
+			const promptText = forecastSkillPrompt(command.args);
+			// `AgentSession.prompt()` expands extension, custom and file commands but not
+			// `/skill:`; ACP/RPC/print hosts hand the residual prompt straight to it. Build
+			// the skill prompt here when the session can resolve the skill, so the turn
+			// starts on the skill body rather than on the literal `/skill:forecast` text.
+			// `skill-command` consults the builtin registry, which spreads this module's
+			// specs at load: defer the reverse edge to call time so importing builtin-modes
+			// first never observes BUILTIN_MODE_SLASH_COMMANDS in the import TDZ.
+			const { resolveSessionSkillInvocation } = await import("../modes/skill-command");
+			const resolved = resolveSessionSkillInvocation(runtime.session, promptText);
+			if (!resolved) return { prompt: promptText };
+			const built = await buildUserSkillInvocationPrompt(runtime.session, resolved.skills, resolved.parsed);
+			const invoked = await runtime.session.promptCustomMessage(
+				{
+					customType: SKILL_PROMPT_MESSAGE_TYPE,
+					content: built.message,
+					display: true,
+					details: built.details,
+					attribution: "user",
+				},
+				{ streamingBehavior: "steer", queueChipText: promptText },
+			);
+			if (!invoked) return commandConsumed({ failed: true });
+			// ACP's prompt turn owns the event subscription and settles on `consumed`;
+			// hold it open across the skill turn (same pairing as `/retry`).
+			await runtime.keepTurnOpenUntilIdle?.();
+			return commandConsumed({ agentInvoked: true });
+		},
+		handleTui: (command, runtime) => {
+			clearSubmittedText(runtime);
+			const promptText = forecastSkillPrompt(command.args);
+			// The TUI input controller expands a returned `/skill:` prompt itself.
+			return { prompt: promptText };
+		},
+	},
+	{
 		name: "plan",
 		icon: "plan",
 		description: "Toggle plan mode (agent plans before executing)",
@@ -289,11 +831,15 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgPlanEnabled.get(runtime.ctx.settings)) return "Plan: disabled in settings";
+			if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Plan: blocked by goal mode";
+			if (runtime.ctx.vibeModeEnabled) return "Plan: blocked by vibe mode";
+			if (runtime.ctx.multitaskModeEnabled) {
+				return runtime.ctx.planModeEnabled ? "Plan: on (Multitask armed)" : "Plan: off (Multitask armed)";
+			}
 			if (runtime.ctx.planModeEnabled) {
 				const planFile = runtime.ctx.planModePlanFilePath;
 				return `Plan: on${planFile ? ` (${path.basename(planFile)})` : ""}`;
 			}
-			if (runtime.ctx.goalModeEnabled) return "Plan: blocked by goal mode";
 			return "Plan: off";
 		},
 		handleTui: async (command, runtime) => {
@@ -320,14 +866,103 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		inlineHint: "[prompt]",
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
-			if (runtime.ctx.vibeModeEnabled) return "Vibe: on";
-			if (runtime.ctx.planModeEnabled) return "Vibe: blocked by plan mode";
-			if (runtime.ctx.goalModeEnabled) return "Vibe: blocked by goal mode";
-			return "Vibe: off";
+			const { ctx } = runtime;
+			if (ctx.vibeModeEnabled) return "Vibe: on";
+			if (ctx.planModeEnabled) return "Vibe: blocked by plan mode";
+			const goalOn = ctx.goalModeEnabled || ctx.goalModePaused;
+			if (goalOn && overlayAdmission("vibe", "goal") === "conflict") return "Vibe: blocked by goal mode";
+			const suspended: string[] = [];
+			if (ctx.multitaskModeEnabled && overlayAdmission("vibe", "multitask") === "suspend") {
+				suspended.push("Multitask");
+			}
+			if (ctx.psiModeEnabled && overlayAdmission("vibe", "psi") === "suspend") suspended.push("Psi");
+			return suspended.length > 0 ? `Vibe: off (suspends ${suspended.join(" + ")})` : "Vibe: off";
 		},
 		handleTui: async (command, runtime) => {
 			await runWithDetachedDraft(command, runtime, () =>
 				runtime.ctx.handleVibeModeCommand(command.args || undefined, runtime.input),
+			);
+		},
+	},
+	{
+		name: "multitask",
+		aliases: ["mt"],
+		icon: "agents",
+		description: "Toggle multitask mode (orchestrate multiple subagents in parallel)",
+		inlineHint: "[prompt|on|off|status|blocks <prompt>|rsi <prompt>|fork <work>|build]",
+		allowArgs: true,
+		subcommands: [
+			{ name: "on", description: "Enable multitask mode" },
+			{ name: "off", description: "Disable multitask mode" },
+			{ name: "status", description: "Show multitask mode and parallel subagent status" },
+			{
+				name: "blocks",
+				description: "Compile prompt into recursive Hoare-Lamport <d>k semantic blocks",
+				usage: "<prompt>",
+			},
+			{
+				name: "rsi",
+				description:
+					"Run Scalable Recursive Self-Improvement (P, Theta, M fixed-point evolution + PCEK VOI grounding) on a prompt",
+				usage: "<prompt>",
+			},
+			{
+				name: "fork",
+				description: "Fork current session into a background worker and continue multitasking",
+				usage: "<work>",
+			},
+			{ name: "build", description: "Execute the active plan across parallel subagents in multitask mode" },
+		],
+		getTuiAutocompleteDescription: runtime => {
+			const { ctx } = runtime;
+			if (!cfgMultitaskEnabled.get(ctx.settings)) return "Multitask: disabled in settings";
+			if (ctx.multitaskModeSuspended) return "Multitask: suspended by vibe";
+			if (ctx.planModeEnabled) {
+				return ctx.multitaskModeEnabled ? "Multitask: on (with Plan)" : "Multitask: off (arm for Plan)";
+			}
+			if (ctx.multitaskModeEnabled) {
+				return ctx.goalModeEnabled || ctx.goalModePaused ? "Multitask: on (with Goal)" : "Multitask: on";
+			}
+			if (ctx.vibeModeEnabled && overlayAdmission("vibe", "multitask") === "suspend") {
+				return "Multitask: blocked by vibe mode";
+			}
+			return "Multitask: off";
+		},
+		handleTui: async (command, runtime) => {
+			await runWithDetachedDraft(command, runtime, () =>
+				runtime.ctx.handleMultitaskModeCommand(command.args || undefined, runtime.input),
+			);
+		},
+	},
+	{
+		name: "psi",
+		aliases: ["foresight"],
+		icon: "psi",
+		description: "Toggle Ψ (Psi) probabilistic scenario & causal foresight mode",
+		inlineHint:
+			"[prompt|on|off|status|simulate <query>|whatif <do(X=x)>|hypothesize <claim=prob>|gather|paths|commit|benchmark]",
+		allowArgs: true,
+		subcommands: [...PSI_SUBCOMMANDS],
+		getTuiAutocompleteDescription: runtime => {
+			if (!cfgPsiEnabled.get(runtime.ctx.settings)) return "Psi: disabled in settings";
+			if (runtime.ctx.psiModeSuspended) return "Psi: suspended by vibe";
+			if (runtime.ctx.vibeModeEnabled && overlayAdmission("vibe", "psi") === "suspend") {
+				return "Psi: blocked by vibe mode";
+			}
+			if (runtime.ctx.psiModeEnabled) {
+				if (runtime.ctx.planModeEnabled && runtime.ctx.multitaskModeEnabled) {
+					return "Psi: on (with Plan + Multitask)";
+				}
+				if (runtime.ctx.planModeEnabled) return "Psi: on (with Plan)";
+				if (runtime.ctx.goalModeEnabled || runtime.ctx.goalModePaused) return "Psi: on (with Goal)";
+				if (runtime.ctx.multitaskModeEnabled) return "Psi: on (with Multitask)";
+				return "Psi: on";
+			}
+			return "Psi: off";
+		},
+		handleTui: async (command, runtime) => {
+			await runWithDetachedDraft(command, runtime, () =>
+				runtime.ctx.handlePsiModeCommand(command.args || undefined, runtime.input),
 			);
 		},
 	},
@@ -338,6 +973,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		subcommands: [
 			{ name: "set", description: "Set or replace the goal", usage: "<objective>" },
 			{ name: "show", description: "Show current goal details" },
+			{
+				name: "checks",
+				description: "Show or manage acceptance checks",
+				usage: "[set|add <command>|clear|refreeze]",
+			},
 			{ name: "pause", description: "Pause the current goal" },
 			{ name: "resume", description: "Resume a paused goal" },
 			{ name: "drop", description: "Drop the current goal" },
@@ -347,7 +987,12 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!cfgGoalEnabled.get(runtime.ctx.settings)) return "Goal: disabled in settings";
-			if (runtime.ctx.planModeEnabled) return "Goal: blocked by plan mode";
+			if (runtime.ctx.planModeEnabled && overlayAdmission("plan", "goal") === "conflict") {
+				return "Goal: blocked by plan mode";
+			}
+			if (runtime.ctx.vibeModeEnabled && overlayAdmission("vibe", "goal") === "conflict") {
+				return "Goal: blocked by vibe mode";
+			}
 			const state = runtime.ctx.session.getGoalModeState();
 			return state ? `Goal: ${state.goal.status} (${shortDetail(state.goal.objective)})` : "Goal: off";
 		},
@@ -367,6 +1012,27 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			await runWithDetachedDraft(command, runtime, () =>
 				runtime.ctx.handleGuidedGoalCommand(command.args || undefined, runtime.input),
 			);
+		},
+	},
+	{
+		name: "discuss",
+		icon: "question",
+		description: "Start interactive co-design discussion (T2 triage + Premise Check + Back/Defer)",
+		inlineHint: "[topic]",
+		allowArgs: true,
+		getTuiAutocompleteDescription: runtime =>
+			runtime.ctx.session?.operatorGuard?.discussActive ? "Discuss: on (T2 co-design)" : "Discuss: off",
+		handle: async (command, runtime) => {
+			const res = await applyDiscussSlashCommand(runtime.session, command.args);
+			await runtime.output(res.status);
+			return res.prompt ? { prompt: res.prompt } : commandConsumed();
+		},
+		handleTui: async (command, runtime) => {
+			const res = await applyDiscussSlashCommand(runtime.ctx.session, command.args);
+			runtime.ctx.showStatus(res.status);
+			if (runtime.ctx.statusLine) refreshStatusLine(runtime.ctx);
+			clearSubmittedText(runtime);
+			if (res.prompt) return { prompt: res.prompt };
 		},
 	},
 	{
@@ -800,13 +1466,14 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
 		name: "modelpreset",
 		icon: "model",
-		description: "Save and switch model presets (role models + thinking level)",
+		description: "Save, inspect and switch model execution presets",
 		acpDescription: "Manage model presets",
-		acpInputHint: "[list|save|switch|delete] [name]",
-		inlineHint: "[save|switch|delete|list] [name]",
+		acpInputHint: "[list|show|save|switch|delete] [name]",
+		inlineHint: "[save|switch|show|delete|list] [name]",
 		subcommands: [
 			{ name: "list", description: "List saved presets" },
-			{ name: "save", description: "Save the current role models and thinking level", usage: "<name>" },
+			{ name: "show", description: "Read the effective captured profile or a named preset", usage: "[name]" },
+			{ name: "save", description: "Save the current roles, thinking and execution policy", usage: "<name>" },
 			{ name: "switch", description: "Apply a saved preset", usage: "<name>" },
 			{ name: "delete", description: "Delete a saved preset", usage: "<name>" },
 		],
@@ -903,7 +1570,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	},
 ];
 
-const PRESETS_USAGE = "Usage: /modelpreset [list | save <name> | switch <name> | delete <name>]";
+const PRESETS_USAGE = "Usage: /modelpreset [list | show [name] | save <name> | switch <name> | delete <name>]";
 const NO_PRESETS_MESSAGE = "No model presets saved. Use /modelpreset save <name> to create one.";
 
 interface PresetsCommandOutcome {
@@ -923,9 +1590,28 @@ async function runPresetsCommand(
 	const [sub = "list", ...rest] = args.trim().split(/\s+/).filter(Boolean);
 	const name = rest.join(" ");
 	switch (sub) {
+		case "show": {
+			if (!name) return { message: modelPresetReadback(settings, session) };
+			const lookup = getModelPreset(settings, name);
+			return lookup.kind === "found"
+				? { message: JSON.stringify(lookup.preset, null, 2) }
+				: { message: lookup.kind === "missing" ? `Preset not found: ${name}` : lookup.reason, failed: true };
+		}
 		case "list": {
 			const names = getModelPresetNames(settings);
-			return { message: names.length > 0 ? `Model presets: ${names.join(", ")}` : NO_PRESETS_MESSAGE };
+			return {
+				message:
+					names.length > 0
+						? `Model presets: ${names
+								.map(name => {
+									const preset = getModelPreset(settings, name);
+									return preset.kind === "found" && preset.preset.availability
+										? `${name} (unavailable: ${preset.preset.availability.reason})`
+										: name;
+								})
+								.join(", ")}`
+						: NO_PRESETS_MESSAGE,
+			};
 		}
 		case "save": {
 			if (!name) return { message: "Usage: /modelpreset save <name>", usage: true };

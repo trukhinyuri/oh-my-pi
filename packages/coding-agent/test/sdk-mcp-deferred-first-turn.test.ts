@@ -114,7 +114,7 @@ function fakeServers() {
 	};
 }
 
-async function createDeferredSession() {
+async function createDeferredSession(options: { headless?: boolean } = {}) {
 	const servers = fakeServers();
 	const root = TempDir.createSync("@pi-mcp-first-turn-");
 	cleanups.push(() => root.removeSync());
@@ -142,7 +142,8 @@ async function createDeferredSession() {
 		enableLsp: false,
 		skipPythonPreflight: true,
 		enableMCP: true,
-		hasUI: true,
+		// A headless session (print, rpc) opts into deferral the way `main.ts` does.
+		...(options.headless ? { hasUI: false, deferMCPDiscovery: true } : { hasUI: true }),
 		extensions: [
 			pi => {
 				pi.on("before_agent_start", () => {
@@ -253,6 +254,69 @@ describe("createAgentSession deferred MCP discovery and the first turn", () => {
 		await parkOnFirstTimer(() => turnsStarted() > 0);
 		const aborted = session.abort();
 		// Fake time stands still, so only the abort can release the turn.
+		await yieldUntil(() => settled);
+		expect(settled).toBe(true);
+		expect(turnsStarted()).toBe(0);
+		vi.useRealTimers();
+		await aborted;
+		await prompted;
+		expect(systemPrompts).toHaveLength(0);
+	});
+});
+
+describe("createAgentSession deferred MCP discovery and a headless first turn", () => {
+	// Contract: print/rpc sessions defer discovery too, but blocking discovery used to give
+	// their first turn every server that connected within the startup window (`mcp.startupTimeoutMs`,
+	// which may exceed the UI budget). So a headless turn waits for the discovery chain itself,
+	// not for a fixed budget: the window plus the bounded wait for still-connecting servers.
+	it("holds the first turn past the UI budget until discovery closes its startup window", async () => {
+		const { session, servers, systemPrompts, turnsStarted } = await createDeferredSession({ headless: true });
+		const started = () => turnsStarted() > 0;
+		vi.useFakeTimers();
+		const prompted = session.prompt("hello");
+		// A UI turn would have started at MCP_DISCOVERY_TURN_WAIT_MS; the headless wait has no deadline.
+		await stepUntil(started, 2 * MCP_DISCOVERY_TURN_WAIT_MS);
+		expect(turnsStarted()).toBe(0);
+		servers.closeStartupWindow(probeTools());
+		// Fake time stands still, so only discovery landing can start the turn.
+		await yieldUntil(started);
+		expect(turnsStarted()).toBe(1);
+		await stepUntil(() => systemPrompts.length > 0, SEND_MS);
+		vi.useRealTimers();
+		await prompted;
+		expect(systemPrompts[0]).toContain(MCP_ROUTE);
+	});
+
+	it("holds a headless first turn for servers still connecting after the startup window", async () => {
+		const startup = Promise.withResolvers<MCPStartupStatus>();
+		vi.spyOn(MCPManager.prototype, "waitForStartup").mockImplementation(() => startup.promise);
+		const { session, servers, systemPrompts, turnsStarted } = await createDeferredSession({ headless: true });
+		const started = () => turnsStarted() > 0;
+		servers.closeStartupWindow([]);
+		vi.useFakeTimers();
+		const prompted = session.prompt("hello");
+		await stepUntil(started, 2 * MCP_DISCOVERY_TURN_WAIT_MS);
+		expect(turnsStarted()).toBe(0);
+		servers.connectLate(probeTools());
+		startup.resolve({ connected: ["probe"], pending: [], failed: [] });
+		await yieldUntil(started);
+		expect(turnsStarted()).toBe(1);
+		await stepUntil(() => systemPrompts.length > 0, SEND_MS);
+		vi.useRealTimers();
+		await prompted;
+		expect(systemPrompts[0]).toContain(MCP_ROUTE);
+	});
+
+	it("ends the headless wait at once when the turn is aborted", async () => {
+		const { session, systemPrompts, turnsStarted } = await createDeferredSession({ headless: true });
+		vi.useFakeTimers();
+		let settled = false;
+		const prompted = session.prompt("hello").finally(() => {
+			settled = true;
+		});
+		await stepUntil(() => turnsStarted() > 0, 100);
+		expect(turnsStarted()).toBe(0);
+		const aborted = session.abort();
 		await yieldUntil(() => settled);
 		expect(settled).toBe(true);
 		expect(turnsStarted()).toBe(0);

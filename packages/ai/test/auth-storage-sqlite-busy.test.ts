@@ -88,7 +88,11 @@ db.close();`,
 				dbPath,
 				sentinel,
 			],
-			{ env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "" }, stdout: "ignore", stderr: "pipe" },
+			{
+				env: { BUN_BE_BUN: "1", HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "" },
+				stdout: "ignore",
+				stderr: "pipe",
+			},
 		);
 		// Real-time waits are unavoidable here: the lock lives in a separate
 		// process, so fake timers cannot advance the child's sleep or the

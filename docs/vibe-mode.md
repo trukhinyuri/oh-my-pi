@@ -16,6 +16,7 @@ Toggle it with the `/vibe` slash command:
 - An inline prompt (`/vibe <prompt>`) enters the mode and submits that prompt as the first directive.
 - Exiting aborts any running director turn, suppresses queued-message replay during teardown, restores the prior toolset, cancels in-flight worker turns, and persists terminal lifecycle records for every worker in the scope.
 - Vibe mode is mutually exclusive with both active **and paused** plan/goal modes; exit those modes first.
+- Multitask and Psi do not conflict with vibe mode but cannot run under it: entering vibe suspends them (they stay armed, their context message and `task`/`wait`/`eval` tools are removed) and exiting vibe resumes them. `/multitask` and `/psi` entered explicitly while vibe is on are refused; `/multitask off` and `/psi off` still work.
 - Starting, deleting, forking, moving (including `/wt`), or handing off the session is rejected while vibe mode is active. Reset-style `/loop` actions are also blocked.
 - The status line shows a `Vibe` indicator while the mode is on; its token-rate display aggregates generating workers even while the director is idle.
 

@@ -59,11 +59,11 @@ export function applyPricingPeerFallback(models: readonly ModelSpec[]): ModelSpe
 }
 
 /**
- * Apply upstream metadata corrections to a mutable array of models, then
+ * Apply upstream metadata corrections to each model in place, then
  * re-bake canonical thinking metadata so generated catalogs always carry the
  * deriver's output for the post-policy spec.
  */
-export function applyGeneratedModelPolicies(models: ModelSpec<Api>[]): void {
+export function applyGeneratedModelPolicies(models: readonly ModelSpec<Api>[]): void {
 	for (const model of models) {
 		applyGeneratedModelPolicy(model);
 		rebakeModelThinking(model);
@@ -184,7 +184,7 @@ export function linkOpenAIPromotionTargets(models: ModelSpec<Api>[]): void {
  * Only `null` fields are filled; provider-specific limits that discovery
  * returned explicitly are never overwritten.
  */
-export function applyCanonicalLimitFallback(models: ModelSpec<Api>[]): void {
+export function applyCanonicalLimitFallback(models: readonly ModelSpec<Api>[]): void {
 	if (!models.some(model => model.contextWindow === null || model.maxTokens === null)) {
 		return;
 	}
@@ -252,6 +252,13 @@ function applyGeneratedModelPolicy(model: ModelSpec<Api>): void {
 	if (model.provider === "cursor") {
 		model.input = resolveCursorInput(model.id, model.input);
 	}
+	if (model.provider === "mistral") {
+		// Native /v1/models publishes max_context_length, not a separate output
+		// ceiling. Old snapshots/models.dev copied inconsistent per-response
+		// caps (sometimes the whole context). Do not bake them back into the
+		// bundle; Mistral's KDL also opts out of cross-provider limit fills.
+		model.maxTokens = authoredMistralMaxTokens(model);
+	}
 	const limits = modelLimitsFor(model.provider, model.id);
 	if (limits) {
 		if (limits.context !== undefined) model.contextWindow = limits.context;
@@ -261,4 +268,18 @@ function applyGeneratedModelPolicy(model: ModelSpec<Api>): void {
 		const reference = seedModels("alibaba-token-plan").find(candidate => candidate.id === model.id);
 		if (reference) model.name = reference.name;
 	}
+}
+
+/**
+ * The only output cap a bundled Mistral row may keep: its own authored seed
+ * value (a model-card figure, providers/mistral.kdl), or the canonical seed
+ * value that discovery copied onto a native alias together with
+ * `clampOutputToModelMax` (`mapMistralModel`). Anything else is unknown.
+ */
+function authoredMistralMaxTokens(model: ModelSpec<Api>): number | null {
+	const seed = seedModels("mistral").find(candidate => candidate.id === model.id);
+	if (seed) return seed.maxTokens;
+	// Compiled seed rows (and snapshot copies of them) carry `compat: null`.
+	const compat = model.compat;
+	return compat && "clampOutputToModelMax" in compat && compat.clampOutputToModelMax === true ? model.maxTokens : null;
 }

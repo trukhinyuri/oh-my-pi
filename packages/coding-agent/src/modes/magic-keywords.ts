@@ -2,6 +2,7 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import chillaxNotice from "../prompts/system/chillax-notice.md" with { type: "text" };
 import jevifyNotice from "../prompts/system/jevify-notice.md" with { type: "text" };
 import orchestrateNotice from "../prompts/system/orchestrate-notice.md" with { type: "text" };
+import psiNotice from "../prompts/system/psi-notice.md" with { type: "text" };
 import ultrathinkNotice from "../prompts/system/ultrathink-notice.md" with { type: "text" };
 import workflowNotice from "../prompts/system/workflow-notice.md" with { type: "text" };
 
@@ -70,6 +71,15 @@ export function renderOrchestrateNotice({ tools }: Pick<MagicKeywordContext, "to
 	return prompt.render(orchestrateNotice, { tools }).trim();
 }
 
+/** Hidden notice for "psi": probabilistic scenario & causal foresight engine. */
+export function renderPsiNotice({
+	tools,
+	taskBatch,
+	scoutAvailable,
+}: Pick<MagicKeywordContext, "tools" | "taskBatch" | "scoutAvailable">): string {
+	return prompt.render(psiNotice, { tools, taskBatch, scoutAvailable }).trim();
+}
+
 /** Hidden notice for "workflowz", shaped by the active task/eval capabilities. */
 export function renderWorkflowNotice({
 	taskBatch,
@@ -119,6 +129,24 @@ export const MAGIC_KEYWORDS = [
 		// The contract is entirely about `task` subagent dispatch.
 		requires: ["task"],
 		notice: renderOrchestrateNotice,
+	},
+	{
+		id: "multitask",
+		word: "multitask",
+		hue: [250, 320],
+		label: "Multitask Keyword",
+		description: "Let standalone multitask append its hidden parallel subagent orchestration notice",
+		requires: ["task"],
+		notice: renderOrchestrateNotice,
+	},
+	{
+		id: "psi",
+		word: "psi",
+		hue: [185, 260],
+		label: "Psi Foresight Keyword",
+		description: "Let standalone psi append its hidden probabilistic scenario & causal foresight notice",
+		requires: ["task"],
+		notice: renderPsiNotice,
 	},
 	{
 		id: "workflow",

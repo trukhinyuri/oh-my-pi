@@ -7,6 +7,8 @@ import * as fs from "node:fs/promises";
 import { type ConflictEntry, renderConflictRegion } from "@oh-my-pi/pi-tui/tools/conflict-detect";
 import { PREVIEW_LIMITS } from "@oh-my-pi/pi-tui/render/render-utils";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { InternalUrlRouter, sessionResolveContext } from "../internal-urls";
+import { routeReadThroughBridge, type ReadTextSource } from "./read-source";
 import { stripBom } from "../edit/normalize";
 import type { InternalWriteResult } from "../internal-urls/types";
 import { writethroughNoop } from "../lsp/writethrough";
@@ -31,6 +33,8 @@ export interface ConflictRegionRead {
 	startLine: number;
 	/** File the conflict block lives in. */
 	absolutePath: string;
+	/** Full authoritative source for excerpt snapshots; never read disk after rendering. */
+	sourceText?: string;
 }
 
 const STRIPPED_NOTE = "Note: auto-stripped hashline display prefixes from content before writing.";
@@ -45,11 +49,15 @@ function parseTarget(raw: string): ParsedConflictUri {
 	return parsed;
 }
 
-async function requireEntry(session: ToolSession, id: number): Promise<ConflictEntry> {
+async function requireEntry(session: ToolSession, id: number, source?: ReadTextSource): Promise<ConflictEntry> {
 	const history = getConflictHistory(session);
 	// Only the addressed block's file needs re-checking; other files keep their ids until touched.
 	const registered = history.get(id);
-	if (registered) await reconcileRegisteredConflicts(history, registered.absolutePath);
+	if (registered) {
+		if (source)
+			history.reconcilePath(registered.absolutePath, { blocks: scanConflictLines(source.text.split("\n"), 1) });
+		else await reconcileRegisteredConflicts(history, registered.absolutePath);
+	}
 	const entry = history.get(id);
 	if (!entry) {
 		const byPath = new Map<string, number[]>();
@@ -90,12 +98,33 @@ export async function readConflictUri(session: ToolSession, raw: string): Promis
 			"Reading `conflict://*` is not supported — wildcards are write-only. Use the `<path>:conflicts` read selector for the full list of conflicts in a file, or read `conflict://<N>` to inspect a single block.",
 		);
 	}
-	const entry = await requireEntry(session, target.id);
+	const history = getConflictHistory(session);
+	const registered = history.get(target.id);
+	let source: ReadTextSource | undefined;
+	if (registered) {
+		const ownedUrl = history.sourceUrl(registered.absolutePath);
+		if (ownedUrl) {
+			const currentPath = await InternalUrlRouter.instance().locate(ownedUrl, sessionResolveContext(session), {
+				localOnly: true,
+			});
+			if (currentPath !== registered.absolutePath)
+				throw new ToolError("Conflict source no longer resolves to its registered file; read its source again.");
+		} else {
+			// Reacquire on every access: a previously registered id is not permission.
+			const clientRead = routeReadThroughBridge(session, registered.absolutePath);
+			if (clientRead !== undefined) {
+				const text = await clientRead;
+				source = { text: text.charCodeAt(0) === 0xfeff ? text.slice(1) : text };
+			}
+		}
+	}
+	const entry = await requireEntry(session, target.id, source);
 	const region = renderConflictRegion(entry, target.scope);
 	return {
 		text: region.lines.join("\n"),
 		startLine: region.startLine,
 		absolutePath: entry.absolutePath,
+		sourceText: source?.text,
 	};
 }
 

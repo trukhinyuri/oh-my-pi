@@ -2,7 +2,13 @@ import { describe, expect, it, jest } from "bun:test";
 import { createHash } from "node:crypto";
 import { BROWSER_PAGE_PROTOCOL_TIMEOUT_MS } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { closeRelayTarget } from "@oh-my-pi/pi-coding-agent/tools/browser/orphan-registry";
-import { type FrontApp, RelayBridge, type RelaySocket } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/bridge";
+import {
+	type FrontApp,
+	PAGE_BOUND_RPC_TIMEOUT_MS,
+	RelayBridge,
+	type RelaySocket,
+	relayCommandTimeoutMs,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/relay/bridge";
 import type {
 	RelayRpcRequest,
 	RelayToExtMessage,
@@ -2140,7 +2146,7 @@ describe("RelayBridge page-session target lifecycle", () => {
 		const createId = await send("Target.createTarget", { url: "https://example.com/", newWindow: true });
 		ack(bridge, chrome, "createTab", { tab: tab({ tabId: 9, title: "Created", url: "https://example.com/" }) });
 		await flush();
-		const activateId = await send("Target.activateTarget", { targetId: created });
+		const activateId = await send("Target.activateTarget", { targetId: created, ompShowToUser: true });
 		ack(bridge, chrome, "activateTab");
 		await flush();
 		const closeId = await send("Target.closeTarget", { targetId: created });
@@ -2187,6 +2193,173 @@ describe("RelayBridge page-session target lifecycle", () => {
 		expect(ext.rpcs("send")).toHaveLength(0);
 		expect(ext.rpcs("activateTab")).toHaveLength(0);
 		expect(ext.rpcs("removeTab")).toHaveLength(0);
+	});
+});
+
+describe("RelayBridge focus safety", () => {
+	it("answers Page.bringToFront and a plain Target.activateTarget with success without raising the tab", async () => {
+		const bridge = new RelayBridge({});
+		const ext = new FakeExtSocket();
+		connect(bridge, ext, [tab({ tabId: 1 })]);
+		const cdp = new FakeCdpSocket();
+		const connId = bridge.cdpConnected(cdp);
+		const sessionId = await attachPage(bridge, ext, cdp, connId, 1);
+		const reply = (id: number) => cdp.messages.find(message => message.id === id);
+
+		// puppeteer's page.bringToFront(): forwarded, Chrome would raise the window and take the user's focus.
+		const frontId = ++msgSeq;
+		bridge.cdpMessage(connId, JSON.stringify({ id: frontId, sessionId, method: "Page.bringToFront" }));
+		await flush();
+		expect(reply(frontId)).toMatchObject({ sessionId, result: {} });
+		expect(ext.rpcs("send").map(rpc => rpc.method)).not.toContain("Page.bringToFront");
+
+		// A raw activate from a page session and from the browser session: success, no activateTab RPC.
+		const pageActivateId = ++msgSeq;
+		bridge.cdpMessage(
+			connId,
+			JSON.stringify({
+				id: pageActivateId,
+				sessionId,
+				method: "Target.activateTarget",
+				params: { targetId: `PAGE${ANON}.1` },
+			}),
+		);
+		const rootActivateId = ++msgSeq;
+		bridge.cdpMessage(
+			connId,
+			JSON.stringify({ id: rootActivateId, method: "Target.activateTarget", params: { targetId: `PAGE${ANON}.1` } }),
+		);
+		await flush();
+		expect(reply(pageActivateId)).toMatchObject({ sessionId, result: {} });
+		expect(reply(rootActivateId)).toMatchObject({ result: {} });
+		expect(ext.rpcs("activateTab")).toHaveLength(0);
+
+		// ompShowToUser without ompFocusWindow switches the active tab without focusing the Chrome window.
+		const shownId = ++msgSeq;
+		bridge.cdpMessage(
+			connId,
+			JSON.stringify({
+				id: shownId,
+				method: "Target.activateTarget",
+				params: { targetId: `PAGE${ANON}.1`, ompShowToUser: true },
+			}),
+		);
+		await flush();
+		expect(ext.rpcs("activateTab")).toMatchObject([{ tabId: 1, focusWindow: false }]);
+		ack(bridge, ext, "activateTab");
+		await flush();
+		expect(reply(shownId)).toMatchObject({ result: {} });
+
+		// Explicit ompFocusWindow: true forwards focusWindow: true so --focus-browser can focus Chrome.
+		const focusedId = ++msgSeq;
+		bridge.cdpMessage(
+			connId,
+			JSON.stringify({
+				id: focusedId,
+				method: "Target.activateTarget",
+				params: { targetId: `PAGE${ANON}.1`, ompShowToUser: true, ompFocusWindow: true },
+			}),
+		);
+		await flush();
+		expect(ext.rpcs("activateTab").at(-1)).toMatchObject({ tabId: 1, focusWindow: true });
+		ack(bridge, ext, "activateTab");
+		await flush();
+		expect(reply(focusedId)).toMatchObject({ result: {} });
+
+		// Page.bringToFront with ompShowToUser forwards focusWindow false by default and true with ompFocusWindow.
+		const frontShownId = ++msgSeq;
+		bridge.cdpMessage(
+			connId,
+			JSON.stringify({
+				id: frontShownId,
+				sessionId,
+				method: "Page.bringToFront",
+				params: { ompShowToUser: true },
+			}),
+		);
+		await flush();
+		expect(ext.rpcs("activateTab").at(-1)).toMatchObject({ tabId: 1, focusWindow: false });
+		ack(bridge, ext, "activateTab");
+		await flush();
+		expect(reply(frontShownId)).toMatchObject({ sessionId, result: {} });
+
+		const frontFocusedId = ++msgSeq;
+		bridge.cdpMessage(
+			connId,
+			JSON.stringify({
+				id: frontFocusedId,
+				sessionId,
+				method: "Page.bringToFront",
+				params: { ompShowToUser: true, ompFocusWindow: true },
+			}),
+		);
+		await flush();
+		expect(ext.rpcs("activateTab").at(-1)).toMatchObject({ tabId: 1, focusWindow: true });
+		ack(bridge, ext, "activateTab");
+		await flush();
+		expect(reply(frontFocusedId)).toMatchObject({ sessionId, result: {} });
+	});
+});
+
+describe("RelayBridge forwarded command deadlines", () => {
+	it.each([
+		["Runtime.evaluate", undefined],
+		["Runtime.callFunctionOn", undefined],
+		["Runtime.awaitPromise", undefined],
+		["Runtime.enable", undefined],
+		["Page.navigate", undefined],
+		["Page.captureScreenshot", undefined],
+		["Accessibility.getFullAXTree", undefined],
+		["Input.dispatchKeyEvent", { awaitPromise: true }],
+	] as const)("classifies %s as page-bound", (method, params) => {
+		expect(relayCommandTimeoutMs(method, params)).toBe(PAGE_BOUND_RPC_TIMEOUT_MS);
+		expect(PAGE_BOUND_RPC_TIMEOUT_MS).toBeGreaterThan(20_000);
+	});
+
+	it.each(["Input.dispatchKeyEvent", "Input.dispatchMouseEvent", "DOM.getBoxModel", "Page.enable", "Runtime.disable"])(
+		"gives %s the quick deadline",
+		method => {
+			expect(relayCommandTimeoutMs(method)).toBe(20_000);
+			expect(relayCommandTimeoutMs(method, { awaitPromise: false })).toBe(20_000);
+		},
+	);
+
+	it("keeps a forwarded Page.captureScreenshot pending past the quick deadline and fails an input there", async () => {
+		jest.useFakeTimers();
+		try {
+			const bridge = new RelayBridge({});
+			const ext = new FakeExtSocket();
+			connect(bridge, ext, [tab({ tabId: 1 })]);
+			const cdp = new FakeCdpSocket();
+			const connId = bridge.cdpConnected(cdp);
+			const sessionId = await attachPage(bridge, ext, cdp, connId, 1);
+			const reply = (id: number) => cdp.messages.find(message => message.id === id);
+			const shotId = ++msgSeq;
+			bridge.cdpMessage(connId, JSON.stringify({ id: shotId, sessionId, method: "Page.captureScreenshot" }));
+			const keyId = ++msgSeq;
+			bridge.cdpMessage(
+				connId,
+				JSON.stringify({ id: keyId, sessionId, method: "Input.dispatchKeyEvent", params: { type: "keyDown" } }),
+			);
+			await flush();
+			expect(ext.pending("send").map(rpc => rpc.method)).toEqual([
+				"Page.captureScreenshot",
+				"Input.dispatchKeyEvent",
+			]);
+
+			jest.advanceTimersByTime(20_000);
+			await flush();
+			expect(reply(keyId)).toMatchObject({ error: { message: expect.stringContaining("within 20000ms") } });
+			expect(reply(shotId)).toBeUndefined();
+
+			jest.advanceTimersByTime(PAGE_BOUND_RPC_TIMEOUT_MS - 20_000);
+			await flush();
+			expect(reply(shotId)).toMatchObject({
+				error: { message: expect.stringContaining(`within ${PAGE_BOUND_RPC_TIMEOUT_MS}ms`) },
+			});
+		} finally {
+			jest.useRealTimers();
+		}
 	});
 });
 describe("RelayBridge auto-attach gating", () => {

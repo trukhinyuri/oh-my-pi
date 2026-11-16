@@ -71,7 +71,11 @@ describe("skillful setting and /skillful session toggle", () => {
 		cleanupTempHome(() => ({ tempDir, tempHomeDir, originalHome }))();
 	});
 
-	async function createSession(overrides: Record<string, unknown> = {}, skills?: Skill[]): Promise<AgentSession> {
+	async function createSession(
+		overrides: Record<string, unknown> = {},
+		skills?: Skill[],
+		systemPromptTemplate?: string,
+	): Promise<AgentSession> {
 		const created = await createAgentSession({
 			cwd: tempDir,
 			agentDir: tempDir,
@@ -79,6 +83,7 @@ describe("skillful setting and /skillful session toggle", () => {
 			modelRegistry: sharedModelRegistry,
 			settings: createIsolatedSkillsSettings(overrides),
 			skills,
+			systemPromptTemplate,
 		});
 		session = created.session;
 		return session;
@@ -94,6 +99,48 @@ describe("skillful setting and /skillful session toggle", () => {
 		const unlisted = await createSession({ skillful: false });
 		expect(unlisted.skills.some(skill => skill.name === "test-skill")).toBe(true);
 		expect(unlisted.agent.state.systemPrompt.join("\n")).not.toContain("- test-skill:");
+	});
+
+	it("uses full descriptions in the system prompt, task snapshot, and skillful notice when enabled", async () => {
+		const description =
+			"Use for long routing instructions " + "additional context ".repeat(8) + "trigger ultracode workflowz веер";
+		const skill: Skill = {
+			name: "long-skill",
+			description,
+			filePath: path.join(tempDir, "SKILL.md"),
+			baseDir: tempDir,
+			source: "test",
+		};
+		const s = await createSession({ "skills.fullDescriptions": true }, [skill]);
+		expect(s.agent.state.systemPrompt.join("\n")).toContain(description);
+		expect(s.renderedSkills[0].description).toBe(description);
+		await s.dispose();
+		session = undefined;
+
+		const toggled = await createSession({ "skills.fullDescriptions": true, skillful: false }, [skill]);
+		toggled.agent.appendMessage(createUserMessage("earlier work"));
+		await toggled.toggleSkillful();
+		const notice = toggled.agent.state.messages.find(
+			message => message.role === "custom" && message.customType === "skillful-notice",
+		);
+		expect(notice?.role === "custom" && notice.content).toContain(description);
+	});
+
+	it("renders full descriptions in a custom system prompt template", async () => {
+		const description = "Routing context ".repeat(12) + "ultracode workflowz веер";
+		const skill: Skill = {
+			name: "long-skill",
+			description,
+			filePath: path.join(tempDir, "SKILL.md"),
+			baseDir: tempDir,
+			source: "test",
+		};
+		const s = await createSession(
+			{ "skills.fullDescriptions": true },
+			[skill],
+			"{{#each skills}}{{name}}: {{description}}{{/each}}",
+		);
+		expect(s.agent.state.systemPrompt.join("\n")).toContain(description);
 	});
 
 	it("rebuilds the system prompt when toggled on an empty transcript without persisting", async () => {

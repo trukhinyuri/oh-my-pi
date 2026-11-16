@@ -7,6 +7,7 @@ import type { ToolSession } from "../sdk";
 import { formatPathRelativeToCwd, resolveReadPath } from "./path-utils";
 import { buildInMemorySelectorResult } from "./read-format";
 import type { ParsedSelector } from "./read-selector";
+import { rejectClientBinaryRead } from "./read-source";
 
 /** IDA view rendered by the worker's `view` method. */
 export type IdaViewKind = "overview" | "pseudocode" | "asm" | "imports" | "exports" | "strings" | "xrefs";
@@ -58,13 +59,18 @@ async function isFile(absolutePath: string): Promise<boolean> {
  * null when IDA is disabled, the path has no `:`, the whole path is an existing
  * file, or no `:`-delimited prefix names an executable or IDB.
  */
-export async function resolveBinaryViewPath(session: ToolSession, readPath: string): Promise<BinaryViewTarget | null> {
+export async function resolveBinaryViewPath(
+	session: ToolSession,
+	readPath: string,
+	allowLocalBytes = true,
+): Promise<BinaryViewTarget | null> {
 	if (!cfgIdaAvailable.get(session.settings)) return null;
 	if (!readPath.includes(":")) return null;
 	if (await isFile(resolveReadPath(readPath, session.cwd))) return null;
 	for (let i = readPath.lastIndexOf(":"); i > 0; i = readPath.lastIndexOf(":", i - 1)) {
 		const absolutePath = resolveReadPath(readPath.slice(0, i), session.cwd);
 		if (!(await isFile(absolutePath))) continue;
+		if (!allowLocalBytes) rejectClientBinaryRead();
 		if (isIdaDatabasePath(absolutePath) || (await isExecutableFile(absolutePath))) {
 			return { absolutePath, ...splitSliceView(readPath.slice(i + 1)) };
 		}

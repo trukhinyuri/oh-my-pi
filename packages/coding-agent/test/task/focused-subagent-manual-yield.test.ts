@@ -190,6 +190,53 @@ it("a focused manual prompt's yield rewrites the artifact and notifies the paren
 	}
 }, 15_000);
 
+it("reports artifact transport failure without losing the owning job's full capture or claiming a published result", async () => {
+	const report = "漢字😀 transport evidence\n".repeat(6000);
+	const child = await spawnKeptAliveChild({
+		handler: context => {
+			if (!(context.tools ?? []).some(tool => tool.name === "yield")) return { content: ["label"] };
+			if (context.messages.at(-1)?.role === "toolResult") return { content: ["ok"] };
+			return {
+				content: [
+					{
+						type: "toolCall",
+						name: "yield",
+						arguments: {
+							type: "result",
+							data: resultForLatestPrompt(context.messages) === "manual result" ? report : "initial result",
+						},
+					},
+				],
+			};
+		},
+	});
+	try {
+		const prior = await Bun.file(child.artifact).text();
+		const write = Bun.write.bind(Bun);
+		vi.spyOn(Bun, "write").mockImplementation(async (target, content) => {
+			if (String(target).startsWith(`${child.artifact}.tmp-`))
+				throw new Error("injected artifact transport failure");
+			return Reflect.apply(write, Bun, [target, content]);
+		});
+		await child.session.prompt("go on");
+		const delivered = await child.firstDelivery;
+		expect(delivered).toContain('status="completed"');
+		expect(delivered).toContain("<capture-error>");
+		expect(delivered).not.toContain('full-output="agent://');
+		expect(delivered.length).toBeLessThan(report.length);
+		expect(await Bun.file(child.artifact).text()).toBe(prior);
+		const job = manager.getJob(AGENT_ID);
+		expect(job?.agentOutputPublished).toBe(false);
+		expect(job?.latestDetails?.meta?.artifactError).toBe("write");
+		const retained = job?.latestDetails?.results as Array<{ output: string; artifactError?: string }> | undefined;
+		const output = retained?.[0].output ?? "";
+		expect(output.startsWith('"') ? JSON.parse(output) : output).toBe(report);
+		expect(retained?.[0].artifactError).toBe("write");
+	} finally {
+		child.close();
+	}
+}, 15_000);
+
 it("a prompt typed while the previous turn awaits owned background work reports each turn's own result", async () => {
 	const child = await spawnKeptAliveChild();
 	try {

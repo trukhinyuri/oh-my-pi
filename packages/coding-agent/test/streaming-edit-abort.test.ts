@@ -32,7 +32,9 @@ function createGuard(
 		promptSequence: () => 0,
 		emitNotice() {},
 		schedulePostPromptTask() {},
-		discardAssistantTurn() {},
+		async discardAssistantTurn() {
+			return { status: "absent" };
+		},
 	});
 	return { guard, aborts };
 }

@@ -7,7 +7,12 @@ import { ModelRegistry } from "../../config/model-registry";
 import { Settings } from "../../config/settings";
 import { cfgCommit } from "../settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../../sdk";
-import { resolvePrimaryModel, resolveSmolModel } from "../model-selection";
+import {
+	bindCommitModelPreset,
+	resolvePrimaryModel,
+	resolveSmolModel,
+	scopeCommitModelRegistry,
+} from "../model-selection";
 import type { ConventionalCommit } from "../types";
 import { renderStat } from "../utils";
 import { CommitInferenceCache } from "./cache";
@@ -49,6 +54,8 @@ function renderNumstat(entries: VcsNumstatEntry[]): string {
 export async function generateGitCommit(options: GenerateGitCommitOptions): Promise<GeneratedGitCommit> {
 	const repo = vcs.requireGit(options.cwd);
 	const settings = await Settings.init({ cwd: options.cwd });
+	// No session captures the configured preset for these callers (`omp commit --legacy`, the git view).
+	bindCommitModelPreset(settings);
 	const config = conventionalGenerationConfig(cfgCommit.get(settings));
 	let stagedFiles = await repo.changedFiles({ cached: true }, options.signal);
 	let stagedAll = false;
@@ -90,9 +97,10 @@ async function createOmpInference(
 	options.signal?.throwIfAborted();
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	try {
-		const registry = new ModelRegistry(authStorage);
-		await registry.refresh();
-		await loadCliExtensionProviders(registry, settings, options.cwd);
+		const inventory = new ModelRegistry(authStorage);
+		await inventory.refresh();
+		await loadCliExtensionProviders(inventory, settings, options.cwd);
+		const registry = scopeCommitModelRegistry(settings, inventory);
 		const primary = await resolvePrimaryModel(options.modelOverride, settings, registry);
 		const smol = options.modelOverride
 			? primary
@@ -104,6 +112,8 @@ async function createOmpInference(
 			primary,
 			smol,
 			forcePrimaryForEveryRole: options.modelOverride !== undefined,
+			registry,
+			settings,
 			config,
 			cache,
 			authStorage,

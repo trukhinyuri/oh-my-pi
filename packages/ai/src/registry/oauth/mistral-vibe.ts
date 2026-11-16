@@ -6,7 +6,9 @@
  *     (HTTP 410 once expired, 429 when polled too often).
  *  3. POST /api/vibe/sign-in/{process_id}/exchange { exchange_token, code_verifier } -> { api_key }
  *
- * The minted key is a regular Mistral API key billed against the plan's Vibe Code quota.
+ * The minted credential is a regular, workspace-scoped Mistral API key, not an OAuth token.
+ * Which plan allowance (API or Vibe) or PAYG budget its calls draw from is not established
+ * here: Admin docs and the observed Admin page disagree; see README's Mistral notes.
  */
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, ptree } from "@oh-my-pi/pi-utils";
@@ -163,6 +165,31 @@ function signInPoller(
 	};
 }
 
+/**
+ * Only allowlisted diagnostics leave a failed exchange. Free-form body text
+ * and request-id headers can echo credentials, including key material the
+ * client has not seen, so redacting just the submitted secrets is insufficient.
+ */
+function describeConsoleFailure(response: Response, payload: unknown): string {
+	const facts: string[] = [];
+	const errorCode = isRecord(payload) ? payload.error_code : undefined;
+	if (
+		(typeof errorCode === "number" && Number.isSafeInteger(errorCode) && errorCode >= 0) ||
+		(typeof errorCode === "string" && /^\d{1,10}$/.test(errorCode))
+	) {
+		facts.push(`error_code ${errorCode}`);
+	}
+	const retryAfterMs = getRetryAfterMsFromHeaders(response.headers);
+	if (retryAfterMs !== undefined) facts.push(`Retry-After ${Math.ceil(retryAfterMs / 1000)} s`);
+	return `HTTP ${response.status}${facts.length > 0 ? ` (${facts.join("; ")})` : ""}`;
+}
+
+/**
+ * One POST, never retried and never re-authorized automatically, as in the Vibe
+ * CLI: the exchange is not documented as idempotent, and whether the
+ * exchange token survives a failed attempt is unknown. A failure therefore
+ * reports the console's diagnostics and leaves the next step to the user.
+ */
 async function exchangeForApiKey(
 	processId: string,
 	exchangeToken: string,
@@ -184,7 +211,14 @@ async function exchangeForApiKey(
 			403,
 		);
 	}
-	if (!response.ok) throw oauthError(`${message}: HTTP ${response.status}`, "http", response.status);
+	if (!response.ok) {
+		const failure = describeConsoleFailure(response, payload);
+		const next =
+			response.status === 429
+				? "omp does not retry the exchange automatically; wait for the console's limit, then run /login again"
+				: "run /login again";
+		throw oauthError(`${message}: ${failure}. ${next}`, "http", response.status);
+	}
 	const exchanged = exchangeSchema(payload);
 	if (exchanged instanceof type.errors) throw oauthError(`${message}: ${exchanged.summary}`, "validation");
 	return exchanged.api_key;

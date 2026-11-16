@@ -786,6 +786,15 @@ export class MCPManager implements MCPManagerApi {
 		return discovery;
 	}
 
+	/**
+	 * Resolves once the latest {@link discoverAndConnect} has registered its startup
+	 * servers and run their startup window (at once when none was started). A readiness
+	 * barrier taken before that sees no startup servers and would pass vacuously.
+	 */
+	async waitForDiscovery(): Promise<void> {
+		await this.#discoveryInFlight;
+	}
+
 	async #discoverAndConnect(options?: MCPDiscoverOptions): Promise<MCPLoadResult> {
 		this.#discoverOptions = options ? { ...options } : undefined;
 		let loadedConfigs: LoadMCPConfigsResult;

@@ -37,7 +37,7 @@ export type RelayRpcRequest =
 	/** `active: false` opens the tab without selecting it; absent keeps Chrome's default (selected). */
 	| { op: "createTab"; url: string; active?: boolean }
 	| { op: "removeTab"; tabId: number }
-	| { op: "activateTab"; tabId: number }
+	| { op: "activateTab"; tabId: number; focusWindow?: boolean }
 	/** Add tabs to the per-window omp group (created/reused by title), remembering prior membership. */
 	| { op: "group"; tabIds: number[]; title: string; color: string }
 	/** Return tabs to their pre-omp group (or ungroup); no-op for tabs the relay never grouped. */
@@ -61,7 +61,7 @@ export type RelayToExtMessage = ({ t: "rpc"; id: number } & RelayRpcRequest) | {
 export const DISCARDED_TABS_PROTOCOL_VERSION = 1;
 
 /** Hello capability of an extension that reloads itself on a relay `reload` message. */
-export const EXTENSION_RELOAD_PROTOCOL_VERSION = 1;
+export const EXTENSION_RELOAD_PROTOCOL_VERSION = 2;
 
 /** Chrome's refusal of a debugger request while another extension's frame (a password manager's menu) is in the tab. */
 export const FOREIGN_FRAME_REFUSAL = /chrome-extension:\/\/ URL of different extension/i;
@@ -92,8 +92,12 @@ export function isOlderOmpVersion(version: string, than: string): boolean {
  * extension reports in its hello. The stamp sits in the script, not only the manifest, because after the files
  * change a Chrome restart re-reads manifest.json but keeps running the service worker it registered before.
  */
+export function relayExtensionScriptSha256(script: string): string {
+	return new Bun.CryptoHasher("sha256").update(script).digest("hex");
+}
+
 export function stampRelayExtensionScript(script: string, ompVersion: string): string {
-	return `const OMP_INSTALL_VERSION = ${JSON.stringify(ompVersion)};\n${script}`;
+	return `const OMP_INSTALL_VERSION = ${JSON.stringify(ompVersion)};\nconst OMP_INSTALL_SCRIPT_SHA256 = ${JSON.stringify(relayExtensionScriptSha256(script))};\n${script}`;
 }
 
 /** The extension's manifest text with `ompVersion` as its `version_name`, which chrome://extensions shows. */
@@ -128,6 +132,8 @@ export type ExtToRelayMessage =
 			browserSession?: string;
 			/** The omp version that installed the running script ({@link stampRelayExtensionScript}). Absent on builds without the stamp. */
 			ompVersion?: string;
+			/** Digest of the unstamped worker payload actually executing, not the manifest on disk. */
+			ompScriptSha256?: string;
 			/** {@link EXTENSION_RELOAD_PROTOCOL_VERSION} when the extension reloads itself on `reload`. Absent in older extensions. */
 			reloadProtocol?: number;
 			/** {@link DOWNLOADS_PROTOCOL_VERSION} when the extension answers `findDownload`. Absent in older extensions. */

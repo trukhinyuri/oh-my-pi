@@ -109,6 +109,11 @@ interface DefinitionBase {
 	 */
 	protocolDefault?: readonly ProtocolHost[];
 	/**
+	 * The neutral value {@link protocolDefault} hosts are pinned to when it differs from `default` (a local-user
+	 * default that protocol embedders must opt into, e.g. the advisor). Unset: they get `default`.
+	 */
+	protocolDefaultValue?: unknown;
+	/**
 	 * Rejects a malformed configured value with a descriptive error. Runs on every load/reload and
 	 * before every write, so a typo fails loudly instead of silently reading as the default.
 	 */
@@ -536,6 +541,12 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
 	get default(): T {
 		const value = this.definition.default;
 		return (typeof value === "object" && value !== null ? structuredClone(value) : value) as T;
+	}
+
+	/** The value a {@link DefinitionBase.protocolDefault} host is pinned to: `protocolDefaultValue`, else `default`. */
+	get protocolPinValue(): T {
+		const value = this.definition.protocolDefaultValue;
+		return value === undefined ? this.default : (value as T);
 	}
 
 	/** Declared value kind. */

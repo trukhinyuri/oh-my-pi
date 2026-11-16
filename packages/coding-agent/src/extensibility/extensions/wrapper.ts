@@ -10,7 +10,8 @@ import {
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
 import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
-import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
+import { sanitizeToolErrorDetails } from "@oh-my-pi/pi-ai/utils/http-inspector";
+import { isRecord, prompt, sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import nativeDelegationTemplate from "../../prompts/tools/native-delegation.md" with { type: "text" };
 import {
@@ -512,7 +513,10 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 
 		// Execute the actual tool
 		let result: AgentToolResult<TDetails, TParameters>;
-		let executionError: Error | undefined;
+		// Unless a handler rewrites the result, the thrown value itself is rethrown below: the agent loop
+		// records it, and blocker recognition reads its class, details and protocol metadata.
+		let failed = false;
+		let executionError: unknown;
 
 		try {
 			// Name the owning session for process-wide file-mutation fallbacks and
@@ -525,14 +529,20 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				),
 			);
 		} catch (err) {
-			executionError = toError(err);
+			failed = true;
+			executionError = err;
 			result = {
-				content: [{ type: "text", text: executionError.message }],
-				details: undefined as TDetails,
+				content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }],
+				// The details the agent loop keeps for the same throw, so a handler that rewrites the content keeps them.
+				details: (isRecord(err) && isRecord(err.details)
+					? sanitizeToolErrorDetails(err.details)
+					: undefined) as TDetails,
 			};
 		}
 		if (!loopDispatchedToolCall) {
-			const postflight = await this.runner.runToolCallPreflightAfter?.(toolCallId, result, context);
+			const effectiveError =
+				failed || result.isError === true || (isRecord(result.details) && result.details.isError === true);
+			const postflight = await this.runner.runToolCallPreflightAfter?.(toolCallId, result, context, effectiveError);
 			if (postflight) result = postflight as AgentToolResult<TDetails, TParameters>;
 		}
 
@@ -549,7 +559,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					),
 					content: result.content,
 					details: result.details,
-					isError: !!executionError || result.isError === true,
+					isError: failed || result.isError === true,
 				},
 				this.#agent,
 			);
@@ -570,7 +580,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				// original execution outcome stands. This lets a handler rewrite a failed
 				// call's model-visible content/details while keeping it an error, flip a
 				// failure to success, or flag a success as an error.
-				const effectiveError = resultResult.isError ?? !!executionError;
+				const effectiveError = resultResult.isError ?? failed;
 				if (!effectiveError && pendingAdditionalContext !== undefined) {
 					context?.addAdditionalContext?.(pendingAdditionalContext);
 				}
@@ -591,7 +601,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		}
 
 		// No extension modification
-		if (executionError) {
+		if (failed) {
 			throw executionError;
 		}
 		if (result.isError !== true && pendingAdditionalContext !== undefined) {

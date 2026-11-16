@@ -62,7 +62,12 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 fn fixture() -> (TempDir, PathBuf, GitRepo) {
-	let temp = tempfile::tempdir().unwrap();
+	let temp = if let Some(target) = option_env!("CARGO_TARGET_TMPDIR") {
+		let _ = fs::create_dir_all(target);
+		tempfile::tempdir_in(target).unwrap_or_else(|_| tempfile::tempdir().unwrap())
+	} else {
+		tempfile::tempdir().unwrap()
+	};
 	let source = temp.path().join("source");
 	fs::create_dir(&source).unwrap();
 	git(&source, &["init", "-q", "-b", "main"]);
@@ -309,7 +314,7 @@ fn clone_target_cleanup_does_not_discard_keep_changes() {
 
 #[cfg(unix)]
 #[test]
-fn clone_target_cleanup_keeps_nested_repositories_and_unlinks_only_symlinks() {
+fn clone_target_cleanup_skips_nested_repositories_and_unlinks_only_symlinks() {
 	let (temp, source, repo) = fixture();
 	if !clone_works_on(temp.path()) {
 		eprintln!("SKIP: no working clone backend on this filesystem");
@@ -351,12 +356,185 @@ fn clone_target_cleanup_keeps_nested_repositories_and_unlinks_only_symlinks() {
 		})
 		.unwrap();
 	assert!(result.cloned_with.is_some(), "{:?}", result.clone_error);
-	assert!(target.join("repositories/nested/.git").is_dir());
-	assert_eq!(
-		fs::read_to_string(target.join("repositories/nested/data.txt")).unwrap(),
-		"nested repository data\n"
-	);
+	assert!(!target.join("repositories/nested").exists(), "nested repository was carried");
 	assert!(!target.join("links").exists(), "source-only symlink was not unlinked");
 	assert_eq!(snapshot(&outside), outside_before, "cleanup followed a symlink outside the clone");
 	assert_eq!(snapshot(&source), source_before);
+}
+
+#[test]
+fn clone_inside_source_skips_linked_worktrees_and_keeps_root_artifacts() {
+	let (temp, source, repo) = fixture();
+	if !clone_works_on(temp.path()) {
+		eprintln!("SKIP: no working clone backend on this filesystem");
+		return;
+	}
+	write(&source, ".gitignore", ".worktrees/\nnode_modules/\n");
+	git(&source, &["add", ".gitignore"]);
+	git(&source, &["commit", "-qm", "ignore worktrees"]);
+	git(&source, &["branch", "base"]);
+	for name in ["one", "two"] {
+		let relative = format!(".worktrees/{name}");
+		git(&source, &["worktree", "add", "-q", &relative, "-b", &format!("nested-{name}"), "base"]);
+		write(&source, &format!("{relative}/node_modules/pkg/index.js"), "nested artifact\n");
+	}
+	git(&source, &["branch", "feat", "base"]);
+
+	let target = source.join(".worktrees/new");
+	let result = repo
+		.worktree_add(&target, "feat", WorktreeAddOptions {
+			detach:       false,
+			clone:        WorktreeClone::Auto,
+			keep_changes: false,
+		})
+		.unwrap();
+
+	assert!(result.cloned_with.is_some(), "{:?}", result.clone_error);
+	assert_eq!(
+		fs::read_to_string(target.join("node_modules/pkg/index.js")).unwrap(),
+		"relocatable cache\n"
+	);
+	assert!(!target.join(".worktrees/one").exists());
+	assert!(!target.join(".worktrees/two").exists());
+	assert!(!target.join(".worktrees/new").exists(), "clone recursively copied its own destination");
+	assert!(target.join(".git").is_file());
+	let git_dir = PathBuf::from(git(&target, &["rev-parse", "--absolute-git-dir"]));
+	assert!(
+		git_dir.starts_with(source.join(".git/worktrees")),
+		"unexpected git dir {}",
+		git_dir.display()
+	);
+	let listed = git(&source, &["worktree", "list", "--porcelain"]);
+	assert!(
+		listed
+			.lines()
+			.any(|line| line == format!("worktree {}", target.display()))
+	);
+	for name in ["one", "two"] {
+		assert!(source.join(format!(".worktrees/{name}/.git")).is_file());
+		assert!(
+			source
+				.join(format!(".worktrees/{name}/node_modules/pkg/index.js"))
+				.is_file()
+		);
+	}
+}
+
+#[test]
+fn clone_preserves_initialized_submodule_with_clean_status() {
+	for keep_changes in [false, true] {
+		let (temp, source, repo) = fixture();
+		if !clone_works_on(temp.path()) {
+			eprintln!("SKIP: no working clone backend on this filesystem");
+			return;
+		}
+		let sub = temp.path().join("sub-repo");
+		fs::create_dir_all(&sub).unwrap();
+		git(&sub, &["init", "-q", "-b", "main"]);
+		git(&sub, &["config", "user.name", "Test"]);
+		git(&sub, &["config", "user.email", "test@example.com"]);
+		git(&sub, &["config", "commit.gpgsign", "false"]);
+		write(&sub, "sub-file.txt", "sub content\n");
+		git(&sub, &["add", "."]);
+		git(&sub, &["commit", "-qm", "sub base"]);
+
+		git(&source, &[
+			"-c",
+			"protocol.file.allow=always",
+			"submodule",
+			"-q",
+			"add",
+			sub.to_str().unwrap(),
+			"my-submodule",
+		]);
+		git(&source, &["commit", "-qm", "add submodule"]);
+
+		let target = temp.path().join(format!("target-{keep_changes}"));
+		let result = repo
+			.worktree_add(&target, "HEAD", WorktreeAddOptions {
+				detach:       true,
+				clone:        WorktreeClone::Auto,
+				keep_changes,
+			})
+			.unwrap();
+
+		assert!(result.cloned_with.is_some(), "{:?}", result.clone_error);
+		assert!(target.join("my-submodule").is_dir(), "submodule directory was pruned");
+		assert_eq!(
+			git(&target, &["status", "--porcelain", "--untracked-files=all"]),
+			"",
+			"cloned worktree with submodule must have clean git status"
+		);
+	}
+}
+
+fn submodule_clone_fixture(nested: bool) -> Option<(TempDir, PathBuf, PathBuf)> {
+	let (temp, source, repo) = fixture();
+	if !clone_works_on(temp.path()) {
+		eprintln!("SKIP: no working clone backend on this filesystem");
+		return None;
+	}
+	let module = temp.path().join("module");
+	fs::create_dir(&module).unwrap();
+	git(&module, &["init", "-q", "-b", "main"]);
+	git(&module, &["config", "user.name", "Test"]);
+	git(&module, &["config", "user.email", "test@example.com"]);
+	git(&module, &["config", "commit.gpgsign", "false"]);
+	write(&module, "file", "module\n");
+	git(&module, &["add", "."]);
+	git(&module, &["commit", "-qm", "module"]);
+	if nested {
+		git(&module, &[
+			"-c", "protocol.file.allow=always", "submodule", "add",
+			source.to_str().unwrap(), "inner",
+		]);
+		git(&module, &["commit", "-qam", "nested module"]);
+	}
+	git(&source, &[
+		"-c", "protocol.file.allow=always", "submodule", "add",
+		module.to_str().unwrap(), "sub",
+	]);
+	git(&source, &["commit", "-qam", "submodule"]);
+	git(&source, &[
+		"-c", "protocol.file.allow=always", "submodule", "update", "--init", "--recursive",
+	]);
+	let target = temp.path().join("target");
+	let result = repo.worktree_add(&target, "HEAD", WorktreeAddOptions {
+		detach: true,
+		clone: WorktreeClone::Auto,
+		keep_changes: false,
+	}).unwrap();
+	assert!(result.cloned_with.is_some(), "{:?}", result.clone_error);
+	Some((temp, source, target))
+}
+
+#[test]
+fn clone_uninitializes_nested_submodules() {
+	let Some((_temp, source, target)) = submodule_clone_fixture(true) else { return };
+	assert!(source.join("sub/inner/.git").is_file());
+	git(&target, &["submodule", "status", "--recursive"]);
+	assert_eq!(git(&target, &["status", "--porcelain"]), "");
+	assert_eq!(fs::read_dir(target.join("sub")).unwrap().count(), 0);
+}
+
+#[test]
+fn clone_submodule_source_dirt_does_not_leak() {
+	let Some((_temp, source, target)) = submodule_clone_fixture(false) else { return };
+	write(&source, "sub/file", "source-only edit\n");
+	assert!(!git(&source, &["status", "--porcelain"]).is_empty());
+	assert_eq!(git(&target, &["status", "--porcelain"]), "");
+	assert_eq!(fs::read_dir(target.join("sub")).unwrap().count(), 0);
+}
+
+#[test]
+fn clone_submodule_does_not_share_source_worktree() {
+	let Some((_temp, source, target)) = submodule_clone_fixture(false) else { return };
+	assert_eq!(
+		PathBuf::from(git(&target.join("sub"), &["rev-parse", "--show-toplevel"])),
+		fs::canonicalize(&target).unwrap(),
+	);
+	write(&target, "sub/file", "target-only edit\n");
+	assert_eq!(fs::read_to_string(source.join("sub/file")).unwrap(), "module\n");
+	assert_eq!(git(&source, &["status", "--porcelain"]), "");
+	git(&target, &["submodule", "status", "--recursive"]);
 }

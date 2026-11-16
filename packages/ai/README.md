@@ -51,7 +51,7 @@ Unified LLM API with automatic model discovery, provider configuration, token an
 - **Anthropic**
 - **Google**
 - **Vertex AI** (Gemini via Vertex AI)
-- **Mistral**
+- **Mistral** (browser `/login mistral` or manual `MISTRAL_API_KEY`; see [Mistral plans and reasoning](#mistral-plans-and-reasoning))
 - **Groq**
 - **Cerebras**
 - **Together**
@@ -86,6 +86,135 @@ Unified LLM API with automatic model discovery, provider configuration, token an
 - **Google Gemini CLI** (requires OAuth, see below)
 - **Google Antigravity** (requires OAuth, see below)
 - **Any OpenAI-compatible API**: LM Studio, custom proxies, etc.
+
+### Mistral plans and reasoning
+
+`/login mistral` (or terminal `omp login mistral`) uses the stable Vibe browser
+sign-in flow: PKCE approval exchanges for a regular, workspace-scoped API key.
+It is stored as `api_key`, not an OAuth credential with refresh tokens. For
+manual configuration, set `MISTRAL_API_KEY`; no second provider is needed.
+The final key exchange is sent once and never retried or re-authorized
+automatically, as in the Vibe CLI: it is not documented as idempotent. A failed
+exchange (for example HTTP 429) reports only the HTTP status, a numeric console
+`error_code` and `Retry-After`. Response text, request ids and other headers are
+omitted, not redacted, because they could echo key material; run `/login` again
+after the wait.
+
+The [subscription](https://docs.mistral.ai/admin/billing-usage/subscriptions)
+and [API-key](https://docs.mistral.ai/admin/identity-access/api-keys) docs
+describe organization-level plan usage covering Studio, the API, and Vibe Code,
+subject to workspace limits, with keys not scoped to plans. A Team plan's Admin
+subscription page inspected on 2026-11-15 instead showed two separate included
+allowances for the organization, API and Vibe, each with its own PAYG switch,
+and listed the key in use with type "Vibe". Which allowance that key's
+direct `/v1/chat/completions` calls draw from was not measured, so omp assumes
+neither one shared counter nor that a Vibe-minted key draws only from the Vibe
+allowance. With PAYG disabled, an exhausted allowance can stop requests. Check
+the actual workspace, allowances, PAYG settings, and rate limits in
+[Admin](https://admin.mistral.ai/plateforme/limits).
+
+The [older rate-limit help](https://help.mistral.ai/en/articles/698531-why-am-i-hitting-api-rate-limits-and-how-do-i-increase-them)
+still distinguishes plan keys from PAYG automation keys, contrary to the current
+Admin docs. Check the account's real billing/usage before inferring which budget
+an existing key consumes. A successful login or a local subscription billing
+label is not evidence of remaining allowance or of PAYG being disabled.
+
+The [reasoning contract](https://docs.mistral.ai/inference/conversations/reasoning)
+is model-specific: Large 4 accepts `low`/`medium`/`high` (default `high`, no off
+mode); Small 4 and Medium 3.5 accept `none`/`high`; GLM 5.3 and Flash accept
+`low`/`high`/`max`, not `none`. Direct-endpoint probes on 2026-11-15 returned 200
+for `none`/`low`/`high`/`max` on DeepSeek V4.1 Flash and on GLM 5.2, which is
+still listed and served past the docs' 2026-10-31 retirement date; only those
+values were tried.
+In omp, the explicit disabled setting sends `none` for Small/Medium, DeepSeek
+V4.1 Flash and GLM 5.2. Selecting the lowest Large 4 or GLM 5.3 effort still
+reasons. GLM 5.3 defaults to `max`. On the GLM and DeepSeek rows an unserved
+tier rounds up (`minimal` runs `low`, `medium` runs `high`, `xhigh` runs `max`),
+never below the requested strength; Large 4 has no tier above `high`, so
+`xhigh`/`max` run `high`.
+Only native rows with `completion_chat` are offered as chat. Embedding,
+transcription and speech rows use the typed runners under
+[Mistral media](#mistral-media); OCR, moderation, FIM and realtime-only rows are
+not offered. The chat adapter accepts text/images, not raw audio, even for a
+Voxtral row that also advertises audio support.
+
+Native `/v1/models` context integers take precedence over rounded model cards.
+The inspected API reports Codestral `256000` and Ministral 3B `131072`, despite
+cards saying `128k` and `256k`. It exposes no output ceiling. The GLM 5.3, GLM 5.3
+Flash and DeepSeek V4.1 Flash cards say "Max output 128k"; omp reads that as
+`131072`, sends it as the default `max_tokens`, and clamps larger requests to it
+instead of the generic 64000 OpenAI-compatible fallback. The API also accepted
+131073 at request time, so 131072 is the card value, not a measured enforced
+ceiling. Other models' output caps stay unknown (no default `max_tokens`).
+Native capability flags decide image input, so DeepSeek V4.1 Flash receives
+images although its lineage otherwise strips them by id. An alias's current
+native identity wins over stale bundled metadata; a deprecation announcement
+alone does not retire it.
+
+### Mistral media
+
+Mistral's non-chat models use separate typed runners, directly against
+`https://api.mistral.ai/v1` with the same Mistral API-key resolver as chat:
+
+| Kind | Catalog API | Typed entry point | Native endpoint |
+| --- | --- | --- | --- |
+| Embedding | `mistral-embeddings` | `embed` from `@oh-my-pi/pi-ai/embeddings` | `/v1/embeddings` |
+| Speech-to-text | `mistral-transcriptions` | `transcribeAudio` from `@oh-my-pi/pi-ai/transcription` | `/v1/audio/transcriptions` |
+| Text-to-speech | `mistral-speech` | `synthesizeSpeech` from `@oh-my-pi/pi-ai/speech` | `/v1/audio/speech` |
+
+The runners dispatch on the model's catalog API, not an OpenAI-compatible chat
+shim. Embeddings accept text, map `dimensions` to `output_dimension`, and return
+float vectors or base64 strings. Token-id input and `user` are rejected.
+Transcription sends a multipart audio file; it does not send OpenAI's
+`response_format` or `prompt`. `verbose_json` requests segment timestamps when
+no explicit `timestampGranularities` are supplied. Native `speaker_id` is also
+returned as `speaker`, and `prompt_audio_seconds` becomes `seconds`.
+
+Speech requires an explicit voice id. List available presets with authenticated
+`GET https://api.mistral.ai/v2/audio/voices?type=preset` and pass the chosen
+`data[].id` as `SpeechRequest.voice` (or `voice_id` in omp's `tts` tool).
+An already saved workspace voice is also accepted; omp never invents a voice,
+uploads reference audio, or clones one. The native non-streamed response is JSON
+`audio_data`, which the runner decodes from base64 to audio bytes. Formats are
+`mp3`, `wav`, `pcm`, `flac`, and `opus`, not `aac`. Language, speed, instructions,
+sample rate, and bit rate are rejected rather than silently discarded.
+
+```typescript
+import { getModel } from "@oh-my-pi/pi-ai";
+import { embed } from "@oh-my-pi/pi-ai/embeddings";
+import { synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
+import { transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
+
+const apiKey = process.env.MISTRAL_API_KEY;
+if (!apiKey) throw new Error("Set MISTRAL_API_KEY");
+
+const vectors = await embed(
+  getModel("mistral", "codestral-embed"),
+  { input: ["function main() {}"], encodingFormat: "float" },
+  { apiKey },
+);
+const transcript = await transcribeAudio(
+  getModel("mistral", "voxtral-mini-transcribe-3-0"),
+  { audio: Bun.file("clip.wav"), mimeType: "audio/wav", responseFormat: "json" },
+  { apiKey },
+);
+
+// voiceId must be selected explicitly from the preset list or existing workspace voices.
+async function speak(text: string, voiceId: string) {
+  const result = await synthesizeSpeech(
+    getModel("mistral", "voxtral-mini-tts-3-0"),
+    { text, voice: voiceId, format: "wav" },
+    { apiKey },
+  );
+  await Bun.write("speech.wav", result.audio);
+}
+```
+
+Dictation and the `tts` tool use these typed dispatchers. A speech-role candidate
+that lacks a required voice or cannot accept the requested options can advance
+to the next configured candidate; an empty fallback chain returns its error.
+OCR, moderation, fill-in-the-middle, and realtime audio have no corresponding
+omp model kind and are not exposed as chat models by this integration.
 
 ## Installation
 

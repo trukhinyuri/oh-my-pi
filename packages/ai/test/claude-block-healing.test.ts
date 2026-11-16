@@ -294,6 +294,35 @@ describe("claude usage-block healing", () => {
 		expect(clearedScopes).toContain("");
 	});
 
+	it("treats a reset exactly 60 seconds off the block deadline as a match", async () => {
+		const resetAt = Date.now() + 60 * 60_000;
+		const { storage, clearedScopes } = makeHarness(claudeReport([sharedLimit("7d", "7d", 0, resetAt)]), "", {
+			blockedUntilMs: resetAt + 60_000,
+		});
+		storages.push(storage);
+		await storage.credentials.reload();
+
+		await storage.health.model("anthropic", { modelId: "claude-opus-5-5", reserveFraction: 0.1 });
+
+		expect(clearedScopes).toContain("");
+	});
+
+	it("heals a global block from a reset-matching partial 5h report", async () => {
+		const resetAt = Date.now() + 60 * 60_000;
+		const { storage, clearedScopes, blocks } = makeHarness(claudeReport([sharedLimit("5h", "5h", 0, resetAt)]), "", {
+			blockedUntilMs: resetAt,
+		});
+		storages.push(storage);
+		await storage.credentials.reload();
+		// Selection serves an explicit pin only while its account is unblocked, so
+		// the key reads the heal itself rather than drain ranking against the
+		// sibling: a 5h-only report has no weekly row to outrank its 7d reset.
+		expect(storage.sessions.pin("anthropic", "reset-match-5h", 1)).toBe(true);
+		expect(await storage.keys.get("anthropic", "reset-match-5h", { modelId: "claude-opus-5-5" })).toBe("access-1");
+		expect(clearedScopes).toContain("");
+		expect(blocks.has("1:")).toBe(false);
+	});
+
 	it("keeps a global block when the partial report's reset is more than 60 seconds off", async () => {
 		const resetAt = Date.now() + 60 * 60_000;
 		const { storage, clearedScopes, blocks } = makeHarness(claudeReport([sharedLimit("7d", "7d", 0, resetAt)]), "", {
@@ -430,6 +459,50 @@ describe("claude usage-block healing", () => {
 		expect(blocks.has("1:")).toBe(true);
 	});
 
+	it("spends no live usage probe on a block inside its reconcile window", async () => {
+		const { storage, blocks, probeCount } = makeHarness(
+			claudeReport([sharedLimit("5h", "5h", 0), sharedLimit("7d", "7d", 0), tierLimit("fable", 0)]),
+			"",
+		);
+		storages.push(storage);
+		await storage.credentials.reload();
+		await storage.limits.markReached("anthropic", "fresh-probe", {
+			credentialId: 1,
+			modelId: "claude-opus-5-5",
+			retryAfterMs: 3_600_000,
+			providerTimed: true,
+		});
+		const probes = probeCount();
+		const health = await storage.health.model("anthropic", { modelId: "claude-opus-5-5", reserveFraction: 0.1 });
+		expect(probeCount()).toBe(probes);
+		expect(health.accounts.find(account => account.credentialId === 1)?.state).toBe("depleted");
+		expect(blocks.has("1:")).toBe(true);
+	});
+
+	it("spends no live usage probe on an account denied only the requested model", async () => {
+		const modelId = "claude-opus-5-5";
+		const { storage, blocks, probeCount } = makeHarness(
+			claudeReport([sharedLimit("5h", "5h", 0), sharedLimit("7d", "7d", 0)]),
+			`model-policy:${modelId}`,
+		);
+		storages.push(storage);
+		await storage.credentials.reload();
+		expect(await storage.keys.get("anthropic", "model-denied", { modelId })).toBe("access-2");
+		// Exhausting the only usable sibling must not probe the model-denied one:
+		// no usage report can lift a model-policy block.
+		const rotation = await storage.limits.rotate("anthropic", "model-denied", {
+			apiKey: "access-2",
+			modelId,
+			error: new ProviderHttpError(
+				`429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit."}} retry-after-ms=3600000`,
+				429,
+			),
+		});
+		expect(rotation.switched).toBe(false);
+		expect(probeCount()).toBe(0);
+		expect(blocks.has(`1:model-policy:${modelId}`)).toBe(true);
+	});
+
 	it("adopts external reset deletion before selecting or merging another quota failure", async () => {
 		const { storage, blocks } = makeHarness(
 			claudeReport([sharedLimit("5h", "5h", 0), sharedLimit("7d", "7d", 0), tierLimit("fable", 0)]),
@@ -540,6 +613,36 @@ describe("claude usage-block healing", () => {
 			await storage.credentials.reload();
 
 			expect(await storage.keys.get("anthropic", "no-field", { modelId: "claude-opus-5-5" })).toBe("access-2");
+			expect(blocks.has("1:")).toBe(true);
+		});
+
+		it("does not infer an inactive gate without the authoritative list", async () => {
+			const { limits: _omitted, ...payload } = noSessionPayload(55);
+			const { storage, blocks } = makeHarness(parsedReport(payload), "");
+			storages.push(storage);
+			await storage.credentials.reload();
+
+			expect(await storage.keys.get("anthropic", "no-list", { modelId: "claude-opus-5-5" })).toBe("access-2");
+			expect(blocks.has("1:")).toBe(true);
+		});
+
+		it("keeps the block when an explicitly null bucket still has an exhausted authoritative row", async () => {
+			const payload = noSessionPayload(55);
+			const limits = payload.limits as Record<string, unknown>[];
+			limits.push({
+				kind: "session",
+				percent: 100,
+				resets_at: new Date(Date.now() + 60 * 60_000).toISOString(),
+				scope: null,
+				is_active: true,
+			});
+			const { storage, blocks } = makeHarness(parsedReport(payload), "");
+			storages.push(storage);
+			await storage.credentials.reload();
+
+			expect(await storage.keys.get("anthropic", "null-with-session", { modelId: "claude-opus-5-5" })).toBe(
+				"access-2",
+			);
 			expect(blocks.has("1:")).toBe(true);
 		});
 

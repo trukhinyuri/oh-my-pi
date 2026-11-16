@@ -48,6 +48,18 @@ describe("eval status event log", () => {
 		expect(log.statusEvents).toHaveLength(MAX_STATUS_EVENTS);
 	});
 
+	it("protects blocker events from eviction and coalesced status replacement", () => {
+		const log: StatusEventLog = {};
+		const blocker = { kind: "rate_limit", scope: "ip:anonymous" };
+		recordStatusEvent(log, { op: "run", blocker });
+		recordStatusEvent(log, { op: "mcp_progress", id: "blocked-call", progress: 0, blocker });
+		recordStatusEvent(log, { op: "mcp_progress", id: "blocked-call", progress: 1 });
+		for (let i = 0; i < MAX_STATUS_EVENTS * 3; i++) recordStatusEvent(log, { op: "read", path: String(i) });
+		expect(log.statusEvents?.find(event => event.op === "run")?.blocker).toEqual(blocker);
+		expect(log.statusEvents?.find(event => event.id === "blocked-call")).toMatchObject({ blocker, progress: 1 });
+		expect(log.statusEvents).toHaveLength(MAX_STATUS_EVENTS);
+	});
+
 	it("bounds a loop of todo calls while keeping the newest committed one", () => {
 		const log: StatusEventLog = {};
 		const calls = 50_000;

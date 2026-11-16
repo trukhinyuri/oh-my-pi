@@ -12,7 +12,11 @@ import {
 	unpackedExtensionId,
 	writeRelayExtension,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
-import type { RelayToExtMessage, TabSnapshot } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
+import {
+	EXTENSION_RELOAD_PROTOCOL_VERSION,
+	type RelayToExtMessage,
+	type TabSnapshot,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
 import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
 
 const OLD = "18.6.1";
@@ -59,7 +63,7 @@ function hello(bridge: RelayBridge, socket: FakeExtSocket, opts: Hello = {}): vo
 	const {
 		instanceId = "chrome",
 		ompVersion = OLD,
-		reloadProtocol = 1,
+		reloadProtocol = EXTENSION_RELOAD_PROTOCOL_VERSION,
 		extensionId = EXTENSION_ID,
 		attachedTabIds = [],
 	} = opts;
@@ -153,6 +157,22 @@ describe("relay extension self-update decisions", () => {
 		hello(bridge, new FakeExtSocket(), { reloadProtocol: 0 });
 		expect(calls).toEqual([]);
 		expect(bridge.ready).toBe(true);
+	});
+
+	it("reloads an older v1 reload-protocol extension when the bridge speaks v2, and leaves unknown future reloadProtocol alone", async () => {
+		const { bridge, calls, finish } = bridgeWithUpdater();
+		const v1Socket = new FakeExtSocket();
+		hello(bridge, v1Socket, { reloadProtocol: 1, ompVersion: OLD });
+		expect(calls).toEqual([EXTENSION_ID]);
+		await finish(true);
+		expect(v1Socket.reloads).toBe(1);
+
+		const future = bridgeWithUpdater();
+		hello(future.bridge, new FakeExtSocket(), {
+			reloadProtocol: EXTENSION_RELOAD_PROTOCOL_VERSION + 1,
+			ompVersion: OLD,
+		});
+		expect(future.calls).toEqual([]);
 	});
 
 	it("leaves an extension installed by this omp or a newer one alone", () => {
@@ -435,7 +455,7 @@ describe("relay extension self-update on a real relay", () => {
 				browserVersion: "Chrome/155.0.0.0",
 				discardedTabsProtocol: 1,
 				ompVersion: OLD,
-				reloadProtocol: 1,
+				reloadProtocol: EXTENSION_RELOAD_PROTOCOL_VERSION,
 				tabs: [],
 				attachedTabIds: [],
 			}),

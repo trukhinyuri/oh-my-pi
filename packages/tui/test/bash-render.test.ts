@@ -213,6 +213,7 @@ describe("bashToolRenderer", () => {
 			expect(rendered, label).not.toContain("Do NOT poll");
 			expect(rendered, label).not.toContain("deadline");
 		}
+		expect(formatBackgroundNotice("bash-42", 300)).toContain("If only a timer or cooldown remains");
 	});
 
 	it("folds raw output artifact notices into the status footer", async () => {

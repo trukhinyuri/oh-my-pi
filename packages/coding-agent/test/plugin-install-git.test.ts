@@ -22,6 +22,7 @@ import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/m
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import type { Subprocess } from "bun";
+import { CHILD_RUNTIME_ENV } from "./helpers/child-runtime";
 
 function textStream(text: string): ReadableStream<Uint8Array> {
 	const body = new Response(text).body;
@@ -852,7 +853,7 @@ describe("PluginManager.install with git sources", () => {
 			const omp = async (...args: string[]) => {
 				const proc = Bun.spawn([process.execPath, cliEntry, ...args], {
 					cwd: home,
-					env: { HOME: home, PATH: gitOnlyBin, NO_COLOR: "1" },
+					env: { HOME: home, PATH: gitOnlyBin, NO_COLOR: "1", ...CHILD_RUNTIME_ENV },
 					stdin: "ignore",
 					stdout: "pipe",
 					stderr: "pipe",

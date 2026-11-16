@@ -9,6 +9,11 @@ import {
 import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/credential-disabled-notice";
+import {
+	applyModeSetPatch,
+	type SessionModeSet,
+	type SessionModeSetPatch,
+} from "@oh-my-pi/pi-coding-agent/session/mode-set";
 import type { PlanProposalHandler } from "@oh-my-pi/pi-coding-agent/tools/resolve";
 
 function makeAssistantMessage(text: string): AssistantMessage {
@@ -39,7 +44,7 @@ interface DelayedSession {
 	resolvePrompt: () => void;
 	getPlanModeAtPrompt: () => PlanModeState | undefined;
 	getTextOutputCommitted: () => boolean;
-	getModeChanges: () => Array<{ mode: string; data?: Record<string, unknown> }>;
+	getModeChanges: () => SessionModeSet[];
 	getPlanProposalHandler: () => PlanProposalHandler | undefined;
 	getCurrentPlanMode: () => PlanModeState | undefined;
 	emit: (event: AgentSessionEvent) => void;
@@ -57,7 +62,8 @@ function createDelayedSession(
 	let planModeState: PlanModeState | undefined;
 	let planModeAtPrompt: PlanModeState | undefined;
 	let enabledToolNames = ["read"];
-	const modeChanges: Array<{ mode: string; data?: Record<string, unknown> }> = [];
+	const modeChanges: SessionModeSet[] = [];
+	let modes: SessionModeSet = { base: { id: "none" }, overlays: {} };
 	let planProposalHandler: PlanProposalHandler | undefined;
 	let subscriber: ((event: AgentSessionEvent) => void) | undefined;
 	let textOutputCommitted = true;
@@ -65,15 +71,18 @@ function createDelayedSession(
 
 	const session = {
 		state: { messages },
+		messages,
 		getLastAssistantMessage: () => messages.findLast(message => message.role === "assistant"),
 		sessionManager: {
 			getHeader: () => undefined,
-			buildSessionContext: () => ({ messages: [] }),
+			buildSessionContext: () => ({ messages: [], modes }),
+			getModeSetAtLeaf: () => modes,
 			getEntries: () => [],
 			onPersistenceError: () => () => {},
 			onPersistenceNotice: () => () => {},
-			appendModeChange: (mode: string, data?: Record<string, unknown>) => {
-				modeChanges.push({ mode, data });
+			appendModeSetPatch: (patch: SessionModeSetPatch) => {
+				modes = applyModeSetPatch(modes, patch);
+				modeChanges.push(modes);
 				return "mode-change";
 			},
 		},
@@ -301,6 +310,7 @@ describe("print mode working indicator", () => {
 		let subscriber: ((event: AgentSessionEvent) => void) | undefined;
 		const session = {
 			state: { messages },
+			messages,
 			getLastAssistantMessage: () => messages.findLast(message => message.role === "assistant"),
 			sessionManager: {
 				getHeader: () => undefined,
@@ -366,6 +376,7 @@ describe("print mode working indicator", () => {
 		let catchupTimeoutMs: number | undefined;
 		const session = {
 			state: { messages },
+			messages,
 			getLastAssistantMessage: () => messages.findLast(message => message.role === "assistant"),
 			sessionManager: {
 				getHeader: () => undefined,
@@ -414,6 +425,7 @@ describe("print mode working indicator", () => {
 		let disposed = false;
 		const session = {
 			state: { messages },
+			messages,
 			getLastAssistantMessage: () => messages.findLast(message => message.role === "assistant"),
 			sessionManager: {
 				getHeader: () => undefined,

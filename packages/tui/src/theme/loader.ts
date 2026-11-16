@@ -19,6 +19,10 @@ const BUILTIN_THEMES: Record<string, ThemeJson> = {
 	dark: darkThemeJson as ThemeJson,
 	light: lightThemeJson as ThemeJson,
 	...(defaultThemes as Record<string, ThemeJson>),
+	titanium: {
+		...defaultThemes.titanium,
+		colors: { ...defaultThemes.titanium.colors, userMessageBg: "#16243a", userMessageText: "#f0f6ff" },
+	} as ThemeJson,
 };
 
 export function getBuiltinThemes(): Record<string, ThemeJson> {

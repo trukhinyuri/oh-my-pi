@@ -8,6 +8,8 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import path from "node:path";
 import { $env, prompt, Snowflake } from "@oh-my-pi/pi-utils";
+import { getModelPresetExecutionScope } from "../config/model-preset-execution";
+import { syncSettingsModelPresetFromConfig } from "../config/model-presets";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import {
@@ -44,6 +46,8 @@ import { trackLateCleanup } from "../utils/late-cleanup";
 import { type DiscoveryResult, discoverAgents, getAgent } from "./discovery";
 import { renderStepPrompts } from "./steps";
 import { type ExecutorOptions, runSubprocess, type SubagentToolResult } from "./executor";
+import type { BeforeSubagentSpawnEventResult } from "../extensibility/extensions/types";
+import { cfgRoutingEnabled, incrementProviderInFlight, routeModels, type RouterModelRegistry } from "../routing";
 import {
 	applyEligibleNestedPatches,
 	type IsolationContext,
@@ -74,21 +78,34 @@ import type { WorkPoolYieldItem } from "./workpool-yield";
 import { parseIsolationBackend } from "./worktree";
 
 import {
+	decorrelateVerifierModelPatterns,
+	isVerificationSubagent,
+	nextVerifierPanelIndex,
+	sanitizeVerifierText,
+} from "./verifier-isolation";
+import { normalizeSubagentAssignment } from "./recursive-prompt-compiler";
+
+import {
 	cfgIsolationBackend,
 	cfgTaskAgentAccountPools,
 	cfgTaskAgentCompactionThresholdOverrides,
 	cfgTaskAgentModelOverrides,
 	cfgTaskAgentServiceTierOverrides,
+	cfgTaskCrossFamilyVerification,
 	cfgTaskDisabledAgents,
 	cfgTaskEnableLsp,
+	cfgTaskIsolateVerifierContext,
 	cfgTaskIsolationApply,
 	cfgTaskIsolationEnabled,
 	cfgTaskIsolationMerge,
+	cfgTaskMaxEffort,
 	cfgTaskMaxRecursionDepth,
 	cfgTaskPerCallModel,
 	ovnfsCommand,
 	perCallModelEnabled,
+	cfgTaskRecursivePromptCompiler,
 } from "./settings";
+import { cfgRemoteEnabled } from "../remote/settings";
 import {
 	assertPerCallModelApproved,
 	parentModelGrantPattern,
@@ -178,6 +195,8 @@ export interface StructuredSubagentRequest {
 	invokedAt?: number;
 	acquiredAt?: number;
 	isolation?: StructuredSubagentIsolationControls;
+	/** Target remote SSH host name, or `"auto"` for policy-driven remote placement. Requires `isolated: true`. */
+	host?: string;
 	/** The parent agent name forbidden from recursively spawning itself. */
 	blockedAgent?: string;
 	/** Preserve a completed temporary artifacts directory for an agent:// handle. */
@@ -219,8 +238,10 @@ export interface EffectiveSubagentPolicy {
 	preparedSession?: PreparedSeanceSession;
 	/** Explicit pre-expansion model role alias selected for this run. */
 	modelRole?: string;
-	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
+	/** Extension or capacity-router routing note explaining a spawn model selection. */
 	modelRoute?: string;
+	/** Idempotent release callback for the router's in-process provider in-flight slot. */
+	onRoutingPlacementEnd?: () => void;
 	/** Exact-name `task.agentServiceTierOverrides` entry for this agent, applied after model resolution. */
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name entry normalized to both child compaction threshold fields. */
@@ -238,6 +259,7 @@ export interface EffectiveSubagentPolicy {
 	isIsolated: boolean;
 	mergeMode: "patch" | "branch";
 	applyChanges: boolean;
+	host?: string;
 	enableLsp: boolean;
 	enableIrc: boolean;
 	/** Caller `effort` hint to apply; dropped when the agent's level comes from the user's `^model:level` tag. */
@@ -280,10 +302,11 @@ const ASSIGNMENT_SLOT = "\u0000assignment\u0000";
 /**
  * Render the subagent user prompt. Only the template is formatted: the assignment is inserted
  * afterwards with its interior whitespace intact (paragraph breaks, Markdown hard breaks, table
- * padding), so inline and file-backed instructions reach the subagent identically.
+ * padding), so inline and file-backed instructions reach the subagent identically. With the
+ * recursive prompt compiler enabled, the assignment carries its compiled semantic blocks.
  */
-export function renderSubagentUserPrompt(assignment: string): string {
-	const text = assignment.trim().replace(/\r\n?/g, "\n");
+export function renderSubagentUserPrompt(assignment: string, compilerEnabled = false): string {
+	const text = normalizeSubagentAssignment(assignment.replace(/\r\n?/g, "\n"), { enabled: compilerEnabled });
 	return prompt
 		.render(subagentUserPromptTemplate, { assignment: ASSIGNMENT_SLOT })
 		.replace(ASSIGNMENT_SLOT, () => text);
@@ -340,6 +363,9 @@ function assertPlanControlsAllowed(request: StructuredSubagentRequest, planMode:
 			"preflight",
 			"Subagent isolation, apply, and merge controls are unavailable in plan mode.",
 		);
+	}
+	if (request.host !== undefined) {
+		throw new StructuredSubagentError("preflight", "Remote subagent placement (`host`) is unavailable in plan mode.");
 	}
 }
 
@@ -522,6 +548,7 @@ export async function resolveEffectiveSubagentPolicy(
 	await request.session.settings.reloadFromDisk({
 		includeParents: request.perCallModel !== undefined || request.seanceModel !== undefined,
 	});
+	syncSettingsModelPresetFromConfig(request.session.settings);
 	const spawnPolicy = resolveSpawnPolicy(request.session.getSessionSpawns());
 	const agentName = request.agent?.trim() || spawnPolicy.defaultAgent;
 	const planMode = request.session.getPlanModeState?.()?.enabled === true;
@@ -623,29 +650,70 @@ export async function resolveEffectiveSubagentPolicy(
 						? parentModelGrantPattern(parentActiveModel)
 						: request.session.getActiveModelString?.(),
 				);
+	const presetScope = getModelPresetExecutionScope(request.session.settings);
+	const filterParentModelPattern = (pattern: string | undefined): string | undefined => {
+		if (!pattern || !presetScope?.active) return pattern;
+		const bare = pattern.replace(/:[a-z0-9_.-]+$/i, "");
+		const slash = bare.indexOf("/");
+		if (slash <= 0) return pattern;
+		return presetScope.allowsSelector(bare.slice(0, slash), bare.slice(slash + 1))
+			? pattern
+			: request.session.settings.getModelRole("default");
+	};
 	const parentActiveModelPattern =
-		hasPreparedSeance || perCallModelGrants ? undefined : request.session.getActiveModelString?.();
+		hasPreparedSeance || perCallModelGrants
+			? undefined
+			: filterParentModelPattern(request.session.getActiveModelString?.());
 	const modelResolution = {
 		requestModel: preparedSeance?.modelPatterns ?? request.model,
 		settingsOverride: hasPreparedSeance ? undefined : agentModelOverrides[agentName],
 		agentModel: hasPreparedSeance ? undefined : effectiveAgent.model,
 		settings: request.session.settings,
 		activeModelPattern: parentActiveModelPattern,
-		fallbackModelPattern: hasPreparedSeance ? undefined : request.session.getModelString?.(),
+		fallbackModelPattern: hasPreparedSeance
+			? undefined
+			: filterParentModelPattern(request.session.getModelString?.()),
 	};
 	// Role identity and patterns come from one call so they cannot be derived
 	// from different sources: the expansion below discards the alias, and the
 	// child's inherited retry-fallback chain is keyed off the role. A per-call
 	// model is already one exact selector and stays literal, never a role alias.
-	const { patterns: modelOverride, role: modelRole } = perCallModelGrants
+	const { patterns: initialModelOverride, role: modelRole } = perCallModelGrants
 		? { patterns: [(perCallSelector as string).trim()], role: undefined }
 		: resolveAgentModelSelection(modelResolution);
+	let modelOverride = initialModelOverride;
+	if (
+		!hasPreparedSeance &&
+		!perCallModelGrants &&
+		request.model === undefined &&
+		modelOverride &&
+		modelOverride.length > 1 &&
+		isVerificationSubagent(agentName) &&
+		cfgTaskCrossFamilyVerification.get(request.session.settings)
+	) {
+		const panelIdx = request.index ?? nextVerifierPanelIndex();
+		modelOverride = decorrelateVerifierModelPatterns(modelOverride, parentActiveModelPattern, panelIdx);
+	}
+	if (modelRole) getModelPresetExecutionScope(request.session.settings)?.assertRole(modelRole);
 	const isolationEnabled = cfgTaskIsolationEnabled.get(request.session.settings);
 	const isIsolated = request.isolation?.requested === true;
 	if (isIsolated && !isolationEnabled) {
 		throw new StructuredSubagentError(
 			"preflight",
 			"Subagent isolated execution requires task.isolation.enabled; it is currently false.",
+		);
+	}
+	const requestedHost = request.host !== undefined ? request.host.trim() : undefined;
+	if (request.host !== undefined && !requestedHost) {
+		throw new StructuredSubagentError("preflight", 'Subagent `host` must be a non-empty host name or "auto".');
+	}
+	if (requestedHost !== undefined && !isIsolated) {
+		throw new StructuredSubagentError("preflight", "Remote subagent placement (`host`) requires `isolated: true`.");
+	}
+	if (requestedHost !== undefined && !cfgRemoteEnabled.get(request.session.settings)) {
+		throw new StructuredSubagentError(
+			"preflight",
+			"Remote subagent execution requires `remote.enabled: true` in settings.",
 		);
 	}
 	return {
@@ -665,6 +733,7 @@ export async function resolveEffectiveSubagentPolicy(
 		schema,
 		planMode,
 		isIsolated,
+		...(requestedHost !== undefined ? { host: requestedHost } : {}),
 		mergeMode: request.isolation?.merge ?? cfgTaskIsolationMerge.get(request.session.settings),
 		applyChanges:
 			request.isolation?.apply ??
@@ -694,30 +763,96 @@ async function applySpawnHook(
 	policy: EffectiveSubagentPolicy,
 ): Promise<EffectiveSubagentPolicy> {
 	if (policy.preparedSession !== undefined) return policy;
-	const emit = request.session.emitBeforeSubagentSpawn;
-	if (!emit) return policy;
-	const spawnKey =
-		request.identity?.id ??
-		request.identity?.label ??
-		(request.parentToolCallId !== undefined ? `${request.parentToolCallId}:${request.index ?? 0}` : undefined);
-	const spawnResult = await emit(
-		{
-			type: "before_subagent_spawn",
-			agent: policy.agentName,
-			invocationKind: request.invocationKind,
-			modelRole: policy.modelRole,
+	let nextPolicy = policy;
+	const registry = request.session.modelRegistry as RouterModelRegistry | undefined;
+	if (
+		!policy.perCallModelGrants &&
+		cfgRoutingEnabled.get(request.session.settings) &&
+		registry &&
+		typeof registry.getAvailable === "function" &&
+		typeof registry.find === "function" &&
+		typeof registry.hasConfiguredAuth === "function" &&
+		typeof registry.isSelectorSuppressed === "function"
+	) {
+		const effortCeiling = request.effort !== undefined ? cfgTaskMaxEffort.get(request.session.settings) : undefined;
+		const routed = await routeModels({
+			role: policy.modelRole,
 			patterns: policy.modelOverride ?? [],
-			spawnKey,
-		},
-		request.signal,
-	);
-	if (spawnResult?.block) {
-		throw new StructuredSubagentError("preflight", spawnResult.reason ?? "Subagent spawn blocked by extension.");
+			settings: request.session.settings,
+			registry,
+			authStorage: request.session.authStorage ?? registry.authStorage,
+			sessionId: request.session.getCredentialSourceSessionId?.() ?? request.session.getSessionId?.() ?? undefined,
+			accountPools: policy.oauthAccountPools,
+			parentModel: request.session.getActiveModel?.() ?? policy.parentActiveModelPattern,
+			effortCeiling,
+			recordPlacement: true,
+			signal: request.signal,
+		});
+		if (routed.chosen !== undefined && routed.patterns.length > 0) {
+			nextPolicy = {
+				...nextPolicy,
+				modelOverride: routed.patterns,
+				modelRoute: routed.note ?? nextPolicy.modelRoute,
+				onRoutingPlacementEnd: routed.releasePlacement,
+			};
+		}
 	}
-	if (spawnResult?.model === undefined) return policy;
-	const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
-	if (replacement.length === 0) return policy;
-	return { ...policy, modelOverride: replacement, modelRoute: spawnResult.note };
+
+	const emit = request.session.emitBeforeSubagentSpawn;
+	if (!emit) return nextPolicy;
+	try {
+		const spawnKey =
+			request.identity?.id ??
+			request.identity?.label ??
+			(request.parentToolCallId !== undefined ? `${request.parentToolCallId}:${request.index ?? 0}` : undefined);
+		const spawnResult: BeforeSubagentSpawnEventResult | undefined = await emit(
+			{
+				type: "before_subagent_spawn",
+				agent: nextPolicy.agentName,
+				invocationKind: request.invocationKind,
+				modelRole: nextPolicy.modelRole,
+				patterns: nextPolicy.modelOverride ?? [],
+				spawnKey,
+			},
+			request.signal,
+		);
+		if (spawnResult?.block) {
+			nextPolicy.onRoutingPlacementEnd?.();
+			throw new StructuredSubagentError("preflight", spawnResult.reason ?? "Subagent spawn blocked by extension.");
+		}
+		if (spawnResult?.model === undefined) {
+			if (spawnResult?.note !== undefined) {
+				return { ...nextPolicy, modelRoute: spawnResult.note };
+			}
+			return nextPolicy;
+		}
+		const replacement = resolveConfiguredModelPatterns(spawnResult.model, request.session.settings);
+		if (replacement.length === 0) return nextPolicy;
+		if (
+			getModelPresetExecutionScope(request.session.settings)?.execution &&
+			JSON.stringify(replacement) !== JSON.stringify(nextPolicy.modelOverride ?? [])
+		) {
+			throw new StructuredSubagentError(
+				"preflight",
+				"Model preset execution policy rejects extension model rewrite; use the preset role or its native fallback chain.",
+			);
+		}
+		nextPolicy.onRoutingPlacementEnd?.();
+		const firstReplacement = replacement[0]?.trim() ?? "";
+		const slash = firstReplacement.indexOf("/");
+		const replacementProvider = slash > 0 ? firstReplacement.slice(0, slash) : undefined;
+		const onRoutingPlacementEnd =
+			replacementProvider && !request.signal?.aborted ? incrementProviderInFlight(replacementProvider) : undefined;
+		return {
+			...nextPolicy,
+			modelOverride: replacement,
+			modelRoute: spawnResult.note,
+			onRoutingPlacementEnd,
+		};
+	} catch (error) {
+		nextPolicy.onRoutingPlacementEnd?.();
+		throw error;
+	}
 }
 
 /** Reserve a session-global agent id only after preflight has succeeded. */
@@ -793,16 +928,24 @@ function buildExecutorOptions(
 	return {
 		cwd: session.cwd,
 		costGate: session.costGate,
+		modelPresetExecution: getModelPresetExecutionScope(session.settings)?.execution ?? null,
 		additionalDirectories: session.additionalDirectories,
 		getApiKey: session.getApiKey,
 		credentialSourceSessionId: session.getCredentialSourceSessionId?.(),
 		agent: policy.effectiveAgent,
-		// A stepped spawn starts on its first step prompt; the executor sends the rest.
-		task: renderSubagentUserPrompt(steps ? steps[0] : request.assignment),
+		// A stepped spawn starts on its first step prompt; the executor sends the rest unchanged, so
+		// the recursive prompt compiler applies to a plain assignment only.
+		task: steps
+			? renderSubagentUserPrompt(steps[0])
+			: renderSubagentUserPrompt(request.assignment, cfgTaskRecursivePromptCompiler.get(session.settings)),
 		steps,
 		assignment: request.assignment.trim(),
 		preparedSession,
-		context: request.context?.trim() || undefined,
+		context: request.context?.trim()
+			? normalizeSubagentAssignment(request.context, {
+					enabled: cfgTaskRecursivePromptCompiler.get(session.settings),
+				})
+			: undefined,
 		planReference: undefined,
 		// Task `name` is the spawn handle (id allocation). Eval `label` is a
 		// real UI description. Copy it only for eval so generateTaskLabel can run.
@@ -812,11 +955,13 @@ function buildExecutorOptions(
 		detached: request.detached,
 		id,
 		taskDepth: session.taskDepth ?? 0,
+		...(policy.host !== undefined ? { host: policy.host } : {}),
 		invokedAt: request.invokedAt,
 		acquiredAt: request.acquiredAt,
 		modelOverride: policy.modelOverride,
 		modelRole: policy.modelRole,
 		modelRoute: policy.modelRoute,
+		onRoutingPlacementEnd: policy.onRoutingPlacementEnd,
 		serviceTierOverride: policy.serviceTierOverride,
 		compactionThresholdOverride: policy.compactionThresholdOverride,
 		oauthAccountPools: policy.oauthAccountPools,
@@ -925,7 +1070,10 @@ function buildFailureResult(
 			id,
 			agent: policy.agent.name,
 			agentSource: policy.agent.source,
-			task: renderSubagentUserPrompt(request.assignment),
+			task: renderSubagentUserPrompt(
+				request.assignment,
+				cfgTaskRecursivePromptCompiler.get(request.session.settings),
+			),
 			assignment: request.assignment.trim(),
 			description: request.invocationKind === "eval" ? trimToUndefined(request.identity?.label) : undefined,
 			exitCode: 1,
@@ -1042,7 +1190,13 @@ function describeSalvagedWork(result: SingleResult): string {
  */
 export async function runStructuredSubagent(request: StructuredSubagentRequest): Promise<StructuredSubagentResult> {
 	const policy = await applySpawnHook(request, await resolveEffectiveSubagentPolicy(request));
-	const lease = await leaseArtifacts(request.session, request.invocationKind);
+	let lease: ArtifactLease;
+	try {
+		lease = await leaseArtifacts(request.session, request.invocationKind);
+	} catch (error) {
+		policy.onRoutingPlacementEnd?.();
+		throw error;
+	}
 	let changesApplied: boolean | null = null;
 	let mergeSummary = "";
 	let requiresRecoveryArtifacts = false;
@@ -1064,7 +1218,16 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			label: request.identity?.label ?? (request.invocationKind === "eval" ? "EvalAgent" : undefined),
 		});
 		if (policy.preparedSession === undefined) await refreshSkillsForAutoload(request.session, policy.agent);
-		const baseOptions = buildExecutorOptions(request, policy, lease, id);
+		const shouldSanitizeVerifierContext =
+			isVerificationSubagent(policy.agentName) && cfgTaskIsolateVerifierContext.get(request.session.settings);
+		const effectiveRequest: StructuredSubagentRequest = shouldSanitizeVerifierContext
+			? {
+					...request,
+					assignment: sanitizeVerifierText(request.assignment) || request.assignment.trim(),
+					context: request.context !== undefined ? sanitizeVerifierText(request.context) || undefined : undefined,
+				}
+			: request;
+		const baseOptions = buildExecutorOptions(effectiveRequest, policy, lease, id);
 		baseOptions.onCleanupDeferred = completion => {
 			deferredCleanup = completion;
 		};
@@ -1107,7 +1270,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 					artifactsDir: lease.artifactsDir,
 					description: trimToUndefined(request.identity?.label),
 					buildCommitMessage: makeIsolationCommitMessage(request.session),
-					buildFailureResult: buildFailureResult(request, policy, id, Date.now()),
+					buildFailureResult: buildFailureResult(effectiveRequest, policy, id, Date.now()),
 					onSubprocessResult,
 				});
 			}
@@ -1187,6 +1350,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			{ cause: error, result: settled },
 		);
 	} finally {
+		policy.onRoutingPlacementEnd?.();
 		const shouldRetainArtifacts =
 			request.detached === true ||
 			retainSalvagedArtifact ||

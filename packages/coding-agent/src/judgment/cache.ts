@@ -144,6 +144,9 @@ export function sharedJudgmentCache(): JudgmentCache | undefined {
 /** SQLite store of native judgment answers and the billed requests that produced them. */
 export class JudgmentCache {
 	readonly #db: Database;
+	#users = 0;
+	#closed = false;
+	#closing: PromiseWithResolvers<void> | undefined;
 	readonly #answer: Statement<{ answer: string }, [string, string, string, string, string, string]>;
 	readonly #insertState: Statement<unknown, [string, string, number]>;
 	readonly #upsertOracle: Statement<{ id: number }, [string, string, string, string, string, string, string, number]>;
@@ -239,9 +242,35 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
 		}
 	}
 
-	/** Checkpoint and close the database; the cache must not be used afterwards. */
-	close(): void {
-		checkpointWal(this.#db);
-		this.#db.close();
+	/** Lease the cache across a native request. Closing stops admission but drains existing users. */
+	acquire(): (() => void) | undefined {
+		if (this.#closing) return undefined;
+		this.#users++;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			this.#users--;
+			this.#finishClose();
+		};
+	}
+
+	/** Checkpoint after admitted requests finish. Process shutdown retains its existing deadline. */
+	close(): Promise<void> {
+		this.#closing ??= Promise.withResolvers<void>();
+		this.#finishClose();
+		return this.#closing.promise;
+	}
+
+	#finishClose(): void {
+		if (!this.#closing || this.#users !== 0 || this.#closed) return;
+		this.#closed = true;
+		try {
+			checkpointWal(this.#db);
+			this.#db.close();
+			this.#closing.resolve();
+		} catch (error) {
+			this.#closing.reject(error);
+		}
 	}
 }

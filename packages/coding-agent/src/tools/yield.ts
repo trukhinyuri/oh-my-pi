@@ -15,7 +15,10 @@ import {
 	dereferenceJsonSchema,
 	isValidJsonSchema,
 	type JsonSchemaValidationResult,
+	LIFTABLE_TO_DESCRIPTION_FIELDS,
+	NON_STRUCTURAL_SCHEMA_KEYS,
 	sanitizeSchemaForStrictMode,
+	spillToDescription,
 	tryEnforceStrictSchema,
 } from "@oh-my-pi/pi-ai/utils/schema";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
@@ -40,6 +43,10 @@ export function resolveYieldReportText(messages: readonly AgentMessage[], toolCa
 	if (currentText.trim()) return currentText;
 	for (let index = messages.length - 2; index >= 0; index--) {
 		const previous = messages[index];
+		// Hidden harness context (e.g. `epistemic-hypothesis-contract`, injected after an
+		// idle-reminder) is neither the model's nor the user's turn: it must not hide the
+		// report the model wrote just before it.
+		if (previous.role === "custom" && previous.display === false) continue;
 		if (previous.role === "developer") {
 			const blocks =
 				typeof previous.content === "string" ? [{ type: "text", text: previous.content }] : previous.content;
@@ -118,6 +125,54 @@ function hasUnresolvedRefs(schema: unknown): boolean {
 		if (hasUnresolvedRefs(record[key])) return true;
 	}
 	return false;
+}
+
+const SCHEMA_CHILD_MAP_KEYS = ["properties", "$defs", "definitions"] as const;
+const SCHEMA_CHILD_LIST_KEYS = ["anyOf", "oneOf", "allOf", "prefixItems"] as const;
+
+/**
+ * Copy `schema`, writing every validation limit that strict-mode sanitization strips
+ * (`maxLength`, `minItems`, `pattern`, …) into that node's own `description`.
+ *
+ * The yield validator still enforces those limits, but the wire schema the model fills
+ * loses them; before this, the only copy was the whole schema serialized into the
+ * `data` description, far from the field. 54 of 71 recorded schema rejections were a
+ * `maxLength`/`minItems` limit the model's field schema did not show. `default` is left
+ * to the sanitizer, which inlines it already; `examples` stay out (unbounded size).
+ */
+function liftStrictStrippedLimits(schema: unknown): unknown {
+	if (Array.isArray(schema)) return schema.map(liftStrictStrippedLimits);
+	if (!isRecord(schema)) return schema;
+	const result: Record<string, unknown> = {};
+	const lifted: Array<[string, unknown]> = [];
+	for (const key in schema) {
+		const value = schema[key];
+		if (
+			key !== "default" &&
+			key !== "examples" &&
+			LIFTABLE_TO_DESCRIPTION_FIELDS[key] &&
+			NON_STRUCTURAL_SCHEMA_KEYS[key] &&
+			(typeof value !== "object" || value === null)
+		) {
+			lifted.push([key, value]);
+		}
+		if ((SCHEMA_CHILD_MAP_KEYS as readonly string[]).includes(key) && isRecord(value)) {
+			const children: Record<string, unknown> = {};
+			for (const name in value) children[name] = liftStrictStrippedLimits(value[name]);
+			result[key] = children;
+		} else if ((SCHEMA_CHILD_LIST_KEYS as readonly string[]).includes(key) && Array.isArray(value)) {
+			result[key] = value.map(liftStrictStrippedLimits);
+		} else if ((key === "items" || key === "additionalProperties") && isRecord(value)) {
+			result[key] = liftStrictStrippedLimits(value);
+		} else {
+			result[key] = value;
+		}
+	}
+	if (lifted.length > 0) {
+		spillToDescription(result, lifted, "paren");
+		if (typeof result.description === "string") result.description = result.description.trim();
+	}
+	return result;
 }
 
 const yieldTypeSchema: Record<string, unknown> = {
@@ -429,7 +484,9 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 						normalizeData = value => validator.normalize(value);
 						normalizeSection = (label, value) => validator.normalizeSection(label, value);
 					}
-					sanitizedSchema = sanitizeSchemaForStrictMode(normalizedSchema);
+					sanitizedSchema = sanitizeSchemaForStrictMode(
+						liftStrictStrippedLimits(normalizedSchema) as Record<string, unknown>,
+					);
 				} else {
 					sanitizedSchema = normalizedSchema;
 					this.#schemaStrict = false;

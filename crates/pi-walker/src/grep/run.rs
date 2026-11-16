@@ -7,6 +7,7 @@
 //! flag and aborts the workers.
 
 use std::{
+	collections::BTreeMap,
 	io,
 	path::{Path, PathBuf},
 	sync::{
@@ -21,7 +22,8 @@ use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use super::{
-	Engine, GrepError, GrepOptions, GrepResult, MAX_FILE_BYTES, Match, Mode,
+	Engine, GrepError, GrepOptions, GrepResult, MAX_FILE_BYTES, Match, Mode, SourceLimit,
+	SourceLimitKind,
 	scan::{STREAM_LINE_LIMIT, ScanOutcome, ScanParams, Scanner, scan_reader},
 	types::TypeFilter,
 };
@@ -37,6 +39,105 @@ const SINK_BATCH: usize = 1024;
 
 /// Error text when the sink's receiver is gone.
 const SINK_CLOSED: &str = "grep sink closed";
+
+/// Provenance is paged independently of matches, including zero-hit sources.
+/// Keep only the first page after the cursor, even in a huge parallel walk.
+const SOURCE_LIMIT_PAGE: usize = 1024;
+
+#[derive(Default)]
+struct SourceLimits {
+	after:     Option<String>,
+	page:      BTreeMap<String, (SourceLimitKind, u64, Option<u64>)>,
+	total:     u64,
+	remaining: u64,
+}
+
+impl SourceLimits {
+	fn record(&mut self, limit: SourceLimit) {
+		self.total += 1;
+		if self
+			.after
+			.as_ref()
+			.is_some_and(|after| limit.path <= *after)
+		{
+			return;
+		}
+		self.remaining += 1;
+		if self.page.len() == SOURCE_LIMIT_PAGE
+			&& self
+				.page
+				.last_key_value()
+				.is_some_and(|(last, _)| &limit.path >= last)
+		{
+			return;
+		}
+		self
+			.page
+			.insert(limit.path, (limit.kind, limit.searched_bytes, limit.next_line));
+		if self.page.len() > SOURCE_LIMIT_PAGE {
+			self.page.pop_last();
+		}
+	}
+
+	fn finish(&mut self, result: &mut GrepResult) {
+		result.source_limits_total = self.total;
+		result.source_limits_next = (self.remaining > self.page.len() as u64).then(|| {
+			self
+				.page
+				.last_key_value()
+				.expect("nonempty provenance page")
+				.0
+				.clone()
+		});
+		result.source_limits = std::mem::take(&mut self.page)
+			.into_iter()
+			.map(|(path, (kind, searched_bytes, next_line))| SourceLimit {
+				path,
+				kind,
+				searched_bytes,
+				next_line,
+			})
+			.collect();
+	}
+}
+
+fn unreadable(path: String) -> SourceLimit {
+	SourceLimit { path, kind: SourceLimitKind::Unreadable, searched_bytes: 0, next_line: Some(1) }
+}
+
+/// Walk errors use absolute filesystem spellings; provenance uses the same
+/// root-relative raw-name spelling as matches, including decoded URL segments.
+fn traversal_limit(fs: &Fs, root: &Path, path: &Path) -> SourceLimit {
+	let Ok(rel) = path.strip_prefix(root) else {
+		return unreadable(path.to_string_lossy().into_owned());
+	};
+	let mut relative = String::new();
+	for component in rel.components() {
+		if !relative.is_empty() {
+			relative.push('/');
+		}
+		let name = component.as_os_str();
+		if fs.is_native() {
+			relative.push_str(&name.to_string_lossy());
+		} else {
+			relative.push_str(&pi_vfs::decode_segment(name).to_string_lossy());
+		}
+	}
+	unreadable(relative)
+}
+
+fn prefix_limit(path: String, buf: &[u8], stopped_early: bool) -> SourceLimit {
+	SourceLimit {
+		path,
+		kind: SourceLimitKind::Bytes,
+		searched_bytes: buf.len() as u64,
+		next_line: Some(if stopped_early || memchr::memchr(0, buf).is_some() {
+			1
+		} else {
+			memchr::memchr_iter(b'\n', buf).count() as u64 + 1
+		}),
+	}
+}
 
 /// Which entries a directory search reads.
 struct PathFilter {
@@ -88,15 +189,21 @@ const fn units(mode: Mode, count: u64, collected: u64) -> u64 {
 }
 
 impl<M: Matcher> Search<'_, M> {
-	/// Scans `buf`; a search error counts as a searched file without
-	/// matches, as in pi.
-	fn scan(&self, scanner: &mut Scanner, buf: &[u8], matches: &mut Vec<Match>) -> ScanOutcome {
-		scanner
-			.scan(self.matcher, self.multiline, self.spans, buf, &self.params, matches)
-			.unwrap_or_else(|_| {
+	/// Scans `buf`; preserve the legacy match-free outcome on search error,
+	/// but keep its continuation at the start rather than skipping that prefix.
+	fn scan(
+		&self,
+		scanner: &mut Scanner,
+		buf: &[u8],
+		matches: &mut Vec<Match>,
+	) -> (ScanOutcome, bool) {
+		match scanner.scan(self.matcher, self.multiline, self.spans, buf, &self.params, matches) {
+			Ok(outcome) => (outcome, false),
+			Err(_) => {
 				matches.clear();
-				ScanOutcome::default()
-			})
+				(ScanOutcome::default(), true)
+			},
+		}
 	}
 }
 
@@ -190,14 +297,29 @@ async fn file_root<M: Matcher + Sync>(
 			return Ok(GrepResult::default());
 		}
 	}
-	let skipped = GrepResult { skipped_oversized: 1, ..GrepResult::default() };
+	let path = root.to_string_lossy().into_owned();
+	let mut limits = SourceLimits { after: opts.source_limits_after.clone(), ..Default::default() };
+	let mut skipped = GrepResult::default();
 	let Ok((mut file, info)) = session.open_file(root).await else {
-		return Ok(GrepResult::default());
+		skipped.skipped_oversized = u64::from(
+			session
+				.stat(root, true)
+				.await
+				.is_ok_and(|info| info.size > MAX_FILE_BYTES),
+		);
+		limits.record(unreadable(path));
+		limits.finish(&mut skipped);
+		return Ok(skipped);
 	};
 	let mut buf = Vec::new();
+	let mut prefix = false;
 	let haystack = if info.size > MAX_FILE_BYTES {
 		if search.multiline {
+			prefix = true;
 			if file.read_into(&mut buf, MAX_FILE_BYTES).await.is_err() {
+				skipped.skipped_oversized = 1;
+				limits.record(unreadable(path));
+				limits.finish(&mut skipped);
 				return Ok(skipped);
 			}
 			Haystack::Bytes
@@ -206,17 +328,25 @@ async fn file_root<M: Matcher + Sync>(
 		}
 	} else {
 		if file.read_into(&mut buf, MAX_FILE_BYTES + 1).await.is_err() {
-			return Ok(GrepResult::default());
+			limits.record(unreadable(path));
+			limits.finish(&mut skipped);
+			return Ok(skipped);
 		}
 		if buf.len() as u64 <= MAX_FILE_BYTES {
 			Haystack::Bytes
 		} else if search.multiline {
+			prefix = true;
 			buf.truncate(MAX_FILE_BYTES as usize);
 			Haystack::Bytes
 		} else {
 			match session.open_file(root).await {
 				Ok((file, _)) => Haystack::Stream(file),
-				Err(_) => return Ok(skipped),
+				Err(_) => {
+					skipped.skipped_oversized = 1;
+					limits.record(unreadable(path));
+					limits.finish(&mut skipped);
+					return Ok(skipped);
+				},
 			}
 		}
 	};
@@ -245,10 +375,18 @@ async fn file_root<M: Matcher + Sync>(
 			})?
 		},
 	};
-	if outcome.count == 0 {
-		return Ok(GrepResult { files_searched: 1, ..GrepResult::default() });
+	if prefix {
+		limits.record(prefix_limit(
+			path.clone(),
+			&buf,
+			outcome.limit_reached || params.cap.is_some_and(|cap| outcome.collected >= cap),
+		));
 	}
-	let path = root.to_string_lossy().into_owned();
+	if outcome.count == 0 {
+		let mut result = GrepResult { files_searched: 1, ..GrepResult::default() };
+		limits.finish(&mut result);
+		return Ok(result);
+	}
 	let (total, limit_reached) = if fast {
 		(1, false)
 	} else {
@@ -264,8 +402,9 @@ async fn file_root<M: Matcher + Sync>(
 		files_searched: 1,
 		limit_reached,
 		skipped_oversized: 0,
-		binary_matches: Vec::new(),
+		..GrepResult::default()
 	};
+	limits.finish(&mut result);
 	if let Some(sink) = sink {
 		for batch in batches(opts.mode, &path, matches, outcome.count) {
 			sink
@@ -323,13 +462,16 @@ impl<R: io::Read> io::Read for Halting<'_, R> {
 /// One candidate's outcome in a budgeted pass.
 enum Outcome {
 	/// Searched; matches when `Some`.
-	Searched { hit: Option<(FileHit, u64)>, binary_match: bool },
+	Searched {
+		hit:          Option<(FileHit, u64)>,
+		binary_match: bool,
+		/// Prefix-scan provenance for an oversized candidate.
+		limit:        Option<SourceLimit>,
+	},
 	/// Over [`MAX_FILE_BYTES`]: searched in the second pass.
 	Defer,
 	/// Unreadable.
-	Skipped,
-	/// Over [`MAX_FILE_BYTES`] and unreadable.
-	SkippedOversized,
+	Skipped(Option<SourceLimit>, bool),
 }
 
 /// Searches the candidate at walk-relative `rel` for a budgeted pass: in full
@@ -343,13 +485,16 @@ async fn search_candidate<M: Matcher + Sync>(
 	rel: &[u8],
 	prefix: bool,
 ) -> Outcome {
-	let unreadable = if prefix {
-		Outcome::SkippedOversized
-	} else {
-		Outcome::Skipped
+	let unreadable = |oversized| {
+		Outcome::Skipped(Some(unreadable(String::from_utf8_lossy(rel).into_owned())), oversized)
 	};
 	let Ok((mut file, info)) = open_candidate(shared, session, rel).await else {
-		return unreadable;
+		let oversized = prefix
+			|| session
+				.stat(&shared.fs.join(&shared.root, rel), true)
+				.await
+				.is_ok_and(|info| info.size > MAX_FILE_BYTES);
+		return unreadable(oversized);
 	};
 	if !prefix && info.size > MAX_FILE_BYTES {
 		return Outcome::Defer;
@@ -360,16 +505,28 @@ async fn search_candidate<M: Matcher + Sync>(
 		MAX_FILE_BYTES + 1
 	};
 	if file.read_into(&mut scratch.buf, limit).await.is_err() {
-		return unreadable;
+		return unreadable(prefix || info.size > MAX_FILE_BYTES);
 	}
 	drop(file);
 	if !prefix && scratch.buf.len() as u64 > MAX_FILE_BYTES {
 		return Outcome::Defer;
 	}
 	let mut matches = Vec::new();
-	let outcome = search.scan(&mut scratch.scanner, &scratch.buf, &mut matches);
+	let (outcome, scan_failed) = search.scan(&mut scratch.scanner, &scratch.buf, &mut matches);
+	let limit = prefix.then(|| {
+		prefix_limit(
+			String::from_utf8_lossy(rel).into_owned(),
+			&scratch.buf,
+			scan_failed
+				|| outcome.limit_reached
+				|| search
+					.params
+					.cap
+					.is_some_and(|cap| outcome.collected >= cap),
+		)
+	});
 	if outcome.count == 0 {
-		return Outcome::Searched { hit: None, binary_match: outcome.binary_match };
+		return Outcome::Searched { hit: None, binary_match: outcome.binary_match, limit };
 	}
 	let hit = FileHit {
 		path: String::from_utf8_lossy(rel).into_owned(),
@@ -379,8 +536,9 @@ async fn search_candidate<M: Matcher + Sync>(
 		oversized: prefix,
 	};
 	Outcome::Searched {
-		hit:          Some((hit, outcome.collected)),
+		hit: Some((hit, outcome.collected)),
 		binary_match: outcome.binary_match,
+		limit,
 	}
 }
 
@@ -401,9 +559,12 @@ struct Budget {
 impl Budget {
 	/// Takes the outcome of the candidate at `rel`, in path order; returns
 	/// whether `need` units are settled and the search can stop.
-	fn take(&mut self, rel: Vec<u8>, outcome: Outcome) -> bool {
+	fn take(&mut self, rel: Vec<u8>, outcome: Outcome, limits: &Mutex<SourceLimits>) -> bool {
 		match outcome {
-			Outcome::Searched { hit, binary_match } => {
+			Outcome::Searched { hit, binary_match, limit } => {
+				if let Some(limit) = limit {
+					limits.lock().record(limit);
+				}
 				self.searched += 1;
 				if binary_match {
 					self.binary.push(String::from_utf8_lossy(&rel).into_owned());
@@ -416,8 +577,12 @@ impl Budget {
 				}
 			},
 			Outcome::Defer => self.deferred.push(rel),
-			Outcome::Skipped => {},
-			Outcome::SkippedOversized => self.oversized += 1,
+			Outcome::Skipped(limit, oversized) => {
+				self.oversized += u64::from(oversized);
+				if let Some(limit) = limit {
+					limits.lock().record(limit);
+				}
+			},
 		}
 		self.settled = self.units >= self.need;
 		self.settled
@@ -528,16 +693,17 @@ impl Drop for HaltOnDrop {
 
 /// Everything a search task needs, owned so tasks can be spawned.
 struct Shared {
-	engine:    Arc<Engine>,
-	multiline: bool,
-	spans:     bool,
-	mode:      Mode,
-	params:    ScanParams,
-	fs:        Fs,
-	root:      PathBuf,
-	filter:    PathFilter,
-	opts:      GrepOptions,
-	halt:      Arc<AtomicBool>,
+	engine:        Arc<Engine>,
+	multiline:     bool,
+	spans:         bool,
+	mode:          Mode,
+	params:        ScanParams,
+	fs:            Fs,
+	root:          PathBuf,
+	filter:        PathFilter,
+	opts:          GrepOptions,
+	halt:          Arc<AtomicBool>,
+	source_limits: Mutex<SourceLimits>,
 }
 
 /// A search worker's state, kept across the files it searches.
@@ -655,6 +821,10 @@ pub async fn grep(fs: &Fs, root: &Path, mut opts: GrepOptions) -> Result<GrepRes
 		fs: fs.clone(),
 		root: root.to_path_buf(),
 		filter,
+		source_limits: Mutex::new(SourceLimits {
+			after: opts.source_limits_after.clone(),
+			..Default::default()
+		}),
 		opts,
 		halt,
 	});
@@ -696,10 +866,12 @@ pub async fn grep(fs: &Fs, root: &Path, mut opts: GrepOptions) -> Result<GrepRes
 		cache: shared.opts.walk.cache,
 		..walk::Options::default()
 	};
-	match shared.opts.max_count {
-		Some(max) if max > 0 => budgeted(shared, wopts, max).await,
-		_ => unbounded(shared, wopts, sink).await,
-	}
+	let mut result = match shared.opts.max_count {
+		Some(max) if max > 0 => budgeted(Arc::clone(&shared), wopts, max).await?,
+		_ => unbounded(Arc::clone(&shared), wopts, sink).await?,
+	};
+	shared.source_limits.lock().finish(&mut result);
+	Ok(result)
 }
 
 /// Opens the file at walk-relative `rel` for a budgeted pass, by path.
@@ -825,6 +997,15 @@ async fn search_directory<M: Matcher + Sync>(
 			None => session.open_file(worker.abs_rel(&candidate.rel)).await,
 		};
 		let Ok((mut file, info)) = opened else {
+			let oversized = session
+				.stat(worker.abs_rel(&candidate.rel), true)
+				.await
+				.is_ok_and(|info| info.size > MAX_FILE_BYTES);
+			found.oversized += u64::from(oversized);
+			shared
+				.source_limits
+				.lock()
+				.record(unreadable(String::from_utf8_lossy(&candidate.rel).into_owned()));
 			continue;
 		};
 		let mut oversized = info.size > MAX_FILE_BYTES;
@@ -835,6 +1016,10 @@ async fn search_directory<M: Matcher + Sync>(
 		};
 		if file.read_into(&mut scratch.buf, limit).await.is_err() {
 			found.oversized += u64::from(oversized);
+			shared
+				.source_limits
+				.lock()
+				.record(unreadable(String::from_utf8_lossy(&candidate.rel).into_owned()));
 			continue;
 		}
 		drop(file);
@@ -844,7 +1029,19 @@ async fn search_directory<M: Matcher + Sync>(
 		}
 		found.searched += 1;
 		let mut matches = Vec::new();
-		let outcome = search.scan(&mut scratch.scanner, &scratch.buf, &mut matches);
+		let (outcome, scan_failed) = search.scan(&mut scratch.scanner, &scratch.buf, &mut matches);
+		if oversized {
+			shared.source_limits.lock().record(prefix_limit(
+				String::from_utf8_lossy(&candidate.rel).into_owned(),
+				&scratch.buf,
+				scan_failed
+					|| outcome.limit_reached
+					|| search
+						.params
+						.cap
+						.is_some_and(|cap| outcome.collected >= cap),
+			));
+		}
 		if outcome.binary_match {
 			found
 				.binary
@@ -901,6 +1098,14 @@ async fn unbounded(
 			}
 		}
 	}
+	let errors = walked.into_errors();
+	if !errors.is_empty() {
+		let root = walk::absolute_root(&shared.fs, &shared.root);
+		let mut limits = shared.source_limits.lock();
+		for failed in errors {
+			limits.record(traversal_limit(&shared.fs, &root, &failed.path));
+		}
+	}
 	if sink.is_some() {
 		streamed.files_searched = searched;
 		streamed.skipped_oversized = oversized;
@@ -951,7 +1156,7 @@ fn search_in_order(
 				let mut outcomes = Vec::with_capacity(group.len());
 				for rel in group {
 					if shared.halted() {
-						outcomes.push((rel, Outcome::Skipped));
+						outcomes.push((rel, Outcome::Skipped(None, false)));
 						continue;
 					}
 					let (scratch, session) = &mut state;
@@ -998,7 +1203,14 @@ fn candidates(
 						*failure.lock() = Some(WalkError::Root { path: shared.root.clone(), error });
 						return None;
 					},
-					Some(Event::Error(_)) => Step::Other,
+					Some(Event::Error(failed)) => {
+						shared.source_limits.lock().record(traversal_limit(
+							&shared.fs,
+							&abs_root,
+							&failed.path,
+						));
+						Step::Other
+					},
 				};
 				match step {
 					Step::Prune => tree.skip_dir(),
@@ -1052,12 +1264,12 @@ async fn budgeted(
 		.await
 		.map_err(GrepError::Walk)?;
 	// An unreadable root fails the search, as `walk::walk` does for the
-	// unbounded search; unreadable directories below it are skipped.
+	// unbounded search; observed descendant failures retain source provenance.
 	let failure = Arc::new(Mutex::new(None));
 	let walked = candidates(tree, Arc::clone(&shared), Arc::clone(&failure));
 	let mut results = search_in_order(&shared, walked, workers, window, false);
 	while let Some((rel, outcome)) = results.next().await {
-		if budget.take(rel, outcome) {
+		if budget.take(rel, outcome, &shared.source_limits) {
 			break;
 		}
 	}
@@ -1071,7 +1283,7 @@ async fn budgeted(
 	if !budget.settled && !deferred.is_empty() {
 		let mut results = search_in_order(&shared, stream::iter(deferred), workers, window, true);
 		while let Some((rel, outcome)) = results.next().await {
-			if budget.take(rel, outcome) {
+			if budget.take(rel, outcome, &shared.source_limits) {
 				break;
 			}
 		}

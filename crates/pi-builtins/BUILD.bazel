@@ -118,6 +118,7 @@ rust_library(
         "//crates/pi-walker",
         "//crates/pi-iso",
         "//crates/pi-vfs",
+        "//crates/vendor/flume",
         "//crates/vendor/jaq-core",
         "//crates/vendor/jaq-json",
         "//crates/vendor/jaq-std",
@@ -130,5 +131,8 @@ rust_test(
     crate = ":pi-builtins",
     edition = "2024",
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    deps = all_crate_deps(normal_dev = True) + ["//crates/vendor/grep-searcher"],
+    deps = all_crate_deps(normal_dev = True) + [
+        "//crates/vendor/flume",
+        "//crates/vendor/grep-searcher",
+    ],
 )

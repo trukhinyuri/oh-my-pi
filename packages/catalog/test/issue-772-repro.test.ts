@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { loginXiaomi } from "@oh-my-pi/pi-ai/registry/oauth/xiaomi";
+import { isExcludedModel } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { xiaomiModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { getBundledModels } from "../src/models";
@@ -73,7 +74,7 @@ describe("issue-772: Xiaomi MiMo token-plan (tp-) keys", () => {
 					data: [
 						{ id: "mimo-v2.5-asr", name: "mimo-v2.5-asr" },
 						{ id: "mimo-v2.5-tts", name: "mimo-v2.5-tts" },
-						{ id: "mimo-v2.5", name: "MiMo-V2.5" },
+						{ id: "mimo-v2.6-flash", name: "MiMo-V2.6-Flash" },
 					],
 				}),
 				{
@@ -87,8 +88,28 @@ describe("issue-772: Xiaomi MiMo token-plan (tp-) keys", () => {
 			fetch: fetchMock,
 		}).fetchDynamicModels?.();
 
-		expect(models?.map(model => model.id)).toEqual(["mimo-v2.5"]);
+		expect(models?.map(model => model.id)).toEqual(["mimo-v2.6-flash"]);
 	});
+
+	it.each([
+		{ providerId: "xiaomi", apiKey: "sk-test-key" },
+		{ providerId: "xiaomi-token-plan-sgp", apiKey: "tp-test-key", tokenPlanRegion: "sgp" as const },
+	])("excludes only the exact retired V2.5 ids on $providerId", async config => {
+		const ids = ["mimo-v2.5", "mimo-v2.5-pro", "mimo-v2.5-pro-ultraspeed", "mimo-v2.6-flash", "mimo-v2.6-pro"];
+		const models = await xiaomiModelManagerOptions({
+			...config,
+			fetch: async () => Response.json({ data: ids.map(id => ({ id })) }),
+		}).fetchDynamicModels?.();
+		expect(models?.map(model => model.id)).toEqual(["mimo-v2.5-pro-ultraspeed", "mimo-v2.6-flash", "mimo-v2.6-pro"]);
+	});
+
+	it.each(["xiaomi-token-plan-ams", "xiaomi-token-plan-cn", "opencode-go"])(
+		"does not extend the native/SGP retirement correction to %s",
+		provider => {
+			expect(isExcludedModel(provider, "mimo-v2.5")).toBe(false);
+			expect(isExcludedModel(provider, "mimo-v2.5-pro")).toBe(false);
+		},
+	);
 
 	it("does not bundle Xiaomi ASR-only models", () => {
 		expect(getBundledModels("xiaomi").map(model => model.id)).not.toContain("mimo-v2.5-asr");

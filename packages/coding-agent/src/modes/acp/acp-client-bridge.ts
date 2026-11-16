@@ -48,6 +48,12 @@ export function createAcpClientBridge(
 				...(typeof params.line === "number" ? { line: params.line } : {}),
 				...(typeof params.limit === "number" ? { limit: params.limit } : {}),
 			});
+			if (!response || typeof response.content !== "string") {
+				throw RequestError.invalidParams(
+					undefined,
+					"ACP read_text_file response must carry a string content field.",
+				);
+			}
 			return response.content;
 		};
 	}

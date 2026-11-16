@@ -1,9 +1,12 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { AppendOnlyContextManager, AppendOnlyLog, StablePrefix } from "@oh-my-pi/pi-agent-core/append-only-context";
 import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import type { AgentContext, AgentTool } from "@oh-my-pi/pi-agent-core/types";
-import type { Message, Tool, ToolExample } from "@oh-my-pi/pi-ai";
+import type { Message, Tool, ToolExample, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { kCursorExecResolved, kPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 
 // ---------------------------------------------------------------------------
@@ -394,6 +397,176 @@ describe("fingerprint determinism", () => {
 // ---------------------------------------------------------------------------
 
 describe("message sync", () => {
+	it("does not retain stale text for equal-length polynomial hash collisions", () => {
+		const mgr = new AppendOnlyContextManager();
+		const original: Message = { role: "user", content: "Aa", timestamp: 1 };
+		const replacement: Message = { role: "user", content: "BB", timestamp: 1 };
+		const hash = spyOn(Bun, "hash").mockReturnValue(0);
+		try {
+			mgr.syncMessages([original]);
+			mgr.syncMessages([replacement]);
+			const built = mgr.build(makeContext(), BUILD_OPTS);
+			expect(built.messages[0]).toBe(replacement);
+			expect(built.messages[0].content).toBe("BB");
+		} finally {
+			hash.mockRestore();
+		}
+	});
+
+	it("replays a request-controls-only rewrite without replacing its stable prefix", () => {
+		const mgr = new AppendOnlyContextManager();
+		const head: Message = { role: "user", content: "question", timestamp: 1 };
+		const original: Message = {
+			role: "assistant",
+			content: [{ type: "text", text: "same response" }],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "fixture",
+			stopReason: "stop",
+			timestamp: 2,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			requestControls: { messageIndex: 1, effort: { topLevel: "high", tail: "low" } },
+		};
+		const replacement: Message = {
+			...original,
+			requestControls: { messageIndex: 1, effort: { topLevel: "high", tail: "medium" } },
+		};
+		mgr.syncMessages([head, original]);
+		mgr.syncMessages([head, replacement]);
+		const built = mgr.build(makeContext(), BUILD_OPTS);
+		expect(built.messages[0]).toBe(head);
+		expect(built.messages[1]).toBe(replacement);
+		expect(JSON.stringify(built.messages)).toBe(JSON.stringify([head, replacement]));
+		// Owner mutation must refresh the snapshot, even though the log aliases
+		// that object. Reverting via a fresh old value must then be detected.
+		replacement.requestControls!.effort!.tail = "low";
+		invalidateMessageCache(replacement);
+		mgr.syncMessages([head, replacement]);
+		const reverted: Message = {
+			...replacement,
+			requestControls: { messageIndex: 1, effort: { topLevel: "high", tail: "medium" } },
+		};
+		mgr.syncMessages([head, reverted]);
+		expect(mgr.log.entries()[1]).toBe(reverted);
+	});
+
+	it.each(["message", "content"] as const)("tracks %s replay symbols independently of estimate versions", scope => {
+		const mgr = new AppendOnlyContextManager();
+		const block = { type: "text" as const, text: "same" };
+		const original: Message = { role: "user", content: [block], timestamp: 1 };
+		const unmarked = structuredClone(original);
+		mgr.syncMessages([original]);
+		mgr.syncMessages([structuredClone(original)]);
+		expect(mgr.log.entries()[0]).toBe(original);
+		if (scope === "message") Object.assign(original, { [kPerCallContextMessage]: true });
+		else Object.assign(block, { [kCursorExecResolved]: true });
+		mgr.syncMessages([original]);
+		mgr.syncMessages([unmarked]);
+		expect(mgr.log.entries()[0]).toBe(unmarked);
+	});
+
+	it("includes timestamps and provider metadata rather than a field allowlist", () => {
+		const mgr = new AppendOnlyContextManager();
+		const original: Message = { role: "user", content: "same", timestamp: 1, historyRewriteAt: 0 };
+		const rewritten: Message = { ...original, timestamp: 2, historyRewriteAt: 1 };
+		mgr.syncMessages([original]);
+		mgr.syncMessages([rewritten]);
+		expect(mgr.log.entries()[0]).toBe(rewritten);
+	});
+
+	it("preserves nested undefined and sparse array lengths through the provider encoder", () => {
+		const model = buildModel({
+			id: "gpt-array-fixture",
+			name: "Array fixture",
+			api: "openai-completions",
+			provider: "openai",
+			baseUrl: "https://example.invalid",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 8192,
+			maxTokens: 1024,
+		});
+		const sparse: unknown[] = [];
+		sparse.length = 1;
+		for (const items of [[undefined], sparse, [undefined, undefined]]) {
+			const original: Message = {
+				role: "assistant",
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+				content: [{ type: "toolCall", id: "call", name: "read", arguments: { nested: { items: [] } } }],
+				stopReason: "toolUse",
+				timestamp: 1,
+				usage: {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					totalTokens: 0,
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+				},
+			};
+			const replacement: Message = {
+				...original,
+				content: [{ type: "toolCall", id: "call", name: "read", arguments: { nested: { items } } }],
+			};
+			const mgr = new AppendOnlyContextManager();
+			mgr.syncMessages([original]);
+			mgr.syncMessages([replacement]);
+			expect(mgr.log.entries()[0]).toBe(replacement);
+			const wire = convertMessages(model, { messages: mgr.log.toMessages() }, model.compat);
+			const call = wire.flatMap(message => (message.role === "assistant" ? (message.tool_calls ?? []) : []))[0];
+			if (!call || call.type !== "function") throw new Error("Expected encoded function call");
+			expect(call.function.arguments).toBe(JSON.stringify({ nested: { items } }));
+			mgr.syncMessages([original]);
+			expect(mgr.log.entries()[0]).toBe(original);
+		}
+	});
+
+	it.each([false, true])("skips details accessors before snapshotting (throwing=%s)", throwing => {
+		let reads = 0;
+		const original: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "call",
+			toolName: "computer",
+			content: [{ type: "text", text: "unchanged" }],
+			isError: false,
+			timestamp: 1,
+			providerMetadata: {
+				type: "computer",
+				screenshot: { type: "computer_screenshot", file_id: "old" },
+				acknowledgedSafetyChecks: [],
+			},
+			get details() {
+				reads++;
+				if (throwing) throw new Error("Excluded details must not be read");
+				return { ui: "only" };
+			},
+		};
+		// Copy descriptors without evaluating the details accessor in the test.
+		const replacement = Object.defineProperties({}, Object.getOwnPropertyDescriptors(original)) as ToolResultMessage;
+		replacement.providerMetadata = {
+			type: "computer",
+			screenshot: { type: "computer_screenshot", file_id: "new" },
+			acknowledgedSafetyChecks: [],
+		};
+		const mgr = new AppendOnlyContextManager();
+		mgr.syncMessages([original]);
+		expect(mgr.log.entries()[0]).toBe(original);
+		mgr.syncMessages([replacement]);
+		expect(mgr.log.entries()[0]).toBe(replacement);
+		expect(replacement.providerMetadata.screenshot).toEqual({ type: "computer_screenshot", file_id: "new" });
+		expect(reads).toBe(0);
+	});
+
 	it("syncMessages on subsequent calls only appends delta", () => {
 		const mgr = new AppendOnlyContextManager();
 		mgr.build(makeContext(), BUILD_OPTS);

@@ -7,11 +7,12 @@
  */
 import { isRecord, once } from "@oh-my-pi/pi-utils";
 import { type DatedCostCard, parseDatedCostCards } from "../pricing";
-import type { Api, ModelSpec } from "../types";
+import type { Api, ModelSpec, ThinkingConfig } from "../types";
 import { FACTORY_DROID_WIRES, type FactoryDroidRegion, type FactoryDroidWire } from "../wire/factory-droid";
 import { apiRouteFor } from "./behavior";
 import { seedModels } from "./providers";
-import { resolveCatalogAxes } from "./resolve";
+import { hasModelScopedEffortLadder, resolveModelPolicy } from "./resolve";
+import type { RequestPolicy } from "./types";
 
 const PROVIDER = "factory-droid";
 
@@ -67,6 +68,8 @@ export interface FactoryDroidModelPolicy {
 	defaultReasoningOff: boolean;
 	/** A `generate_image` model: gated by the org's image-generation settings, served through Factory's image routes. */
 	image: boolean;
+	thinking?: ThinkingConfig;
+	anthropicThinking?: RequestPolicy["anthropicThinking"];
 }
 
 /** One registry model: its roster row and resolved policy. */
@@ -90,7 +93,10 @@ function stringField(source: Record<string, unknown>, key: string): string | und
 }
 
 function readPolicy(spec: ModelSpec<"factory-droid-agent">): FactoryDroidModelPolicy {
-	const catalog = resolveCatalogAxes(spec);
+	const probeSpec: ModelSpec<"factory-droid-agent"> = { ...spec, reasoning: true };
+	const resolved = resolveModelPolicy(probeSpec);
+	const catalog = resolved.catalog;
+	const thinking = resolved.thinking && hasModelScopedEffortLadder(probeSpec) ? resolved.thinking : undefined;
 	const routedApi = apiRouteFor(PROVIDER, spec.id)?.api;
 	const euLimits = isRecord(catalog.regionLimitsEu) ? catalog.regionLimitsEu : {};
 	const credits = isRecord(catalog.creditRates) ? catalog.creditRates : {};
@@ -139,6 +145,10 @@ function readPolicy(spec: ModelSpec<"factory-droid-agent">): FactoryDroidModelPo
 		},
 		defaultReasoningOff: catalog.defaultReasoningOff === true,
 		image: catalog.kind === "image",
+		...(thinking !== undefined && { thinking }),
+		...(resolved.request.anthropicThinking !== undefined && {
+			anthropicThinking: resolved.request.anthropicThinking,
+		}),
 	};
 }
 

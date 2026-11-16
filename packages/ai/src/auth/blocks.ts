@@ -354,6 +354,65 @@ export class CredentialBlocks implements BlocksApi {
 	}
 
 	/**
+	 * Whether any of `credentialIds` has no live block under `providerKey` for
+	 * `blockScopeOrScopes`: per credential the same verdict as
+	 * {@link CredentialBlocks.blockedUntil}, but persisted blocks for every id
+	 * come from one store read when the store can list them.
+	 */
+	anyUnblocked(
+		credentialIds: readonly number[],
+		providerKey: string,
+		blockScopeOrScopes: string | readonly string[] | undefined,
+	): boolean {
+		const persistedById = this.#readPersistedBlockScopesForIds(credentialIds, providerKey);
+		return credentialIds.some(
+			credentialId =>
+				this.#blockedUntilById(
+					credentialId,
+					providerKey,
+					blockScopeOrScopes,
+					persistedById === undefined
+						? this.#readPersistedCredentialBlockScopes(credentialId, providerKey)
+						: persistedById && (persistedById.get(credentialId) ?? new Map()),
+				) === undefined,
+		);
+	}
+
+	/**
+	 * Persisted scopes of several credentials under one providerKey in a single
+	 * store read. `undefined`: the store cannot list blocks, so read per id;
+	 * `null`: unreadable, matching {@link PersistedBlockScopes}.
+	 */
+	#readPersistedBlockScopesForIds(
+		credentialIds: readonly number[],
+		providerKey: string,
+	): Map<number, Map<string, number>> | null | undefined {
+		const listCredentialBlocks = this.#deps.store.listCredentialBlocks?.bind(this.#deps.store);
+		if (!listCredentialBlocks) return undefined;
+		if (this.#deps.health.damaged) return null;
+		let rows: StoredCredentialBlock[];
+		try {
+			rows = listCredentialBlocks(credentialIds);
+		} catch (err) {
+			if (this.#deps.health.handle(err)) return null;
+			logger.debug("Failed to list credential blocks from persistent store", { err, providerKey });
+			return null;
+		}
+		const nowMs = Date.now();
+		const byId = new Map<number, Map<string, number>>();
+		for (const row of rows) {
+			if (row.providerKey !== providerKey || row.blockedUntilMs <= nowMs) continue;
+			let scopes = byId.get(row.credentialId);
+			if (!scopes) {
+				scopes = new Map();
+				byId.set(row.credentialId, scopes);
+			}
+			scopes.set(row.blockScope, row.blockedUntilMs);
+		}
+		return byId;
+	}
+
+	/**
 	 * Whether exactly `blockScope` holds a live block for a credential, without
 	 * the protected and unscoped blocks {@link CredentialBlocks.blockedUntil} merges in.
 	 */
@@ -508,8 +567,12 @@ export class CredentialBlocks implements BlocksApi {
 	/**
 	 * Whether a fresh report could lift what currently blocks this credential.
 	 *
-	 * Claude reports can heal legacy account-wide quota blocks too. Explicit
-	 * auth/account-policy blocks never justify a usage probe.
+	 * Claude reports can heal legacy account-wide quota blocks too. A probe
+	 * runs only when it can unblock the request: every live scope gating it
+	 * must be a quota scope whose reconcile window is open. Auth, account- and
+	 * model-policy blocks never heal from usage, and a block inside its
+	 * reconcile window refuses healing, so probing would spend a live usage
+	 * call per blocked sibling for nothing.
 	 */
 	canHeal(
 		provider: Provider,
@@ -528,12 +591,18 @@ export class CredentialBlocks implements BlocksApi {
 			)
 		)
 			return false;
-		if (
-			!this.#deps.strategies(provider)?.healsGlobalBlocks &&
-			this.#blockedUntilById(credentialId, providerKey, undefined, persistedScopes) !== undefined
-		)
-			return false;
-		return this.#blockedUntilById(credentialId, providerKey, blockScopeOrScopes, persistedScopes) !== undefined;
+		const healsGlobalBlocks = this.#deps.strategies(provider)?.healsGlobalBlocks === true;
+		const requestedScopes =
+			typeof blockScopeOrScopes === "string" ? [blockScopeOrScopes] : (blockScopeOrScopes ?? []);
+		const nowMs = Date.now();
+		let blocked = false;
+		for (const scope of new Set(["", ...requestedScopes])) {
+			if (this.#exactBlockedUntil(credentialId, providerKey, scope, persistedScopes) === undefined) continue;
+			const healable = scope === "" ? healsGlobalBlocks : !scope.startsWith(MODEL_ACCOUNT_POLICY_BLOCK_SCOPE_PREFIX);
+			if (!healable || this.#reconcileAfterMs(credentialId, providerKey, scope) > nowMs) return false;
+			blocked = true;
+		}
+		return blocked;
 	}
 
 	/**
@@ -588,17 +657,7 @@ export class CredentialBlocks implements BlocksApi {
 	): void {
 		const blockedUntilMs = this.#exactBlockedUntil(credentialId, providerKey, blockScope);
 		if (blockedUntilMs === undefined) return;
-		const nowMs = Date.now();
-		const scopedKey = scopedBackoffKey(providerKey, blockScope);
-		const scopedProbeAfterMs = this.#credentialBackoff.get(scopedKey)?.get(credentialId)?.probeAfter ?? 0;
-		const storeScopedProbeAfterMs = this.#readPersistedCredentialBlockReconcileAfter(
-			credentialId,
-			providerKey,
-			blockScope ?? "",
-		);
-		if (Math.max(scopedProbeAfterMs, storeScopedProbeAfterMs) > Math.min(nowMs, fetchedAt)) {
-			return;
-		}
+		if (this.#reconcileAfterMs(credentialId, providerKey, blockScope) > Math.min(Date.now(), fetchedAt)) return;
 		if (!this.clearScope(provider, credentialId, providerKey, blockScope)) return;
 		logger.info("Cleared stale usage-limit block after healthy live usage report", {
 			credentialId,
@@ -606,6 +665,16 @@ export class CredentialBlocks implements BlocksApi {
 			blockScope,
 			clearedBlockedUntilMs: blockedUntilMs,
 		});
+	}
+
+	/** Earliest time live usage may clear this scope, from the in-memory and persisted windows. */
+	#reconcileAfterMs(credentialId: number, providerKey: string, blockScope: string | undefined): number {
+		const scopedKey = scopedBackoffKey(providerKey, blockScope);
+		const inMemory = this.#credentialBackoff.get(scopedKey)?.get(credentialId)?.probeAfter ?? 0;
+		return Math.max(
+			inMemory,
+			this.#readPersistedCredentialBlockReconcileAfter(credentialId, providerKey, blockScope ?? ""),
+		);
 	}
 
 	reconcileRequest(request: UsageRequestDescriptor, report: UsageReport): void {

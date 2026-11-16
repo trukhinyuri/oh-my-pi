@@ -14,6 +14,8 @@ def _make_computer():
             if value.flags & re.DOTALL:
                 flags += "s"
             return {"__omp_re": {"source": value.pattern, "flags": flags}}
+        if isinstance(value, (_Element, _ElementRef)):
+            return {"ref": value.ref}
         return value
 
     def _arguments(args, kwargs):
@@ -107,6 +109,12 @@ def _make_computer():
         async def type(self, *args, **kwargs):
             return await self._method("type", args, kwargs)
 
+
+        async def paste(self, *args, **kwargs):
+            return await self._method("paste", args, kwargs)
+
+        async def scroll(self, *args, **kwargs):
+            return await self._method("scroll", args, kwargs)
         async def click(self, *args, **kwargs):
             return await self._method("click", args, kwargs)
 
@@ -233,6 +241,45 @@ def _make_computer():
         async def state(self):
             return await self._method("state", (), {})
 
+
+    class _DragHandle:
+        __slots__ = ("_target", "_default_options", "active", "_points")
+
+        def __init__(self, target, default_options=None):
+            self._target = target
+            self._default_options = default_options
+            self.active = False
+            self._points = []
+
+        @property
+        def points(self):
+            return list(self._points)
+
+        async def start(self, x, y, options=None, **kwargs):
+            opts = options if options is not None else self._default_options
+            res = await self._target.dragStart(x, y, opts, **kwargs)
+            self.active = bool(res.get("active", True)) if isinstance(res, dict) else True
+            self._points = list(res.get("points", [[x, y]])) if isinstance(res, dict) else [[x, y]]
+            return res
+
+        async def moveTo(self, x, y):
+            res = await self._target.dragMove(x, y)
+            self._points = list(res.get("points", [*self._points, [x, y]])) if isinstance(res, dict) else [*self._points, [x, y]]
+            return res
+
+        async def move(self, x, y):
+            return await self.moveTo(x, y)
+
+        async def end(self, x=None, y=None):
+            try:
+                return await self._target.dragEnd(x, y)
+            finally:
+                self.active = False
+                self._points = []
+
+        def cancel(self):
+            self.active = False
+            self._points = []
     class _InputTarget:
         __slots__ = ()
 
@@ -254,12 +301,28 @@ def _make_computer():
         async def drag(self, *args, **kwargs):
             return await self._method("drag", args, kwargs)
 
+
+        async def dragStart(self, *args, **kwargs):
+            return await self._method("dragStart", args, kwargs)
+
+        async def dragMove(self, *args, **kwargs):
+            return await self._method("dragMove", args, kwargs)
+
+        async def dragEnd(self, *args, **kwargs):
+            return await self._method("dragEnd", args, kwargs)
+
+        def dragHandle(self, options=None, **kwargs):
+            opts = options if options is not None else ({k: v for k, v in kwargs.items() if v is not None} or None)
+            return _DragHandle(self, opts)
         async def scroll(self, *args, **kwargs):
             return await self._method("scroll", args, kwargs)
 
         async def type(self, *args, **kwargs):
             return await self._method("type", args, kwargs)
 
+
+        async def paste(self, *args, **kwargs):
+            return await self._method("paste", args, kwargs)
         async def press(self, *args, **kwargs):
             return await self._method("press", args, kwargs)
 
@@ -326,6 +389,15 @@ def _make_computer():
 
         async def write(self, text):
             return await _call([_step("clipboard.write", (text,), {})])
+
+        async def snapshot(self):
+            return await _call([_step("clipboard.snapshot", (), {})])
+
+        async def restore(self, handle_or_id):
+            return await _call([_step("clipboard.restore", (handle_or_id,), {})])
+
+        async def release(self, handle_or_id):
+            return await _call([_step("clipboard.release", (handle_or_id,), {})])
 
     class _Computer(_InputTarget):
         __slots__ = ("clipboard", "apps", "control")

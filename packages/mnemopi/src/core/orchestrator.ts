@@ -3,8 +3,8 @@ import { embedQuery } from "./embeddings";
 import {
 	type PolyphonicMemoryResult,
 	type PolyphonicRecallOptions,
-	polyphonicRecall,
 	polyphonicRecallIsEnabled,
+	polyphonicRecallSliced,
 } from "./polyphonic-recall";
 
 export interface OrchestratorBeam extends BeamMemoryState {
@@ -46,6 +46,7 @@ export async function orchestrateRecall(
 	topK = 20,
 	options: OrchestrateRecallOptions = {},
 ): Promise<OrchestratedRecallResult[]> {
+	options.signal?.throwIfAborted();
 	const polyphonic =
 		!options.forceLinear &&
 		(options.forcePolyphonic === true || polyphonicRecallIsEnabled(process.env, beam.config.polyphonicRecall));
@@ -54,10 +55,13 @@ export async function orchestrateRecall(
 		// Auto-derive when the caller did not pass one. `embedQuery()` returns null when
 		// embeddings are disabled or no provider is configured, so this is a no-op for
 		// FTS-only deployments. `null` (explicit "no embedding") is preserved untouched.
-		queryEmbedding = await embedQuery(query);
+		queryEmbedding = await embedQuery(query, options.signal);
 	}
+	options.signal?.throwIfAborted();
 	if (polyphonic) {
-		return polyphonicRecall(beam, query, topK, { ...options, queryEmbedding });
+		const results = await polyphonicRecallSliced(beam, query, topK, { ...options, queryEmbedding });
+		options.signal?.throwIfAborted();
+		return results;
 	}
 	const linearOptions = toLinearRecallOptions({ ...options, queryEmbedding });
 	if (options.enhanced === true && typeof beam.recallEnhanced === "function") {

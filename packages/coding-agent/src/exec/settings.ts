@@ -165,6 +165,19 @@ export const cfgBashGitGuard = register({
 	},
 });
 
+export const cfgBashDiskGuard = register({
+	id: "bash.diskGuard",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "shell",
+		group: "Bash",
+		label: "Disk & Snapshot Safeguard",
+		description:
+			"Require explicit per-call confirmation (and refuse without UI, even in yolo mode) for disk partitioning/formatting/wiping commands and btrfs/snapper/zfs snapshot deletions",
+	},
+});
+
 export const cfgBashPatterns = register({
 	id: "bash.patterns",
 	type: "array",

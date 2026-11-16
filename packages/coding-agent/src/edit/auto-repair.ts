@@ -13,9 +13,10 @@
  * 94% under 150 lines; smol fixed 99% with one feedback retry, with ~12% of
  * raw candidates being reverts — hence the explicit revert rejection.
  */
-import { completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { diffLineRuns, editDiffString, parseCodeStatus } from "@oh-my-pi/pi-natives";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { createPolicyCompletion } from "../auto-thinking/completion";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { resolveRoleSelection } from "../config/model-resolver";
 import type { WritethroughCallback } from "../lsp";
@@ -379,11 +380,14 @@ export async function attemptEditAutoRepair(options: {
 	// a slow repair model must not stall the turn past the ceiling.
 	const timeout = AbortSignal.timeout(REPAIR_TIMEOUT_MS);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+	// The edit tool result blocks on this, so no Jev decision may sit in front of it: under an auto policy the repair
+	// takes the lowest permitted effort instead.
+	const admitted = createPolicyCompletion({ registry, settings: session.settings, role: "smol", effort: "clamp" });
 	const complete = async (builtPrompt: string): Promise<string> => {
 		const response = await retryTransientCompletion(
 			async () => {
 				session.costGate?.admit();
-				const attempt = await completeSimple(
+				const attempt = await admitted(
 					model,
 					{ messages: [{ role: "user", content: builtPrompt, timestamp: Date.now() }] },
 					{

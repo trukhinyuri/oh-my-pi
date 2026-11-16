@@ -9,8 +9,15 @@ use std::rc::Rc;
 use crate::bindgen_runtime::JsObjectValue;
 use crate::{
   bindgen_runtime::{PromiseRaw, ToNapiValue},
-  check_status, sys, Env, Error, JsError, Result, ScopedTask, Status,
+  check_status, Env, Error, JsError, Result, ScopedTask, Status,
 };
+#[cfg(not(test))]
+use crate::sys;
+#[cfg(test)]
+use ownership_tests::sys;
+#[cfg(test)]
+#[path = "async_work_ownership_tests.rs"]
+mod ownership_tests;
 
 struct AsyncWork<'task, T: ScopedTask<'task>> {
   inner_task: T,
@@ -157,26 +164,28 @@ pub fn run<'task, T: ScopedTask<'task>>(
   task: T,
   abort_status: Option<Rc<Cell<u8>>>,
 ) -> Result<AsyncWorkPromise<T::JsValue>> {
+  let task_status = abort_status.unwrap_or_else(|| Rc::new(Cell::new(0)));
   let mut undefined = ptr::null_mut();
   check_status!(
     unsafe { sys::napi_get_undefined(env, &mut undefined) },
     "Get undefined failed in async_work::run"
-  )?;
+  ).inspect_err(|_| task_status.set(1))?;
   let mut raw_promise = ptr::null_mut();
   let mut deferred = ptr::null_mut();
   check_status!(
     unsafe { sys::napi_create_promise(env, &mut deferred, &mut raw_promise) },
     "Create promise failed in async_work::run"
-  )?;
-  let task_status = abort_status.unwrap_or_else(|| Rc::new(Cell::new(0)));
-  let result = Box::leak(Box::new(AsyncWork {
+  ).inspect_err(|_| task_status.set(1))?;
+  // Until queueing succeeds there is no completion callback to reclaim the
+  // task. In particular, a release task may be the sole owner of a resource.
+  let mut result = Box::new(AsyncWork {
     inner_task: task,
     deferred,
     value: mem::MaybeUninit::uninit(),
     napi_async_work: ptr::null_mut(),
     status: task_status.clone(),
-  }));
-  check_status!(
+  });
+  let created = check_status!(
     unsafe {
       sys::napi_create_async_work(
         env,
@@ -184,21 +193,42 @@ pub fn run<'task, T: ScopedTask<'task>>(
         undefined,
         Some(execute::<T>),
         Some(complete::<T>),
-        (result as *mut AsyncWork<T>).cast(),
+        (&mut *result as *mut AsyncWork<T>).cast(),
         &mut result.napi_async_work,
       )
     },
     "Create async work failed in async_work::run"
-  )?;
-  check_status!(
-    unsafe { sys::napi_queue_async_work(env, result.napi_async_work) },
+  );
+  if let Err(error) = created {
+    task_status.set(1);
+    // This promise was never exposed. Resolve (not reject) its deferred so
+    // dispatch failure cannot retain it or produce an unhandled rejection.
+    let _ = unsafe { sys::napi_resolve_deferred(env, deferred, undefined) };
+    return Err(error); // the still-owned Box drops the task
+  }
+  let napi_async_work = result.napi_async_work;
+  // A successful queue may run compute immediately on another thread. Do
+  // not retain a Box/unique reference across that handoff or dereference the
+  // task again after queueing succeeds.
+  let data = Box::into_raw(result);
+  let queued = check_status!(
+    unsafe { sys::napi_queue_async_work(env, napi_async_work) },
     "Queue async work failed in async_work::run"
-  )?;
+  );
+  if let Err(error) = queued {
+    task_status.set(1);
+    // Failed queueing schedules neither execute nor complete; Rust still
+    // owns data, and the created N-API handle is legal to delete.
+    let _ = unsafe { sys::napi_delete_async_work(env, napi_async_work) };
+    drop(unsafe { Box::from_raw(data) });
+    let _ = unsafe { sys::napi_resolve_deferred(env, deferred, undefined) };
+    return Err(error);
+  }
   // Only a queue that succeeded holds a waiting-request reference for a teardown to balance.
   #[cfg(all(target_family = "wasm", not(feature = "noop")))]
-  register_outstanding_async_work(env, result.napi_async_work);
+  register_outstanding_async_work(env, napi_async_work);
   Ok(AsyncWorkPromise {
-    napi_async_work: result.napi_async_work,
+    napi_async_work,
     raw_promise,
     env,
     status: task_status,

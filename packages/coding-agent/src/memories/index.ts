@@ -3,7 +3,7 @@ import type * as fsNode from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { type ApiKey, completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { type ApiKey, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	getAgentDbPath,
@@ -17,6 +17,7 @@ import {
 
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { createPolicyCompletion } from "../auto-thinking/completion";
 import { getModelMatchPreferences, resolveModelRoleValue } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import { redactMemorySecrets as redactSecrets } from "../memory-backend/redact";
@@ -443,6 +444,9 @@ async function runPhase1(options: MemoryStartupOptions): Promise<void> {
 				claim,
 				model: phase1Model,
 				session,
+				modelRegistry,
+				settings: options.settings,
+				role: "default",
 				apiKey: modelRegistry.resolver(phase1Model, session.sessionId),
 				sessionId: session.sessionId,
 				modelMaxTokens: computeModelTokenBudget(phase1Model, config),
@@ -610,6 +614,9 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 				memoryRoot,
 				model: phase2Model,
 				session,
+				modelRegistry,
+				settings: options.settings,
+				role: "smol",
 				apiKey: modelRegistry.resolver(phase2Model, session.sessionId),
 				sessionId: session.sessionId,
 				metadata: session.agent?.metadataForProvider(phase2Model.provider),
@@ -883,6 +890,10 @@ async function runStage1Job(options: {
 	claim: Stage1Claim;
 	model: Model;
 	session: AgentSession;
+	modelRegistry: ModelRegistry;
+	settings: Settings;
+	/** Role whose model policy governs the request. */
+	role: string;
 	apiKey: ApiKey;
 	sessionId: string;
 	modelMaxTokens: number;
@@ -909,12 +920,17 @@ async function runStage1Job(options: {
 			response_items_json: truncatedItems,
 		});
 
+		const complete = createPolicyCompletion({
+			registry: options.modelRegistry,
+			settings: options.settings,
+			role: options.role,
+		});
 		const response = await retryTransientCompletion(
 			() => {
 				if (cfgOffline.get(options.session.settings) && options.session.model?.provider !== model.provider) {
 					throw new Error("Memory model provider differs from the active session provider");
 				}
-				return completeSimple(
+				return complete(
 					model,
 					{
 						systemPrompt: [stageOneSystemTemplate],
@@ -1038,6 +1054,10 @@ async function runConsolidationModel(options: {
 	memoryRoot: string;
 	model: Model;
 	session: AgentSession;
+	modelRegistry: ModelRegistry;
+	settings: Settings;
+	/** Role whose model policy governs the request. */
+	role: string;
 	apiKey: ApiKey;
 	sessionId: string;
 	metadata?: Record<string, unknown>;
@@ -1060,12 +1080,17 @@ async function runConsolidationModel(options: {
 		rollout_summaries: truncateByApproxTokens(rolloutSummaries, 12_000),
 	});
 
+	const complete = createPolicyCompletion({
+		registry: options.modelRegistry,
+		settings: options.settings,
+		role: options.role,
+	});
 	const response = await retryTransientCompletion(
 		() => {
 			if (cfgOffline.get(options.session.settings) && options.session.model?.provider !== model.provider) {
 				throw new Error("Memory model provider differs from the active session provider");
 			}
-			return completeSimple(
+			return complete(
 				model,
 				{
 					systemPrompt: [consolidationSystemTemplate],

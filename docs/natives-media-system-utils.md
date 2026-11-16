@@ -122,8 +122,10 @@ There is no current `packages/natives` TS wrapper that emits OSC52, handles Term
 
 - `detectMacOSAppearance()` returns `"dark"`, `"light"`, or `null` on non-macOS.
 - `MacAppearanceObserver.start(callback)` returns a handle with `stop()`; on macOS it reports the initial appearance, then changes via distributed notifications plus a 2-second polling fallback, deduplicating repeated values. On non-macOS it is a no-op observer.
-- `PowerAssertion.start(options?)` returns a handle with idempotent `stop()` and drop-time release. It uses IOKit on macOS, login1 inhibition on Linux (plus best-effort ScreenSaver inhibition for `display`), and thread-affine execution state on Windows. Unsupported platforms receive a no-op handle.
+- `await PowerAssertion.start(options?)` resolves to a handle with idempotent `await handle.stop()` and drop-time release. Both acquisition and explicit release run on the native blocking pool, never the JavaScript thread. It uses IOKit on macOS, login1 inhibition on Linux (plus best-effort ScreenSaver inhibition for `display`), and thread-affine execution state on Windows. Unsupported platforms resolve to a no-op handle.
 - Options are `{ reason?, idle?, system?, user?, display? }`; the default reason is `"omp agent session"`. If no boolean is true, idle-sleep prevention is enabled even when `idle: false` was supplied. `user` is macOS-only. Linux login1 failures reject, while display-inhibitor failures are soft.
+- Linux connection establishment (including authentication), method calls, and explicit disconnect each have a two-second deadline; worker-queue waiting is not part of this deadline. ScreenSaver connections are assertion-owned: a timeout or garbage-collected handle disconnects only its own cookie, including a cookie whose reply was lost. Linux finalization closes resources without a synchronous D-Bus call. A display failure still preserves a successful login1 inhibitor.
+- Session callers own a pending acquisition through a lease. Ending/aborting a turn or changing its mode releases even a handle that arrives later, exactly once; disposal waits for outstanding releases. A new turn cannot inherit a stale handle. Callers outside AgentSession must likewise await acquisition and stop the returned handle even when their work ends before acquisition settles.
 
 ### Work profiling (`prof`)
 

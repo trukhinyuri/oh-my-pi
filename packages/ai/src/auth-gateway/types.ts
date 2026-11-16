@@ -157,6 +157,12 @@ export interface AuthGatewayServerOptions {
 	 * bearer on every request. Throws at startup when invalid.
 	 */
 	clients?: readonly AuthGatewayClient[];
+	/**
+	 * Optional hook invoked before authenticating a non-master client bearer
+	 * token so file-backed `--clients` tables can synchronize immediately on
+	 * token mint or revocation without waiting for a periodic timer.
+	 */
+	beforeClientAuth?: () => Promise<void> | void;
 	/** Honor forwarded peer headers only when the connecting proxy is trusted. Default false. */
 	trustProxyHeaders?: boolean;
 	/** Version surfaced on `/healthz`. */

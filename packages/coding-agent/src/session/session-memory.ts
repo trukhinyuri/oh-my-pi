@@ -132,6 +132,22 @@ export class SessionMemory {
 		}
 	}
 
+	async ensureMnemopiState(): Promise<MnemopiSessionState | undefined> {
+		const existing = this.#host.getMnemopiSessionState();
+		if (
+			existing ||
+			this.#host.isDisposed() ||
+			this.#memoryTaskDepth !== 0 ||
+			cfgMemoryBackend.get(this.#host.settings) !== "mnemopi"
+		) {
+			return existing;
+		}
+		// Join any in-flight startup/settings transition before retrying a failed
+		// start. Real sessions own all state and lifecycle; never fabricate one.
+		await this.applyMemoryBackend();
+		return this.#host.getMnemopiSessionState();
+	}
+
 	/**
 	 * Live memory-setting edits: switching `memory.backend` re-applies everything;
 	 * edits to the active backend's own `<id>.*` settings go to its

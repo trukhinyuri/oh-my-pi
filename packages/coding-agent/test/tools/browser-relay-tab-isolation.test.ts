@@ -223,6 +223,13 @@ chrome.debugger.onDetach.addListener = listener => {
 	globalThis.testDebuggerDetach = listener;
 	testRegisterDetach(listener);
 };
+const testSendCommand = chrome.debugger.sendCommand.bind(chrome.debugger);
+chrome.debugger.sendCommand = (target, method, params) => {
+	if (target.tabId === globalThis.testRefusePageTab && (method === "Page.enable" || method === "Network.enable")) {
+		return Promise.reject(new Error("Cannot access a chrome-extension:// URL of different extension"));
+	}
+	return testSendCommand(target, method, params);
+};
 const testRemoveTab = chrome.tabs.remove.bind(chrome.tabs);
 chrome.tabs.remove = tabId => {
 	if (globalThis.testRefuseRemoves > 0) {
@@ -232,7 +239,10 @@ chrome.tabs.remove = tabId => {
 	return testRemoveTab(tabId);
 };
 chrome.runtime.onMessage.addListener((message, _sender, respond) => {
-	if (message.op === "refuseRemoves") {
+	if (message.op === "refusePage") {
+		globalThis.testRefusePageTab = message.tabId;
+		respond({});
+	} else if (message.op === "refuseRemoves") {
 		globalThis.testRefuseRemoves = message.count;
 		respond({});
 	} else if (message.op === "dismissDebugger") {
@@ -295,6 +305,83 @@ const session = {
 } as unknown as ToolSession;
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("relay tab ownership", () => {
+	it.each(["retry", "dispose"] as const)(
+		"preserves an owned tab on Page.enable refusal until explicit %s",
+		async action => {
+			const fixture = await launchRelayFixture();
+			const relay = await acquireBrowser({ kind: "relay", cdpUrl: fixture.cdpUrl }, { cwd: process.cwd() });
+			const name = `relay-frame-blocked-${action}-${process.pid}`;
+			const otherName = `${name}-other`;
+			try {
+				const human = await fixture.browser.newPage();
+				await human.goto(`${fixture.origin}/human`);
+				const { tab: other } = await acquireTab(otherName, relay, {
+					url: `${fixture.origin}/second`,
+					timeoutMs: 20_000,
+					ownerSessionId: "frame-owner-B",
+				});
+				const { tab } = await acquireTab(name, relay, {
+					url: `${fixture.origin}/first`,
+					timeoutMs: 20_000,
+					ownerSessionId: "frame-owner-A",
+				});
+				const targetId = tab.targetId;
+				const chromeId = chromeTabId(targetId);
+				await runInTab(name, {
+					code: "await page.evaluate(() => { window.ompRecoveryMark = 'kept'; });",
+					timeoutMs: 10_000,
+					session,
+				});
+				await fixture.inExtension(`chrome.runtime.sendMessage({ op: "refusePage", tabId: ${chromeId} })`);
+				const failure = await runInTab(name, {
+					code: "await new Promise(() => {});",
+					timeoutMs: 1_000,
+					session,
+				}).catch(error => error);
+				expect(String(failure)).toContain("Cannot access a chrome-extension:// URL of different extension");
+				expect(String(failure)).toContain("session ownership were kept");
+				expect(getTabsMapForTest().get(name)).toBe(tab);
+				expect(tab.ownerSessionId).toBe("frame-owner-A");
+				expect(tab.targetId).toBe(targetId);
+				expect(await chromeTab(fixture, chromeId)).not.toBeNull();
+				const unaffected = await runInTab(otherName, {
+					code: "return await tab.title();",
+					timeoutMs: 10_000,
+					session,
+				});
+				expect(unaffected.returnValue).toBe("Second");
+				if (action === "retry") {
+					// A still-blocked retry must not execute user code, close the tab or transfer ownership.
+					const blocked = await runInTab(name, {
+						code: "await page.evaluate(() => { window.ompRecoveryMark = 'wrong'; });",
+						timeoutMs: 10_000,
+						session,
+					}).catch(error => error);
+					expect(String(blocked)).toContain("session ownership were kept");
+					expect(getTabsMapForTest().get(name)).toBe(tab);
+					await fixture.inExtension('chrome.runtime.sendMessage({ op: "refusePage", tabId: null })');
+					const next = await runInTab(name, {
+						code: "return await page.evaluate(() => window.ompRecoveryMark);",
+						timeoutMs: 20_000,
+						session,
+					});
+					expect(next.returnValue).toBe("kept");
+					expect(getTabsMapForTest().get(name)?.targetId).toBe(targetId);
+				}
+				expect(await releaseTabsForOwner("frame-owner-A", { kill: false })).toBe(1);
+				expect(await chromeTab(fixture, chromeId)).toBeNull();
+				expect(await chromeTab(fixture, chromeTabId(other.targetId))).not.toBeNull();
+				expect(await human.title()).toBe("Human sentinel");
+			} finally {
+				await releaseTab(name).catch(() => undefined);
+				await releaseTab(otherName).catch(() => undefined);
+				await releaseBrowser(relay, { kill: false });
+				await fixture.close();
+			}
+		},
+		90_000,
+	);
+
 	it("keeps another connection's cross-site frame alive when a page disables auto-attach", async () => {
 		const fixture = await launchRelayFixture();
 		let first: Browser | undefined;

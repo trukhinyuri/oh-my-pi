@@ -93,8 +93,20 @@ describe("isContextOverflow - a rate-limit status vetoes token-cap wording", () 
 		expect(AIError.is(AIError.classifyMessage(message), AIError.Flag.ContextOverflow)).toBe(false);
 	});
 
+	it("is not overflow on a 402 token-cap body", () => {
+		const message = { errorMessage: "402 Payment required: too many tokens this billing period", errorStatus: 402 };
+		expect(isContextOverflow({ stopReason: "error", ...message })).toBe(false);
+		expect(AIError.is(AIError.classifyMessage(message), AIError.Flag.ContextOverflow)).toBe(false);
+	});
+
 	it("is still overflow on a 400", () => {
 		const message = { errorMessage: "400 Too many tokens in the request", errorStatus: 400 };
+		expect(isContextOverflow({ stopReason: "error", ...message })).toBe(true);
+		expect(AIError.is(AIError.classifyMessage(message), AIError.Flag.ContextOverflow)).toBe(true);
+	});
+
+	it("is still overflow when no status is known", () => {
+		const message = { errorMessage: "Too many tokens" };
 		expect(isContextOverflow({ stopReason: "error", ...message })).toBe(true);
 		expect(AIError.is(AIError.classifyMessage(message), AIError.Flag.ContextOverflow)).toBe(true);
 	});

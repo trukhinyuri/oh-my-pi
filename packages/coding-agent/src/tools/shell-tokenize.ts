@@ -791,6 +791,19 @@ const CD_TARGET_TERMINATORS: Record<string, true> = {
 };
 
 /**
+ * Characters that can make the shell expand an unquoted `cd` target: pathname
+ * globs (`*`, `?`, `[`) and brace expansion (`{`). A literal `cwd` cannot
+ * reproduce that expansion, so extraction must bail. Quoted or escaped, they
+ * are ordinary path characters.
+ */
+const CD_TARGET_GLOB_CHARS: Record<string, true> = {
+	"*": true,
+	"?": true,
+	"[": true,
+	"{": true,
+};
+
+/**
  * Parses a leading `cd <path> && ...` or `cd <path>; ...` prefix so the bash
  * tool can route the target through its structured `cwd` parameter when the
  * model omits it.
@@ -800,9 +813,9 @@ const CD_TARGET_TERMINATORS: Record<string, true> = {
  * separator it was, or `null` when the command does not begin with exactly
  * `cd`, one path token, and a top-level `&&` or `;`. The scanner deliberately
  * bails on anything else in the prefix — redirects (`cd /tmp 2>/dev/null && ...`),
- * extra arguments, or paths needing shell expansion (`$`, backticks, `(`) —
- * leaving the whole command for the shell instead of absorbing shell syntax
- * into `cwd`.
+ * extra arguments, or paths needing shell expansion (`$`, backticks, `(`, or an
+ * unquoted glob or brace pattern such as `build_*` or `src/{a,b}`) — leaving the
+ * whole command for the shell instead of absorbing shell syntax into `cwd`.
  */
 export function extractLeadingCdTarget(command: string): { path: string; rest: string; separator: "&&" | ";" } | null {
 	const prefix = /^cd[ \t]+/.exec(command);
@@ -856,6 +869,8 @@ export function extractLeadingCdTarget(command: string): { path: string; rest: s
 			continue;
 		}
 		if (CD_TARGET_TERMINATORS[ch]) break;
+		// Only the shell can expand an unquoted glob or brace pattern.
+		if (CD_TARGET_GLOB_CHARS[ch]) return null;
 		path += ch;
 	}
 	// Unterminated quote or empty target: leave the command for the shell.

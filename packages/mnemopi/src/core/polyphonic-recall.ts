@@ -5,6 +5,7 @@ import { closeQuietly, type DatabasePath, openDatabase } from "../db";
 import { backfillConsolidatedFacts, ensureVeracityConsolidator } from "./beam/consolidate";
 import type { BeamMemoryState, JsonValue, Metadata, RecallResult, RecallTierLabel } from "./beam/types";
 import { EpisodicGraph, extractProperNouns } from "./episodic-graph";
+import { cachedEmbeddingVectors, type EmbeddingStampRow, embeddingStampColumns } from "./embedding-vector-cache";
 import { currentEmbeddingModel } from "./embeddings";
 import { STOP_WORDS } from "./synonyms";
 import { VeracityConsolidator } from "./veracity-consolidation";
@@ -102,9 +103,7 @@ interface MemoryHydrationRow {
 	readonly tier_name: "working" | "episodic";
 }
 
-interface EmbeddingRow {
-	readonly memory_id: string;
-	readonly embedding_json: string;
+interface EmbeddingRow extends EmbeddingStampRow {
 	readonly embedding_tier: "working" | "episodic";
 }
 
@@ -141,6 +140,64 @@ export const GRAPH_VOICE_MAX_FRONTIER = 32;
 export const GRAPH_VOICE_MAX_EDGE_ROWS = 512;
 export const GRAPH_VOICE_MAX_RESULTS = 64;
 const GRAPH_VOICE_MIN_EDGE_WEIGHT = 0.3;
+/**
+ * Longest stretch {@link polyphonicRecallSliced} holds the event loop before it yields a
+ * macrotask. One voice step stays near {@link VECTOR_VOICE_STEP_TARGET_MS}, so a slice ends
+ * a few milliseconds past this budget at most, inside one 60 Hz frame.
+ */
+export const POLYPHONIC_RECALL_SLICE_MS = 8;
+/** At most this many stored vectors are visible to the vector voice (in `memory_id` order). */
+const VECTOR_VOICE_MAX_ROWS = 50_000;
+/**
+ * The vector voice reads stored vectors in `memory_id` pages. The visibility check reads each
+ * memory row, whose large `content` sits before the checked columns, so a row can cost tens of
+ * microseconds; the page size adapts between these bounds to keep one step near the target.
+ */
+const VECTOR_VOICE_PAGE_START = 16;
+const VECTOR_VOICE_PAGE_MIN = 16;
+const VECTOR_VOICE_PAGE_MAX = 2048;
+const VECTOR_VOICE_STEP_TARGET_MS = 2;
+
+/** Results the vector voice contributes to fusion. */
+const VECTOR_VOICE_TOP = 20;
+
+function compareVectorVoice(a: VoiceRecallResult, b: VoiceRecallResult): number {
+	return b.score - a.score || a.memoryId.localeCompare(b.memoryId);
+}
+
+/** A recall split into synchronous steps; each `yield` is a point where the event loop may run. */
+type RecallSteps<T> = Generator<void, T, void>;
+
+function drainSteps<T>(steps: RecallSteps<T>): T {
+	for (;;) {
+		const next = steps.next();
+		if (next.done) return next.value;
+	}
+}
+
+/**
+ * Run `steps` under the `mnemopi.recall` loop phase, yielding a macrotask once a slice has held
+ * the loop for {@link POLYPHONIC_RECALL_SLICE_MS}. Inside a caller-owned transaction the steps
+ * run back to back: a yield there would let other work interleave with it.
+ */
+async function runSteps<T>(db: Database, steps: RecallSteps<T>, signal?: AbortSignal): Promise<T> {
+	// The caller's own synchronous work (the linear baseline's tail) ends here: start on a fresh slice.
+	if (!db.inTransaction) await Bun.sleep(0);
+	let sliceStart = performance.now();
+	for (;;) {
+		signal?.throwIfAborted();
+		const next = withLoopPhase("mnemopi.recall", () => steps.next());
+		if (next.done) return next.value;
+		if (performance.now() - sliceStart >= POLYPHONIC_RECALL_SLICE_MS && !db.inTransaction) {
+			await Bun.sleep(0);
+			sliceStart = performance.now();
+		}
+	}
+}
+
+function placeholders(count: number): string {
+	return Array.from({ length: count }, () => "?").join(", ");
+}
 
 /**
  * Polyphonic recall gate: `MNEMOPI_POLYPHONIC_RECALL` wins when set, then the
@@ -299,16 +356,45 @@ export class PolyphonicRecallEngine {
 		contextBudget = 4000,
 		options: PolyphonicCallOptions = {},
 	): PolyphonicMemoryResult[] {
+		return drainSteps(this.#recallSteps(query, queryEmbedding, topK, contextBudget, options));
+	}
+
+	/**
+	 * {@link recall} with the same result, run as steps that yield the event loop every
+	 * {@link POLYPHONIC_RECALL_SLICE_MS}: the vector voice pages through stored vectors and
+	 * every other voice, the fusion and the rerank are steps of their own.
+	 */
+	recallSliced(
+		query: string,
+		queryEmbedding: readonly number[] | Float32Array | null = null,
+		topK = 10,
+		contextBudget = 4000,
+		options: PolyphonicCallOptions & { readonly signal?: AbortSignal } = {},
+	): Promise<PolyphonicMemoryResult[]> {
+		return runSteps(this.db, this.#recallSteps(query, queryEmbedding, topK, contextBudget, options), options.signal);
+	}
+
+	*#recallSteps(
+		query: string,
+		queryEmbedding: readonly number[] | Float32Array | null,
+		topK: number,
+		contextBudget: number,
+		options: PolyphonicCallOptions,
+	): RecallSteps<PolyphonicMemoryResult[]> {
 		const baseline = options.baseline ?? [];
-		const combined = this.combineVoices(
-			this.hybridVoice(baseline, options),
-			this.vectorVoice(queryEmbedding, options),
-			this.graphVoice(query),
-			this.factVoice(query),
-			this.temporalVoice(query, options),
-		);
+		const hybrid = this.hybridVoice(baseline, options);
+		const vector = yield* this.#vectorVoiceSteps(queryEmbedding, options);
+		yield;
+		const graph = this.graphVoice(query);
+		yield;
+		const fact = this.factVoice(query);
+		yield;
+		const temporal = this.temporalVoice(query, options);
+		yield;
+		const combined = this.combineVoices(hybrid, vector, graph, fact, temporal);
 		const baselineById = new Map<string, RecallResult>();
 		for (const result of baseline) if (!baselineById.has(result.id)) baselineById.set(result.id, result);
+		yield;
 		const reranked = this.diversityRerank(combined, topK, candidate =>
 			this.#hydrate(candidate, baselineById, options),
 		);
@@ -339,66 +425,115 @@ export class PolyphonicRecallEngine {
 		queryEmbedding: readonly number[] | Float32Array | null,
 		options: PolyphonicCallOptions = {},
 	): VoiceRecallResult[] {
+		return drainSteps(this.#vectorVoiceSteps(queryEmbedding, options));
+	}
+
+	/**
+	 * Stored vectors of the current model whose memory is visible, live and not superseded,
+	 * scored by cosine. Vectors are read in `memory_id` pages from the covering index
+	 * `idx_memory_embeddings_model_stamp`; each page's visibility is checked against both
+	 * tiers (working first, as a memory in both tiers shares one vector) and is one step.
+	 */
+	*#vectorVoiceSteps(
+		queryEmbedding: readonly number[] | Float32Array | null,
+		options: PolyphonicCallOptions,
+	): RecallSteps<VoiceRecallResult[]> {
 		if (envDisabled("MNEMOPI_VOICE_VECTOR") || queryEmbedding === null) return [];
 		const queryUnit = normalizeVector(queryEmbedding);
 		if (queryUnit === null) return [];
 		const now = new Date().toISOString();
 		const model = currentEmbeddingModel();
-		const working = this.#visibility("wm", options.channelId);
-		const episodic = this.#visibility("em", options.channelId);
-		let rows: EmbeddingRow[] = [];
-		try {
-			rows = this.db
-				.query(`
-					SELECT me.memory_id, me.embedding_json, 'working' AS embedding_tier
-					FROM memory_embeddings me
-					JOIN working_memory wm ON wm.id = me.memory_id
-					WHERE me.model IS ?
-						AND wm.superseded_by IS NULL
-						AND (wm.valid_until IS NULL OR wm.valid_until > ?)
-						AND ${working.clause}
-					UNION ALL
-					SELECT me.memory_id, me.embedding_json, 'episodic' AS embedding_tier
-					FROM memory_embeddings me
-					JOIN episodic_memory em ON em.id = me.memory_id
-					WHERE me.model IS ?
-						AND em.superseded_by IS NULL
-						AND (em.valid_until IS NULL OR em.valid_until > ?)
-						AND ${episodic.clause}
-					LIMIT 50000
-				`)
-				.all(model, now, ...working.params, model, now, ...episodic.params) as EmbeddingRow[];
-		} catch {
-			return [];
-		}
-
-		const byId = new Map<string, VoiceRecallResult>();
-		for (const row of rows) {
-			let parsed: unknown;
+		const visibility = this.#visibility("", options.channelId);
+		// Best VECTOR_VOICE_TOP so far. A memory's rows (one per tier) share its single stored
+		// vector and arrive in the same page, so each page's matches are final and merge into a
+		// bounded list instead of one sort over every match at the end.
+		let top: VoiceRecallResult[] = [];
+		let cursor: string | null = null;
+		let pageSize = VECTOR_VOICE_PAGE_START;
+		let visibleRows = 0;
+		while (visibleRows < VECTOR_VOICE_MAX_ROWS) {
+			const started = performance.now();
+			let stamps: EmbeddingStampRow[];
+			let rows: EmbeddingRow[];
 			try {
-				parsed = JSON.parse(row.embedding_json) as unknown;
+				stamps = (
+					cursor === null
+						? this.db
+								.query(
+									`SELECT memory_id, ${embeddingStampColumns("memory_embeddings")} FROM memory_embeddings WHERE model IS ? ORDER BY memory_id LIMIT ?`,
+								)
+								.all(model, pageSize)
+						: this.db
+								.query(
+									`SELECT memory_id, ${embeddingStampColumns("memory_embeddings")} FROM memory_embeddings WHERE model IS ? AND memory_id > ? ORDER BY memory_id LIMIT ?`,
+								)
+								.all(model, cursor, pageSize)
+				) as EmbeddingStampRow[];
+				if (stamps.length === 0) break;
+				rows = this.#visibleEmbeddingRows(stamps, now, visibility);
 			} catch {
-				continue;
+				return [];
 			}
-			const cosine = cosineAgainstUnit(queryUnit, parsed);
-			if (cosine === null || cosine < VECTOR_VOICE_MIN_COSINE) continue;
-			const similarity = (cosine + 1) / 2;
-			const existing = byId.get(row.memory_id);
-			if (existing === undefined || similarity > existing.score) {
-				byId.set(row.memory_id, {
-					memoryId: row.memory_id,
-					score: similarity,
-					voice: "vector",
-					metadata: {
-						similarity,
-						cosine_similarity: cosine,
-						embedding_tier: row.embedding_tier,
-						backend: "memory_embeddings",
-					},
-				});
+			cursor = (stamps[stamps.length - 1] as EmbeddingStampRow).memory_id;
+			if (visibleRows + rows.length > VECTOR_VOICE_MAX_ROWS)
+				rows = rows.slice(0, VECTOR_VOICE_MAX_ROWS - visibleRows);
+			visibleRows += rows.length;
+			// Decoded once per stored vector and reused while its stamp holds (embedding-vector-cache.ts).
+			const decoded = cachedEmbeddingVectors(this.db, model, rows);
+			const byId = new Map<string, VoiceRecallResult>();
+			for (const row of rows) {
+				const parsed = decoded.get(row.memory_id);
+				if (parsed === null || parsed === undefined) continue;
+				const cosine = cosineAgainstUnit(queryUnit, parsed);
+				if (cosine === null || cosine < VECTOR_VOICE_MIN_COSINE) continue;
+				const similarity = (cosine + 1) / 2;
+				const existing = byId.get(row.memory_id);
+				if (existing === undefined || similarity > existing.score) {
+					byId.set(row.memory_id, {
+						memoryId: row.memory_id,
+						score: similarity,
+						voice: "vector",
+						metadata: {
+							similarity,
+							cosine_similarity: cosine,
+							embedding_tier: row.embedding_tier,
+							backend: "memory_embeddings",
+						},
+					});
+				}
 			}
+			if (byId.size > 0) top = [...top, ...byId.values()].sort(compareVectorVoice).slice(0, VECTOR_VOICE_TOP);
+			if (stamps.length < pageSize) break;
+			const elapsed = performance.now() - started;
+			if (elapsed < VECTOR_VOICE_STEP_TARGET_MS / 2) pageSize = Math.min(VECTOR_VOICE_PAGE_MAX, pageSize * 2);
+			else if (elapsed > VECTOR_VOICE_STEP_TARGET_MS * 2) pageSize = Math.max(VECTOR_VOICE_PAGE_MIN, pageSize >> 1);
+			yield;
 		}
-		return [...byId.values()].sort((a, b) => b.score - a.score || a.memoryId.localeCompare(b.memoryId)).slice(0, 20);
+		return top;
+	}
+
+	/** `stamps` whose memory is visible in the working tier, then those visible in the episodic tier. */
+	#visibleEmbeddingRows(stamps: readonly EmbeddingStampRow[], now: string, visibility: Visibility): EmbeddingRow[] {
+		const ids = stamps.map(stamp => stamp.memory_id);
+		const visibleIn = (table: "working_memory" | "episodic_memory"): Set<string> => {
+			const found = this.db
+				.query(`
+					SELECT id FROM ${table}
+					WHERE id IN (${placeholders(ids.length)})
+						AND superseded_by IS NULL
+						AND (valid_until IS NULL OR valid_until > ?)
+						AND ${visibility.clause}
+				`)
+				.all(...ids, now, ...visibility.params) as Array<{ id: string }>;
+			return new Set(found.map(row => row.id));
+		};
+		const working = visibleIn("working_memory");
+		const episodic = visibleIn("episodic_memory");
+		const rows: EmbeddingRow[] = [];
+		for (const stamp of stamps) if (working.has(stamp.memory_id)) rows.push({ ...stamp, embedding_tier: "working" });
+		for (const stamp of stamps)
+			if (episodic.has(stamp.memory_id)) rows.push({ ...stamp, embedding_tier: "episodic" });
+		return rows;
 	}
 	/**
 	 * Memories whose gist or KG facts name a query entity (seeds), plus memories reached
@@ -753,6 +888,20 @@ export function getPolyphonicEngine(beam: BeamMemoryState): PolyphonicRecallEngi
 	}
 	return engine;
 }
+/**
+ * {@link polyphonicRecall} that yields the event loop every {@link POLYPHONIC_RECALL_SLICE_MS}
+ * (see {@link PolyphonicRecallEngine.recallSliced}); interactive callers use this one.
+ */
+export function polyphonicRecallSliced(
+	beam: BeamMemoryState,
+	query: string,
+	topK = 10,
+	options: PolyphonicRecallOptions & { readonly signal?: AbortSignal } = {},
+): Promise<PolyphonicMemoryResult[]> {
+	const engine = withLoopPhase("mnemopi.recall", () => getPolyphonicEngine(beam));
+	return engine.recallSliced(query, options.queryEmbedding ?? null, topK, options.contextBudget ?? 4000, options);
+}
+
 export function polyphonicRecall(
 	beam: BeamMemoryState,
 	query: string,

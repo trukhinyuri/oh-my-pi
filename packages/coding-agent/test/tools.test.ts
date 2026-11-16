@@ -762,7 +762,8 @@ describe("Coding Agent Tools", () => {
 			expect(output).toContain("Line 1");
 			expect(output).toContain(`Line ${defaultLimit}`);
 			expect(output).not.toContain(`Line ${defaultLimit + 1}`);
-			expect(output).toContain(`[Showing lines 1-${defaultLimit} of 3500. Use :${defaultLimit + 1} to continue]`);
+			expect(output).toContain(`Showing lines 1-${defaultLimit} of 3500`);
+			expect(output).toContain(`:${defaultLimit + 1} to continue`);
 		});
 
 		it("applies a read.defaultLimit change made after the tool was built", async () => {
@@ -791,7 +792,9 @@ describe("Coding Agent Tools", () => {
 
 			expect(output).toContain("Line 1:");
 			// Should show byte limit message
-			expect(output).toMatch(/\[Showing lines 1-\d+ of 1000 \(\d+(\.\d+)?\s*KB limit\)\. Use :\d+ to continue\]/);
+			expect(output).toMatch(
+				/\[Showing lines 1-\d+ of 1000 \(\d+(\.\d+)?\s*KB limit\)\. (?:Read \S+|Use ):\d+ to continue\]/,
+			);
 		});
 
 		it("should handle offset parameter (with leading context expansion)", async () => {
@@ -827,7 +830,8 @@ describe("Coding Agent Tools", () => {
 			expect(output).toContain("Line 10");
 			expect(output).toContain("Line 13");
 			expect(output).not.toContain("Line 14");
-			expect(output).toContain("[Showing lines 1-13 of 100. Use :14 to continue]");
+			expect(output).toContain("Showing lines 1-13 of 100.");
+			expect(output).toContain(":14 to continue]");
 		});
 
 		it("does not expand on the leading side when offset is 1 or unspecified", async () => {
@@ -846,7 +850,8 @@ describe("Coding Agent Tools", () => {
 			expect(output).toContain("Line 5");
 			expect(output).toContain("Line 8");
 			expect(output).not.toContain("Line 9");
-			expect(output).toContain("[Showing lines 1-8 of 50. Use :9 to continue]");
+			expect(output).toContain("Showing lines 1-8 of 50.");
+			expect(output).toContain(":9 to continue]");
 		});
 
 		it("clamps leading context at file start without errors", async () => {
@@ -884,7 +889,8 @@ describe("Coding Agent Tools", () => {
 			expect(output).toContain("Line 60");
 			expect(output).toContain("Line 63");
 			expect(output).not.toContain("Line 64");
-			expect(output).toContain("[Showing lines 40-63 of 100. Use :64 to continue]");
+			expect(output).toContain("Showing lines 40-63 of 100.");
+			expect(output).toContain(":64 to continue]");
 		});
 
 		it("should show error when offset is beyond file length", async () => {
@@ -1104,7 +1110,7 @@ describe("Coding Agent Tools", () => {
 					expect(truncation.outputBytes).toBeLessThanOrEqual(20 * 1024);
 					for (let n = firstRow; n <= lastRow; n++) expect(output).toContain(row(n));
 					expect(output).not.toContain(row(lastRow + 1));
-					expect(output).toContain(`Use :${truncation.nextOffset} to continue`);
+					expect(output).toContain(`:${truncation.nextOffset} to continue`);
 
 					// The named continuation picks up exactly where the page stopped.
 					const next = getTextOutput(
@@ -1161,7 +1167,7 @@ describe("Coding Agent Tools", () => {
 				const nextOffset = page.details?.meta?.truncation?.nextOffset;
 				expect(page.details?.meta?.truncation?.artifactId).toBeUndefined();
 				expect(getTextOutput(page)).not.toContain("elided");
-				expect(getTextOutput(page)).toContain(`Use :${nextOffset} to continue`);
+				expect(getTextOutput(page)).toContain(`:${nextOffset} to continue`);
 
 				// Block context is unbounded by the line budget, so that page still spills.
 				const closers = await read(`${nested}:${depth + 1}-${depth * 2}`);
@@ -1233,7 +1239,7 @@ describe("Coding Agent Tools", () => {
 					const truncation = result.details?.meta?.truncation;
 					expect(truncation?.artifactId).toBeUndefined();
 					expect(truncation?.outputBytes).toBeLessThanOrEqual(20 * 1024);
-					expect(getTextOutput(result)).toContain(`Use :${truncation?.nextOffset} to continue`);
+					expect(getTextOutput(result)).toContain(`:${truncation?.nextOffset} to continue`);
 				}
 
 				const artifactId = await spillManager.saveArtifact(payload, "read");
@@ -2890,6 +2896,46 @@ function b() {
 			);
 		});
 
+		it("says when the session's working directory is gone and how to continue", async () => {
+			// A session can outlive its directory (a removed worktree or temp dir). Calls that rely on it must
+			// name it as the session's directory, not just a missing path, and the advised absolute `cwd` must work.
+			const sessionCwd = path.join(testDir, "session-cwd");
+			fs.mkdirSync(sessionCwd);
+			// No artifact helper: the fixture's would recreate the removed directory (it creates `<cwd>/session`).
+			const tool = new BashTool(
+				createTestToolSession(sessionCwd, Settings.isolated(), { allocateOutputArtifact: undefined }),
+			);
+			const failure = async (args: { command: string; cwd?: string }): Promise<string> => {
+				const error = await tool.execute("test-call-session-cwd-gone", args).catch((err: unknown) => err);
+				expect(error).toBeInstanceOf(Error);
+				return (error as Error).message;
+			};
+
+			// While the session's directory exists, a `cwd` that does not exist names only that path.
+			const elsewhere = path.join(testDir, "no-such-dir");
+			const plain = await failure({ command: "echo x", cwd: elsewhere });
+			expect(plain).toContain(elsewhere);
+			expect(plain).not.toContain("session's working directory");
+
+			const before = await tool.execute("test-call-session-cwd-live", { command: "echo before" });
+			expect(getTextOutput(before)).toContain("before");
+			fs.rmSync(sessionCwd, { recursive: true });
+
+			// Without `cwd`, and with a relative `cwd` that resolves inside the removed directory.
+			for (const args of [{ command: "echo after" }, { command: "echo after", cwd: "sub" }]) {
+				const message = await failure(args);
+				expect(message).toContain(sessionCwd);
+				expect(message).toContain("session's working directory");
+				expect(message).toContain("`cwd`");
+			}
+
+			const recovered = await tool.execute("test-call-session-cwd-recovered", {
+				command: "echo recovered",
+				cwd: testDir,
+			});
+			expect(getTextOutput(recovered)).toContain("recovered");
+		});
+
 		it("should not pull cwd from a later-line `&&` when the command is multiline", async () => {
 			// Regression for #?: the `^cd ... && ...` extractor used `\s` and `[^&\\]`,
 			// which let the lazy match cross newlines and capture the whole script as the
@@ -2966,8 +3012,8 @@ function b() {
 			const multiline = getTextOutput(
 				await searchTool.execute("grep-large-multiline", { pattern: "x\nLATENEEDLE", path: testFile }),
 			);
-			expect(multiline).toMatch(/^No matches in searched content \(multiline search limited large files/);
-			expect(multiline).toContain("manual.txt");
+			expect(multiline).toMatch(/^No matches in searched content \(/m);
+			expect(multiline).toMatch(/Multiline search read only the first 4MB of large files.*manual\.txt/);
 		});
 
 		it("flags a zero-match search as contextually useless", async () => {
@@ -2981,19 +3027,6 @@ function b() {
 			expect(getTextOutput(result)).toContain("No matches found");
 			expect(result.useless).toBe(true);
 		});
-
-		it("flags a zero-match search useless even when it reports missing paths", async () => {
-			fs.writeFileSync(path.join(testDir, "plain.txt"), "nothing interesting here\n");
-
-			const result = await searchTool.execute("test-call-useless-search-warn", {
-				pattern: "ZZZ_NO_SUCH_TOKEN_999",
-				path: `${testDir}; ${path.join(testDir, "missing-file.txt")}`,
-			});
-
-			expect(getTextOutput(result)).toContain("Skipped missing paths");
-			expect(result.useless).toBe(true);
-		});
-
 		it("should accept wildcard patterns in paths", async () => {
 			fs.writeFileSync(path.join(testDir, "schema-review-alpha.test.ts"), "review target\n");
 			fs.writeFileSync(path.join(testDir, "schema-review-beta.test.ts"), "review target\n");

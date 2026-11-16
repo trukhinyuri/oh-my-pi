@@ -83,6 +83,8 @@ export type SymbolKey =
 	// Icons
 	| "icon.model"
 	| "icon.plan"
+	| "icon.multitask"
+	| "icon.psi"
 	| "icon.prewalk"
 	| "icon.goal"
 	| "icon.pause"
@@ -372,6 +374,8 @@ export type SlashCommandIconName =
 	// Shared icon.* symbols
 	| "model"
 	| "plan"
+	| "multitask"
+	| "psi"
 	| "prewalk"
 	| "goal"
 	| "pause"
@@ -395,7 +399,8 @@ export type SlashCommandIconName =
 	| "rule"
 	| "skill"
 	| "mcp"
-	| "pin";
+	| "pin"
+	| "bolt";
 
 const UNICODE_SYMBOLS: SymbolMap = {
 	// Status
@@ -473,6 +478,8 @@ const UNICODE_SYMBOLS: SymbolMap = {
 	// Icons
 	"icon.model": "⬢",
 	"icon.plan": "🗺",
+	"icon.multitask": "◎",
+	"icon.psi": "Ψ",
 	"icon.prewalk": "🏃",
 	"icon.goal": "🎯",
 	"icon.pause": "⏸",
@@ -840,6 +847,8 @@ const NERD_SYMBOLS: SymbolMap = {
 	"icon.model": "\uec19",
 	// pick:  | alt:  
 	"icon.plan": "\uf2d2",
+	"icon.multitask": "\uf24d",
+	"icon.psi": "Ψ",
 	"icon.prewalk": "\uf29d",
 	// pick:  (nf-fa-bullseye) | alt:  (nf-md-target) ◎ ⌖
 	"icon.goal": "\uf140",
@@ -1276,6 +1285,8 @@ const ASCII_SYMBOLS: SymbolMap = {
 	// Mode icons are always followed by their word label ("Plan", "Prewalk", "Goal");
 	// an ASCII word here would just repeat it, so render the label alone.
 	"icon.plan": "",
+	"icon.multitask": "MT",
+	"icon.psi": "PSI",
 	"icon.prewalk": "",
 	"icon.goal": "",
 	"icon.pause": "||",

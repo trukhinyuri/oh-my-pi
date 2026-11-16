@@ -32,6 +32,7 @@ import { KeyCascade, KeyOverrides } from "./auth/cascade";
 import { CredentialHealth } from "./auth/health";
 import { OAuthAccounts } from "./auth/oauth";
 import { AccountPolicies } from "./auth/policy";
+import { CredentialLoad } from "./auth/load";
 import { CredentialPool } from "./auth/pool";
 import { OAuthRefresher } from "./auth/refresh";
 import { ResetCredits } from "./auth/resets";
@@ -58,6 +59,12 @@ import { DEFAULT_USAGE_REQUEST_TIMEOUT_MS, UsageCache } from "./auth/usage-cache
 import type { UsageLogger } from "./usage";
 import { defaultRankingStrategy, defaultUsageProvider } from "./usage/registry";
 
+export {
+	parseSessionRestrictionEntries,
+	parseSessionRestrictionEntry,
+	type SessionRestrictionEntries,
+	type SessionRestrictionEntry,
+} from "./auth/affinity";
 export {
 	isSameOAuthAccount,
 	isSqliteBusyError,
@@ -332,7 +339,8 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 		// override's `cacheVersion` separates its rows from other processes sharing the store.
 		const usageCache = new UsageCache(store, pool, provider => usage.providerFor(provider));
 		const blocks = new CredentialBlocks({ store, pool, health: blockHealth, usageCache, strategies });
-		const affinity = new SessionAffinity(store, pool, overrides, this.#restrictions);
+		const load = new CredentialLoad(store, options.loadBalance);
+		const affinity = new SessionAffinity(store, pool, overrides, this.#restrictions, load);
 		const usage = new UsageService({
 			store,
 			pool,
@@ -362,6 +370,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			usage,
 			refresher,
 			strategies,
+			load,
 		});
 		const limits = new RateLimits({ store, pool, overrides, blocks, affinity, usage, strategies });
 		const keys = new KeyCascade({
@@ -370,6 +379,7 @@ class LocalAuthStorageBackend implements AuthStorageBackend {
 			selector,
 			affinity,
 			rotate: (provider, sessionId, rotateOptions) => limits.rotate(provider, sessionId, rotateOptions),
+			hasSibling: (provider, sessionId, siblingOptions) => limits.hasSibling(provider, sessionId, siblingOptions),
 			sourceLabel,
 		});
 		const oauth = new OAuthAccounts({ pool, overrides, policies, selector, affinity, refresher });

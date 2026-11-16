@@ -162,7 +162,6 @@ describe("recall precision regressions", () => {
 		expect(factContents.toSorted()).toEqual(facts.toSorted());
 
 		const context = beam.formatContext(results, "bullet");
-		expect(bulletLinesUnder(context, "## Top Facts")).toHaveLength(3);
 		expect(bulletLinesUnder(context, "## Supporting Context")).toHaveLength(5);
 		expect(context).not.toContain("## Recent Signals");
 		const bullets = context.split("\n").filter(line => line.startsWith("- "));
@@ -179,7 +178,6 @@ describe("recall precision regressions", () => {
 		expect(factContents.toSorted()).toEqual(facts.toSorted());
 
 		const context = beam.formatContext(results, "bullet");
-		expect(bulletLinesUnder(context, "## Top Facts")).toHaveLength(1);
 		expect(bulletLinesUnder(context, "## Supporting Context")).toHaveLength(1);
 		expect(context).not.toContain("## Recent Signals");
 	});

@@ -11,7 +11,10 @@ import manifestJson from "./extension-assets/manifest.json.txt" with { type: "te
 import optionsHtml from "./extension-assets/options.html.txt" with { type: "text" };
 import optionsJs from "./extension-assets/options.js.txt" with { type: "text" };
 import { replaceFileAtomically } from "../../../utils/atomic-file";
-import { stampRelayExtensionManifest, stampRelayExtensionScript } from "./protocol";
+import { relayExtensionScriptSha256, stampRelayExtensionManifest, stampRelayExtensionScript } from "./protocol";
+
+/** Identity of the embedded worker this relay can install. */
+export const RELAY_EXTENSION_SCRIPT_SHA256 = relayExtensionScriptSha256(backgroundJs);
 
 /** The extension files `omp browser-relay install` writes, stamped with the installing omp's version. */
 export function relayExtensionFiles(ompVersion: string): Record<string, string> {

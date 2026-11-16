@@ -8,6 +8,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 const PROBE_PATH = path.join(import.meta.dir, "fixtures", "bash-autobg-exit-probe.ts");
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
@@ -16,9 +17,12 @@ const PROMPT_EXIT_MS = 15_000;
 
 describe("bash auto-background threshold timer (#7235)", () => {
 	it("does not keep the event loop alive after a fast command completes", async () => {
+		// The probe opens agent storage: give it a throwaway agent dir, not ~/.omp/agent.
+		using agentDir = TempDir.createSync("@omp-autobg-agent-");
 		const start = performance.now();
 		const proc = Bun.spawn([process.execPath, PROBE_PATH], {
 			cwd: REPO_ROOT,
+			env: { ...process.env, PI_CODING_AGENT_DIR: agentDir.path() },
 			stdin: "ignore",
 			stdout: "pipe",
 			stderr: "pipe",

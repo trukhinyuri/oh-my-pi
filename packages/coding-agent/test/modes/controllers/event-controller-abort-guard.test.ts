@@ -6,7 +6,7 @@
  * `messages`, not the mutable `viewSession` active context: a classifier-
  * refusal failure ends with `stopReason === "error"` but is pruned from
  * active context before the public `agent_end` fires (see
- * `#removeAssistantMessageFromActiveContext` in `agent-session.ts`), and a
+ * `TurnRecovery.discardAssistantTurn`), and a
  * user Ctrl+C on the `ask` tool selector similarly leaves `stopReason ===
  * "aborted"` on the terminal message. Reading the mutable context for either
  * check risks a stale/absent lookup — dropping the intended notification, or

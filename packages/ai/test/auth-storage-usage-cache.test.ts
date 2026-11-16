@@ -20,7 +20,12 @@ import {
 	SqliteAuthCredentialStore,
 	type StoredAuthCredential,
 } from "@oh-my-pi/pi-ai/auth-storage";
-import { usageCacheIdentity } from "@oh-my-pi/pi-ai/auth/usage-cache";
+import {
+	isTerminalUsageAuthError,
+	USAGE_TERMINAL_FAILURE_BACKOFF_MS,
+	usageCacheIdentity,
+} from "@oh-my-pi/pi-ai/auth/usage-cache";
+import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { alibabaTokenPlanUsageProvider } from "@oh-my-pi/pi-ai/usage/alibaba-token-plan";
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
@@ -1543,5 +1548,94 @@ describe("AuthStorage usage cache: organization scope identity", () => {
 		expect(key).not.toBe(usageCacheIdentity({ ...credential, activeOrganizationId: "workos-b" }));
 		expect(key).not.toBe(usageCacheIdentity({ ...credential, region: "eu" }));
 		expect(key).not.toBe(usageCacheIdentity({ ...credential, inferenceRegion: "global" }));
+	});
+});
+
+describe("AuthStorage usage cache: terminal auth and subscription failure backoff (RT-05)", () => {
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("classifies HTTP 401/403 and terminal subscription/credit/billing errors", () => {
+		expect(USAGE_TERMINAL_FAILURE_BACKOFF_MS).toBe(6 * 60 * 60 * 1000);
+		for (const terminal of [
+			new ProviderHttpError("Command Code usage endpoint returned 401 Unauthorized", 401),
+			new ProviderHttpError("OpenCode Go usage endpoint returned 403: OpenCode Go subscription required", 403),
+			new ProviderHttpError("Muse Code subscription is inactive", 403),
+			new Error("OpenCode Go subscription required"),
+			new Error("Muse Code subscription is inactive"),
+			new Error("User is not licensed to use this service"),
+			new Error("Account has run out of credits"),
+			new Error("error: insufficient_credits"),
+			new Error("billing_not_configured for organization"),
+			new ProviderHttpError("Quota error", 400, { code: "insufficient_credits" }),
+			new ProviderHttpError("Billing error", 400, { code: "billing_not_configured" }),
+			{ status: 401, message: "Unauthorized" },
+			{ statusCode: 403, message: "Forbidden" },
+		]) {
+			expect(isTerminalUsageAuthError(terminal)).toBe(true);
+		}
+
+		for (const transient of [
+			null,
+			undefined,
+			new ProviderHttpError("Too Many Requests", 429),
+			new ProviderHttpError("Service Unavailable", 503),
+			new Error("fetch failed: connect ECONNREFUSED 127.0.0.1:443"),
+			new Error("The operation was aborted due to timeout"),
+		]) {
+			expect(isTerminalUsageAuthError(transient)).toBe(false);
+		}
+	});
+
+	it("backs off for 6 hours instead of 10 seconds and purges last-good report on terminal usage errors", async () => {
+		let now = 1_800_000_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		vi.spyOn(Math, "random").mockReturnValue(0.5);
+
+		const store = makeStore([oauthRow(1, "a@example.com")]);
+		let calls = 0;
+		let mode: "ok" | "terminal" = "ok";
+		const usageProvider: UsageProvider = {
+			id: "anthropic",
+			supports: params => params.provider === "anthropic",
+			async fetchUsage() {
+				calls += 1;
+				if (mode === "terminal") {
+					throw new ProviderHttpError("OpenCode Go subscription required", 403);
+				}
+				return makeReport("a@example.com");
+			},
+		};
+		const storage = new AuthStorage(store, {
+			usageProviderResolver: provider => (provider === "anthropic" ? usageProvider : undefined),
+		});
+		await storage.credentials.reload();
+		try {
+			// 1. Initial poll succeeds and caches report.
+			expect(anthropicReports(await storage.usage.reports())).toHaveLength(1);
+			expect(calls).toBe(1);
+
+			// 2. Past the 5-min report TTL, probe fails with a terminal 403 subscription error.
+			mode = "terminal";
+			now += 6 * 60_000;
+			expect(anthropicReports(await storage.usage.reports())).toEqual([]);
+			expect(calls).toBe(2);
+
+			// 3. Neither 30 seconds nor 1 hour nor 4 more hours later does it re-poll upstream.
+			for (const elapsed of [30_000, 60 * 60_000, 4 * 60 * 60_000]) {
+				now += elapsed;
+				expect(anthropicReports(await storage.usage.reports())).toEqual([]);
+				expect(calls).toBe(2);
+			}
+
+			// 4. Past the 6-hour terminal backoff window, it probes again and recovers.
+			mode = "ok";
+			now += USAGE_TERMINAL_FAILURE_BACKOFF_MS;
+			expect(anthropicReports(await storage.usage.reports())).toHaveLength(1);
+			expect(calls).toBe(3);
+		} finally {
+			storage.close();
+		}
 	});
 });

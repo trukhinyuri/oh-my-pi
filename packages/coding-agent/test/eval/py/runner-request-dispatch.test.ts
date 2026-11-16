@@ -109,6 +109,46 @@ async function collectDoneOrder(runner: Runner, ids: Set<string>): Promise<Runne
 // control channel until it finishes -- the regression that a naive fix for the
 // Windows numpy import hang (#7985) would introduce.
 describe("Python runner request dispatch", () => {
+	it("finishes the stdin reader before an explicit exit closes the loop", async () => {
+		const script = `
+import ast, asyncio, json, pathlib, threading, sys
+tree = ast.parse(pathlib.Path(sys.argv[1]).read_text())
+functions = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in {"_read_stdin", "_parse_request"}]
+namespace = {"asyncio": asyncio, "json": json, "_emit": lambda frame: None}
+exec(compile(ast.Module(body=functions, type_ignores=[]), sys.argv[1], "exec"), namespace)
+loop = asyncio.new_event_loop()
+queue = asyncio.Queue()
+closed = threading.Event()
+delivered = []
+async def consume():
+    delivered.append(await queue.get())
+def owner():
+    asyncio.set_event_loop(loop)
+    loop.run_until_complete(consume())
+    loop.close()
+    closed.set()
+thread = threading.Thread(target=owner)
+thread.start()
+def lines():
+    yield '{"type":"exit"}'
+    assert closed.wait(2)
+try:
+    namespace["_read_stdin"](loop, queue, lines())
+finally:
+    thread.join(2)
+assert not thread.is_alive()
+assert delivered == [{"type": "exit"}]
+`;
+		const proc = Bun.spawn([pythonPath, "-c", script, runnerPath], {
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+		expect(stderr).toBe("");
+		expect(exitCode).toBe(0);
+	});
+
 	it("interleaves a fast request past a slow one parked on a top-level await", async () => {
 		if (process.platform === "win32") return; // Windows dispatches serially by design; see _serve_windows.
 		const runner = spawnRunner();

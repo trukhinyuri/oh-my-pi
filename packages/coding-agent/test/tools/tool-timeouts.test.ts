@@ -1,6 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import { deferredDiagnosticsWaitMs } from "@oh-my-pi/pi-coding-agent/lsp/diagnostics";
-import { clampTimeout, resolveLspTimeouts, TOOL_TIMEOUTS } from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
+import {
+	clampTimeout,
+	resolveEvalTimeout,
+	resolveLspTimeouts,
+	TOOL_TIMEOUTS,
+} from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
 
 describe("clampTimeout", () => {
 	it("returns the per-tool default when no raw timeout is given", () => {
@@ -37,6 +42,19 @@ describe("clampTimeout", () => {
 		// maxTimeout under the floor cannot drive the effective timeout below
 		// the tool's own minimum (bash min = 1s).
 		expect(clampTimeout("bash", undefined, 0.1)).toBe(TOOL_TIMEOUTS.bash.min);
+	});
+});
+
+describe("resolveEvalTimeout", () => {
+	it("lets eval.defaultTimeout raise the default past 30 s, capped by tools.maxTimeout and the 3600 s maximum", () => {
+		expect(resolveEvalTimeout(undefined, 600)).toBe(600);
+		expect(resolveEvalTimeout(undefined, 600, 120)).toBe(120);
+		expect(resolveEvalTimeout(undefined, 7200)).toBe(TOOL_TIMEOUTS.eval.max);
+	});
+
+	it("never arms a deadline that the cell or the setting disabled with 0", () => {
+		expect(resolveEvalTimeout(0, 600)).toBe(0);
+		expect(resolveEvalTimeout(undefined, 0)).toBe(0);
 	});
 });
 

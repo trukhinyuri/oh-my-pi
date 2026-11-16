@@ -28,12 +28,14 @@ import { logger, prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi, AsyncJobRunResult } from "../async/job-manager";
 import { validateAgentAccountPools } from "../config/account-pools";
 import { resolveAgentModelSelection } from "../config/model-resolver";
+import { cfgRoutingEnabled, routeModels, type RouterModelRegistry } from "../routing";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
 import vibeTurnResultTemplate from "../prompts/tools/vibe-turn-result.md" with { type: "text" };
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { readModeSet } from "../session/mode-set";
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
 import { getBundledAgent } from "../task/agents";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../task/executor";
@@ -100,7 +102,7 @@ export interface VibeParentSession {
 	getSessionFile: () => string | null;
 	sessionManager?: ToolSession["sessionManager"] &
 		Partial<
-			Pick<SessionManager, "appendModeChange" | "appendEntriesAtomically" | "recoverPersistenceFromCurrentState">
+			Pick<SessionManager, "appendModeSetPatch" | "appendEntriesAtomically" | "recoverPersistenceFromCurrentState">
 		>;
 	asyncJobManager?: AsyncJobManagerApi;
 	settings: ToolSession["settings"];
@@ -481,7 +483,7 @@ export class VibeSessionRegistry {
 					reason: "mode-exit",
 				});
 			}
-			sessionManager.appendModeChange?.("none");
+			sessionManager.appendModeSetPatch?.({ base: { id: "none" } });
 		});
 		for (const record of pending) record.terminalPersisted = true;
 	}
@@ -1112,7 +1114,7 @@ export class VibeSessionRegistry {
 			for (let index = entries.length - 1; index >= 0; index--) {
 				const entry = entries[index];
 				if (entry.type !== "mode_change") continue;
-				if (entry.mode === "none") return 0;
+				if (readModeSet(entry).base.id === "none") return 0;
 				break;
 			}
 		}
@@ -1283,6 +1285,41 @@ export class VibeSessionRegistry {
 		// Same exact-name pool task dispatch and persisted revival apply, so a
 		// worker is restricted from its first turn, not only after a revive.
 		const agentAccountPools = validateAgentAccountPools(cfgTaskAgentAccountPools.get(session.settings));
+		const oauthAccountPools = Object.hasOwn(agentAccountPools, record.agent.name)
+			? agentAccountPools[record.agent.name]
+			: undefined;
+		let modelOverride = record.modelOverride;
+		let modelRoute: string | undefined;
+		let onRoutingPlacementEnd: (() => void) | undefined;
+		const registry = session.modelRegistry as RouterModelRegistry | undefined;
+		if (
+			cfgRoutingEnabled.get(session.settings) &&
+			registry &&
+			typeof registry.getAvailable === "function" &&
+			typeof registry.find === "function" &&
+			typeof registry.hasConfiguredAuth === "function" &&
+			typeof registry.isSelectorSuppressed === "function"
+		) {
+			const patterns =
+				modelOverride === undefined ? [] : Array.isArray(modelOverride) ? modelOverride : [modelOverride];
+			const routed = await routeModels({
+				role: record.modelRole,
+				patterns,
+				settings: session.settings,
+				registry,
+				authStorage: session.authStorage ?? registry.authStorage,
+				sessionId: session.getCredentialSourceSessionId?.() ?? session.getSessionId?.() ?? undefined,
+				accountPools: oauthAccountPools,
+				parentModel: session.getActiveModel?.() ?? session.getActiveModelString?.(),
+				recordPlacement: true,
+				signal,
+			});
+			if (routed.chosen !== undefined && routed.patterns.length > 0) {
+				modelOverride = routed.patterns;
+				modelRoute = routed.note;
+				onRoutingPlacementEnd = routed.releasePlacement;
+			}
+		}
 		return {
 			cwd: session.cwd,
 			costGate: session.costGate,
@@ -1294,8 +1331,10 @@ export class VibeSessionRegistry {
 			id: record.id,
 			taskDepth: session.taskDepth ?? 0,
 			detached: true,
-			modelOverride: record.modelOverride,
+			modelOverride,
 			modelRole: record.modelRole,
+			modelRoute,
+			onRoutingPlacementEnd,
 			parentActiveModelPattern: session.getActiveModelString?.(),
 			thinkingLevel: record.agent.thinkingLevel,
 			sessionFile,
@@ -1390,19 +1429,27 @@ export class VibeSessionRegistry {
 					if (record.childSessionFile && !turnStartedPersisted) {
 						throw new ToolError(`Vibe session "${record.id}" changed parent scope before its turn started.`);
 					}
-					const result = options.first
-						? await runSubprocess(await this.#buildSpawnOptions(session, record, message, signal, onProgress))
-						: await runSubagentFollowUpTurn({
-								id: record.id,
-								agent: record.agent,
-								message,
-								description: `vibe ${record.cli} session`,
-								signal,
-								onProgress,
-								eventBus: session.eventBus,
-								subagentEventBus: session.subagentEventBus,
-								artifactsDir: session.getSessionFile()?.slice(0, -6),
-							});
+					let result: SingleResult;
+					if (options.first) {
+						const spawnOptions = await this.#buildSpawnOptions(session, record, message, signal, onProgress);
+						try {
+							result = await runSubprocess(spawnOptions);
+						} finally {
+							spawnOptions.onRoutingPlacementEnd?.();
+						}
+					} else {
+						result = await runSubagentFollowUpTurn({
+							id: record.id,
+							agent: record.agent,
+							message,
+							description: `vibe ${record.cli} session`,
+							signal,
+							onProgress,
+							eventBus: session.eventBus,
+							subagentEventBus: session.subagentEventBus,
+							artifactsDir: session.getSessionFile()?.slice(0, -6),
+						});
+					}
 					return await this.#settleTurn(session, manager, record, turn, ownJobId, turnIndex, result);
 				} catch (error) {
 					if (error instanceof VibeTurnError) throw error;

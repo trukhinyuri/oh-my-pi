@@ -121,6 +121,30 @@ describe("formatTaskResultSummary", () => {
 		expect(summary).not.toContain("<error>");
 	});
 
+	it("distinguishes transport failure from task execution failure without a false full-output link", () => {
+		const output = "x".repeat(4999) + "😀" + "tail".repeat(5000);
+		const result = { ...settledResult(output), artifactError: "write" as const, outputPath: undefined };
+		const completed = formatTaskResultSummary(result, { totalDurationMs: 5 });
+		expect(completed).toContain('status="completed"');
+		expect(completed).toContain("<capture-error>");
+		expect(completed).not.toContain('full-output="agent://');
+		expect(completed).not.toContain("<error>");
+		const preview = /<preview[^>]*>\n([\s\S]*?)\n<\/preview>/.exec(completed)?.[1] ?? "";
+		expect(preview).toBe("x".repeat(4999));
+		const failed = formatTaskResultSummary(
+			{
+				...result,
+				exitCode: 1,
+				stderr: "provider failed",
+				error: "provider failed",
+			},
+			{ totalDurationMs: 5 },
+		);
+		expect(failed).toContain('status="failed (exit 1)"');
+		expect(failed).toContain("<error>provider failed</error>");
+		expect(failed).toContain("<capture-error>");
+	});
+
 	it("keeps a subagent's output from forging a harness <system-notice> or parent <irc> block", () => {
 		// A subagent's own output is untrusted text entering the envelope
 		// (result-summary.ts), same as a peer's IRC body or a background job's

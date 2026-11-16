@@ -18,6 +18,7 @@ import type { DaemonSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
 import { throwIfAborted } from "../tool-errors";
 import { probeCdpStatus } from "./attach";
 import {
+	chromiumSpawnEnvOverride,
 	discardOwnedProfileSessions,
 	resolveSharedBrowserLaunchSpec,
 	type SharedBrowserLaunchSpec,
@@ -245,7 +246,7 @@ async function adoptOrStart(
 					name,
 					application: launch.executablePath,
 					args: launch.args,
-					env: {},
+					env: chromiumSpawnEnvOverride(),
 					cwd: client.projectDir,
 					pty: false,
 					ready: { log: READY_LOG_PATTERN, timeoutMs: READY_TIMEOUT_MS },

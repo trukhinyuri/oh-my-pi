@@ -1493,7 +1493,7 @@ export class ModelBrowser implements Component {
 	 * the numbers come from a tier aggregate, for the caller to label.
 	 */
 	#perfFor(item: ModelBrowserItem): MeasuredPerf | undefined {
-		if (this.#perf.size === 0) return undefined;
+		if (item.id === "separator" || this.#perf.size === 0) return undefined;
 		const tier = this.#settings.serviceTierFor?.(item.model);
 		if (tier) {
 			const tiered = this.#perf.get(`${item.selector}@${tier}`);
@@ -1712,9 +1712,24 @@ export class ModelBrowser implements Component {
 			const visible = this.#menu.visibleItems;
 			const windowMetrics: MetricCells[] = [];
 			const windowPerf: string[] = [];
+			const separatorMetrics: MetricCells = {
+				model: visible[startIndex]!.model,
+				theme,
+				intelligence: "",
+				intelligenceWidth: 0,
+				ctx: "",
+				ctxWidth: 0,
+				cost: "",
+				costWidth: 0,
+			};
 			for (let i = startIndex; i < endIndex; i++) {
 				const item = visible[i];
 				if (!item) continue;
+				if (item.id === "separator") {
+					windowMetrics[i - startIndex] = separatorMetrics;
+					windowPerf[i - startIndex] = "";
+					continue;
+				}
 				const metrics = this.#metricCellsFor(item);
 				const perfCell = this.#perfCell(item, perfMode);
 				windowMetrics[i - startIndex] = metrics;

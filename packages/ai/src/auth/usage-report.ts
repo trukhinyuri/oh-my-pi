@@ -267,3 +267,33 @@ export function windowRequiredDrain(limit: UsageLimit | undefined, nowMs: number
 	const remainingHours = Math.max(remainingMs, 60_000) / (60 * 60 * 1000);
 	return headroom / remainingHours;
 }
+
+/** Drain urgency of a measured, clocked window, with the reset it is measured against. */
+export type WindowDrainUrgency = { urgency: number; resetsAt: number };
+
+/**
+ * Dimensionless drain urgency: `headroom × windowDuration / timeUntilReset`
+ * (`windowRequiredDrain × windowDurationHours`). `1` means the account must
+ * burn at its nominal pace (a full window per window duration) to use its
+ * remaining quota before the reset discards it; above `1` it is already
+ * behind pace. Unlike the raw drain rate it is comparable across windows of
+ * different length and against fixed thresholds.
+ *
+ * Unlike ranking's `windowRequiredDrain`, this never fabricates a value: it
+ * is `undefined` unless the window has a finite positive duration, a measured
+ * used fraction and a reset clock still in the future. A missing reset also
+ * covers OpenAI windows that have not started (they anchor to first use); a
+ * past reset is a stale cached report whose quota has already renewed.
+ */
+export function windowDrainUrgency(limit: UsageLimit | undefined, nowMs: number): WindowDrainUrgency | undefined {
+	if (!limit) return undefined;
+	const durationMs = limit.window?.durationMs;
+	if (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs <= 0) return undefined;
+	const usedFraction = resolveUsedFraction(limit);
+	if (typeof usedFraction !== "number" || !Number.isFinite(usedFraction)) return undefined;
+	const resetsAt = windowResetAt(limit.window);
+	if (resetsAt === undefined || resetsAt <= nowMs) return undefined;
+	const headroom = 1 - Math.min(Math.max(usedFraction, 0), 1);
+	const remainingMs = Math.min(resetsAt - nowMs, durationMs);
+	return { urgency: (headroom * durationMs) / remainingMs, resetsAt };
+}

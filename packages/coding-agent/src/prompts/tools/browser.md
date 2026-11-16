@@ -7,10 +7,11 @@ Drive real browser tabs.
 - A `run` without `timeout`, and each direct helper call such as `tab.evaluate(…)`, gets the Eval cell's `timeout` when that is longer; for long page work, raise the cell's `timeout`.
 
 ```
-await browser.open({name, url, app, argv, target, viewport, wait_until, dialogs, allowed_domains, init_scripts, downloads, user_agent, insecure, headed, timeout, persist}) → BrowserTab
+await browser.open({name, url, app, relay_url, argv, target, viewport, wait_until, dialogs, allowed_domains, init_scripts, downloads, user_agent, insecure, headed, timeout, persist}) → BrowserTab
 browser.tab(name) → handle of an open tab
 await browser.tabs() → managed tabs
 await browser.targets({app?, timeout?}) → [{target, title, url, shown?, docked?, driven?, tab?}]
+await browser.target(matcher, {app?, timeout?}) → exactly one targets entry
 await browser.close({name, all, kill, timeout})
 
 BrowserTab, every helper awaited:
@@ -38,12 +39,14 @@ close()
 selectors: CSS, or Puppeteer aria/… text/… xpath/… pierce/… label/… placeholder/… testid/… alt/… title/… role/<role>[name="…"] (append " exact" inside the role name filter for exact matching)
 ```
 
-  - `console({level?, since?, limit?, clear?})` and `errors({since?, limit?, clear?})` return `{entries, nextSeq, dropped}`, not a list: read its `entries` field (`r.entries` in JavaScript, `r["entries"]` in Python), and pass `nextSeq` as `since` to read only later entries.
+  - `console({level?, since?, limit?, clear?})` and `errors({since?, limit?, clear?})` return the list of entries (`.filter`, `.slice`, `len()` work) that also carries the capture's `entries`, `nextSeq` and `dropped` (`r.nextSeq` in JavaScript, `r["nextSeq"]` or `r.next_seq` in Python); pass `nextSeq` as `since` to read only later entries.
 
 - `targets` resolves the browser like `open` (pass the same `app`, e.g. `"relay"`) and lists pages `target` can adopt:
   - a Tern window's browser blocks (`tab`: the omp tab holding one), or
   - the relay's Chrome pages (`shown`: the active tab).
   - Pass an entry's `target`; never guess.
+- `browser.target(matcher, {app?})` (Python: `browser.target(matcher, app=…)`) returns exactly one of those entries: `matcher` is a url/title substring, a RegExp, or a predicate `target => boolean`.
+  - Zero or several matches throw with the candidate list: use it instead of `(await browser.targets()).find(...)` and a `.target` of `undefined`.
 - `viewportOnly`: on-screen elements only (ignored on cmux). `includeAll`: non-interactive nodes too. `text()` and `html()` without a selector read `<body>`.
 - `click`: `button` presses another mouse button (`"right"` opens a context menu); `count` clicks more than once. `<select>` elements: `select`, not `fill`.
 - `waitFor*` resolve as soon as the condition holds: after a click or navigation wait for the expected text, URL, or selector, never a fixed sleep.
@@ -115,6 +118,7 @@ Relay (`app: "relay"`: the user's Chrome through the omp relay):
 - No `target`: a new name opens omp's own background tab, leaving the user's tab alone (an outdated relay extension selects it instead).
   - `url` navigates that tab.
 - `target` borrows an existing tab by URL/title substring. Reopening an open name keeps its tab.
+- `relay_url: "http://127.0.0.1:<port>"` does the same through the relay at that URL instead of `browser.relayUrl` (e.g. one relay per Chrome profile); it implies `app: "relay"`.
 - `app: "auto"` skips the relay however it is enabled; the next default applies.
 - It is the user's real logged-in browser: sites attribute actions to the user. NEVER navigate a borrowed tab without authorization.
 {{#if linux}}

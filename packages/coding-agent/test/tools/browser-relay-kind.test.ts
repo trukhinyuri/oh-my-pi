@@ -3,6 +3,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	createBrowserPrelude,
 	DEFAULT_RELAY_URL,
+	normalizeLegacyBrowserApp,
 	resolveBrowserKind,
 	resolveRelayKind,
 } from "@oh-my-pi/pi-coding-agent/tools/browser";
@@ -42,6 +43,44 @@ describe("resolveRelayKind", () => {
 			kind: "relay",
 			cdpUrl: DEFAULT_RELAY_URL,
 		});
+	});
+});
+
+describe("resolveBrowserKind app.relay", () => {
+	const session = (settings: Record<string, unknown>): ToolSession =>
+		({ cwd: process.cwd(), settings: Settings.isolated(settings) }) as ToolSession;
+	const configured = { "browser.relayUrl": "http://127.0.0.1:10000" };
+
+	it("a relay URL picks that relay over browser.relayUrl, with the relay setting off", () => {
+		expect(
+			resolveBrowserKind({ action: "open", relay_url: "http://127.0.0.1:11000/" }, session(configured), {}),
+		).toEqual({ kind: "relay", cdpUrl: "http://127.0.0.1:11000" });
+	});
+
+	it('app: "relay" keeps browser.relayUrl', () => {
+		expect(resolveBrowserKind({ action: "open", app: "relay" }, session(configured), {})).toEqual({
+			kind: "relay",
+			cdpUrl: "http://127.0.0.1:10000",
+		});
+	});
+
+	it("PI_BROWSER_RELAY=0 still disables a relay URL", () => {
+		const kind = resolveBrowserKind({ action: "open", relay_url: "http://127.0.0.1:11000" }, session(configured), {
+			PI_BROWSER_RELAY: "0",
+		});
+		expect(kind.kind).not.toBe("relay");
+	});
+
+	it("rejects a blank relay URL instead of falling back to another relay", () => {
+		for (const relay of ["", "   "]) {
+			expect(() =>
+				resolveBrowserKind(
+					{ action: "open", relay_url: relay },
+					session({ ...configured, "browser.relay": true }),
+					{},
+				),
+			).toThrow("relay_url is an empty URL");
+		}
 	});
 });
 
@@ -129,5 +168,57 @@ describe("browser prelude relay guidance", () => {
 			expect(guidance).toContain(says);
 			expect(guidance).not.toContain("throwaway");
 		}
+	});
+});
+
+describe("omp-ng legacy browser app object", () => {
+	it("maps the object form the owner's skills use onto the string form", () => {
+		expect(normalizeLegacyBrowserApp({ action: "open", app: { relay: "http://127.0.0.1:20000" } })).toEqual({
+			action: "open",
+			app: "relay",
+			relay_url: "http://127.0.0.1:20000",
+		});
+		expect(normalizeLegacyBrowserApp({ action: "targets", app: { relay: true } })).toEqual({
+			action: "targets",
+			app: "relay",
+		});
+		expect(normalizeLegacyBrowserApp({ action: "open", app: { relay: false, tern: false } })).toEqual({
+			action: "open",
+			app: "auto",
+		});
+		expect(normalizeLegacyBrowserApp({ action: "open", app: "relay" })).toEqual({ action: "open", app: "relay" });
+	});
+
+	it("keeps the browser and page a legacy cdp_url / path / target named instead of opening another one", () => {
+		expect(
+			normalizeLegacyBrowserApp({
+				action: "open",
+				app: { cdp_url: "http://127.0.0.1:9222", target: "Inbox", relay: true },
+			}),
+		).toEqual({ action: "open", app: "http://127.0.0.1:9222", target: "Inbox" });
+		expect(
+			normalizeLegacyBrowserApp({
+				action: "open",
+				app: { path: "/opt/chrome", args: ["--lang=en"] },
+				args: [1],
+			}),
+		).toEqual({ action: "open", app: "/opt/chrome", argv: ["--lang=en"], args: [1] });
+		expect(normalizeLegacyBrowserApp({ action: "open", app: { tern: true, target: "docs" } })).toEqual({
+			action: "open",
+			app: "tern",
+			target: "docs",
+		});
+		expect(normalizeLegacyBrowserApp({ action: "open", app: { target: "Inbox" }, target: "Drafts" })).toEqual({
+			action: "open",
+			target: "Drafts",
+		});
+	});
+
+	it("keeps a blank legacy relay URL blank so it is refused, never replaced by another relay", () => {
+		expect(normalizeLegacyBrowserApp({ action: "open", app: { relay: " " } })).toEqual({
+			action: "open",
+			app: "relay",
+			relay_url: " ",
+		});
 	});
 });

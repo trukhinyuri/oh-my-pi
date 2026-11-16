@@ -902,6 +902,51 @@ describe("CombinedAutocompleteProvider", () => {
 		});
 	});
 
+	describe("@ unbounded search roots", () => {
+		let home: string;
+
+		beforeEach(() => {
+			home = fs.mkdtempSync(path.join(os.tmpdir(), "autocomplete-home-"));
+			// Bun caches homedir, so changing HOME does not redirect it.
+			spyOn(os, "homedir").mockReturnValue(home);
+			fs.writeFileSync(path.join(home, "foo.txt"), "");
+			fs.mkdirSync(path.join(home, "project"));
+		});
+
+		afterEach(() => {
+			vi.restoreAllMocks();
+			fs.rmSync(home, { recursive: true, force: true });
+		});
+
+		it.each(["@foo", "@./foo", "@~/foo"])("lists immediately at home for %s", async line => {
+			const fuzzy = spyOn(natives, "fuzzyFind").mockResolvedValue({ matches: [], totalMatches: 0 });
+			const provider = new CombinedAutocompleteProvider([], home);
+			const result = await provider.getSuggestions([line], 0, line.length);
+			expect(result?.items.map(item => item.label)).toEqual(["foo.txt"]);
+			expect(fuzzy).not.toHaveBeenCalled();
+		});
+
+		it("does not fuzzy walk a filesystem root", async () => {
+			const fuzzy = spyOn(natives, "fuzzyFind").mockResolvedValue({ matches: [], totalMatches: 0 });
+			const provider = new CombinedAutocompleteProvider([], path.parse(home).root);
+			await provider.getSuggestions(["@foo"], 0, 4);
+			expect(fuzzy).not.toHaveBeenCalled();
+		});
+
+		it("keeps fuzzy search scoped to a project under home", async () => {
+			const fuzzy = spyOn(natives, "fuzzyFind").mockResolvedValue({
+				matches: [{ path: "nested/foo.ts", isDirectory: false, score: 1 }],
+				totalMatches: 1,
+			});
+			const provider = new CombinedAutocompleteProvider([], home);
+			const line = "@project/foo";
+			const result = await provider.getSuggestions([line], 0, line.length);
+			expect(result?.items.map(item => item.value)).toEqual(["@project/nested/foo.ts"]);
+			expect(fuzzy).toHaveBeenCalledTimes(1);
+			expect(path.resolve(fuzzy.mock.calls[0]![0].path)).toBe(path.join(home, "project"));
+		});
+	});
+
 	describe("@ paths outside cwd", () => {
 		let rootDir: string;
 		let baseDir: string;

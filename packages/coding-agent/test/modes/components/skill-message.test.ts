@@ -116,6 +116,29 @@ describe("SkillMessageComponent", () => {
 		expect(text).toContain("/skill:other");
 	});
 
+	it("chips every loaded skill and counts the further ones in the header", () => {
+		const otherPath = path.join(os.homedir(), ".agent/skills/other/SKILL.md");
+		const component = new SkillMessageComponent(
+			makeMessage({
+				name: "atomic-commit",
+				path: skillPath,
+				lineCount: 88,
+				args: "/skill:missing ship it",
+				prompt: "/skill:atomic-commit /skill:other /skill:missing ship it",
+				additional: [{ name: "other", path: otherPath, lineCount: 12 }],
+			}),
+		);
+		const lines = component.render(80);
+		const text = strip(lines);
+		const header = lines.map(line => Bun.stripANSI(line)).find(row => row.includes(chip()));
+		expect(header).toContain("+1");
+		expect(header).toContain("100 lines");
+		expect(text).toContain(skillChipLabel("other"));
+		expect(text).not.toContain("/skill:other");
+		expect(text).toContain("/skill:missing");
+		expect(lines.join("\n")).toContain(url.pathToFileURL(otherPath).href);
+	});
+
 	it("falls back to a callout built from args for sessions recorded before prompts were stored", () => {
 		const component = new SkillMessageComponent(
 			makeMessage({ name: "atomic-commit", path: skillPath, lineCount: 1, args: "stage all" }),

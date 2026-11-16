@@ -13,11 +13,11 @@ function tempRoot(): string {
 	return root;
 }
 
-function seededMemory(): { memory: Mnemopi; root: string } {
+async function seededMemory(): Promise<{ memory: Mnemopi; root: string }> {
 	const root = tempRoot();
 	const memory = new Mnemopi({ sessionId: "s1", dbPath: join(root, "mnemopi.db") });
-	memory.remember("Alice prefers Vim", { source: "pref", importance: 0.7 });
-	memory.remember("Bob owns the auth module", { source: "fact", importance: 0.8 });
+	await memory.remember("Alice prefers Vim", { source: "pref", importance: 0.7 });
+	await memory.remember("Bob owns the auth module", { source: "fact", importance: 0.8 });
 	return { memory, root };
 }
 
@@ -30,8 +30,8 @@ afterEach(() => {
 });
 
 describe("C25 DeltaSync table allowlist", () => {
-	it("accepts allowed tables and rejects unknown, injected, and non-string table values", () => {
-		const { memory, root } = seededMemory();
+	it("accepts allowed tables and rejects unknown, injected, and non-string table values", async () => {
+		const { memory, root } = await seededMemory();
 		try {
 			const sync = new DeltaSync(memory, join(root, "sync"));
 			expect(sync.computeDelta("peer-a", "working_memory").length).toBeGreaterThanOrEqual(2);
@@ -60,8 +60,8 @@ describe("C25 DeltaSync table allowlist", () => {
 		}
 	});
 
-	it("rejects string-object allowlist bypasses", () => {
-		const { memory, root } = seededMemory();
+	it("rejects string-object allowlist bypasses", async () => {
+		const { memory, root } = await seededMemory();
 		try {
 			const sync = new DeltaSync(memory, join(root, "sync"));
 			const disguised = new String("working_memory") as unknown;
@@ -74,8 +74,8 @@ describe("C25 DeltaSync table allowlist", () => {
 });
 
 describe("C25 DeltaSync column allowlist", () => {
-	it("filters unknown and malicious columns while applying valid inserts", () => {
-		const { memory, root } = seededMemory();
+	it("filters unknown and malicious columns while applying valid inserts", async () => {
+		const { memory, root } = await seededMemory();
 		try {
 			const sync = new DeltaSync(memory, join(root, "sync"));
 			const stats = sync.applyDelta("peer-a", [
@@ -106,8 +106,8 @@ describe("C25 DeltaSync column allowlist", () => {
 		}
 	});
 
-	it("filters unknown and reserved columns on update", () => {
-		const { memory, root } = seededMemory();
+	it("filters unknown and reserved columns on update", async () => {
+		const { memory, root } = await seededMemory();
 		try {
 			const sync = new DeltaSync(memory, join(root, "sync"));
 			sync.applyDelta("peer-a", [
@@ -146,8 +146,8 @@ describe("C25 DeltaSync column allowlist", () => {
 		}
 	});
 
-	it("qualifies writes to main tables so temp shadow tables cannot intercept delta application", () => {
-		const { memory, root } = seededMemory();
+	it("qualifies writes to main tables so temp shadow tables cannot intercept delta application", async () => {
+		const { memory, root } = await seededMemory();
 		try {
 			const sync = new DeltaSync(memory, join(root, "sync"));
 			memory.conn.run("CREATE TEMP TABLE working_memory (id TEXT, content TEXT)");
@@ -186,8 +186,8 @@ describe("C25 DeltaSync column allowlist", () => {
 });
 
 describe("C25 DeltaSync checkpoint compatibility", () => {
-	it("scopes checkpoints by peer and table", () => {
-		const { memory, root } = seededMemory();
+	it("scopes checkpoints by peer and table", async () => {
+		const { memory, root } = await seededMemory();
 		try {
 			const dir = join(root, "sync");
 			const sync = new DeltaSync(memory, dir);
@@ -212,8 +212,8 @@ describe("C25 DeltaSync checkpoint compatibility", () => {
 		}
 	});
 
-	it("loads legacy per-peer checkpoint files as working-memory checkpoints", () => {
-		const { memory, root } = seededMemory();
+	it("loads legacy per-peer checkpoint files as working-memory checkpoints", async () => {
+		const { memory, root } = await seededMemory();
 		try {
 			const dir = join(root, "sync");
 			new DeltaSync(memory, dir);

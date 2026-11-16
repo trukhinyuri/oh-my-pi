@@ -340,6 +340,8 @@ export class RemoteAgentSession implements AgentViewSession {
 			getEntries: () => [...this.#entries],
 			getBranch: fromId => this.#entryIndex.pathTo(fromId),
 			getLeafId: () => this.#entryIndex.leafId(),
+			getLeafEntry: () => this.#entryIndex.leafEntry(),
+			getEntry: id => this.#entryIndex.get(id),
 			getConversationTip: () => conversationTip(this.#entries, this.#entryIndex.branchView()),
 			getSeanceSourceArtifactsDir: () => this.#view.seanceSourceArtifactsDir,
 			appendCustomEntry: (customType, data) => this.#appendCustomEntry(customType, data),

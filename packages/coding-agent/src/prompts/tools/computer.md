@@ -3,8 +3,8 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
 <instruction>
 - Direct helpers each run one approved call in the persistent desktop session and return real structured values; screenshots auto-display as Eval images.
 - Desktop root: `displays`, `windows({app?, title?})`, `screenshot`, `zoom({x, y, width, height}, {silent?})`,
-  `click`, `doubleClick`, `move`, `drag`, `scroll`, `type`, `press`, `elementAt(x, y)`, `focusedElement`,
-  `clipboard.read`/`clipboard.write`, `capabilities`, `close`.
+  `click`, `doubleClick`, `move`, `drag`, `dragStart`, `dragMove`, `dragEnd`, `dragHandle`, `scroll`, `type`, `paste`, `press`, `elementAt(x, y)`, `focusedElement`,
+  `clipboard.read`/`clipboard.write`/`clipboard.snapshot`/`clipboard.restore`/`clipboard.release`, `capabilities`, `close`.
 - Finding a window:
   - On macOS, when an app may not be open or may have no window, start with `const { window: win } = await computer.apps.open("com.apple.reminders")`
     (Python: `win = (await computer.apps.open("com.apple.reminders"))["window"]`).
@@ -14,8 +14,11 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   - On Linux and Windows, look for an existing window first; open the app only if needed.
 - `await computer.window(idOrFilter)` resolves exactly one window (ambiguous → throws listing candidates)
   and returns a `ComputerWindow` with `id`, `app`, `title`, `pid`, `bounds`, `focused`; `await computer.focusedWindow()` returns one or null.
-  - Window helpers: `screenshot({silent?})`, `zoom({x, y, width, height}, {silent?})`, `click(x, y, {button?, count?, modifiers?})`, `doubleClick`, `move`,
-    `drag([[x,y],…], {modifiers?})`, `scroll(x, y, {dx?, dy?})`, `type(text)`, `press("cmd+shift+p")`, `raise`, `ax({all?, maxDepth?})`,
+  - Window helpers: `screenshot({silent?})`, `zoom({x, y, width, height}, {silent?})`,
+    `click(x, y, {button?, count?, modifiers?, settleMs?})` (or `click(el | "e5" | [x, y], opts?)`), `doubleClick`, `move`,
+    `drag([[x,y],…], {modifiers?, settleMs?})`, `dragHandle(opts?)` (`start`, `moveTo`/`move`, `end`, `cancel`),
+    `scroll(x, y, {dx?, dy?, direction?, pages?, pixels?, settleMs?})` (or `scroll(el | "e5" | [x, y], direction, pages?)`),
+    `type(text)`, `paste(text, {restoreClipboard?, settleMs?})`, `press("cmd+shift+p")`, `raise`, `ax({all?, maxDepth?, diff?})`,
     `find({role?, title?, value?, limit?})`, `ref("e5")`.
 - A `window()` filter's `wait: ms` (up to 10000) keeps looking that long for a matching window to appear,
   so an action that opens a window (double-clicking a file, a command that opens a dialog) and the read of that window fit in one call:
@@ -25,8 +28,8 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
 - `windows()` lists at most 48 matches. On macOS `window(id | {app})` searches every window; on Linux and Windows it searches the first 48.
   - On macOS without Screen Recording, other apps' window titles are empty: resolve by `app` or id and read `ax()`.
   - A failed `title` filter does not prove the window is absent.
-- `await win.observe({silent?, all?, maxDepth?})` returns/emits the full screenshot and AX tree together
-  (`ax`, `nodeCount`, `truncated`, plus screenshot metadata).
+- `await win.observe({silent?, all?, maxDepth?, diff?})` returns/emits the full screenshot and AX tree together
+  (`ax`, optional `axDiff`, `nodeCount`, `truncated`, plus screenshot metadata).
   Use it when you need both visual and semantic context.
 - An `ax()` line is `- role "label" [ref=eN]: "value"` plus states:
   - `(disabled)`, `(focused)` (the app's keyboard focus)
@@ -79,9 +82,11 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   - Fields: `ref`, `role`, `nativeRole`, `title`, `description`, `enabled`, `focused`, `childCount`.
   - Helpers: `value`, `setValue`, `selectText`, `bounds`, `attributes`, `actions`, `perform`,
     `press` (no argument: native press; `press("enter")`: a key chord in that element),
-    `type(text)`, `click({button?, count?, modifiers?})`, `doubleClick`, `focus`, `parent`, `children`.
+    `type(text)`, `paste(text, {verify?, restoreClipboard?, settleMs?})`,
+    `scroll({dx?, dy?, direction?, pages?, pixels?})` (or `scroll(direction, pages?)`),
+    `click({button?, count?, modifiers?})`, `doubleClick`, `focus`, `parent`, `children`.
   - `ref("e5")` helpers chain without an inner await: `await win.ref("e5").click({count: 2})`.
-- macOS: `await el.selectText(text, {prefix?, suffix?, select?: "text" | "start" | "end"})` selects text in a text element's value
+- macOS and Linux (AT-SPI): `await el.selectText(text, {prefix?, suffix?, select?: "text" | "start" | "end"})` selects text in a text element's value
   (or places a caret before/after it) without focus change or keystrokes, and returns the selection read back `{start, length, text, focused}` in UTF-16 units.
   - Missing or ambiguous text throws; add `prefix`/`suffix` context rather than guessing.
   - In an editable field, a following `el.type(…)` on that element replaces the selection.

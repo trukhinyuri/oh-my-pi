@@ -7,6 +7,7 @@ import type {
 	ToolCallLocation,
 	ToolKind,
 } from "@oh-my-pi/pi-utils/acp";
+import { type ArtifactCaptureRef, issuedToolCapture } from "../../session/artifacts";
 import { InternalUrlRouter } from "../../internal-urls/router";
 import { extractUriScheme } from "../../internal-urls/parse";
 import type { SchemeSpec } from "../../internal-urls/types";
@@ -32,6 +33,12 @@ interface AcpEventMapperOptions {
 	 * before emitting `ToolCallLocation` entries.
 	 */
 	cwd?: string;
+	/**
+	 * Live stream only: name the stored capture a terminal tool result reports as
+	 * `_meta.omp.artifactRef` when the allocator issued it during that same call.
+	 * Replay leaves it off — a persisted result carries no allocator record.
+	 */
+	liveArtifactRefs?: boolean;
 }
 
 interface ContentArrayContainer {
@@ -244,6 +251,10 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			if (content.length > 0) {
 				update.content = content;
 			}
+			if (options.liveArtifactRefs) {
+				const artifactRef = liveArtifactRef(event.result, event.toolCallId);
+				if (artifactRef) update._meta = { omp: { artifactRef } };
+			}
 			const locations = extractToolLocationsFromResult(event.result, options.cwd);
 			if (locations.length > 0) {
 				update.locations = locations;
@@ -385,6 +396,37 @@ function mapAssistantMessageEnd(
 
 function toSessionNotification(sessionId: string, update: SessionUpdate): SessionNotification {
 	return { sessionId, update };
+}
+
+/**
+ * Stored capture a terminal result reports — `meta.truncation.artifactId`, else
+ * the column-recovery artifact — attributed only through the allocator's record
+ * for this invocation. The id selects; the owner comes from the allocator. A
+ * failed or partial publication (`meta.artifactError`) names nothing.
+ */
+function liveArtifactRef(result: unknown, toolCallId: string): ArtifactCaptureRef | undefined {
+	if (typeof result !== "object" || result === null || !("details" in result)) return undefined;
+	const details = result.details;
+	if (typeof details !== "object" || details === null || !("meta" in details)) return undefined;
+	const meta = details.meta;
+	if (typeof meta !== "object" || meta === null) return undefined;
+	if ("artifactError" in meta && meta.artifactError !== undefined && meta.artifactError !== null) return undefined;
+	const artifactId = reportedArtifactId(meta);
+	return artifactId === undefined ? undefined : issuedToolCapture(details, toolCallId, artifactId);
+}
+
+function reportedArtifactId(meta: object): string | undefined {
+	const truncation = "truncation" in meta ? meta.truncation : undefined;
+	if (typeof truncation === "object" && truncation !== null && "artifactId" in truncation) {
+		if (typeof truncation.artifactId === "string") return truncation.artifactId;
+	}
+	const limits = "limits" in meta ? meta.limits : undefined;
+	const column =
+		typeof limits === "object" && limits !== null && "columnTruncated" in limits ? limits.columnTruncated : undefined;
+	if (typeof column === "object" && column !== null && "artifactId" in column) {
+		if (typeof column.artifactId === "string") return column.artifactId;
+	}
+	return undefined;
 }
 
 const todoStatusMap: Record<TodoStatus, "pending" | "in_progress" | "completed"> = {

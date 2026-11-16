@@ -142,13 +142,18 @@ export interface ConflictFileScan {
  */
 export async function scanFileForConflicts(
 	absolutePath: string,
-	options: { maxBytes?: number } = {},
+	options: { maxBytes?: number; text?: string } = {},
 ): Promise<ConflictFileScan> {
 	const maxBytes = options.maxBytes ?? SCAN_FILE_DEFAULT_MAX_BYTES;
-	const file = Bun.file(absolutePath);
-	const size = file.size;
+	const source = options.text === undefined ? undefined : Buffer.from(options.text, "utf-8");
+	const file = source === undefined ? Bun.file(absolutePath) : undefined;
+	const size = source?.byteLength ?? file!.size;
 	const truncated = size > maxBytes;
-	const bytes = truncated ? new Uint8Array(await file.slice(0, maxBytes).arrayBuffer()) : await file.bytes();
+	const bytes = source
+		? source.subarray(0, maxBytes)
+		: truncated
+			? new Uint8Array(await file!.slice(0, maxBytes).arrayBuffer())
+			: await file!.bytes();
 	const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
 	// `split("\n")` over a truncated read may leave a partial last line; the
 	// scanner already tolerates an unclosed opener, so no extra trimming.
@@ -181,6 +186,17 @@ function matchMarker(line: string, prefix: string): string | null {
 export class ConflictHistory {
 	#nextId = 1;
 	#entries = new Map<number, ConflictEntry>();
+	#sourceUrls = new Map<string, string>();
+
+	/** Remember the owning protocol, not a permanent exemption from future checks. */
+	setSourceUrl(absolutePath: string, url: string | undefined): void {
+		if (url === undefined) this.#sourceUrls.delete(absolutePath);
+		else this.#sourceUrls.set(absolutePath, url);
+	}
+
+	sourceUrl(absolutePath: string): string | undefined {
+		return this.#sourceUrls.get(absolutePath);
+	}
 
 	/**
 	 * Reuse an id only for the same block at the same position. Reconciliation
@@ -264,6 +280,7 @@ export class ConflictHistory {
 
 	/** Drop every entry referencing `absolutePath`. Used after a successful resolve. */
 	invalidatePath(absolutePath: string): void {
+		this.#sourceUrls.delete(absolutePath);
 		for (const [id, entry] of this.#entries) {
 			if (entry.absolutePath === absolutePath) {
 				this.#entries.delete(id);

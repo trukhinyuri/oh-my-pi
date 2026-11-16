@@ -2,6 +2,7 @@ import { isRecord, truncate } from "@oh-my-pi/pi-utils";
 import { type AsyncJob, type AsyncJobManagerApi, agentProgress } from "../async";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { ToolSession } from "../tools";
+import { type BlockerRecord, inspectToolBlocker } from "../tools/blocker";
 import { ToolAbortError } from "../tools/tool-errors";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { withBridgeTimeoutPause } from "./bridge-timeout";
@@ -32,6 +33,7 @@ export interface EvalHandleSnapshot extends EvalHandleRef {
 	error?: string;
 	/** Completion fallback attempts; only on `__status__` snapshots. */
 	attempts?: CompletionAttempt[];
+	details?: { blocker: BlockerRecord };
 }
 
 interface EvalHandleBridgeOptions {
@@ -89,14 +91,21 @@ function resolveHandle(ref: EvalHandleRef, options: EvalHandleBridgeOptions): Re
 
 function agentSnapshot(ref: EvalHandleRef, job: AsyncJob): EvalHandleSnapshot {
 	if (job.status === "running") return { ...ref, status: "running" };
+	const blocker = inspectToolBlocker({
+		toolName: "task",
+		isError: job.status === "failed",
+		text: job.status === "failed" ? job.errorText : job.resultText,
+		details: { details: job.latestDetails, response: job.latestDetails?.evalResult },
+	});
+	const base = { ...ref, ...(blocker ? { details: { blocker } } : {}) };
 	if (job.status === "failed") {
-		return { ...ref, status: "failed", error: job.errorText || "Agent failed" };
+		return { ...base, status: "failed", error: job.errorText || "Agent failed" };
 	}
 	if (job.status === "cancelled") {
-		return { ...ref, status: "cancelled", error: job.errorText || job.resultText || "Agent cancelled" };
+		return { ...base, status: "cancelled", error: job.errorText || job.resultText || "Agent cancelled" };
 	}
 
-	const snapshot: EvalHandleSnapshot = { ...ref, status: "completed", text: job.resultText ?? "" };
+	const snapshot: EvalHandleSnapshot = { ...base, status: "completed", text: job.resultText ?? "" };
 	const evalResult = job.latestDetails?.evalResult;
 	if (isRecord(evalResult)) {
 		if (typeof evalResult.text === "string") snapshot.text = evalResult.text;
@@ -119,10 +128,15 @@ function completionSnapshot(ref: EvalHandleRef, entry: CompletionHandleEntry): E
 	return snapshot;
 }
 
-function snapshot(resolved: ResolvedHandle): EvalHandleSnapshot {
-	return "job" in resolved
-		? agentSnapshot(resolved.ref, resolved.job)
-		: completionSnapshot(resolved.ref, resolved.completion);
+function snapshot(resolved: ResolvedHandle, emitStatus?: (event: JsStatusEvent) => void): EvalHandleSnapshot {
+	const result =
+		"job" in resolved
+			? agentSnapshot(resolved.ref, resolved.job)
+			: completionSnapshot(resolved.ref, resolved.completion);
+	if (result.details?.blocker) {
+		emitStatus?.({ op: "agent_blocker", id: result.id, blocker: result.details.blocker });
+	}
+	return result;
 }
 
 function cancelResolved(resolved: ResolvedHandle, reason?: unknown): boolean {
@@ -285,7 +299,7 @@ export async function runEvalWait(
 				);
 				throw new ToolAbortError(undefined, { cause: options.signal?.reason });
 			}
-			const snapshots = resolved.map(snapshot);
+			const snapshots = resolved.map(handle => snapshot(handle, options.emitStatus));
 			const settledAgentIds = resolved
 				.filter(handle => "job" in handle && handle.job.status !== "running")
 				.map(handle => handle.ref.id);
@@ -300,7 +314,7 @@ export async function runEvalWait(
 /** Return one handle's current state without waiting or consuming it. */
 export function runEvalStatus(args: unknown, options: EvalHandleBridgeOptions): EvalHandleSnapshot {
 	const resolved = resolveHandle(parseSingleRef(args), options);
-	const result = snapshot(resolved);
+	const result = snapshot(resolved, options.emitStatus);
 	if ("completion" in resolved) result.attempts = resolved.completion.attempts.map(attempt => ({ ...attempt }));
 	return result;
 }

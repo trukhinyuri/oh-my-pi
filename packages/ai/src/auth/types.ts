@@ -344,6 +344,11 @@ export type AuthStorageOptions = {
 	accountPolicies?: AuthAccountPolicies;
 	/** Global reserve fallback for accounts without a matching reservePct policy. */
 	defaultReservePct?: number;
+	/**
+	 * Least-loaded assignment of new sessions across a provider's accounts
+	 * (this process and peers sharing the store). Off unless `enabled: true`.
+	 */
+	loadBalance?: { enabled?: boolean; activeWindowMs?: number };
 	usageFetch?: typeof fetch;
 	usageRequestTimeoutMs?: number;
 	usageLogger?: UsageLogger;
@@ -445,6 +450,13 @@ export type AuthStorageOptions = {
  */
 export interface UsageLimitMarkResult {
 	switched: boolean;
+	/**
+	 * Durable row ids of the unblocked siblings behind `switched: true`. Which
+	 * one serves next is selection's call (model account lists, plan gates,
+	 * refresh outcomes), so a caller that must know the retry really leaves the
+	 * failed account checks the next resolved credential against this list.
+	 */
+	availableCredentialIds?: readonly number[];
 	retryAtMs?: number;
 	blockedUntilMs?: number;
 	/** This mark call's initial deadline, before report correction and merging. */
@@ -465,7 +477,18 @@ export interface ModelUsageAccountHealth {
 	selected?: true;
 	state: ModelUsageHealthState;
 	remainingFraction?: number;
+	/**
+	 * Reserve threshold (whole percent) this account was judged against: its
+	 * account policy's `reservePct` when configured, else the caller's
+	 * `reserveFraction`. Set with `remainingFraction`.
+	 */
+	effectiveReservePct?: number;
+	/** Id of the active limit with the least quota left, the one `remainingFraction` reports. */
+	bindingWindowId?: string;
+	/** A depleted account's unblock time; otherwise the binding limit's reset, when it reports a future one. */
 	resetsAt?: number;
+	/** Highest measured window drain urgency across active limits (see `windowDrainUrgency`). */
+	drainUrgency?: number;
 }
 
 /** Aggregate model usage health and account detail. */
@@ -483,13 +506,44 @@ export interface ModelUsageHealthOptions {
 	signal?: AbortSignal;
 }
 
+/**
+ * Whether a provider's managed OAuth pool can serve one model right now, judged
+ * from local credential and block state only (no network, no token refresh):
+ * - `available`: an account some selection pass can reach is unblocked for the model's scopes.
+ * - `exhausted`: every such account is blocked for the model's scopes and no
+ *   source past OAuth can take the request, so it would only reach a blocked account.
+ * - `unknown`: cannot be judged (non-OAuth auth source, no allowed rows, or a
+ *   blocked pool a failed token exchange would hand to an API key, config
+ *   fallback or env source).
+ */
+export type CredentialAvailability = "available" | "exhausted" | "unknown";
+
+/** Requested model, its account entitlement, and session for {@link HealthApi.availability}. */
+export interface CredentialAvailabilityOptions {
+	modelId?: string;
+	/** Same contract as {@link AuthApiKeyOptions.accountIds}. */
+	accountIds?: readonly string[];
+	sessionId?: string;
+}
+
 /** Options controlling model, base URL, cancellation, and forced OAuth refresh in KeysApi.get. */
 export type AuthApiKeyOptions = {
 	baseUrl?: string;
 	modelId?: string;
+	/** Catalog-bound requests validate the credential selected by the normal cascade before returning it. */
+	expectedDiscoveryIdentity?: string;
+	/**
+	 * Check only the session's account-pool restriction ({@link SessionsApi.restrict}): throw
+	 * the pool's `MissingApiKeyError` when it cannot be served, otherwise resolve `undefined`.
+	 * Nothing is selected, refreshed or pinned, so a caller about to refuse a request for
+	 * another reason (an obsolete catalog) can report the more precise pool failure first.
+	 */
+	restrictionOnly?: boolean;
 	/**
 	 * {@link oauthAccountKey}s known to serve `modelId` from discovery.
 	 * Unblocked matches win, then other unblocked plan-eligible accounts, before blocked fallbacks.
+	 * For a provider whose list is exclusive ({@link oauthAccountListExclusive}),
+	 * only matches are served, blocked or not.
 	 */
 	accountIds?: readonly string[];
 	/**
@@ -525,13 +579,64 @@ export type AuthApiKeyOptions = {
  * whose credentials carry no account id (Antigravity), else the project id for
  * a login whose email lookup failed. Same precedence as the credential store's
  * identity key.
+ *
+ * An Anthropic login is also qualified by its organization. One person can
+ * hold several (a personal plan beside a Team seat); those logins share the
+ * account uuid while the models each may call follow its own subscription, so
+ * the account uuid alone would let a login without a model stand in for the
+ * one that has it. Other providers keep the bare key: Codex stores its
+ * workspace id as both account and organization and reads
+ * `Model.accountAccess` by that id at request time.
  */
-export function oauthAccountKey(identity: {
-	accountId?: string;
-	email?: string;
-	projectId?: string;
-}): string | undefined {
-	return identity.accountId ?? identity.email ?? identity.projectId;
+export function oauthAccountKey(
+	identity: {
+		accountId?: string;
+		email?: string;
+		projectId?: string;
+		orgId?: string;
+	},
+	provider?: string,
+): string | undefined {
+	const key = identity.accountId ?? identity.email ?? identity.projectId;
+	if (provider !== "anthropic" || !identity.orgId) return key;
+	return key === undefined ? `org:${identity.orgId}` : `${key}|org:${identity.orgId}`;
+}
+
+/**
+ * Filter that {@link AuthApiKeyOptions.accountIds} applies to OAuth selection
+ * among `provider`'s `credentials`: true for an OAuth account whose
+ * {@link oauthAccountKey} is listed. `undefined` when no ids are given or none
+ * of `credentials` is listed, in which case selection ignores the list.
+ */
+export function oauthAccountFilter(
+	credentials: readonly AuthCredential[],
+	accountIds: readonly string[] | undefined,
+	provider?: string,
+): ((credential: AuthCredential) => boolean) | undefined {
+	if (!accountIds?.length) return undefined;
+	const listedIds = new Set(accountIds);
+	const listed = (credential: AuthCredential): boolean => {
+		if (credential.type !== "oauth") return false;
+		const accountKey = oauthAccountKey(credential, provider);
+		return accountKey !== undefined && listedIds.has(accountKey);
+	};
+	return credentials.some(listed) ? listed : undefined;
+}
+
+/**
+ * Whether `provider`'s {@link AuthApiKeyOptions.accountIds} list is exclusive:
+ * selection, rotation and availability never hand the model to an unlisted
+ * account, even once every listed one is rate-limited.
+ *
+ * Anthropic serves some models (Claude Mythos) to some subscriptions only and
+ * answers `404 not_found_error` on the others. Its discovery records a list
+ * only on a model that some account's `/v1/models` roster lacks, so a listed
+ * model is known to fail on every unlisted account. Codex and Antigravity
+ * record a list on every model, possibly from part of the pool, so theirs
+ * stays a preference.
+ */
+export function oauthAccountListExclusive(provider: string | undefined): boolean {
+	return provider === "anthropic";
 }
 
 /** Non-secret identity bound to the OAuth credential selected for one request attempt. */
@@ -752,6 +857,12 @@ export interface AuthPeekOptions {
 	 * offline model-cache lookup on the account it names.
 	 */
 	includeExpired?: boolean;
+	/**
+	 * When false, command-backed references may use only the host's already
+	 * resolved command cache; they must not execute or await an unresolved command.
+	 * Defaults to true. A host without a cached-command reader returns undefined.
+	 */
+	allowCommandExecution?: boolean;
 }
 
 /** Where a provider's auth comes from ({@link CredentialOrigin}) plus whether any leg holds a concrete key. */
@@ -787,6 +898,12 @@ export type MarkUsageLimitOptions = {
 	providerTimed?: boolean;
 	baseUrl?: string;
 	modelId?: string;
+	/**
+	 * The {@link AuthApiKeyOptions.accountIds} the failed request resolved
+	 * with. Selection hands out a listed account, even a blocked one, before
+	 * any other, so only listed siblings count as available.
+	 */
+	accountIds?: readonly string[];
 	apiKey?: string;
 	credentialId?: number;
 	signal?: AbortSignal;
@@ -798,11 +915,22 @@ export type RotateCredentialOptions = {
 	modelId?: string;
 	/** Provider base URL for usage-report probes during a usage-limit block. */
 	baseUrl?: string;
+	/** {@link MarkUsageLimitOptions.accountIds}, for usage-limit and account-policy rotation. */
+	accountIds?: readonly string[];
 	apiKey?: string;
 	credentialId?: number;
 	signal?: AbortSignal;
 	/** Whether to wait for a briefly blocked sibling; defaults to true. The failed credential is blocked either way. */
 	waitForSibling?: boolean;
+};
+
+/** Options for checking whether another usable sibling credential exists for a request. */
+export type HasSiblingCredentialOptions = {
+	baseUrl?: string;
+	modelId?: string;
+	apiKey?: string;
+	credentialId?: number;
+	signal?: AbortSignal;
 };
 
 /**
@@ -958,6 +1086,28 @@ export interface CredentialsApi {
 	snapshot(): AuthCredentialSnapshot;
 }
 
+/** Process-local publication ticket. An unresolved ticket is not a discovered entitlement. */
+export interface AuthDiscoveryPublication {
+	readonly identity: string;
+	readonly revision: number;
+	readonly resolved: boolean;
+}
+
+/** A publication ticket locked to the credential selected by the existing auth cascade. */
+export interface AuthDiscoveryBinding extends AuthDiscoveryPublication {
+	readonly resolved: true;
+	/** Stable opaque namespace for persisted caches, never sufficient request authority by itself. */
+	readonly cacheIdentity: string;
+}
+
+/** The exact key and binding resolved together for discovery or a first bound request. */
+export interface AuthDiscoveryResolution {
+	readonly apiKey: string;
+	readonly binding: AuthDiscoveryBinding;
+	/** Request selection provenance; absent for a non-selecting peek. */
+	readonly resolvedKey?: ResolvedApiKey;
+}
+
 /** Provider API-key resolution and runtime/configuration overrides. */
 export interface KeysApi {
 	/**
@@ -1002,6 +1152,28 @@ export interface KeysApi {
 	 * return the same stored credential; they never rotate accounts.
 	 */
 	peek(provider: string, options?: AuthPeekOptions): Promise<string | undefined>;
+	/**
+	 * Atomically attest the effective identity and complete usable set of the
+	 * winning selector pool. Failed/empty resolved members grant no authority;
+	 * cache-only misses remain unknown rather than being admitted or executed.
+	 * An unresolved or previously OAuth-bound source defers expired-token renewal
+	 * without attesting a lower-priority fallback first. A previously resolved
+	 * fallback retains its authority after an actual OAuth failure. Expired tokens
+	 * are returned only when includeExpired requests a non-sending cache read.
+	 */
+	peekWithBinding(provider: string, options?: AuthPeekOptions): Promise<AuthDiscoveryResolution | undefined>;
+	/** Normal session-scoped selection/refresh, bound for online discovery or a first request. */
+	getWithBinding(
+		provider: string,
+		sessionId?: string,
+		options?: AuthApiKeyOptions,
+	): Promise<AuthDiscoveryResolution | undefined>;
+	/** Last resolved binding, invalidated by changed in-memory dependencies; never resolves credentials. */
+	discoveryBinding(provider: string): AuthDiscoveryBinding | undefined;
+	/** Existing resolved authority or an initial source-revision ticket, without resolving secrets. */
+	discoveryPublication(provider: string): AuthDiscoveryPublication | undefined;
+	/** Invalidate pending and cached discovery authorization without changing credential selection. */
+	invalidateDiscovery(provider?: string, options?: { commandsOnly?: boolean }): void;
 	/** Resolve the first active auth source by precedence without refreshing credentials. */
 	source(provider: string, options?: AuthSourceOptions): AuthSource | undefined;
 	/**
@@ -1055,8 +1227,8 @@ export interface KeysApi {
 	 */
 	removeConfig(provider: string): void;
 	/**
-	 * Drop every config-sourced API key. Called by `ModelRegistry` before
-	 * re-parsing `models.yml` so removed entries actually disappear.
+	 * Explicitly drop every config-sourced API key. Unchanged or shadowed
+	 * sources do not revoke effective discovery authority.
 	 */
 	clearConfig(): void;
 	/**
@@ -1064,8 +1236,14 @@ export interface KeysApi {
 	 * every stored/config credential reference shares command caching,
 	 * failure backoff, and process hardening even when AuthStorage was created
 	 * independently and later attached to a registry.
+	 * The optional reader returns only completed, still-cached command results;
+	 * it must never execute a command or join an unresolved command operation.
 	 */
-	setResolver(resolver: (config: string) => Promise<string | undefined>): void;
+	setResolver(
+		resolver: (config: string) => Promise<string | undefined>,
+		invalidate?: (config: string) => void,
+		readResolvedCommand?: (config: string) => Promise<string | undefined>,
+	): void;
 	/**
 	 * Build an {@link ApiKeyResolver} backed by this storage, implementing the
 	 * central a/b/c auth-retry policy:
@@ -1234,15 +1412,28 @@ export interface SessionsApi {
 	 * Restrict one session's credentials for `provider` to the OAuth accounts
 	 * whose identity key (`email:<address>|org:<id>` for org-scoped providers;
 	 * otherwise `account:`, `email:`, or `project:` — the keys broker account
-	 * pools use) is listed. Selection, session pins, inherited affinity,
-	 * fallback passes, and rotation never leave the list, and runtime, config,
-	 * environment, and stored API keys are not used for that session; when no
-	 * listed account can serve, key resolution fails instead of borrowing
-	 * another account. An empty list allows no account. Replaces any earlier
-	 * restriction for the same provider and session; {@link inherit} does not
-	 * copy restrictions. Restrictions are never evicted, because that would
-	 * widen a live session; the owner passes the returned lease to
-	 * {@link unrestrict} when the session ends.
+	 * pools use) is listed. Keys match exactly: a bare `email:<address>` does
+	 * not stand for every organization of that address. The
+	 * {@link SESSION_RESTRICTION_ALL} entry (`*`) names every OAuth account
+	 * stored for the provider, checked live, so an account added later is
+	 * served without a new `restrict` call; identity keys listed beside it are
+	 * redundant and accepted. An entry prefixed with
+	 * {@link SESSION_RESTRICTION_EXCLUDE_PREFIX} (`!email:<address>|org:<id>`)
+	 * excludes that account: `["*", "!k"]` is every account except `k`, a list
+	 * made only of exclusions means the same, and a list of identity keys with
+	 * exclusions is those keys minus the exclusions. Selection, session pins,
+	 * inherited affinity, fallback passes, and rotation never leave the
+	 * admitted set, and runtime, config, environment, and stored API keys are
+	 * not used for that session (also with `*`); when no admitted account can
+	 * serve, key resolution fails instead of borrowing another account. An
+	 * empty list allows no account. A malformed entry (empty key, bare or
+	 * doubled `!`, `!*`, surrounding whitespace, a key both listed and
+	 * excluded) throws a `ConfigurationError` and installs nothing, so a typo
+	 * never widens a session. Replaces any earlier restriction for the same
+	 * provider and session; {@link inherit} does not copy restrictions.
+	 * Restrictions are never evicted, because that would widen a live session;
+	 * the owner passes the returned lease to {@link unrestrict} when the
+	 * session ends.
 	 */
 	restrict(provider: string, sessionId: string, identityKeys: readonly string[]): SessionRestrictionLease;
 	/**
@@ -1265,6 +1456,15 @@ export interface SessionsApi {
 	 */
 	release(provider: string, sessionId: string): boolean;
 }
+
+/**
+ * Prefix that turns a {@link SessionsApi.restrict} entry into an exclusion:
+ * `!<identity key>` means "not this account".
+ */
+export const SESSION_RESTRICTION_EXCLUDE_PREFIX = "!";
+
+/** {@link SessionsApi.restrict} entry naming every OAuth account stored for the provider, checked live. */
+export const SESSION_RESTRICTION_ALL = "*";
 
 /** Usage reporting, observation, and provider configuration. */
 export interface UsageApi {
@@ -1372,6 +1572,23 @@ export interface HealthApi {
 	 * unchanged so callers can tell the two signals apart.
 	 */
 	check(options?: CheckCredentialsOptions): Promise<CredentialHealthResult[]>;
+	/**
+	 * Synchronous, network-free check whether the OAuth pool that
+	 * {@link KeysApi.get} would use can serve `options.modelId` from an
+	 * unblocked account now. Only accounts some selection pass can reach count:
+	 * session account restrictions apply; when an account matching `accountIds`
+	 * holds an access token that needs no exchange, selection serves the
+	 * matching accounts (blocked or not) before any other, so only they count;
+	 * otherwise every account counts, since a failed exchange (invalid_grant)
+	 * hands the request to the rest. Every block scope the request honours
+	 * applies (including per-model counters such as Antigravity
+	 * `counter:anthropic` and Codex `chat`/`spark` meters). When every such
+	 * account is blocked but each allowed account needs a token exchange, an
+	 * unrestricted session falls through to its API-key, config-fallback or env
+	 * source once those exchanges fail, so the result is `unknown` when one
+	 * exists. Usage reports and plan gates are not consulted.
+	 */
+	availability(provider: Provider, options?: CredentialAvailabilityOptions): CredentialAvailability;
 }
 
 /** Usage-limit blocking and credential rotation operations. */
@@ -1425,6 +1642,12 @@ export interface LimitsApi {
 		apiKey: string,
 		options?: InvalidateCredentialMatchingOptions,
 	): Promise<boolean>;
+	/**
+	 * Whether the provider's active credential pool has another usable sibling
+	 * credential (not blocked or depleted for `options.modelId`) that can take
+	 * over on a 429 or usage-limit / rate-limit failure without in-provider retries.
+	 */
+	hasSibling(provider: string, sessionId: string | undefined, options?: HasSiblingCredentialOptions): Promise<boolean>;
 }
 
 /** Saved reset-credit listing and redemption. */

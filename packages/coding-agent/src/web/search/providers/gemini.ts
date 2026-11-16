@@ -28,7 +28,7 @@ import type { ModelRegistry } from "../../../config/model-registry";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery, type StructuredQuery } from "../query";
 import type { SearchParams } from "./base";
-import { SearchProvider } from "./base";
+import { assertHostedSearchPreset, SearchProvider } from "./base";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
 const MAX_RETRIES = 3;
@@ -554,6 +554,7 @@ async function callGeminiDeveloperSearch(
  * Executes a web search using Google Gemini with Google Search grounding.
  */
 export async function searchGemini(params: GeminiSearchParams): Promise<SearchResponse> {
+	assertHostedSearchPreset(params);
 	// Clamp like chat does so an unsupported level (`:xhigh` on a high-capped
 	// family) lands on the nearest routed tier instead of the default wire id.
 	const selectedModel = resolveWireModelId(

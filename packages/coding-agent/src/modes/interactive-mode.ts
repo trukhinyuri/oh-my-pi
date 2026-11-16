@@ -8,6 +8,7 @@ import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, Thinking
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import type { Goal } from "@oh-my-pi/pi-tui/tools/goal";
 import { execReplace } from "@oh-my-pi/pi-natives";
 import type {
 	AutocompleteProvider,
@@ -27,7 +28,9 @@ import {
 	getWidthConfigEpoch,
 	Loader,
 	Markdown,
+	matchesKey,
 	minFrameIntervalMs,
+	parseSgrMouse,
 	SEGMENT_RESET,
 	Spacer,
 	setTerminalTextSizing,
@@ -89,6 +92,17 @@ import {
 } from "../config/model-resolver";
 import { isSettingsInitialized, Settings, settings } from "../config/settings";
 import { clearClaudePluginRootsCache } from "../discovery/helpers";
+import { AskDialogComponent, type AskDialogPromptValue } from "@oh-my-pi/pi-tui/overlays/ask-dialog";
+import {
+	fastTranslateInstant,
+	formatActiveQuestionBanner,
+	getPendingTranslateGhostSuggestion,
+	getSessionPriorityStatus,
+	getTranslateModeState,
+	loadLiveCoordinatorSnapshot,
+	type OmpCoordinatorSnapshot,
+	setPendingTranslateGhostSuggestion,
+} from "../coordinator-mode";
 import type {
 	AssistantTextRenderer,
 	AutocompleteProviderFactory,
@@ -115,7 +129,7 @@ import type {
 } from "../extensibility/extensions/types";
 import type { Skill } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
-import { loadSlashCommands } from "../extensibility/slash-commands";
+import { loadSlashCommands, renderFileSlashCommand } from "../extensibility/slash-commands";
 import type { GoalModeState } from "../goals/state";
 import { rebindMemoryBackendForCwd } from "../hindsight/backend";
 import { copyLocalArtifacts, resolveLocalRoot } from "../internal-urls";
@@ -180,11 +194,14 @@ import type { ShakeMode } from "../session/shake-types";
 import { BUILTIN_SLASH_COMMAND_RESERVED_NAMES, buildTuiBuiltinSlashCommands } from "../slash-commands/builtin-registry";
 import { buildStaticInlineHint } from "../slash-commands/builtin-completions";
 import { formatCoarseDuration } from "@oh-my-pi/pi-tui/chrome/format";
+import { checkScriptPaths } from "../goals/acceptance";
 import { type DictationTarget, MicCursor, type SttCallbacks, STTController, type SttState } from "../stt";
 import type { SpaceHoldHandler } from "@oh-my-pi/pi-tui/space-hold";
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { discoverTitleSystemPromptFile, resolvePromptInput } from "../system-prompt";
 import { labelEchoesHandle } from "../task/label";
+import { renderCompiledSemanticPrompt } from "../task/recursive-prompt-compiler";
+import { renderScalableRsiReport } from "../task/recursive-self-improvement";
 import { agentTypeBadge, formatTaskId } from "@oh-my-pi/pi-tui/tools/task";
 import type { ModelRoleLookup } from "@oh-my-pi/pi-tui/overlays/model-browser";
 import {
@@ -194,6 +211,18 @@ import {
 	parseConfiguredThinkingLevel,
 	resolveConfiguredThinkingLevel,
 } from "@oh-my-pi/pi-tui/thinking";
+import {
+	compilePsiScenarioPlan,
+	describePsiOutcome,
+	type PsiEvidenceUpdateSpec,
+	type PsiForesightReport,
+	type PsiInterventionSpec,
+	renderPsiBenchmarkReportTerminal,
+	renderPsiForesightReportTerminal,
+	runPsiRealWorldBenchmarkSuite,
+} from "../task/psi-foresight-engine";
+import { cfgPsiAutoGatherEvsi, cfgPsiEnabled, cfgPsiRollouts } from "../psi-mode/settings";
+import { PsiScenarioOverlay } from "./components/psi-scenario-overlay";
 import { isMCPToolName } from "../tools/builtin-names";
 import type { LspStartupServerInfo } from "../tools";
 import { resolvePlanFilePath } from "../plan-mode/plan-files";
@@ -217,6 +246,8 @@ import {
 } from "@oh-my-pi/pi-tui/render/render-utils";
 import { setAutoQaConsentHandler } from "../tools/report-tool-issue";
 import { type CfgApproval, type CfgChangeRequest, setCfgApprovalHost } from "../internal-urls/cfg-protocol";
+import { startCouncilSessionBridge } from "../council/bridge/attach";
+import { cfgCouncilBridgeEnabled } from "../council/settings";
 import {
 	createTodoHudStateData,
 	getTodoHudVisibility,
@@ -310,7 +341,11 @@ import type { EvalExecutionComponent } from "@oh-my-pi/pi-tui/chat/eval-executio
 import type { HookEditorComponent } from "@oh-my-pi/pi-tui/overlays/hook-editor";
 import type { HookInputComponent } from "@oh-my-pi/pi-tui/overlays/hook-input";
 import type { HookSelectorComponent, HookSelectorSlider } from "@oh-my-pi/pi-tui/overlays/hook-selector";
-import { type PlanReviewAnnotationState, PlanReviewOverlay } from "@oh-my-pi/pi-tui/overlays/plan-review-overlay";
+import {
+	type PlanReviewAnnotationState,
+	PlanReviewOverlay,
+	type PlanReviewResult,
+} from "@oh-my-pi/pi-tui/overlays/plan-review-overlay";
 import { PlanSaveOverlay, type PlanSaveOverlayResult } from "@oh-my-pi/pi-tui/overlays/plan-save-overlay";
 import { ServedModelTracker } from "@oh-my-pi/pi-tui/chat/served-model-marker";
 import { SessionInfoOverlay } from "@oh-my-pi/pi-tui/overlays/session-info-overlay";
@@ -465,15 +500,22 @@ import {
 	cfgTuiVimMode,
 	cfgTuiVimModeDisplay,
 } from "./settings";
-import { cfgTasksTodoClearDelay } from "../tools/settings";
-import { cfgWorktreeOnExit, cfgWorktreeOnStart } from "../task/settings";
+import { cfgAsyncEnabled, cfgTasksTodoClearDelay, cfgTodoEnabled } from "../tools/settings";
+import {
+	cfgTaskIsolationEnabled,
+	cfgTaskMaxConcurrency,
+	cfgWorktreeOnExit,
+	cfgWorktreeOnStart,
+} from "../task/settings";
 import { cfgExpandThinkingBlocks, cfgProseOnlyThinking } from "../session/settings";
 import { cfgDefaultThinkingLevel, cfgHideThinkingBlock } from "../session/settings";
 import { cfgCycleOrder, cfgModelRoles } from "../config/model-settings";
 import { cfgExtensionHandlersModeControl } from "../extensibility/settings";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../goals/settings";
-import { goalContinuationActivity, goalFromModeData } from "../goals/state";
+import { goalContinuationActivity } from "../goals/state";
+import { composeOverlayTools, overlayAdmission, type BaseModeId, type OverlayModeId } from "./mode-composition";
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
+import { cfgMultitaskAutoIsolate, cfgMultitaskDefaultOnStartup, cfgMultitaskEnabled } from "../multitask-mode/settings";
 import { cfgStreamRedactPatterns } from "../stream/settings";
 import { cfgSttEnabled } from "../stt/settings";
 import { combine, type SettingValueOf } from "../config/registry";
@@ -643,10 +685,10 @@ function formatHudNoteMarker(count: number): string {
 	return theme.fg("dim", chalk.italic(` \u207a${sub}`));
 }
 
-type GoalSubcommand = "set" | "show" | "pause" | "resume" | "drop" | "budget";
+type GoalSubcommand = "set" | "show" | "checks" | "pause" | "resume" | "drop" | "budget";
 
-const GOAL_SUBCOMMANDS = new Set<GoalSubcommand>(["set", "show", "pause", "resume", "drop", "budget"]);
-const PLAN_KEEP_CONTEXT_OPTION_INDEX = 2;
+const GOAL_SUBCOMMANDS = new Set<GoalSubcommand>(["set", "show", "checks", "pause", "resume", "drop", "budget"]);
+const PLAN_KEEP_CONTEXT_OPTION_INDEX = 3;
 const PLAN_KEEP_CONTEXT_DISABLE_THRESHOLD_PERCENT = 95;
 const PLAN_SAVE_AND_QUIT_OPTION = "Save and quit";
 const PLAN_SAVE_TITLE_LINE_LIMIT = 6;
@@ -681,23 +723,47 @@ function parseGoalSubcommand(args: string): {
 	return { sub: undefined, rest: trimmed };
 }
 
+function goalAcceptanceLines(goal: Goal, cwd: string): string[] {
+	const acceptance = goal.acceptance;
+	const frozenPaths = new Map(
+		Object.keys(acceptance?.scriptHashes ?? {}).map(file => [path.resolve(cwd, file), file]),
+	);
+	const lines = acceptance
+		? [
+				`Acceptance checks (source: ${acceptance.source}; frozen: ${new Date(acceptance.frozenAt).toISOString()}):`,
+				...acceptance.checks.flatMap(check => {
+					const scripts = checkScriptPaths(check, cwd).flatMap(file => {
+						const frozen = frozenPaths.get(file);
+						return frozen === undefined ? [] : [frozen];
+					});
+					return [
+						`- ${check} (tamper protection: ${scripts.length ? "only the listed scripts" : "none"})`,
+						...scripts.map(file => `  ${file}: ${acceptance.scriptHashes[file].slice(0, 12)}`),
+					];
+				}),
+			]
+		: ["No acceptance checks registered."];
+	const attempt = goal.lastCompletionAttempt;
+	if (attempt) {
+		const passed = attempt.checks.filter(check => check.exitCode === 0 && !check.timedOut).length;
+		lines.push(`Last completion attempt: ${attempt.outcome}${attempt.refusedAt ? ` at ${attempt.refusedAt}` : ""}`);
+		if (attempt.reason) lines.push(`Reason: ${attempt.reason.split(/\r?\n/, 1)[0]}`);
+		lines.push(`Checks passed: ${passed}/${attempt.checks.length}`);
+		if (attempt.verifier)
+			lines.push(
+				`Verifier: ${attempt.verifier.verdict}${attempt.verifier.model ? ` (${attempt.verifier.model})` : ""}`,
+			);
+		if (attempt.acceptance) lines.push(`Acceptance: ${attempt.acceptance}`);
+	}
+	return lines;
+}
+
 function formatContextTokenCount(value: number): string {
 	return formatNumber(Math.max(0, Math.round(value))).toLowerCase();
 }
 
 function hasAssistantToolCall(message: AgentMessage): boolean {
 	return message.role === "assistant" && message.content.some(block => block.type === "toolCall");
-}
-
-/**
- * Reads a tool-name snapshot out of a persisted `mode_change` payload. Session
- * files are user-editable and survive across versions, so anything that is not
- * a plain array of strings is treated as absent rather than trusted.
- */
-function readPersistedToolNames(value: unknown): string[] | undefined {
-	if (!Array.isArray(value)) return undefined;
-	if (!value.every(name => typeof name === "string")) return undefined;
-	return value as string[];
 }
 
 export function shouldEnterPlanModeOnStartup(
@@ -711,6 +777,20 @@ export function shouldEnterPlanModeOnStartup(
 		!hasExplicitMode &&
 		cfgPlanDefaultOnStartup.get(sessionSettings) &&
 		cfgPlanEnabled.get(sessionSettings)
+	);
+}
+
+export function shouldEnterMultitaskModeOnStartup(
+	sessionManager: Pick<SessionManager, "buildSessionContext" | "getEntries">,
+	sessionSettings: Settings,
+): boolean {
+	const hasConversationContext = sessionManager.buildSessionContext().messages.length > 0;
+	const hasExplicitMode = sessionManager.getEntries().some(entry => entry.type === "mode_change");
+	return (
+		!hasConversationContext &&
+		!hasExplicitMode &&
+		cfgMultitaskDefaultOnStartup.get(sessionSettings) &&
+		cfgMultitaskEnabled.get(sessionSettings)
 	);
 }
 
@@ -1400,6 +1480,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Judge-batch and automatic-download progress rows above the working line. */
 	progressHudContainer: Container;
 	statusContainer: Container;
+	activeQuestionContainer: Container;
 	/** Whether {@link statusContainer} rendered lines in the latest frame; the band composer's editor top gap collapses only then. */
 	statusRowOccupied = false;
 	todoContainer: Container;
@@ -1432,7 +1513,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	planModePaused = false;
 	goalModeEnabled = false;
 	goalModePaused = false;
+	goalModeSuspended = false;
 	vibeModeEnabled = false;
+	multitaskModeEnabled = false;
+	multitaskModeSuspended = false;
+	psiModeEnabled = false;
+	psiModeSuspended = false;
 	planModePlanFilePath: string | undefined = undefined;
 	loopModeEnabled = false;
 	loopModePaused = false;
@@ -1443,6 +1529,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#reportedModeState: SessionModeState = {
 		plan: { status: "inactive" },
 		vibe: { status: "inactive" },
+		multitask: { status: "inactive" },
+		psi: { status: "inactive" },
 		goal: { status: "inactive" },
 		loop: { status: "inactive" },
 	};
@@ -1521,6 +1609,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	compactionQueueOrigin: ConversationPosition | undefined = undefined;
 	pendingTools = new Map<string, ToolExecutionHandle>();
 	transcriptMessageComponents = new WeakMap<AgentMessage, Component>();
+	advisorReviewStates = new WeakMap<AssistantMessage, Extract<AgentSessionEvent, { type: "advisor_review" }>>();
 	pendingBashComponents: PresentedBlock<BashExecutionComponent>[] = [];
 	bashComponent: BashExecutionComponent | undefined = undefined;
 	pendingPythonComponents: PresentedBlock<EvalExecutionComponent>[] = [];
@@ -1805,6 +1894,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#slashIconPreset: string | undefined;
 	/** Built-in editor autocomplete provider, before extension wrapping. */
 	#baseAutocompleteProvider: AutocompleteProvider | undefined;
+	/** Composed editor autocomplete provider (built-in + extension factories). */
+	#autocompleteProvider: AutocompleteProvider | undefined;
 	/** Extension-registered provider factories, applied in registration order (#4919). */
 	#autocompleteProviderFactories: AutocompleteProviderFactory[] = [];
 	#cleanupUnsubscribe?: () => void;
@@ -1813,14 +1904,19 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Header components below the config warnings + welcome (the startup changelog), retained so a live config-warning change can rebuild the header (#10048). */
 	#headerAfter: readonly Component[] = [];
 	#planModePreviousToolPresentation: { enabled: string[]; mounted: string[]; registered: string[] } | undefined;
-	#goalModePreviousTools: string[] | undefined;
+	#modeToolBaseline: string[] | undefined;
+	#goalToolRequested = false;
+	#reconcilingModeSet = false;
 	// True from `/guided-goal` kickoff until the interview ends: a goal record
 	// appears, a turn makes tool calls (the interview itself is tool-free, so
 	// tool use means it was abandoned for real work), the kickoff fails, or the
 	// session switches. While set, short replies like "c" are answers, not
 	// continue shortcuts.
 	#guidedGoalInterviewActive = false;
-	#vibeModePreviousTools: string[] | undefined;
+	#multitaskModeEntry: Promise<void> | undefined;
+	#psiModeEntry: Promise<void> | undefined;
+	#psiOverlay: PsiScenarioOverlay | undefined;
+	#psiOverlayHandle: OverlayHandle | undefined;
 	#vibeModeOwnerScope: VibeOwnerScope | undefined;
 	// In-flight #enterVibeMode promise: set before the activateVibeTools await
 	// (while vibeModeEnabled is still false) and cleared when entry settles.
@@ -2022,6 +2118,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.statusContainer.disposeChildren();
 		this.pendingShellContainer.disposeChildren();
+		this.activeQuestionContainer.disposeChildren();
 		this.pendingMessagesContainer.disposeChildren();
 		this.#clearJudgmentBatchProgress();
 		this.#cancelModelCycleClearTimer();
@@ -2139,9 +2236,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.editor = this.composer.editor;
 		this.editor.magicKeywordsEnabled = () => cfgMagicKeywordsEnabled.get(this.settings);
 		this.editor.placeholder = () => this.#composerHint();
-		this.editor.predictions = () => this.#eventController.composerPrediction.choices;
-		this.editor.onPredictionAccepted = index => this.#eventController.composerPrediction.accepted(index);
-		this.editor.onPredictionShown = () => this.#eventController.composerPrediction.shown();
+		this.editor.predictions = () => {
+			const translateGhost = getPendingTranslateGhostSuggestion();
+			return translateGhost ? [translateGhost] : this.#eventController.composerPrediction.choices;
+		};
+		this.editor.onPredictionAccepted = index => {
+			if (!getPendingTranslateGhostSuggestion()) this.#eventController.composerPrediction.accepted(index);
+		};
+		this.editor.onPredictionShown = () => {
+			if (!getPendingTranslateGhostSuggestion()) this.#eventController.composerPrediction.shown();
+		};
 		this.editor.composerState = () => this.#composerNativeState();
 		this.editor.onToggleDictation = () => void this.#toggleComposerDictation();
 		this.editor.imageReferenceHyperlink = imageReferenceHyperlink;
@@ -2230,6 +2334,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.progressHudContainer.addChild(this.#downloadActivityHud);
 		this.#eventBusUnsubscribers.push(onDownloadActivity(activity => this.#downloadActivityHud.update(activity)));
 		this.statusContainer = new StatusHudContainer(this);
+		this.activeQuestionContainer = new AnchoredLiveContainer();
 		this.todoContainer = new TodoHudContainer(this);
 		this.subagentContainer = new AnchoredLiveContainer();
 		this.btwContainer = new AnchoredLiveContainer();
@@ -2534,6 +2639,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			},
 			persistentSettings: Settings.instance,
 		});
+		if (cfgCouncilBridgeEnabled.get(settings)) startCouncilSessionBridge(this.session);
 
 		await logger.time(
 			"InteractiveMode.init:slashCommands",
@@ -2570,6 +2676,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				// HUDs, just above the editor's hook-widget top margin — so it reads next to
 				// the prompt while keeping the one-line gap above the editor (the band
 				// composer collapses that gap so its status band sits flush).
+				this.activeQuestionContainer,
 				this.statusContainer,
 				this.attachmentChipsContainer,
 				this.editorTopGapContainer,
@@ -2587,6 +2694,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				// in. Classify every new root that can collapse on its own.
 				transientChrome: [
 					this.editorContainer,
+					this.activeQuestionContainer,
 					this.attachmentChipsContainer,
 					this.reportContainer,
 					this.pendingShellContainer,
@@ -2623,6 +2731,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					this.modelCycleContainer,
 					this.deferredCommandContainer,
 					this.progressHudContainer,
+					this.activeQuestionContainer,
 					this.statusContainer,
 					this.pendingMessagesContainer,
 					this.editorTopGapContainer,
@@ -2637,9 +2746,80 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 		this.ui.setFocus(this.editor);
 		this.syncComposerShape();
+		this.ui.addInputListener(data => {
+			if (data.startsWith("\x1b[<")) {
+				const focused = this.ui.getFocused();
+				if (focused instanceof AskDialogComponent) {
+					focused.handleInput(data);
+					return { consume: true };
+				}
+				const mouseEv = parseSgrMouse(data);
+				if (mouseEv?.leftClick) {
+					const viewport = this.ui.getMutableViewport();
+					const localRow = mouseEv.row - viewport.top;
+					if (viewport.length > 0 && localRow >= 0 && localRow < viewport.length) {
+						const candidates = this.resolveViewportClickCandidates(localRow);
+						const askTarget = candidates.find(c => c.startsWith("@omp:ask-question:"));
+						if (askTarget) {
+							const qText = askTarget.slice("@omp:ask-question:".length).trim();
+							if (qText) {
+								this.updateActiveQuestionBanner(qText);
+								setPendingTranslateGhostSuggestion(qText);
+								if (!this.editor.getText().trim()) {
+									this.editor.setText(qText);
+								}
+								this.ui.requestRender();
+							}
+							return { consume: true };
+						}
+						if (candidates.includes("@omp:ask-question-cycle")) {
+							const prevQ = this.navigateQuestionHistory(-1);
+							if (prevQ && !this.editor.getText().trim()) {
+								setPendingTranslateGhostSuggestion(prevQ);
+							}
+							return { consume: true };
+						}
+					}
+				}
+				return undefined;
+			}
+			if (matchesKey(data, "shift+up") || matchesKey(data, "shift+down")) {
+				if (this.ui.getFocused() !== this.editor) return undefined;
+				if (this.editor.getText().trim()) return undefined;
+				const recalled = this.navigateQuestionHistory(matchesKey(data, "shift+up") ? -1 : 1);
+				if (recalled) {
+					setPendingTranslateGhostSuggestion(recalled);
+					this.ui.requestRender();
+				}
+				return { consume: true };
+			}
+			return undefined;
+		});
 
 		this.#inputController.setupKeyHandlers();
 		this.#inputController.setupEditorSubmitHandler();
+		const origEditorOnSubmit = this.editor.onSubmit;
+		this.editor.onSubmit = (rawSubmittedText: string) => {
+			const trimmed = rawSubmittedText.trim();
+			if (
+				getTranslateModeState().enabled &&
+				trimmed.length > 0 &&
+				!trimmed.startsWith("/") &&
+				trimmed !== getPendingTranslateGhostSuggestion()
+			) {
+				this.editor.setText("");
+				void fastTranslateInstant(trimmed, getTranslateModeState().targetLang).then(res => {
+					setPendingTranslateGhostSuggestion(res.translatedText);
+					this.updateActiveQuestionBanner(
+						`🌐 [${res.detectedSourceLang.toUpperCase()}→${res.resolvedTargetLang.toUpperCase()}] (Tab вставить): ${res.translatedText}`,
+						false,
+					);
+					this.ui.requestRender();
+				});
+				return;
+			}
+			origEditorOnSubmit?.(rawSubmittedText);
+		};
 		// Native transcript controls (user-message toolbar, error-frame actions)
 		// run the same commands as their key bindings.
 		setTranscriptActionHandler(action => {
@@ -3225,7 +3405,10 @@ export class InteractiveMode implements InteractiveModeContext {
 	 */
 	#applyAutocompleteProvider(): void {
 		const base = this.#baseAutocompleteProvider;
-		if (!base) return;
+		if (!base) {
+			this.#autocompleteProvider = undefined;
+			return;
+		}
 		let provider = base;
 		for (const factory of this.#autocompleteProviderFactories) {
 			try {
@@ -3243,7 +3426,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				logger.warn("Extension autocomplete provider factory threw; skipping it", { error: String(error) });
 			}
 		}
+		this.#autocompleteProvider = provider;
 		this.editor.setAutocompleteProvider(provider);
+	}
+
+	/** Active autocomplete provider (built-in + extension wrappers) for overlay editors. */
+	getAutocompleteProvider(): AutocompleteProvider | undefined {
+		return this.#autocompleteProvider;
 	}
 
 	/** Stack extension autocomplete behavior on top of the built-in editor provider (#4919). */
@@ -3382,7 +3571,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.loopModeEnabled) return;
 		if (!this.onInputCallback) return;
 		if (!cfgGoalContinuationModes.get(this.session.settings).includes("interactive")) return;
-		if (this.planModeEnabled || this.planModePaused) return;
+		if (this.planModeEnabled) return;
 		if (!this.goalModeEnabled || this.goalModePaused) return;
 		if (this.#goalSuppressNextContinuation) return;
 		if (this.#pendingSubmittedInput) return;
@@ -3692,10 +3881,14 @@ export class InteractiveMode implements InteractiveModeContext {
 				? { status: "active", planFilePath: this.session.getPlanModeState()?.planFilePath }
 				: { status: this.planModePaused ? "paused" : "inactive" },
 			vibe: { status: this.vibeModeEnabled ? "active" : "inactive" },
+			multitask: {
+				status: this.multitaskModeSuspended ? "suspended" : this.multitaskModeEnabled ? "active" : "inactive",
+			},
+			psi: { status: this.psiModeSuspended ? "suspended" : this.psiModeEnabled ? "active" : "inactive" },
 			goal:
-				goalActive || this.goalModePaused
+				goalActive || this.goalModePaused || this.goalModeSuspended
 					? {
-							status: goalActive ? "active" : "paused",
+							status: this.goalModeSuspended ? "suspended" : goalActive ? "active" : "paused",
 							objective: goalState?.goal.objective,
 							tokenBudget: goalState?.goal.tokenBudget,
 						}
@@ -3796,7 +3989,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const invalid = (message: string) => ({ code: "invalid_request" as const, message });
 		const conflict = (mode: string) => ({ code: "conflict" as const, message: `Exit ${mode} mode first.` });
 		const planBlocks = this.planModeEnabled || this.planModePaused;
-		const goalBlocks = this.goalModeEnabled || this.goalModePaused;
+		const goalBlocks = this.goalModeEnabled || this.goalModePaused || this.goalModeSuspended;
 		switch (request?.mode) {
 			case "plan":
 				if (request.action === "exit") {
@@ -3814,7 +4007,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				if (!cfgPlanEnabled.get(this.session.settings)) {
 					return { code: "disabled", message: "Plan mode is disabled in settings (plan.enabled)." };
 				}
-				if (goalBlocks) return conflict("goal");
+				if (goalBlocks && overlayAdmission("plan", "goal") === "conflict") return conflict("goal");
 				if (this.vibeModeEnabled) return conflict("vibe");
 				return () => this.#enterPlanMode();
 			case "vibe":
@@ -3822,8 +4015,34 @@ export class InteractiveMode implements InteractiveModeContext {
 				if (request.action !== "enter") break;
 				if (this.vibeModeEnabled) return undefined;
 				if (planBlocks) return conflict("plan");
-				if (goalBlocks) return conflict("goal");
+				if (goalBlocks && overlayAdmission("vibe", "goal") === "conflict") return conflict("goal");
 				return () => this.#enterVibeMode();
+			case "multitask":
+			case "psi": {
+				const overlay: "multitask" | "psi" = request.mode === "psi" ? "psi" : "multitask";
+				const armed = overlay === "multitask" ? this.multitaskModeEnabled : this.psiModeEnabled;
+				if (request.action === "exit") {
+					return armed
+						? async () => {
+								await this.setModeOverlay(overlay, false);
+							}
+						: undefined;
+				}
+				if (request.action !== "enter") break;
+				if (overlayAdmission(this.#baseMode(), overlay) !== "compose") return conflict("vibe");
+				if (armed) return undefined;
+				const enabled =
+					overlay === "multitask"
+						? cfgMultitaskEnabled.get(this.session.settings)
+						: cfgPsiEnabled.get(this.session.settings);
+				if (!enabled) {
+					const label = overlay === "multitask" ? "Multitask" : "Psi";
+					return { code: "disabled", message: `${label} mode is disabled in settings (${overlay}.enabled).` };
+				}
+				return async () => {
+					await this.setModeOverlay(overlay, true);
+				};
+			}
 			case "goal":
 				switch (request.action) {
 					case "enter": {
@@ -3842,8 +4061,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						if (!cfgGoalEnabled.get(this.session.settings)) {
 							return { code: "disabled", message: "Goal mode is disabled in settings (goal.enabled)." };
 						}
-						if (planBlocks) return conflict("plan");
-						if (this.vibeModeEnabled) return conflict("vibe");
+						if (overlayAdmission(this.#baseMode(), "goal") === "conflict") return conflict(this.#baseMode());
 						return () => this.#enterGoalMode({ objective, tokenBudget: budget });
 					}
 					case "pause":
@@ -3854,6 +4072,9 @@ export class InteractiveMode implements InteractiveModeContext {
 						if (!this.#getPausedGoalState()) return invalid("There is no paused goal to resume.");
 						if (!cfgGoalEnabled.get(this.session.settings)) {
 							return { code: "disabled", message: "Goal mode is disabled in settings (goal.enabled)." };
+						}
+						if (overlayAdmission(this.#baseMode(), "goal") === "conflict") {
+							return conflict(this.#baseMode());
 						}
 						return () => this.#enterGoalMode({ resume: true });
 					case "drop":
@@ -4089,6 +4310,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.editor.setText("");
 			this.editor.imageLinks = undefined;
 		}
+		this.#lastSubmittedPromptText = submission.text;
+		const isLiveRuntime =
+			this.#version !== "test" && process.env.BUN_ENV !== "test" && process.env.NODE_ENV !== "test";
+		if (isLiveRuntime) {
+			this.updateActiveQuestionBanner(submission.text, true);
+		}
 		this.ensureLoadingAnimation();
 		if (this.composer.started) this.ui.renderNow();
 		else this.ui.requestRender(true);
@@ -4225,8 +4452,93 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	/** Live-setting composer preferences; `quiet` is startup-only and `composerShape` flows through {@link syncComposerShape}. */
+	#lastSubmittedPromptText = "";
+	#questionHistory: string[] = [];
+	#questionHistoryIndex = -1;
+	#cachedCoordinatorSnapshot: OmpCoordinatorSnapshot | undefined;
+
+	updateActiveQuestionBanner(activePrompt?: string, isStreaming?: boolean): void {
+		if (typeof activePrompt === "string" && activePrompt.trim().length > 0) {
+			const cleaned = activePrompt.trim();
+			this.#lastSubmittedPromptText = cleaned;
+			if (this.#questionHistory[this.#questionHistory.length - 1] !== cleaned) {
+				this.#questionHistory.push(cleaned);
+			}
+			this.#questionHistoryIndex = this.#questionHistory.length - 1;
+		}
+		this.#cachedCoordinatorSnapshot ??= loadLiveCoordinatorSnapshot();
+		const totalQ = this.#questionHistory.length;
+		const qIdx =
+			this.#questionHistoryIndex >= 0 && this.#questionHistoryIndex < totalQ
+				? this.#questionHistoryIndex + 1
+				: undefined;
+		const banner = formatActiveQuestionBanner({
+			activePrompt: activePrompt ?? this.#lastSubmittedPromptText,
+			isStreaming,
+			sessionPriority: getSessionPriorityStatus().tier,
+			snapshot: this.#cachedCoordinatorSnapshot,
+			translateMode: getTranslateModeState(),
+			questionIndex: qIdx,
+			totalQuestions: totalQ > 0 ? totalQ : undefined,
+		});
+		this.activeQuestionContainer.disposeChildren();
+		if (banner.visible) {
+			const bannerText = new Text(banner.ansiLine, 1, 0) as Text & {
+				getClickAgentAtRow?: (row: number) => string | undefined;
+			};
+			bannerText.getClickAgentAtRow = () => "@omp:ask-question-cycle";
+			this.activeQuestionContainer.addChild(bannerText);
+		}
+		this.ui.requestRender();
+	}
+
+	navigateQuestionHistory(direction: -1 | 1): string | undefined {
+		this.#cachedCoordinatorSnapshot ??= loadLiveCoordinatorSnapshot();
+		if (this.#questionHistory.length === 0) {
+			const seeded = (this.#cachedCoordinatorSnapshot?.rankedItems ?? [])
+				.slice(0, 5)
+				.map(it => (it.decision_ask || it.title || "").trim())
+				.filter(Boolean);
+			if (seeded.length > 0) {
+				this.#questionHistory.push(...seeded);
+				this.#questionHistoryIndex = 0;
+			}
+		}
+		if (this.#questionHistory.length === 0) return undefined;
+		if (this.#questionHistoryIndex < 0) {
+			this.#questionHistoryIndex = this.#questionHistory.length - 1;
+		} else {
+			this.#questionHistoryIndex = Math.max(
+				0,
+				Math.min(this.#questionHistory.length - 1, this.#questionHistoryIndex + direction),
+			);
+		}
+		const selected = this.#questionHistory[this.#questionHistoryIndex] ?? "";
+		this.#lastSubmittedPromptText = selected;
+		const banner = formatActiveQuestionBanner({
+			activePrompt: selected,
+			sessionPriority: getSessionPriorityStatus().tier,
+			snapshot: this.#cachedCoordinatorSnapshot,
+			translateMode: getTranslateModeState(),
+			questionIndex: this.#questionHistoryIndex + 1,
+			totalQuestions: this.#questionHistory.length,
+		});
+		this.activeQuestionContainer.disposeChildren();
+		if (banner.visible) {
+			const bannerText = new Text(banner.ansiLine, 1, 0) as Text & {
+				getClickAgentAtRow?: (row: number) => string | undefined;
+			};
+			bannerText.getClickAgentAtRow = () => "@omp:ask-question-cycle";
+			this.activeQuestionContainer.addChild(bannerText);
+		}
+		this.ui.requestRender();
+		return selected;
+	}
+
 	#liveComposerPreferences(): Omit<ComposerPreferences, "quiet" | "composerShape"> {
-		return {
+		const isLiveRuntime =
+			this.#version !== "test" && process.env.BUN_ENV !== "test" && process.env.NODE_ENV !== "test";
+		const prefs = {
 			showHardwareCursor: cfgShowHardwareCursor.get(this.settings),
 			maxInlineImages: cfgTuiMaxInlineImages.get(this.settings),
 			resizeScrollback: cfgTuiResizeScrollback.get(this.settings),
@@ -4236,7 +4548,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			spellingTypoDetection: cfgSpellingTypoDetection.get(this.settings),
 			spellingAutocomplete: cfgSpellingAutocomplete.get(this.settings),
 			spellingAutocorrect: cfgSpellingAutocorrect.get(this.settings),
+			pinBottom: isLiveRuntime,
 		};
+		return prefs;
 	}
 
 	/**
@@ -4301,12 +4615,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.ui.requestRender();
 		}
 		const composerPrediction = this.#eventController.composerPrediction;
-		if (
-			(any("composer.predictions") && !next["composer.predictions"]) ||
+		if (any("composer.predictions") && !next["composer.predictions"]) {
+			composerPrediction.dispose();
+		} else if (
 			// Alternatives already offered would keep their list until the next turn.
-			(any("composer.predictionAlternatives") &&
-				!next["composer.predictionAlternatives"] &&
-				(composerPrediction.choices?.length ?? 0) > 1)
+			any("composer.predictionAlternatives") &&
+			!next["composer.predictionAlternatives"] &&
+			(composerPrediction.choices?.length ?? 0) > 1
 		) {
 			composerPrediction.cancel();
 		}
@@ -5607,6 +5922,20 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#notifyModeChanged();
 	}
 
+	#updateMultitaskModeStatus(): void {
+		const multitaskOn = this.multitaskModeEnabled && !this.multitaskModeSuspended;
+		this.statusLine.setMultitaskModeStatus(multitaskOn ? { enabled: true } : undefined);
+		this.#renderSubagentList();
+		this.ui.requestRender();
+		this.#notifyModeChanged();
+	}
+
+	#updatePsiModeStatus(): void {
+		this.statusLine.setPsiModeStatus(this.psiModeEnabled && !this.psiModeSuspended ? { enabled: true } : undefined);
+		this.ui.requestRender();
+		this.#notifyModeChanged();
+	}
+
 	/**
 	 * Anchored HUD of in-flight subagents, mirroring the Todos block above the
 	 * editor. Driven entirely by observer-registry change events, so rows appear
@@ -5648,10 +5977,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (mode === "off") return undefined;
 		const sessions = this.#observerRegistry.getSessions();
 		const running = sessions.filter(isHudSubagent);
-		const expanded = this.#pinnedHudOverride ?? mode === "full";
+		const expanded = this.#pinnedHudOverride ?? (mode === "full" || this.multitaskModeEnabled);
 		const livePreview = cfgDisplaySubagentLivePreview.get(settings);
 		const hubKey = appKey(this.keybindings, "app.agents.hub") || undefined;
-		const lines = renderSubagentHudLines(sessions, this.ui.terminal.columns, expanded, livePreview, hubKey);
+		const lines = renderSubagentHudLines(sessions, this.ui?.terminal?.columns ?? 120, expanded, livePreview, hubKey);
 		if (lines.length === 0) return undefined;
 		const layout = layoutPinnedHud(running.length, expanded);
 		const tickMs =
@@ -5868,8 +6197,101 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
+	#baseMode(): BaseModeId {
+		return this.vibeModeEnabled ? "vibe" : this.planModeEnabled || this.planModePaused ? "plan" : "none";
+	}
+
+	#captureModeToolBaseline(): void {
+		this.#modeToolBaseline ??= this.session.getEnabledToolNames().filter(name => name !== "goal");
+	}
+
+	/** Baseline plus the augmentations of every overlay that is on and not suspended. */
+	#composedTools(baseline?: readonly string[]): string[] {
+		const requesting: OverlayModeId[] = [];
+		if (this.multitaskModeEnabled && !this.multitaskModeSuspended) requesting.push("multitask");
+		if (this.psiModeEnabled && !this.psiModeSuspended) requesting.push("psi");
+		if (this.#goalToolRequested && !this.goalModeSuspended) requesting.push("goal");
+		const base = baseline ?? this.#modeToolBaseline ?? this.session.getEnabledToolNames();
+		return composeOverlayTools(base, requesting, {
+			hasBuiltInTool: name => this.session.hasBuiltInTool(name),
+			asyncEnabled: cfgAsyncEnabled.get(this.session.settings),
+			todoEnabled: cfgTodoEnabled.get(this.session.settings),
+		});
+	}
+
+	/** Forgets the baseline once no mode transforms the tool set, so the next mode captures the live set afresh. */
+	#releaseModeToolBaselineIfIdle(): void {
+		if (
+			this.planModeEnabled ||
+			this.vibeModeEnabled ||
+			this.multitaskModeEnabled ||
+			this.psiModeEnabled ||
+			this.#goalToolRequested
+		) {
+			return;
+		}
+		this.#modeToolBaseline = undefined;
+	}
+
+	/** `toolsApplied`: the caller already set the composed tools (plan presentation restore, vibe deactivation). */
+	async #applyComposedTools(options?: { toolsApplied?: boolean }): Promise<void> {
+		if (this.#reconcilingModeSet || this.planModeEnabled || this.vibeModeEnabled) return;
+		if (this.#modeToolBaseline === undefined) return;
+		if (!options?.toolsApplied) await this.session.setActiveToolsByName(this.#composedTools());
+		this.#releaseModeToolBaselineIfIdle();
+	}
+
+	#syncOverlaySuspension(): void {
+		const base = this.#baseMode();
+		const activeBase: BaseModeId = this.vibeModeEnabled ? "vibe" : this.planModeEnabled ? "plan" : "none";
+		this.multitaskModeSuspended = this.multitaskModeEnabled && overlayAdmission(base, "multitask") === "suspend";
+		this.psiModeSuspended = this.psiModeEnabled && overlayAdmission(base, "psi") === "suspend";
+		const prevGoalSuspended = this.goalModeSuspended;
+		const hasActiveOrSuspendedGoal =
+			(this.goalModeEnabled || this.goalModeSuspended) &&
+			!this.goalModePaused &&
+			!!this.session.getGoalModeState()?.goal;
+		this.goalModeSuspended = hasActiveOrSuspendedGoal && overlayAdmission(activeBase, "goal") === "suspend";
+		if (hasActiveOrSuspendedGoal) {
+			const currentGoalState = this.session.getGoalModeState();
+			if (currentGoalState) {
+				const nextEnabled = !this.goalModeSuspended;
+				this.goalModeEnabled = nextEnabled;
+				this.session.setGoalModeState({ ...currentGoalState, enabled: nextEnabled });
+				if (this.goalModeSuspended) this.#cancelGoalContinuation();
+			}
+		}
+		if (this.multitaskModeEnabled) {
+			this.session.setMultitaskModeState({ enabled: !this.multitaskModeSuspended });
+		}
+		if (this.psiModeEnabled) {
+			this.session.setPsiModeState({ ...this.session.getPsiModeState(), enabled: !this.psiModeSuspended });
+		}
+		if (this.psiModeSuspended) this.#hidePsiScenarioOverlay();
+		this.#updateMultitaskModeStatus();
+		this.#updatePsiModeStatus();
+		if (prevGoalSuspended !== this.goalModeSuspended) this.#updateGoalModeStatus();
+	}
+
+	async setModeOverlay(
+		overlay: "multitask" | "psi",
+		enabled: boolean,
+		options?: { silent?: boolean },
+	): Promise<boolean> {
+		if (overlay === "multitask") {
+			if (enabled) await this.#enterMultitaskMode(options);
+			else await this.#exitMultitaskMode(options);
+			return this.multitaskModeEnabled === enabled && (!enabled || !this.multitaskModeSuspended);
+		}
+		if (enabled) await this.#enterPsiMode(options);
+		else await this.#exitPsiMode(options);
+		return this.psiModeEnabled === enabled && (!enabled || !this.psiModeSuspended);
+	}
+
 	async #clearTransientModeState(options?: {
 		preserveVibe?: boolean;
+		preserveMultitask?: boolean;
+		preservePsi?: boolean;
 		vibeScopeAlreadySuspended?: boolean;
 		restorePlanModel?: boolean;
 	}): Promise<void> {
@@ -5880,7 +6302,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				const previousPresentation = this.#planModePreviousToolPresentation;
 				if (previousPresentation) {
 					await this.session.restoreNonMCPToolPresentation(
-						previousPresentation.enabled,
+						this.#composedTools().filter(name => !isMCPToolName(name)),
 						previousPresentation.mounted,
 						previousPresentation.registered,
 					);
@@ -5902,14 +6324,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 		}
 
-		if (this.goalModeEnabled || this.goalModePaused) {
-			if (this.#goalModePreviousTools !== undefined) {
-				await this.session.setActiveToolsByName(this.#goalModePreviousTools);
-			}
+		if (this.goalModeEnabled || this.goalModePaused || this.goalModeSuspended || this.#goalToolRequested) {
 			this.session.setGoalModeState(undefined);
 			this.goalModeEnabled = false;
 			this.goalModePaused = false;
-			this.#goalModePreviousTools = undefined;
+			this.goalModeSuspended = false;
+			this.#goalToolRequested = false;
 			this.#pendingGoalContinuationTurns = 0;
 			this.#previousGoalContinuationActivity = undefined;
 			this.#goalSuppressNextContinuation = false;
@@ -5920,20 +6340,30 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		if (this.vibeModeEnabled && !options?.preserveVibe) {
 			const ownerScope = this.#vibeModeOwnerScope;
-			// This runs only from #reconcileModeFromSession, i.e. after switchSession
-			// already loaded and restored the target session's active tools. The
-			// #vibeModePreviousTools snapshot belongs to the SOURCE session, so
-			// applying it here would clobber the target's tools — strip only the
-			// transient vibe tools and keep the target's active set intact.
+			// switchSession already restored the destination's tools; never replay the source baseline.
 			await this.session.removeVibeToolsPreservingActive();
 			this.session.setVibeModeState(undefined);
 			this.vibeModeEnabled = false;
-			this.#vibeModePreviousTools = undefined;
 			this.#vibeModeOwnerScope = undefined;
 			if (ownerScope && !options?.vibeScopeAlreadySuspended) {
 				await VibeSessionRegistry.global().suspendScope(ownerScope, this.session.asyncJobManager);
 			}
 			this.#updateVibeModeStatus();
+		}
+
+		if (this.multitaskModeEnabled && !options?.preserveMultitask) {
+			this.session.setMultitaskModeState(undefined);
+			this.multitaskModeEnabled = false;
+			this.multitaskModeSuspended = false;
+			this.#updateMultitaskModeStatus();
+		}
+
+		if (this.psiModeEnabled && !options?.preservePsi) {
+			this.#hidePsiScenarioOverlay();
+			this.session.setPsiModeState(undefined);
+			this.psiModeEnabled = false;
+			this.psiModeSuspended = false;
+			this.#updatePsiModeStatus();
 		}
 	}
 
@@ -5945,91 +6375,115 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#vibeScopeSuspendedForSwitch = false;
 		this.#guidedGoalInterviewActive = false;
 		const sessionContext = this.sessionManager.buildSessionContext();
+		const modes = sessionContext.modes;
 		const vibeSession = this.#vibeParentSession();
 		const targetVibeScope = VibeSessionRegistry.global().ownerScope(vibeSession);
 		const preserveVibe =
 			this.vibeModeEnabled &&
-			sessionContext.mode === "vibe" &&
+			modes.base.id === "vibe" &&
 			this.#vibeModeOwnerScope?.ownerId === targetVibeScope.ownerId &&
 			this.#vibeModeOwnerScope.parentSessionId === targetVibeScope.parentSessionId &&
 			this.#vibeModeOwnerScope.parentSessionFile === targetVibeScope.parentSessionFile;
-		// #clearTransientModeState below keeps the live active set instead of
-		// applying a snapshot, so for a vibe -> vibe switch the live toolset is
-		// already the reduced vibe set and cannot serve as the pre-vibe snapshot.
-		// That is the only case the persisted snapshot is for: a cold resume or a
-		// switch in from a non-vibe session built its toolset from the current CLI
-		// flags and settings, and that set — not a historical one — is what exiting
-		// vibe must restore.
-		const vibeToolsetLostToTeardown = this.vibeModeEnabled && !preserveVibe;
-		// A session that records no model (a `/new` boundary) keeps the live model,
-		// which during plan mode is the transient plan-role model; hand it the
-		// pre-plan model instead. A recorded model was already restored by switchSession.
-		await this.#clearTransientModeState({
-			preserveVibe,
-			vibeScopeAlreadySuspended,
-			restorePlanModel: Object.keys(sessionContext.models).length === 0,
-		});
-		await VibeSessionRegistry.global().rehydrate(vibeSession);
-		const goalEnabled = cfgGoalEnabled.get(this.session.settings);
-		if (!goalEnabled && (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused")) {
-			this.session.goalRuntime.clearAccounting();
-			this.sessionManager.appendModeChange("none");
-			return;
+		const preserveMultitask = this.multitaskModeEnabled && !!modes.overlays.multitask;
+		const preservePsi = this.psiModeEnabled && !!modes.overlays.psi;
+		// Source modes still transform the live tool set, so their in-memory baseline stays authoritative. A
+		// cold resume built the set from flags and settings, which makes the live set the baseline (captured
+		// by the first mode that enters). The persisted baseline backs only a preserved mode whose in-memory
+		// baseline is gone.
+		if (
+			this.#modeToolBaseline === undefined &&
+			modes.baselineTools &&
+			(preserveVibe || preserveMultitask || preservePsi)
+		) {
+			this.#modeToolBaseline = [...modes.baselineTools];
 		}
-		if (sessionContext.mode === "goal" || sessionContext.mode === "goal_paused") {
-			const goal = goalFromModeData(sessionContext.modeData);
-			if (!goal) {
-				this.sessionManager.appendModeChange("none");
-				return;
-			}
-			this.session.setGoalModeState({
-				enabled: sessionContext.mode === "goal",
-				mode: "active",
-				goal,
+		// A vibe torn down by a switch leaves the live set minus its tools. The source's pre-vibe snapshot belongs
+		// to another session and must not replace it: the target brings its own persisted baseline or keeps them.
+		const vibeTornDown = this.vibeModeEnabled && !preserveVibe;
+		const targetTransformsTools =
+			modes.base.id !== "none" || !!(modes.overlays.multitask || modes.overlays.psi || modes.overlays.goal);
+		this.#reconcilingModeSet = true;
+		try {
+			// A session that records no model (a `/new` boundary) keeps the live model,
+			// which during plan mode is the transient plan-role model; hand it the
+			// pre-plan model instead. A recorded model was already restored by switchSession.
+			await this.#clearTransientModeState({
+				preserveVibe,
+				preserveMultitask,
+				preservePsi,
+				vibeScopeAlreadySuspended,
+				restorePlanModel: Object.keys(sessionContext.models).length === 0,
 			});
-			const restored = await this.session.goalRuntime.onThreadResumed({
-				preserveActiveGoal: options?.preserveActiveGoal,
-			});
-			this.goalModeEnabled = restored?.enabled === true;
-			this.goalModePaused = restored?.enabled !== true && restored?.goal.status === "paused";
-			// sdk.ts excludes "goal" from the initial active tool set unconditionally.
-			// Re-add it now so the agent can call resume, complete, or drop on this goal.
-			if (restored?.goal) {
-				const previousTools = this.session.getEnabledToolNames().filter(name => name !== "goal");
-				this.#goalModePreviousTools = previousTools;
-				await this.session.setActiveToolsByName([...new Set([...previousTools, "goal"])]);
+			if (vibeTornDown) {
+				const persisted = targetTransformsTools ? modes.baselineTools : undefined;
+				this.#modeToolBaseline = persisted ? [...persisted] : undefined;
+				if (this.multitaskModeEnabled || this.psiModeEnabled) this.#captureModeToolBaseline();
 			}
-			this.#updateGoalModeStatus();
-			return;
-		}
-		this.session.goalRuntime.clearAccounting();
-		if (sessionContext.mode === "vibe") {
-			if (!preserveVibe) {
-				await this.#enterVibeMode({
-					persistModeChange: false,
-					previousTools: vibeToolsetLostToTeardown
-						? readPersistedToolNames(sessionContext.modeData?.previousTools)
-						: undefined,
+			await VibeSessionRegistry.global().rehydrate(vibeSession);
+			if (modes.base.id === "plan") {
+				if (!cfgPlanEnabled.get(this.session.settings)) {
+					this.sessionManager.appendModeSetPatch({ base: { id: "none" } });
+				} else if (modes.base.paused) {
+					this.planModePaused = true;
+					this.#planModeHasEntered = true;
+					this.#updatePlanModeStatus();
+				} else {
+					await this.#enterPlanMode({
+						planFilePath: modes.base.planFilePath,
+						preserveRestoredModel: true,
+						persistModeChange: false,
+					});
+				}
+			} else if (modes.base.id === "vibe" && !preserveVibe) {
+				await this.#enterVibeMode({ persistModeChange: false });
+			}
+			const goalSlot = modes.overlays.goal;
+			if (goalSlot && cfgGoalEnabled.get(this.session.settings)) {
+				const goal = goalSlot.goal;
+				this.session.setGoalModeState({
+					enabled: !goalSlot.paused && (goal.status === "active" || goal.status === "budget-limited"),
+					mode: "active",
+					goal,
 				});
+				const restored = await this.session.goalRuntime.onThreadResumed({
+					preserveActiveGoal: options?.preserveActiveGoal,
+				});
+				this.goalModeEnabled = restored?.enabled === true;
+				this.goalModePaused = restored?.enabled !== true && restored?.goal.status === "paused";
+				// sdk.ts leaves "goal" out of the initial tool set; request it again so the agent can
+				// resume, complete, or drop this goal.
+				if (restored?.goal) this.#captureModeToolBaseline();
+				this.#goalToolRequested = !!restored?.goal;
+				this.#updateGoalModeStatus();
+			} else {
+				this.session.goalRuntime.clearAccounting();
+				if (goalSlot) this.sessionManager.appendModeSetPatch({ overlays: { goal: null } });
 			}
-			return;
-		}
-		if (!cfgPlanEnabled.get(this.session.settings)) {
-			// Clear stale plan/plan_paused mode so re-enabling the setting
-			// later doesn't unexpectedly restore an old plan session.
-			if (sessionContext.mode === "plan" || sessionContext.mode === "plan_paused") {
-				this.sessionManager.appendModeChange("none");
+			if (modes.overlays.multitask) {
+				if (!cfgMultitaskEnabled.get(this.session.settings)) {
+					this.multitaskModeEnabled = false;
+					this.multitaskModeSuspended = false;
+					this.session.setMultitaskModeState(undefined);
+					this.sessionManager.appendModeSetPatch({ overlays: { multitask: null } });
+				} else if (!preserveMultitask) {
+					await this.#enterMultitaskMode({ persistModeChange: false, allowSuspended: true });
+				}
 			}
-			return;
+			if (modes.overlays.psi) {
+				if (!cfgPsiEnabled.get(this.session.settings)) {
+					this.psiModeEnabled = false;
+					this.psiModeSuspended = false;
+					this.session.setPsiModeState(undefined);
+					this.sessionManager.appendModeSetPatch({ overlays: { psi: null } });
+				} else if (!preservePsi) {
+					await this.#enterPsiMode({ persistModeChange: false, allowSuspended: true });
+				}
+			}
+			this.#syncOverlaySuspension();
+		} finally {
+			this.#reconcilingModeSet = false;
 		}
-		if (sessionContext.mode === "plan") {
-			const planFilePath = sessionContext.modeData?.planFilePath as string | undefined;
-			await this.#enterPlanMode({ planFilePath, preserveRestoredModel: true });
-		} else if (sessionContext.mode === "plan_paused") {
-			this.planModePaused = true;
-			this.#planModeHasEntered = true;
-			this.#updatePlanModeStatus();
-		}
+		await this.#applyComposedTools();
 	}
 
 	/**
@@ -6039,8 +6493,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * mode; plan.enabled is checked by shouldEnterPlanModeOnStartup.
 	 */
 	async #applyPlanModeDefault(): Promise<void> {
-		if (shouldEnterPlanModeOnStartup(this.sessionManager, this.session.settings)) {
+		const enterPlan = shouldEnterPlanModeOnStartup(this.sessionManager, this.session.settings);
+		const enterMultitask = shouldEnterMultitaskModeOnStartup(this.sessionManager, this.session.settings);
+		if (enterPlan) {
 			await this.#enterPlanMode();
+		}
+		if (enterMultitask) {
+			await this.#enterMultitaskMode({ allowSuspended: true });
 		}
 	}
 
@@ -6048,11 +6507,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		planFilePath?: string;
 		workflow?: "parallel" | "iterative";
 		preserveRestoredModel?: boolean;
+		persistModeChange?: boolean;
 	}): Promise<void> {
 		if (this.planModeEnabled) {
 			return;
 		}
-		if (this.goalModeEnabled || this.goalModePaused) {
+		if ((this.goalModeEnabled || this.goalModePaused) && overlayAdmission("plan", "goal") === "conflict") {
 			this.showWarning("Exit goal mode first.");
 			return;
 		}
@@ -6064,7 +6524,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.planModePaused = false;
 
 		const planFilePath = options?.planFilePath ?? (await this.#getPlanFilePath());
-		const previousTools = this.session.getEnabledToolNames();
+		this.#captureModeToolBaseline();
+		const previousTools = this.#modeToolBaseline!;
 		const previousMountedTools = this.session.getMountedXdevToolNames();
 		// `plan-mode-active.md` instructs the agent to draft the plan file with
 		// `write` and refine it with `edit`, and plan approval itself is a `write`
@@ -6129,8 +6590,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!options?.preserveRestoredModel) {
 			await this.#applyPlanModeModel();
 		}
+		this.#syncOverlaySuspension();
 		this.#updatePlanModeStatus();
-		this.sessionManager.appendModeChange("plan", { planFilePath });
+		if (options?.persistModeChange !== false) {
+			this.sessionManager.appendModeSetPatch({
+				base: { id: "plan", paused: false, planFilePath },
+				baselineTools: this.#modeToolBaseline,
+			});
+		}
 		this.showStatus(`Plan mode enabled. Plan file: ${planFilePath}`);
 	}
 
@@ -6213,7 +6680,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			const previousPresentation = this.#planModePreviousToolPresentation;
 			if (previousPresentation) {
 				await this.session.restoreNonMCPToolPresentation(
-					previousPresentation.enabled,
+					this.#composedTools().filter(name => !isMCPToolName(name)),
 					previousPresentation.mounted,
 					previousPresentation.registered,
 				);
@@ -6272,8 +6739,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#planModePreviousToolPresentation = undefined;
 		if (!options?.deferModelRestore) this.#planModePreviousModelState = undefined;
 		this.#updatePlanModeStatus();
+		const hadSuspendedGoal = this.goalModeSuspended;
+		this.#syncOverlaySuspension();
 		const paused = options?.paused ?? false;
-		this.sessionManager.appendModeChange(paused ? "plan_paused" : "none");
+		await this.#applyComposedTools({ toolsApplied: !hadSuspendedGoal || this.goalModeSuspended });
+		this.sessionManager.appendModeSetPatch({
+			base: paused ? { id: "plan", paused: true } : { id: "none" },
+			baselineTools: this.#modeToolBaseline ?? null,
+		});
 		if (!options?.silent) {
 			this.showStatus(paused ? "Plan mode paused." : "Plan mode disabled.");
 		}
@@ -6292,6 +6765,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
+	#warnGoalBaseConflict(): boolean {
+		const base = this.#baseMode();
+		if (overlayAdmission(base, "goal") !== "conflict") return false;
+		if (base === "plan") this.#warnPlanModeBlocks();
+		else this.showWarning("Exit vibe mode first.");
+		return true;
+	}
+
 	async #enterGoalMode(options: {
 		objective?: string;
 		tokenBudget?: number;
@@ -6302,17 +6783,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.goalModeEnabled) {
 			return;
 		}
-		if (this.planModeEnabled || this.planModePaused) {
-			this.#warnPlanModeBlocks();
-			return;
-		}
-		if (this.vibeModeEnabled) {
-			this.showWarning("Exit vibe mode first.");
-			return;
-		}
-		const previousTools = this.session.getEnabledToolNames().filter(name => name !== "goal");
-		const goalTools = [...new Set([...previousTools, "goal"])];
-		this.#goalModePreviousTools = previousTools;
+		if (this.#warnGoalBaseConflict()) return;
+		this.#captureModeToolBaseline();
+		this.#goalToolRequested = true;
 		let state: GoalModeState | undefined;
 		try {
 			state = options.resume
@@ -6321,9 +6794,11 @@ export class InteractiveMode implements InteractiveModeContext {
 						objective: options.objective ?? "",
 						tokenBudget: options.tokenBudget,
 					});
-			await this.session.setActiveToolsByName(goalTools);
+			await this.#applyComposedTools();
+			this.sessionManager.appendModeSetPatch({ baselineTools: this.#modeToolBaseline });
 		} catch (error) {
-			this.#goalModePreviousTools = undefined;
+			this.#goalToolRequested = false;
+			this.#releaseModeToolBaselineIfIdle();
 			// The runtime already journaled the goal; without its tool it must not
 			// stay active, or every later entry is refused against a stuck goal.
 			if (state) {
@@ -6335,11 +6810,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			throw error;
 		}
 		this.goalModePaused = false;
-		this.session.setGoalModeState(state);
-		this.goalModeEnabled = true;
+		const activeBase: BaseModeId = this.vibeModeEnabled ? "vibe" : this.planModeEnabled ? "plan" : "none";
+		const suspendGoalNow = overlayAdmission(activeBase, "goal") === "suspend";
+		this.goalModeSuspended = suspendGoalNow;
+		this.session.setGoalModeState(suspendGoalNow && state ? { ...state, enabled: false } : state);
+		this.goalModeEnabled = !suspendGoalNow;
 		this.#resetGoalContinuationSuppression();
 		this.#updateGoalModeStatus();
-		if (this.session.isStreaming) {
+		if (this.session.isStreaming && !suspendGoalNow) {
 			await this.session.sendGoalModeContext({ deliverAs: "steer" });
 		}
 		if (!options.silent) {
@@ -6353,26 +6831,26 @@ export class InteractiveMode implements InteractiveModeContext {
 		reason?: "completed" | "paused" | "dropped";
 	}): Promise<void> {
 		using _hold = this.#holdModeChanges();
-		const previousTools = this.#goalModePreviousTools;
-		// Not gated on goalModeEnabled: a pause's goal_updated clears that flag
-		// before this runs, which used to leave the goal tool active.
-		if (previousTools) {
-			await this.session.setActiveToolsByName(previousTools);
-		}
+		// Pause events can clear goalModeEnabled before teardown releases its tool.
+		this.#goalToolRequested = false;
+		await this.#applyComposedTools();
 		const currentState = this.session.getGoalModeState();
 		if (options?.reason === "completed") {
 			this.session.setGoalModeState(undefined);
-			this.sessionManager.appendModeChange("none");
+			this.sessionManager.appendModeSetPatch({ overlays: { goal: null } });
 			this.sessionManager.appendCustomEntry("goal-completed", {
 				objective: currentState?.goal?.objective,
 				tokensUsed: currentState?.goal?.tokensUsed,
 				tokenBudget: currentState?.goal?.tokenBudget,
 				timeUsedSeconds: currentState?.goal?.timeUsedSeconds,
+				acceptance: currentState?.goal?.acceptance,
+				completion: currentState?.goal?.lastCompletionAttempt,
 			});
 		}
 		this.goalModeEnabled = false;
 		this.goalModePaused = options?.paused ?? false;
-		this.#goalModePreviousTools = undefined;
+		this.goalModeSuspended = false;
+		this.sessionManager.appendModeSetPatch({ baselineTools: this.#modeToolBaseline ?? null });
 		this.#pendingGoalContinuationTurns = 0;
 		this.#previousGoalContinuationActivity = undefined;
 		this.#goalSuppressNextContinuation = false;
@@ -6444,6 +6922,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			onExternalEditor?: () => void;
 			onPlanEdited?: (content: string) => void;
 			onFeedbackChange?: (feedback: string) => void;
+			onResult?: (result: PlanReviewResult) => void;
 			annotationState?: PlanReviewAnnotationState;
 			onAnnotationStateChange?: (state: PlanReviewAnnotationState) => void;
 			initialIndex?: number;
@@ -6486,9 +6965,15 @@ export class InteractiveMode implements InteractiveModeContext {
 				externalEditorLabel: appKey(this.keybindings, "app.editor.external") || undefined,
 				externalEditorName: getEditorName(),
 				annotationState: dialogOptions?.annotationState,
+				autocompleteProvider: this.getAutocompleteProvider(),
+				acceptImages: true,
+				onPasteImage: () => this.handleImagePaste(),
+				onPasteImagePath: path => this.handleImagePathPaste(path),
+				requestRender: () => this.ui.requestRender(),
 			},
 			{
 				onPick: choice => finish(choice),
+				onResult: result => dialogOptions?.onResult?.(result),
 				onCancel: () => finish(undefined),
 				onCopyPlan: content => void this.#copyPlanToClipboard(content),
 				onExternalEditor: dialogOptions?.onExternalEditor,
@@ -6550,7 +7035,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const feedback = input?.feedback;
 		if (choice === "refine" && !feedback?.trim()) return false;
 		if (input?.role !== undefined) {
-			const approves = choice === "execute" || choice === "compact" || choice === "keep";
+			const approves = choice === "execute" || choice === "parallel" || choice === "compact" || choice === "keep";
 			if (!approves || !pending.selectTier?.(input.role)) return false;
 		}
 		pending.remote = { choice, feedback };
@@ -6842,10 +7327,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			title: string;
 			preserveContext?: boolean;
 			compactBeforeExecute?: boolean;
+			enableMultitask?: boolean;
 			executionModel?: ResolvedRoleModel;
 			reviewOwner: object;
 		},
 	): Promise<boolean> {
+		const shouldEnableMultitask = options.enableMultitask === true || this.multitaskModeEnabled;
 		const previousPresentation = this.#planModePreviousToolPresentation ?? {
 			enabled: this.session.getEnabledToolNames().filter(name => !isMCPToolName(name)),
 			mounted: this.session.getMountedXdevToolNames().filter(name => !isMCPToolName(name)),
@@ -6920,16 +7407,20 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		// Restore the execution tool set, but force-enable `read` so the durable
 		// local:// plan remains available if the inline copy becomes unrecoverable.
-		const executionTools = previousPresentation.enabled.includes("read")
-			? previousPresentation.enabled
-			: [...previousPresentation.enabled, "read"];
+		const composedEnabled = this.#composedTools(previousPresentation.enabled);
+		const executionTools = composedEnabled.includes("read") ? composedEnabled : [...composedEnabled, "read"];
 		await this.session.restoreNonMCPToolPresentation(
 			executionTools,
 			previousPresentation.mounted,
 			previousPresentation.registered,
 		);
+		if (shouldEnableMultitask && !this.multitaskModeEnabled) {
+			await this.#enterMultitaskMode({ silent: true });
+		}
 		this.session.setPlanReferencePath(options.planFilePath);
-		this.sessionManager.appendModeChange("none", { approvedPlanFilePath: options.planFilePath });
+		// #exitPlanMode already recorded the mode set; this entry keeps it and records the approval, the only
+		// thing that turns the plan file into an execution reference when the session is loaded again.
+		this.sessionManager.appendModeSetPatch({}, { approvedPlanFilePath: options.planFilePath });
 		try {
 			const autosaved = await autosaveApprovedPlan({
 				settings: this.session.settings,
@@ -6998,6 +7489,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			planFilePath: options.planFilePath,
 			planContent,
 			contextPreserved: options.preserveContext === true,
+			multitaskMode: this.multitaskModeEnabled,
 		});
 		// Close the review overlay only now — after the async title write and plan
 		// prompt are prepared, immediately before the execution turn is queued. The
@@ -7054,15 +7546,17 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.planModePaused = false;
 		this.#planModeHasEntered = false;
 		this.#updatePlanModeStatus();
-		this.sessionManager.appendModeChange("none");
+		this.#releaseModeToolBaselineIfIdle();
+		this.sessionManager.appendModeSetPatch({ base: { id: "none" }, baselineTools: this.#modeToolBaseline ?? null });
 		this.showStatus("Plan mode disabled.");
+		if (this.goalModeEnabled) this.#scheduleGoalContinuation();
 	}
 
 	async handlePlanModeCommand(
 		initialPrompt?: string,
 		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
 	): Promise<boolean> {
-		if (this.goalModeEnabled || this.goalModePaused) {
+		if ((this.goalModeEnabled || this.goalModePaused) && overlayAdmission("plan", "goal") === "conflict") {
 			this.showWarning("Exit goal mode first.");
 			return false;
 		}
@@ -7144,7 +7638,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#warnPlanModeBlocks();
 			return false;
 		}
-		if (this.goalModeEnabled || this.goalModePaused) {
+		if ((this.goalModeEnabled || this.goalModePaused) && overlayAdmission("vibe", "goal") === "conflict") {
 			this.showWarning("Exit goal mode first.");
 			return false;
 		}
@@ -7249,7 +7743,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	async #enterVibeMode(options?: { persistModeChange?: boolean; previousTools?: string[] }): Promise<void> {
+	async #enterVibeMode(options?: { persistModeChange?: boolean }): Promise<void> {
+		using _hold = this.#holdModeChanges();
 		if (this.vibeModeEnabled) {
 			return;
 		}
@@ -7267,7 +7762,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.#warnPlanModeBlocks();
 			return;
 		}
-		if (this.goalModeEnabled || this.goalModePaused) {
+		if ((this.goalModeEnabled || this.goalModePaused) && overlayAdmission("vibe", "goal") === "conflict") {
 			this.showWarning("Exit goal mode first.");
 			return;
 		}
@@ -7275,12 +7770,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const vibeRegistry = VibeSessionRegistry.global();
 		const ownerScope = vibeRegistry.ownerScope(this.#vibeParentSession());
 		vibeRegistry.activateScope(ownerScope);
-		// When a vibe session switches into another session that is also in vibe
-		// mode, the teardown keeps the live active set, which is by then the reduced
-		// vibe set, so re-snapshotting it here would make the snapshot useless. That
-		// path passes the pre-vibe toolset recorded on the target's own mode_change
-		// entry instead.
-		const previousTools = options?.previousTools ?? this.session.getEnabledToolNames();
+		this.#captureModeToolBaseline();
 		const vibeBaseTools = ["read"];
 		if (this.session.hasBuiltInTool("todo")) vibeBaseTools.push("todo");
 		// The entry runs as a stored promise so a concurrent /vibe joins it
@@ -7289,9 +7779,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		// rejection) and propagates to every joiner, dropping their prompts.
 		const entry = (async () => {
 			await this.session.activateVibeTools(vibeBaseTools);
-			this.#vibeModePreviousTools = previousTools;
 			this.#vibeModeOwnerScope = ownerScope;
 			this.vibeModeEnabled = true;
+			this.#syncOverlaySuspension();
 			// Suppress cache-miss marker on the next turn: vibe mode changes the
 			// injected context, which predictably invalidates the cache.
 			this.lastAssistantUsage = undefined;
@@ -7300,7 +7790,15 @@ export class InteractiveMode implements InteractiveModeContext {
 				await this.session.sendVibeModeContext({ deliverAs: "steer" });
 			}
 			this.#updateVibeModeStatus();
-			if (options?.persistModeChange !== false) this.sessionManager.appendModeChange("vibe", { previousTools });
+			if (options?.persistModeChange !== false)
+				this.sessionManager.appendModeSetPatch({
+					base: { id: "vibe" },
+					baselineTools: this.#modeToolBaseline,
+					overlays: {
+						...(this.multitaskModeEnabled ? { multitask: { suspendedBy: "vibe" as const } } : {}),
+						...(this.psiModeEnabled ? { psi: { suspendedBy: "vibe" as const } } : {}),
+					},
+				});
 			this.showStatus(
 				"Vibe mode enabled. You direct fast/good worker sessions; toolset is read + optional parent Todo + vibe tools.",
 			);
@@ -7310,10 +7808,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			await entry;
 		} finally {
 			if (this.#vibeModeEntry === entry) this.#vibeModeEntry = undefined;
+			this.#releaseModeToolBaselineIfIdle();
 		}
 	}
 
 	async #exitVibeMode(): Promise<void> {
+		using _hold = this.#holdModeChanges();
 		if (!this.vibeModeEnabled) {
 			return;
 		}
@@ -7326,19 +7826,771 @@ export class InteractiveMode implements InteractiveModeContext {
 				await this.session.abort();
 			}
 			killed = await VibeSessionRegistry.global().killAll(this.#vibeParentSession(), this.#vibeModeOwnerScope);
-			await this.session.deactivateVibeTools(this.#vibeModePreviousTools ?? []);
+			this.multitaskModeSuspended = false;
+			this.psiModeSuspended = false;
+			try {
+				await this.session.deactivateVibeTools(this.#composedTools());
+			} catch (error) {
+				this.#syncOverlaySuspension();
+				throw error;
+			}
 			this.session.setVibeModeState(undefined);
 		});
 		this.vibeModeEnabled = false;
-		this.#vibeModePreviousTools = undefined;
 		this.#vibeModeOwnerScope = undefined;
 		this.lastAssistantUsage = undefined;
+		this.#syncOverlaySuspension();
+		await this.#applyComposedTools({ toolsApplied: true });
+		this.sessionManager.appendModeSetPatch({
+			base: { id: "none" },
+			baselineTools: this.#modeToolBaseline ?? null,
+			overlays: {
+				...(this.multitaskModeEnabled ? { multitask: {} } : {}),
+				...(this.psiModeEnabled ? { psi: {} } : {}),
+			},
+		});
 		this.#updateVibeModeStatus();
 		this.showStatus(
 			killed > 0
 				? `Vibe mode disabled. Killed ${killed} worker session${killed === 1 ? "" : "s"}.`
 				: "Vibe mode disabled.",
 		);
+	}
+
+	async #enterMultitaskMode(options?: {
+		persistModeChange?: boolean;
+		allowSuspended?: boolean;
+		silent?: boolean;
+	}): Promise<void> {
+		if (overlayAdmission(this.#baseMode(), "multitask") === "suspend" && !options?.allowSuspended) {
+			this.showWarning("Exit vibe mode first.");
+			return;
+		}
+		if (this.multitaskModeEnabled) {
+			return;
+		}
+		const inFlight = this.#multitaskModeEntry;
+		if (inFlight) {
+			await inFlight;
+			return;
+		}
+		if (!cfgMultitaskEnabled.get(this.session.settings)) {
+			this.showWarning("Multitask mode is disabled. Enable it in settings (multitask.enabled).");
+			return;
+		}
+
+		this.#captureModeToolBaseline();
+
+		const entry = (async () => {
+			using _hold = this.#holdModeChanges();
+			this.multitaskModeEnabled = true;
+			this.multitaskModeSuspended = overlayAdmission(this.#baseMode(), "multitask") === "suspend";
+			this.session.setMultitaskModeState({ enabled: !this.multitaskModeSuspended });
+			try {
+				await this.#applyComposedTools();
+			} catch (error) {
+				this.multitaskModeEnabled = false;
+				this.multitaskModeSuspended = false;
+				this.session.setMultitaskModeState(undefined);
+				this.#releaseModeToolBaselineIfIdle();
+				throw error;
+			}
+			this.lastAssistantUsage = undefined;
+			if (this.session.isStreaming && !this.multitaskModeSuspended) {
+				await this.session.sendMultitaskModeContext({ deliverAs: "steer" });
+			}
+			this.#updateMultitaskModeStatus();
+			if (options?.persistModeChange !== false) {
+				this.sessionManager.appendModeSetPatch({
+					overlays: { multitask: this.multitaskModeSuspended ? { suspendedBy: "vibe" } : {} },
+					baselineTools: this.#modeToolBaseline,
+				});
+			}
+			if (!options?.silent) {
+				this.showStatus(
+					this.planModeEnabled || this.planModePaused
+						? "Multitask enabled with Plan. Enter stays in planning; approve Build in Parallel to execute."
+						: `Multitask enabled. While running, Enter starts a separate background request (a turn that is only waiting receives it as a steer); /multitask steer amends this turn, ${appKey(this.keybindings, "app.message.followUp")} or /queue queues it. Open Agent Hub to view or control each task.`,
+				);
+			}
+		})();
+		this.#multitaskModeEntry = entry;
+		try {
+			await entry;
+		} finally {
+			if (this.#multitaskModeEntry === entry) this.#multitaskModeEntry = undefined;
+		}
+	}
+
+	async #exitMultitaskMode(options?: { silent?: boolean }): Promise<void> {
+		if (!this.multitaskModeEnabled) {
+			return;
+		}
+		using _hold = this.#holdModeChanges();
+		const suspended = this.multitaskModeSuspended;
+		this.multitaskModeEnabled = false;
+		this.multitaskModeSuspended = false;
+		try {
+			await this.#applyComposedTools();
+		} catch (error) {
+			this.multitaskModeEnabled = true;
+			this.multitaskModeSuspended = suspended;
+			throw error;
+		}
+		this.session.setMultitaskModeState(undefined);
+		this.lastAssistantUsage = undefined;
+		this.#updateMultitaskModeStatus();
+		this.sessionManager.appendModeSetPatch({
+			overlays: { multitask: null },
+			baselineTools: this.#modeToolBaseline ?? null,
+		});
+		if (!options?.silent) {
+			this.showStatus("Multitask mode disabled.");
+		}
+	}
+
+	async handleMultitaskModeCommand(
+		initialPrompt?: string,
+		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+	): Promise<boolean> {
+		const raw = initialPrompt?.trim() ?? "";
+		const lower = raw.toLowerCase();
+		if (lower === "help") {
+			this.showStatus(
+				"Multitask: Enter starts an independent background request while a turn runs; a turn that is only waiting (e.g. `wait`) receives it as a steer. /multitask steer <message> amends the parent; /queue <message> queues after it yields. /multitask fork <work> forks explicitly. Plan keeps Enter read-only; approve Build in Parallel to execute. /multitask on|off|status; Agent Hub previews, steers and stops individual tasks.",
+			);
+			return false;
+		}
+		if (lower === "steer" || lower.startsWith("steer ")) {
+			return this.#inputController.handleSteerCommand(raw.slice(5).trim(), input);
+		}
+		if (lower === "status") {
+			const autoIsolate =
+				cfgMultitaskAutoIsolate.get(this.session.settings) && cfgTaskIsolationEnabled.get(this.session.settings);
+			this.showStatus(
+				`Multitask: ${this.multitaskModeSuspended ? "suspended by vibe" : this.multitaskModeEnabled ? "on" : "off"} · Enter: ${this.planModeEnabled || this.planModePaused ? "planning (no background dispatch)" : this.multitaskModeEnabled && !this.multitaskModeSuspended ? "background request while running, steer while waiting" : "steer while running"} · /multitask steer · /queue · /multitask help · running subagents: ${this.#runningSubagentCount} · maxConcurrency: ${cfgTaskMaxConcurrency.get(this.session.settings)} · autoIsolate: ${autoIsolate ? "on" : "off"}`,
+			);
+			return false;
+		}
+		if (lower === "blocks" || lower.startsWith("blocks ")) {
+			const argText = raw.slice(6).trim();
+			if (!argText) {
+				this.showStatus("Usage: /multitask blocks <prompt>");
+				return false;
+			}
+			const compiled = this.session.compilePromptSemanticBlocks(argText);
+			this.showStatus(renderCompiledSemanticPrompt(compiled));
+			return false;
+		}
+		if (lower === "rsi" || lower.startsWith("rsi ")) {
+			const argText = raw.slice(3).trim();
+			if (!argText) {
+				this.showStatus("Usage: /multitask rsi <prompt>");
+				return false;
+			}
+			const rsiResult = this.session.runScalableRsi(argText, { proactiveGrounding: true });
+			this.showStatus(renderScalableRsiReport(rsiResult));
+			return false;
+		}
+		if (lower === "off") {
+			if (this.multitaskModeEnabled) {
+				await this.#exitMultitaskMode();
+			} else {
+				this.showStatus("Multitask mode is already off.");
+			}
+			return false;
+		}
+		if (raw && this.multitaskModeSuspended) {
+			this.showWarning("Exit vibe mode first.");
+			return false;
+		}
+		if (lower === "on") {
+			if (this.multitaskModeEnabled) {
+				this.showStatus("Multitask mode is already on.");
+				return false;
+			}
+			await this.#enterMultitaskMode();
+			return false;
+		}
+		if (lower === "fork" || lower.startsWith("fork ")) {
+			const work = raw.slice(4).trim() || "Continue executing the current task in the background.";
+			if (this.planModeEnabled || this.planModePaused) {
+				this.#warnPlanModeBlocks();
+				return false;
+			}
+			if (overlayAdmission(this.#baseMode(), "multitask") === "suspend") {
+				this.showWarning("Exit vibe mode first.");
+				return false;
+			}
+			if (!this.multitaskModeEnabled) {
+				await this.#enterMultitaskMode();
+				if (!this.multitaskModeEnabled) return false;
+			}
+			return await this.handleTanCommand(work, input?.images);
+		}
+		if (lower === "build" || lower.startsWith("build ")) {
+			if (overlayAdmission(this.#baseMode(), "multitask") === "suspend") {
+				this.showWarning("Exit vibe mode first.");
+				return false;
+			}
+			if (!cfgMultitaskEnabled.get(this.session.settings)) {
+				this.showWarning("Multitask mode is disabled. Enable it in settings (multitask.enabled).");
+				return false;
+			}
+			const candidates = [
+				this.planModePlanFilePath,
+				this.session.getPlanReferencePath(),
+				...(await this.#listLocalPlanFiles()),
+				"local://PLAN.md",
+			].filter((candidate): candidate is string => Boolean(candidate));
+			let planPath: string | undefined;
+			let planContent: string | null = null;
+			for (const candidate of new Set(candidates)) {
+				const content = await this.#readPlanFile(candidate);
+				if (content !== null && content.trim().length > 0) {
+					planPath = candidate;
+					planContent = content;
+					break;
+				}
+			}
+			if (!planPath || !planContent) {
+				this.showWarning("No plan file found to build in parallel.");
+				return false;
+			}
+			if (this.planModeEnabled) {
+				this.#hidePlanReview();
+				await this.#exitPlanMode({ silent: true, paused: false });
+			} else if (this.planModePaused) {
+				this.#disablePausedPlanMode();
+			}
+			if (!this.multitaskModeEnabled) {
+				await this.#enterMultitaskMode({ silent: true });
+			}
+			if (!this.multitaskModeEnabled) return false;
+			this.session.setPlanReferencePath(planPath);
+			this.session.markPlanReferenceSent();
+			const extraInstructions = raw.slice(5).trim();
+			const rendered = prompt.render(planModeApprovedPrompt, {
+				planFilePath: planPath,
+				planContent,
+				contextPreserved: true,
+				multitaskMode: true,
+			});
+			const finalPrompt = extraInstructions ? `${rendered}\n\n${extraInstructions}` : rendered;
+			this.showStatus("Multitask mode enabled. Building plan in parallel across subagents.");
+			if (this.session.isStreaming) {
+				await this.session.followUp(finalPrompt, input?.images, {
+					synthetic: true,
+				});
+			} else {
+				try {
+					await this.session.prompt(finalPrompt, {
+						synthetic: true,
+						images: input?.images?.length ? input.images : undefined,
+					});
+				} catch (error) {
+					if (!(error instanceof AgentBusyError)) throw error;
+					await this.session.followUp(finalPrompt, input?.images, {
+						synthetic: true,
+					});
+				}
+			}
+			return true;
+		}
+		if (!raw) {
+			if (this.multitaskModeEnabled) {
+				await this.#exitMultitaskMode();
+				return false;
+			}
+			await this.#enterMultitaskMode();
+			return false;
+		}
+		if (!this.multitaskModeEnabled) {
+			await this.#enterMultitaskMode();
+			if (!this.multitaskModeEnabled) return false;
+		}
+		let promptText = initialPrompt!;
+		const fileCommand = this.session.slashCommands?.find(cmd => cmd.name === "multitask" || cmd.name === "mt");
+		if (fileCommand) {
+			promptText = renderFileSlashCommand(fileCommand, raw);
+		}
+		if (isKnownSkillCommand(this, promptText)) {
+			await invokeSkillCommandFromText(this, promptText, "steer", {
+				images: input?.images,
+				propagateErrors: true,
+			});
+			return true;
+		}
+		if (this.session.isStreaming) {
+			const images = input?.images?.length ? input.images : undefined;
+			await this.withLocalSubmission(
+				promptText,
+				() =>
+					this.session.prompt(promptText, {
+						streamingBehavior: "steer",
+						images,
+					}),
+				{ imageCount: images?.length ?? 0 },
+			);
+			return true;
+		}
+		if (this.onInputCallback) {
+			this.onInputCallback(this.startPendingSubmission({ text: promptText, ...input }, { preserveDraft: true }));
+			return true;
+		}
+		return false;
+	}
+
+	async #enterPsiMode(options?: {
+		persistModeChange?: boolean;
+		allowSuspended?: boolean;
+		silent?: boolean;
+	}): Promise<void> {
+		if (overlayAdmission(this.#baseMode(), "psi") === "suspend" && !options?.allowSuspended) {
+			this.showWarning("Exit vibe mode first.");
+			return;
+		}
+		if (this.psiModeEnabled) {
+			return;
+		}
+		const inFlight = this.#psiModeEntry;
+		if (inFlight) {
+			await inFlight;
+			return;
+		}
+		if (!cfgPsiEnabled.get(this.session.settings)) {
+			this.showWarning("Psi mode is disabled. Enable it in settings (psi.enabled).");
+			return;
+		}
+
+		this.#captureModeToolBaseline();
+
+		const entry = (async () => {
+			using _hold = this.#holdModeChanges();
+			const prevPsiState = this.session.getPsiModeState();
+			this.psiModeEnabled = true;
+			this.psiModeSuspended = overlayAdmission(this.#baseMode(), "psi") === "suspend";
+			this.session.setPsiModeState({
+				enabled: !this.psiModeSuspended,
+				activeScenarioId: prevPsiState?.activeScenarioId,
+				lastQuery: prevPsiState?.lastQuery,
+				lastReport: prevPsiState?.lastReport,
+				autoGatherEvsi: cfgPsiAutoGatherEvsi.get(this.session.settings),
+			});
+			try {
+				await this.#applyComposedTools();
+			} catch (error) {
+				this.psiModeEnabled = false;
+				this.psiModeSuspended = false;
+				this.session.setPsiModeState(prevPsiState);
+				this.#releaseModeToolBaselineIfIdle();
+				throw error;
+			}
+			this.lastAssistantUsage = undefined;
+			if (this.session.isStreaming && !this.psiModeSuspended) {
+				await this.session.sendPsiModeContext({ deliverAs: "steer" });
+			}
+			this.#updatePsiModeStatus();
+			if (options?.persistModeChange !== false) {
+				this.sessionManager.appendModeSetPatch({
+					overlays: { psi: this.psiModeSuspended ? { suspendedBy: "vibe" } : {} },
+					baselineTools: this.#modeToolBaseline,
+				});
+			}
+			if (!options?.silent) {
+				this.showStatus("Ψ (Psi) foresight mode enabled. Probabilistic scenario & causal foresight active.");
+			}
+		})();
+		this.#psiModeEntry = entry;
+		try {
+			await entry;
+		} finally {
+			if (this.#psiModeEntry === entry) this.#psiModeEntry = undefined;
+		}
+	}
+
+	async #exitPsiMode(options?: { silent?: boolean }): Promise<void> {
+		if (!this.psiModeEnabled) {
+			return;
+		}
+		using _hold = this.#holdModeChanges();
+		this.#hidePsiScenarioOverlay();
+		const suspended = this.psiModeSuspended;
+		this.psiModeEnabled = false;
+		this.psiModeSuspended = false;
+		try {
+			await this.#applyComposedTools();
+		} catch (error) {
+			this.psiModeEnabled = true;
+			this.psiModeSuspended = suspended;
+			throw error;
+		}
+		this.session.setPsiModeState(undefined);
+		this.lastAssistantUsage = undefined;
+		this.#updatePsiModeStatus();
+		this.sessionManager.appendModeSetPatch({
+			overlays: { psi: null },
+			baselineTools: this.#modeToolBaseline ?? null,
+		});
+		if (!options?.silent) {
+			this.showStatus("Ψ (Psi) foresight mode disabled.");
+		}
+	}
+
+	#hidePsiScenarioOverlay(): void {
+		this.#psiOverlayHandle?.hide();
+		this.#psiOverlayHandle = undefined;
+		this.#psiOverlay = undefined;
+	}
+
+	async openPsiScenarioOverlay(report?: PsiForesightReport): Promise<void> {
+		const targetReport = report ?? this.session.getPsiModeState()?.lastReport;
+		if (!targetReport) {
+			this.showStatus("No Ψ scenario yet. Run /psi simulate <scenario> first.");
+			return;
+		}
+		this.#hidePsiScenarioOverlay();
+		const overlay = new PsiScenarioOverlay(targetReport, {
+			onUpdateBeliefs: (updatedReport, updates, interventions) =>
+				this.session.updatePsiScenario(updates, interventions, updatedReport),
+			onGather: r => {
+				this.#hidePsiScenarioOverlay();
+				void this.#gatherPsiGroundingProbes(r);
+			},
+			onCommit: r => {
+				this.#hidePsiScenarioOverlay();
+				void this.#commitPsiScenarioPlan(r);
+			},
+			onClose: () => {
+				this.#hidePsiScenarioOverlay();
+				this.ui.setFocus(this.editor);
+				this.ui.requestRender();
+			},
+			onRequestRender: () => this.ui.requestRender(),
+		});
+		this.#psiOverlay = overlay;
+		this.#psiOverlayHandle = this.ui.showOverlay(overlay, {
+			anchor: "center",
+			width: "92%",
+			maxHeight: "90%",
+			margin: 1,
+		});
+		this.ui.setFocus(overlay);
+		this.ui.requestRender();
+	}
+
+	async #gatherPsiGroundingProbes(
+		report: PsiForesightReport,
+		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+	): Promise<boolean> {
+		const probes = report.groundingProbes;
+		if (probes.length === 0) {
+			this.showStatus("Ψ grounding: every parameter and duration of this scenario already has a source.");
+			return false;
+		}
+		const probeList = probes.map(p => `- [${p.recommendedAgent}] ${p.target}: ${p.claimText}`).join("\n");
+		const gatherPrompt = `Execute parallel read-only grounding probes for Ψ scenario "${report.queryText}" (${report.scenarioId}). For each, return the value with source URI, locator and verbatim excerpt, or report that no source was found:\n${probeList}`;
+		this.showStatus(`Ψ grounding: dispatching ${probes.length} probe(s) for unsourced parameters.`);
+		if (this.session.isStreaming) {
+			await this.session.followUp(gatherPrompt, input?.images, { synthetic: true });
+		} else if (this.onInputCallback) {
+			this.onInputCallback(this.startPendingSubmission({ text: gatherPrompt, ...input }, { preserveDraft: true }));
+		} else {
+			await this.session.prompt(gatherPrompt, {
+				synthetic: true,
+				images: input?.images?.length ? input.images : undefined,
+			});
+		}
+		return true;
+	}
+
+	async #commitPsiScenarioPlan(
+		report: PsiForesightReport,
+		extraInstructions?: string,
+		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+	): Promise<boolean> {
+		if (overlayAdmission(this.#baseMode(), "psi") === "suspend") {
+			this.showWarning("Exit vibe mode first.");
+			return false;
+		}
+		const compiled = compilePsiScenarioPlan(report);
+		const scenarioUri = "local://PSI_SCENARIO.md";
+		const resolvedScenarioPath = this.#resolvePlanFilePath(scenarioUri);
+		await fs.mkdir(path.dirname(resolvedScenarioPath), { recursive: true });
+		await fs.writeFile(resolvedScenarioPath, compiled.markdownPlan, "utf8");
+		if (this.planModeEnabled) {
+			this.#hidePlanReview();
+			await this.#exitPlanMode({ silent: true, paused: false });
+		} else if (this.planModePaused) {
+			this.#disablePausedPlanMode();
+		}
+		if (!this.multitaskModeEnabled) {
+			await this.#enterMultitaskMode({ silent: true });
+		}
+		if (!this.multitaskModeEnabled) return false;
+		this.session.setPlanReferencePath(scenarioUri);
+		this.session.markPlanReferenceSent();
+		const rendered = prompt.render(planModeApprovedPrompt, {
+			planFilePath: scenarioUri,
+			planContent: compiled.markdownPlan,
+			contextPreserved: true,
+			multitaskMode: true,
+		});
+		const finalPrompt = extraInstructions ? `${rendered}\n\n${extraInstructions}` : rendered;
+		this.showStatus(
+			`Ψ scenario plan (${report.status}${report.decision?.best ? `, best action: ${report.decision.best}` : ""}) committed to ${scenarioUri}. Executing in parallel across subagents (Multitask).`,
+		);
+		if (this.session.isStreaming) {
+			await this.session.followUp(finalPrompt, input?.images, { synthetic: true });
+		} else {
+			try {
+				await this.session.prompt(finalPrompt, {
+					synthetic: true,
+					images: input?.images?.length ? input.images : undefined,
+				});
+			} catch (error) {
+				if (!(error instanceof AgentBusyError)) throw error;
+				await this.session.followUp(finalPrompt, input?.images, { synthetic: true });
+			}
+		}
+		return true;
+	}
+
+	async handlePsiModeCommand(
+		initialPrompt?: string,
+		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
+	): Promise<boolean> {
+		const raw = initialPrompt?.trim() ?? "";
+		const lower = raw.toLowerCase();
+		if (lower === "status") {
+			const state = this.session.getPsiModeState();
+			const lastReport = state?.lastReport;
+			const scenarioSummary = lastReport
+				? ` · scenario: ${lastReport.scenarioId} · ${describePsiOutcome(lastReport)}${lastReport.decision ? ` · best action: ${lastReport.decision.best ?? "none"}` : ""}`
+				: "";
+			this.showStatus(
+				`Psi mode: ${this.psiModeSuspended ? "suspended by vibe" : this.psiModeEnabled ? "on" : "off"} · rollouts: ${cfgPsiRollouts.get(this.session.settings)} · autoGatherEvsi: ${cfgPsiAutoGatherEvsi.get(this.session.settings) ? "on" : "off"}${scenarioSummary}`,
+			);
+			return false;
+		}
+		if (lower === "off") {
+			if (this.psiModeEnabled) {
+				await this.#exitPsiMode();
+			} else {
+				this.showStatus("Ψ (Psi) foresight mode is already off.");
+			}
+			return false;
+		}
+		if (raw && this.psiModeSuspended) {
+			this.showWarning("Exit vibe mode first.");
+			return false;
+		}
+		if (lower === "on") {
+			if (this.psiModeEnabled) {
+				this.showStatus("Ψ (Psi) foresight mode is already on.");
+				return false;
+			}
+			await this.#enterPsiMode();
+			return false;
+		}
+		if (lower === "simulate" || lower.startsWith("simulate ")) {
+			const query = raw.slice(8).trim();
+			if (!query) {
+				this.showStatus(
+					"Usage: /psi simulate <scenario clauses, e.g. 'step A p=0.9 source=URL tag=O -> step B ...'>",
+				);
+				return false;
+			}
+			if (!this.psiModeEnabled) {
+				await this.#enterPsiMode({ silent: true });
+				if (!this.psiModeEnabled) return false;
+			}
+			const report = await this.session.simulatePsiScenario(query);
+			this.showStatus(renderPsiForesightReportTerminal(report));
+			await this.openPsiScenarioOverlay(report);
+			return false;
+		}
+		if (lower === "whatif" || lower.startsWith("whatif ")) {
+			const argText = raw.slice(6).trim();
+			if (!argText) {
+				this.showStatus("Usage: /psi whatif <do(nodeId=0|1) | nodeId=0|1>");
+				return false;
+			}
+			if (!this.psiModeEnabled) {
+				await this.#enterPsiMode({ silent: true });
+				if (!this.psiModeEnabled) return false;
+			}
+			const doMatch =
+				/^do\(\s*([^=\s)]+)\s*=\s*([01])\s*\)$/i.exec(argText) ?? /^([^=\s()]+)\s*(?:=\s*([01]))?$/.exec(argText);
+			if (!doMatch) {
+				this.showStatus("Usage: /psi whatif <do(nodeId=0|1) | nodeId=0|1>");
+				return false;
+			}
+			const lastReport = this.session.getPsiModeState()?.lastReport;
+			if (!lastReport) {
+				this.showStatus("No Ψ scenario yet. Run /psi simulate <scenario> first.");
+				return false;
+			}
+			const nodeId = doMatch[1]!;
+			const doValue: 0 | 1 = doMatch[2] === "0" ? 0 : 1;
+			const interventions: PsiInterventionSpec[] = [
+				...lastReport.scenario.interventions
+					.filter(iv => iv.node !== nodeId)
+					.map(iv => ({ nodeId: iv.node, doValue: iv.value })),
+				{ nodeId, doValue },
+			];
+			const updated = await this.session.updatePsiScenario([], interventions);
+			this.#psiOverlay?.setReport(updated);
+			this.showStatus(renderPsiForesightReportTerminal(updated));
+			return false;
+		}
+		if (lower === "hypothesize" || lower.startsWith("hypothesize ")) {
+			const argText = raw.slice(11).trim();
+			if (!argText) {
+				this.showStatus(
+					"Usage: /psi hypothesize <nodeId=0|1 | nodeId=clear | nodeId=<probability> source=<uri> tag=O|C|D>",
+				);
+				return false;
+			}
+			if (!this.psiModeEnabled) {
+				await this.#enterPsiMode({ silent: true });
+				if (!this.psiModeEnabled) return false;
+			}
+			if (!this.session.getPsiModeState()?.lastReport) {
+				this.showStatus("No Ψ scenario yet. Run /psi simulate <scenario> first.");
+				return false;
+			}
+			const hypo = /^([^=\s]+)\s*=\s*(\S+)(.*)$/.exec(argText);
+			if (!hypo) {
+				this.showStatus(
+					"Usage: /psi hypothesize <nodeId=0|1 | nodeId=clear | nodeId=<probability> source=<uri> tag=O|C|D>",
+				);
+				return false;
+			}
+			const nodeId = hypo[1]!;
+			const valRaw = hypo[2]!.toLowerCase();
+			let updateSpec: PsiEvidenceUpdateSpec;
+			if (valRaw === "off" || valRaw === "false" || valRaw === "0") {
+				updateSpec = { nodeId, updateKind: "hard_observation", observedState: 0 };
+			} else if (valRaw === "on" || valRaw === "true" || valRaw === "1") {
+				updateSpec = { nodeId, updateKind: "hard_observation", observedState: 1 };
+			} else if (valRaw === "clear" || valRaw === "retract") {
+				updateSpec = { nodeId, updateKind: "retract" };
+			} else {
+				const prob = Number(valRaw);
+				if (!(prob >= 0 && prob <= 1)) {
+					this.showStatus(`Ψ hypothesize: "${hypo[2]}" is not a probability in [0, 1].`);
+					return false;
+				}
+				const source = /\bsource\s*=\s*(\S+)/i.exec(hypo[3]!)?.[1];
+				const tag = /\btag\s*=\s*([OCD])\b/i.exec(hypo[3]!)?.[1]?.toUpperCase();
+				updateSpec = {
+					nodeId,
+					updateKind: "jeffrey_soft_evidence",
+					targetMarginal: prob,
+					...(source ? { source } : {}),
+					...(tag ? { tag } : {}),
+				};
+			}
+			const updated = await this.session.updatePsiScenario([updateSpec]);
+			this.#psiOverlay?.setReport(updated);
+			this.showStatus(renderPsiForesightReportTerminal(updated));
+			return false;
+		}
+		if (lower === "gather" || lower.startsWith("gather ")) {
+			const query = raw.slice(6).trim();
+			if (!this.psiModeEnabled) {
+				await this.#enterPsiMode({ silent: true });
+				if (!this.psiModeEnabled) return false;
+			}
+			const report =
+				query.length > 0
+					? await this.session.simulatePsiScenario(query)
+					: this.session.getPsiModeState()?.lastReport;
+			if (!report) {
+				this.showStatus("No Ψ scenario yet. Run /psi gather <scenario> or /psi simulate <scenario> first.");
+				return false;
+			}
+			return await this.#gatherPsiGroundingProbes(report, input);
+		}
+		if (lower === "paths" || lower.startsWith("paths ")) {
+			const query = raw.slice(5).trim();
+			if (!this.psiModeEnabled) {
+				await this.#enterPsiMode({ silent: true });
+				if (!this.psiModeEnabled) return false;
+			}
+			const report =
+				query.length > 0
+					? await this.session.simulatePsiScenario(query)
+					: this.session.getPsiModeState()?.lastReport;
+			if (!report) {
+				this.showStatus("No Ψ scenario yet. Run /psi paths <scenario> or /psi simulate <scenario> first.");
+				return false;
+			}
+			this.showStatus(renderPsiForesightReportTerminal(report));
+			return false;
+		}
+		if (lower === "commit" || lower.startsWith("commit ")) {
+			const extraInstructions = raw.slice(6).trim();
+			if (!this.psiModeEnabled) {
+				await this.#enterPsiMode({ silent: true });
+				if (!this.psiModeEnabled) return false;
+			}
+			const report = this.session.getPsiModeState()?.lastReport;
+			if (!report) {
+				this.showStatus("No Ψ scenario yet. Run /psi simulate <scenario> first.");
+				return false;
+			}
+			return await this.#commitPsiScenarioPlan(report, extraInstructions || undefined, input);
+		}
+		if (lower === "benchmark" || lower.startsWith("benchmark ")) {
+			const benchReport = runPsiRealWorldBenchmarkSuite();
+			this.showStatus(renderPsiBenchmarkReportTerminal(benchReport));
+			return false;
+		}
+		if (!raw) {
+			if (this.psiModeEnabled) {
+				await this.#exitPsiMode();
+				return false;
+			}
+			await this.#enterPsiMode();
+			return false;
+		}
+		if (!this.psiModeEnabled) {
+			await this.#enterPsiMode();
+			if (!this.psiModeEnabled) return false;
+		}
+		await this.session.simulatePsiScenario(raw);
+		let promptText = initialPrompt!;
+		const fileCommand = this.session.slashCommands?.find(cmd => cmd.name === "psi" || cmd.name === "foresight");
+		if (fileCommand) {
+			promptText = renderFileSlashCommand(fileCommand, raw);
+		}
+		if (isKnownSkillCommand(this, promptText)) {
+			await invokeSkillCommandFromText(this, promptText, "steer", {
+				images: input?.images,
+				propagateErrors: true,
+			});
+			return true;
+		}
+		if (this.session.isStreaming) {
+			const images = input?.images?.length ? input.images : undefined;
+			await this.withLocalSubmission(
+				promptText,
+				() =>
+					this.session.prompt(promptText, {
+						streamingBehavior: "steer",
+						images,
+					}),
+				{ imageCount: images?.length ?? 0 },
+			);
+			return true;
+		}
+		if (this.onInputCallback) {
+			this.onInputCallback(this.startPendingSubmission({ text: promptText, ...input }, { preserveDraft: true }));
+			return true;
+		}
+		return false;
 	}
 
 	async #handleGoalBudgetCommand(rawBudget: string): Promise<void> {
@@ -7371,14 +8623,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		rest?: string,
 		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
 	): Promise<boolean> {
-		if (this.planModeEnabled || this.planModePaused) {
-			this.#warnPlanModeBlocks();
-			return false;
-		}
-		if (this.vibeModeEnabled) {
-			this.showWarning("Exit vibe mode first.");
-			return false;
-		}
 		if (!cfgGoalEnabled.get(this.session.settings)) {
 			this.showWarning("Goal mode is disabled. Enable it in settings (goal.enabled).");
 			return false;
@@ -7402,6 +8646,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			await this.#openGoalMenu("paused");
 			return false;
 		}
+		if (this.#warnGoalBaseConflict()) return false;
 		if (subRest) return await this.#startGoalFromObjective(subRest, input);
 		const objective = (
 			await this.showHookEditor("Goal objective", undefined, undefined, {
@@ -7416,14 +8661,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
 	): Promise<boolean> {
 		try {
-			if (this.planModeEnabled || this.planModePaused) {
-				this.#warnPlanModeBlocks();
-				return false;
-			}
-			if (this.vibeModeEnabled) {
-				this.showWarning("Exit vibe mode first.");
-				return false;
-			}
+			if (this.#warnGoalBaseConflict()) return false;
 			if (!cfgGoalEnabled.get(this.session.settings)) {
 				this.showWarning("Goal mode is disabled. Enable it in settings (goal.enabled).");
 				return false;
@@ -7437,15 +8675,10 @@ export class InteractiveMode implements InteractiveModeContext {
 				return false;
 			}
 
-			// Expose the goal tool for the interview so the agent can finish by
-			// calling `goal create`. Record the pre-interview toolset first: the
-			// tool-driven create flips goalModeEnabled via `goal_updated`, and the
-			// eventual goal exit restores this set (dropping the goal tool again).
-			const enabledTools = this.session.getEnabledToolNames();
-			this.#goalModePreviousTools = enabledTools.filter(name => name !== "goal");
-			if (!enabledTools.includes("goal")) {
-				await this.session.setActiveToolsByName([...enabledTools, "goal"]);
-			}
+			// The interview requests the goal tool without taking ownership of other overlays.
+			this.#captureModeToolBaseline();
+			this.#goalToolRequested = true;
+			await this.#applyComposedTools();
 			this.#guidedGoalInterviewActive = true;
 
 			// The interview is a normal conversation: the kickoff rides in as a
@@ -7469,6 +8702,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			return true;
 		} catch (error) {
 			this.#guidedGoalInterviewActive = false;
+			if (!this.goalModeEnabled && !this.goalModePaused && this.#goalToolRequested) {
+				this.#goalToolRequested = false;
+				await this.#applyComposedTools().catch((releaseError: unknown) =>
+					logger.warn("Failed to release the goal tool after guided goal failed", { error: String(releaseError) }),
+				);
+			}
 			this.showError(error instanceof Error ? error.message : String(error));
 			return false;
 		}
@@ -7484,6 +8723,9 @@ export class InteractiveMode implements InteractiveModeContext {
 				return await this.#handleGoalSetSubcommand(rest, input);
 			case "show":
 				this.#showGoalDetails();
+				return false;
+			case "checks":
+				await this.#handleGoalChecks(rest);
 				return false;
 			case "pause":
 				await this.#pauseGoalAction();
@@ -7517,14 +8759,23 @@ export class InteractiveMode implements InteractiveModeContext {
 		const title = state === "active" ? `Goal: ${summary} (${goal.status})` : `Goal paused: ${summary}`;
 		const items =
 			state === "active"
-				? ["Show details", "Adjust budget…", "Pause", "Drop"]
-				: ["Resume", "Show details", "Adjust budget…", "Drop"];
+				? ["Show details", "Acceptance checks…", "Adjust budget…", "Pause", "Drop"]
+				: ["Resume", "Show details", "Acceptance checks…", "Adjust budget…", "Drop"];
 		const choice = await this.showHookSelector(title, items);
 		if (!choice) return;
 		switch (choice) {
 			case "Show details":
 				this.#showGoalDetails();
 				return;
+			case "Acceptance checks…": {
+				const action = await this.showHookSelector("Acceptance checks", ["Show", "Edit", "Clear", "Refreeze"]);
+				if (action)
+					await this.#handleGoalChecks(
+						({ Show: "", Edit: "set", Clear: "clear", Refreeze: "refreeze" } as Record<string, string>)[action] ??
+							"",
+					);
+				return;
+			}
 			case "Adjust budget…":
 				await this.#promptGoalBudgetEdit();
 				return;
@@ -7557,8 +8808,70 @@ export class InteractiveMode implements InteractiveModeContext {
 			`Status: ${goal.status}${state?.enabled ? "" : " (paused)"}`,
 			`Tokens: ${budgetLine}`,
 			`Time spent: ${formatCoarseDuration(goal.timeUsedSeconds * 1000)}`,
+			...goalAcceptanceLines(goal, this.sessionManager.getCwd()),
 		];
 		this.showStatus(lines.join("\n"));
+	}
+
+	async #handleGoalChecks(input: string): Promise<void> {
+		const goal = this.session.getGoalModeState()?.goal;
+		if (!goal || goal.status === "complete" || goal.status === "dropped") {
+			this.showWarning("No active or paused goal.");
+			return;
+		}
+		const match = /^(\S+)(?:\s+([\s\S]*))?$/.exec(input.trim());
+		const action = match?.[1]?.toLowerCase() ?? "";
+		const argument = match?.[2]?.trim() ?? "";
+		try {
+			switch (action) {
+				case "":
+					this.showStatus(goalAcceptanceLines(goal, this.sessionManager.getCwd()).join("\n"));
+					return;
+				case "set": {
+					const value = await this.showHookEditor(
+						"Acceptance checks (one command per line; empty to cancel)",
+						goal.acceptance?.checks.join("\n") ?? "",
+						undefined,
+						{ promptStyle: true },
+					);
+					if (!value?.trim()) return;
+					await this.session.goalRuntime.setAcceptanceChecks(
+						value
+							.split(/\r?\n/)
+							.map(line => line.trim())
+							.filter(Boolean),
+						"user",
+					);
+					break;
+				}
+				case "add":
+					if (!argument) throw new Error("Usage: /goal checks add <command>");
+					await this.session.goalRuntime.setAcceptanceChecks(
+						[...(goal.acceptance?.checks ?? []), argument],
+						"user",
+					);
+					break;
+				case "clear":
+					if (
+						!(await this.showHookConfirm(
+							"Clear acceptance checks?",
+							"This removes the frozen acceptance checks.",
+						))
+					)
+						return;
+					await this.session.goalRuntime.clearAcceptanceChecks();
+					break;
+				case "refreeze":
+					await this.session.goalRuntime.refreezeAcceptance();
+					break;
+				default:
+					throw new Error("Usage: /goal checks [set|add <command>|clear|refreeze]");
+			}
+			const updated = this.session.getGoalModeState()?.goal;
+			if (updated) this.showStatus(goalAcceptanceLines(updated, this.sessionManager.getCwd()).join("\n"));
+		} catch (error) {
+			this.showError(error instanceof Error ? error.message : String(error));
+		}
 	}
 
 	async #promptGoalBudgetEdit(): Promise<void> {
@@ -7589,12 +8902,13 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		await this.#enterGoalMode({ resume: true, silent: true });
+		if (!this.goalModeEnabled) return;
 		this.showStatus("Goal mode resumed.");
 		this.#scheduleGoalContinuation();
 	}
 
 	async #confirmAndDropGoal(): Promise<void> {
-		if (!this.goalModeEnabled && !this.#getPausedGoalState()) {
+		if (!this.goalModeEnabled && !this.goalModeSuspended && !this.#getPausedGoalState()) {
 			this.showWarning("No goal to drop.");
 			return;
 		}
@@ -7625,6 +8939,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
 	): Promise<boolean> {
 		await this.#enterGoalMode({ objective, silent: true });
+		if (!this.goalModeEnabled) return false;
 		this.#resetGoalContinuationSuppression();
 		if (this.session.isStreaming) {
 			const images = input?.images?.length ? input.images : undefined;
@@ -7681,6 +8996,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		rest: string,
 		input?: Pick<SubmittedUserInput, "images" | "imageLinks">,
 	): Promise<boolean> {
+		if (this.#warnGoalBaseConflict()) return false;
 		if (!this.goalModeEnabled && this.#getPausedGoalState()) {
 			this.showWarning("Resume the current goal first, or drop it before setting a new objective.");
 			return false;
@@ -7810,7 +9126,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const planState = this.session.getPlanModeState();
 		if (planState?.enabled && planState.planFilePath !== planFilePath) {
 			this.session.setPlanModeState({ ...planState, planFilePath });
-			this.sessionManager.appendModeChange("plan", { planFilePath });
+			this.sessionManager.appendModeSetPatch({ base: { id: "plan", paused: false, planFilePath } });
 			// Reported only once committed: the next planning turn reads this state.
 			this.#notifyModeChanged();
 		}
@@ -7822,9 +9138,15 @@ export class InteractiveMode implements InteractiveModeContext {
 			{ id: "execute", label: "Approve and execute", disabled: false },
 			{ id: "compact", label: "Approve and compact context", disabled: false },
 			{ id: "keep", label: keepContextLabel, disabled: keepContextDisabled },
+			{
+				id: "parallel",
+				label: "Approve and build in parallel (Multitask)",
+				disabled: !cfgMultitaskEnabled.get(this.session.settings),
+			},
 			{ id: "refine", label: "Refine plan", disabled: false },
 			{ id: "save", label: PLAN_SAVE_AND_QUIT_OPTION, disabled: false },
 		];
+		const disabledReviewIndices = reviewOptions.flatMap((option, index) => (option.disabled ? [index] : []));
 
 		// Model-tier slider: let the operator pick which configured role model
 		// (smol/default/slow/…) executes the approved plan. The slider always starts
@@ -7900,6 +9222,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// leave it up (compaction runs behind it), and it only fires once every
 		// extension has been handed `plan_review_requested`.
 		const requestDelivered = Promise.withResolvers<void>();
+		let overlayImages: ImageContent[] | undefined;
 		const choicePromise = this.showPlanReview(
 			planContent,
 			"Plan mode - next step",
@@ -7914,12 +9237,20 @@ export class InteractiveMode implements InteractiveModeContext {
 				onFeedbackChange: value => {
 					feedback = value;
 				},
+				onResult: result => {
+					overlayImages = result.images;
+				},
 				annotationState: this.#planReviewAnnotationState.get(annotationStateKey),
 				onAnnotationStateChange: state => {
 					if (state.annotations.length > 0) this.#planReviewAnnotationState.set(annotationStateKey, state);
 					else this.#planReviewAnnotationState.delete(annotationStateKey);
 				},
-				disabledIndices: keepContextDisabled ? [PLAN_KEEP_CONTEXT_OPTION_INDEX] : undefined,
+				disabledIndices:
+					disabledReviewIndices.length > 0
+						? disabledReviewIndices
+						: keepContextDisabled
+							? [PLAN_KEEP_CONTEXT_OPTION_INDEX]
+							: undefined,
 				onClose: closedWith => {
 					if (!extensionRunner) return;
 					const resolved = {
@@ -7971,7 +9302,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 
-		if (choice === "Approve and execute" || choice === "Approve and compact context" || choice === keepContextLabel) {
+		if (
+			choice === "Approve and execute" ||
+			choice === "Approve and build in parallel (Multitask)" ||
+			choice === "Approve and compact context" ||
+			choice === keepContextLabel
+		) {
 			try {
 				// Prefer in-overlay edits (already in memory) over a disk re-read. The
 				// overlay mirrors edits as they happen, and approval awaits one final
@@ -8013,11 +9349,13 @@ export class InteractiveMode implements InteractiveModeContext {
 						: -1;
 				const executionModel =
 					slider && cycle && selectedTierIndex !== restoredIndex ? cycle.models[selectedTierIndex] : undefined;
+				const isParallelApprove = choice === "Approve and build in parallel (Multitask)";
 				const executionDispatched = await this.#approvePlan(latestPlanContent, {
 					planFilePath,
 					title: details.title,
-					preserveContext: choice !== "Approve and execute",
+					preserveContext: choice !== "Approve and execute" && !isParallelApprove,
 					compactBeforeExecute: choice === "Approve and compact context",
+					enableMultitask: isParallelApprove,
 					executionModel,
 					reviewOwner: pending,
 				});
@@ -8032,15 +9370,41 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 
 		if (choice === "Refine plan") {
-			const refinement = remote?.choice === "refine" ? (remote.feedback ?? "") : feedback;
+			closePlanReview();
+			let refinement = remote?.choice === "refine" ? (remote.feedback ?? "") : feedback;
+			let refinementImages = remote?.choice === "refine" ? undefined : overlayImages;
 			try {
-				if (refinement.trim()) {
+				if (!remote && !refinement.trim() && this.isInitialized) {
+					const prefillMarkers = refinementImages?.length
+						? refinementImages.map((_, idx) => `[Image #${idx + 1}]`).join(" ")
+						: undefined;
+					const promptResult = await this.showHookEditorWithImages(
+						"Refine plan",
+						prefillMarkers !== undefined ? { text: prefillMarkers, images: refinementImages } : undefined,
+						undefined,
+						{ promptStyle: true, acceptImages: true },
+					);
+					if (promptResult !== undefined) {
+						refinement = promptResult.text;
+						refinementImages = promptResult.images;
+					}
+				} else if (!remote && !refinement.trim() && refinementImages?.length) {
+					refinement = refinementImages.map((_, idx) => `[Image #${idx + 1}]`).join(" ");
+				}
+				if (refinement.trim() || refinementImages?.length) {
 					if (this.onInputCallback) {
-						const input = this.startPendingSubmission({ text: refinement });
+						const input = this.startPendingSubmission({
+							text: refinement,
+							...(refinementImages?.length ? { images: refinementImages } : {}),
+						});
 						this.#planReviewAnnotationStateBySubmission.set(input, annotationStateKey);
 						this.onInputCallback(input);
 					} else {
-						await this.session.prompt(refinement);
+						if (refinementImages?.length) {
+							await this.session.prompt(refinement, { images: refinementImages });
+						} else {
+							await this.session.prompt(refinement);
+						}
 						this.#planReviewAnnotationState.delete(annotationStateKey);
 					}
 				} else {
@@ -8049,7 +9413,6 @@ export class InteractiveMode implements InteractiveModeContext {
 			} catch (error) {
 				this.showError(`Failed to refine plan: ${error instanceof Error ? error.message : String(error)}`);
 			}
-			closePlanReview();
 			return;
 		}
 		closePlanReview();
@@ -8573,9 +9936,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		nextEditor.viewportRowsProvider = () => this.ui.terminal.rows;
 		nextEditor.magicKeywordsEnabled = () => cfgMagicKeywordsEnabled.get(this.settings);
 		nextEditor.placeholder = () => this.#composerHint();
-		nextEditor.predictions = () => this.#eventController.composerPrediction.choices;
-		nextEditor.onPredictionAccepted = index => this.#eventController.composerPrediction.accepted(index);
-		nextEditor.onPredictionShown = () => this.#eventController.composerPrediction.shown();
+		nextEditor.predictions = () => {
+			const translateGhost = getPendingTranslateGhostSuggestion();
+			return translateGhost ? [translateGhost] : this.#eventController.composerPrediction.choices;
+		};
+		nextEditor.onPredictionAccepted = index => {
+			if (!getPendingTranslateGhostSuggestion()) this.#eventController.composerPrediction.accepted(index);
+		};
+		nextEditor.onPredictionShown = () => {
+			if (!getPendingTranslateGhostSuggestion()) this.#eventController.composerPrediction.shown();
+		};
 		nextEditor.composerState = () => this.#composerNativeState();
 		nextEditor.onToggleDictation = () => void this.#toggleComposerDictation();
 		nextEditor.attachmentChips = previousEditor.attachmentChips;
@@ -9993,9 +11363,18 @@ export class InteractiveMode implements InteractiveModeContext {
 		title: string,
 		prefill?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
-		editorOptions?: { promptStyle?: boolean },
+		editorOptions?: { promptStyle?: boolean; acceptImages?: boolean; question?: string },
 	): Promise<string | undefined> {
 		return this.#extensionUiController.showHookEditor(title, prefill, dialogOptions, editorOptions);
+	}
+
+	showHookEditorWithImages(
+		title: string,
+		prefill?: AskDialogPromptValue,
+		dialogOptions?: ExtensionUIDialogOptions,
+		editorOptions?: { promptStyle?: boolean; acceptImages?: boolean; question?: string },
+	): Promise<AskDialogPromptValue | undefined> {
+		return this.#extensionUiController.showHookEditorWithImages(title, prefill, dialogOptions, editorOptions);
 	}
 
 	hideHookEditor(): void {

@@ -284,7 +284,7 @@ Runtime x64 candidate order also includes the unsuffixed default filename after 
    - x64 looks for `modern` and `baseline` files;
    - non-x64 looks for one default file.
 3. **Validate availability**: at least one expected file must exist in `packages/natives/native`.
-4. **Validate release and generate frames + manifest**: every available addon must contain the current version stamp or legacy version sentinel. Compress each addon into its own in-memory `native/<addon>.node.zst` zstd frame (level 19, variants in parallel) and build an in-memory `native/embedded-addon.js` replacement with package version, filenames, decompressed sizes, and frame paths.
+4. **Validate release and generate frames + manifest**: every available addon must contain the current version stamp or legacy version sentinel. Compress each addon into its own in-memory `native/<addon>.node.zst` zstd frame (level 19, variants in parallel). Hash those same decompressed bytes once at build time and put `<addon>.<sha256>.node` in the manifest as the extraction filename, alongside package version, decompressed size, and frame path. Reusing a package version does not reuse a different native generation's runtime cache path.
 5. **Runtime extraction ready** for compiled mode.
 
 The frames are a pure function of the addon bytes: no container, file names, or timestamps. A release whose addon only changes its version stamp therefore embeds nearly identical bytes, so consecutive binaries differ only where the addon did. Do not reintroduce tar/gzip or per-build metadata into the embedded data.
@@ -308,13 +308,9 @@ Typical local loop:
 In compiled mode (`PI_COMPILED`, Bun embedded URL markers, or populated embedded manifest):
 
 1. Loader computes versioned cache dir: `<getNativesDir()>/<packageVersion>`. The root is `PI_NATIVES_DIR` first (trimmed, `~`-expanded, and normalized; empty or relative values are ignored), then `$XDG_DATA_HOME/omp/natives` when `$XDG_DATA_HOME/omp` already exists, otherwise `~/.omp/natives`.
-2. If the embedded manifest matches platform+version and has a selectable file, loader decompresses all missing or wrong-sized manifest files from their embedded `<addon>.node.zst` frames into that versioned directory.
-3. Runtime candidate order includes:
-   - extracted versioned cache path, if available,
-   - versioned cache dir,
-   - legacy compiled-binary dir (`%LOCALAPPDATA%/omp` on Windows, `~/.local/bin` elsewhere),
-   - package/executable directories.
-4. The first successfully loaded addon that passes release validation (including legacy identity/compatibility rules) is returned.
+2. If the embedded manifest matches platform+version, loader selects its content-addressed cache paths and lazily decompresses a missing or wrong-sized payload immediately before attempting to load it. A warm start checks metadata and refreshes activity without hashing or reading addon bytes.
+3. With an embedded manifest, candidates are restricted to that binary's payloads (modern x64, then embedded baseline; baseline-only when selected). Extraction/load failure never falls back to a different same-version legacy or neighboring addon. Manifest-less compiled binaries retain their legacy candidate order.
+4. Before attempting a selectable embedded payload, reclaim inactive hashed files and abandoned extraction directories from other builds after the ten-minute grace period, even if native loading subsequently fails. Current manifest variants, recent generations, and unrecognized/legacy entries stay; Windows locks and permission errors defer cleanup. The first successfully loaded addon that passes release validation (including legacy identity/compatibility rules) is returned. Other release directories retain the existing post-load stale-version policy.
 
 This is why packaging + runtime loader expectations must align: filenames, platform tags, CPU variants, and embedded manifest version must match what `native/loader-state.js` probes.
 

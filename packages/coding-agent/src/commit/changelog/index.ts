@@ -3,6 +3,7 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Api, ApiKey, Model } from "@oh-my-pi/pi-ai";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { logger } from "@oh-my-pi/pi-utils";
+import type { AuxiliaryCompletionPolicy } from "../../auto-thinking/completion";
 import { CHANGELOG_CATEGORIES } from "../../commit/types";
 import { renderStat } from "../utils";
 import { detectChangelogBoundaries } from "./detect";
@@ -18,6 +19,8 @@ export interface ChangelogFlowInput {
 	model: Model<Api>;
 	apiKey: ApiKey;
 	thinkingLevel?: ThinkingLevel;
+	/** Model policy the changelog requests are admitted under. */
+	policy: AuxiliaryCompletionPolicy;
 	stagedFiles: string[];
 	dryRun: boolean;
 	maxDiffChars?: number;
@@ -43,6 +46,7 @@ export async function runChangelogFlow({
 	model,
 	apiKey,
 	thinkingLevel,
+	policy,
 	stagedFiles,
 	dryRun,
 	maxDiffChars,
@@ -77,6 +81,7 @@ export async function runChangelogFlow({
 			apiKey,
 			sessionId,
 			thinkingLevel,
+			policy,
 			changelogPath: boundary.changelogPath,
 			isPackageChangelog,
 			existingEntries: existingEntries || undefined,

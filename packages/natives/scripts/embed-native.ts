@@ -93,10 +93,13 @@ export async function embeddedAddonFiles({
 		({ filename }, index) =>
 			`import zstdPath${index} from ${JSON.stringify(`./${filename}.zst`)} with { type: "file" };`,
 	);
-	const files = available.map(
-		({ variant, filename, bytes }, index) =>
-			`{ variant: ${JSON.stringify(variant)}, filename: ${JSON.stringify(filename)}, size: ${bytes.length}, zstdPath: zstdPath${index} }`,
-	);
+	// The release version may be reused by local builds. Address the extracted
+	// file by its bytes, not by size/version, without hashing it at startup.
+	const files = available.map(({ variant, filename, bytes }, index) => {
+		const digest = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+		const cacheFilename = filename.replace(/\.node$/, `.${digest}.node`);
+		return `{ variant: ${JSON.stringify(variant)}, filename: ${JSON.stringify(cacheFilename)}, size: ${bytes.length}, zstdPath: zstdPath${index} }`;
+	});
 	const manifest = `${imports.join("\n")}
 
 export const embeddedAddon = {

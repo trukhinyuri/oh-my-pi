@@ -26,6 +26,7 @@ import { InternalUrlRouter } from "../internal-urls/router";
 import type { Theme } from "@oh-my-pi/pi-tui/theme";
 import { formatApprovalArguments } from "../tools/approval";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
+import { inspectToolBlocker } from "../tools/blocker";
 import { schemaDeclaresIntentField } from "../utils/tool-schema";
 import { callTool } from "./client";
 import { formatMCPToolFailure, MCPTransportError } from "./errors";
@@ -331,6 +332,27 @@ function buildResult(
 		provider,
 		providerName,
 	};
+	const blocker =
+		inspectToolBlocker({
+			toolName: createMCPToolName(serverName, mcpToolName),
+			isError: result.isError === true,
+			details: {
+				details: result._meta,
+				response: result.structuredContent,
+				body: result.content
+					.filter(block => block.type === "text")
+					.map(block => block.text)
+					.join("\n\n"),
+			},
+		}) ??
+		(result.structuredContent?.error !== undefined
+			? inspectToolBlocker({
+					toolName: createMCPToolName(serverName, mcpToolName),
+					isError: result.isError === true,
+					details: { body: JSON.stringify(result.structuredContent) },
+				})
+			: undefined);
+	if (blocker) details.blocker = blocker;
 	if (result.isError) {
 		if (content[0]?.type === "text") {
 			content[0] = { type: "text", text: `Error: ${content[0].text}` };
@@ -362,9 +384,16 @@ function buildErrorResult(
 	providerName?: string,
 ): CustomToolResult<MCPToolDetails> {
 	const message = formatMCPToolFailure(error, serverName, mcpToolName);
+	const blocker = inspectToolBlocker({
+		toolName: createMCPToolName(serverName, mcpToolName),
+		isError: true,
+		error,
+		details:
+			error instanceof MCPTransportError && error.failure === "http_status" ? { status: error.code } : undefined,
+	});
 	return {
 		content: [{ type: "text", text: message }],
-		details: { serverName, mcpToolName, isError: true, provider, providerName },
+		details: { serverName, mcpToolName, isError: true, provider, providerName, ...(blocker ? { blocker } : {}) },
 		isError: true,
 	};
 }

@@ -17,7 +17,7 @@ import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { throwIfAborted } from "../../tool-errors";
 import { probeCdpResponse } from "../attach";
 import type { RelayUnavailableInfo } from "./server";
-import { DISCARDED_TABS_PROTOCOL_VERSION, isOlderOmpVersion } from "./protocol";
+import { DISCARDED_TABS_PROTOCOL_VERSION, isOlderOmpVersion, isOmpVersion } from "./protocol";
 
 /**
  * One extension keepalive alarm period (30s, `background.js`) plus the dial
@@ -166,7 +166,7 @@ export async function relayExtensionNotice(cdpUrl: string, signal?: AbortSignal)
 	} catch {
 		return null;
 	}
-	if (typeof installedBy !== "string" || !isOlderOmpVersion(installedBy, VERSION)) return null;
-	const origin = installedBy === "" ? "an older omp" : `omp ${installedBy}; this is omp ${VERSION}`;
-	return `The OMP Browser Relay extension is out of date (installed by ${origin}). ${UPDATE_RELAY_EXTENSION}`;
+	if (typeof installedBy !== "string" || !isOmpVersion(installedBy) || !isOlderOmpVersion(installedBy, VERSION))
+		return null;
+	return `The OMP Browser Relay extension is out of date (installed by omp ${installedBy}; this is omp ${VERSION}). ${UPDATE_RELAY_EXTENSION}`;
 }

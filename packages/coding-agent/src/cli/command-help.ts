@@ -52,6 +52,11 @@ export const completionsHelp = {
 	description: "Print a shell completion script (bash, zsh, or fish)",
 } satisfies CommandMetadata;
 
+export const councilHelp = {
+	description:
+		"Council personas: list, new, edit, chat, history, rollback, serve, install, doctor, status, controls, join, stop, ingest, train, eval, bench, bm-proxy",
+} satisfies CommandMetadata;
+
 export const completeHelp = { hidden: true } satisfies CommandMetadata;
 
 export const compressHelp = {
@@ -85,6 +90,10 @@ export const grepHelp = { description: "Test grep tool" } satisfies CommandMetad
 
 export const grievancesHelp = {
 	description: "View, clean, or push reported tool issues (auto-QA grievances)",
+} satisfies CommandMetadata;
+
+export const guiHelp = {
+	description: "Launch the omp Desktop GUI (Electron app over ACP)",
 } satisfies CommandMetadata;
 
 export const loginHelp = {
@@ -171,6 +180,11 @@ export const skillHelp = {
 
 export const sshHelp = { description: "Manage SSH host configurations" } satisfies CommandMetadata;
 
+export const remoteHelp = {
+	description:
+		"Run omp on a remote SSH host with credentials tunnelled from the local auth-gateway; `omp remote doctor` checks worker hosts",
+} satisfies CommandMetadata;
+
 export const statsHelp = { description: "View usage statistics" } satisfies CommandMetadata;
 
 export const streamHelp = {
@@ -199,4 +213,8 @@ export const usageHelp = {
 
 export const worktreeHelp = {
 	description: "Add, list, or clear git worktrees (clone-first when enabled)",
+} satisfies CommandMetadata;
+
+export const workerHelp = {
+	description: "Run a headless remote subagent worker over stdio (`omp worker --stdio`)",
 } satisfies CommandMetadata;

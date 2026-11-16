@@ -4,13 +4,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { streamSimple } from "@oh-my-pi/pi-ai";
 import { withAuth } from "@oh-my-pi/pi-ai/auth-retry";
+import { unregisterOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
 import type { Api, Context, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { invalidateAllCommandConfigs, resolveConfigValue } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ModelCatalogAuthorityError, ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+
+const DYNAMIC_HEADER_SOURCE = "model-command-dynamic-header-test";
 
 function shellQuote(value: string): string {
 	return `'${value.replaceAll("'", "'\\''")}'`;
@@ -106,6 +109,7 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 	});
 
 	afterEach(() => {
+		unregisterOAuthProviders(DYNAMIC_HEADER_SOURCE);
 		authStorage.close();
 		if (!tempDir || !fs.existsSync(tempDir)) return;
 		try {
@@ -769,57 +773,105 @@ describe("ModelRegistry command-resolved models.yml values", () => {
 		expect(fs.readFileSync(modelCounter, "utf8")).toBe("11");
 	});
 
-	test("401 refreshes a fetchDynamicModels command-backed header", async () => {
-		const bearerFile = path.join(tempDir, "bearer.txt");
-		const tenantFile = path.join(tempDir, "tenant.txt");
-		fs.writeFileSync(bearerFile, "stale-bearer");
-		fs.writeFileSync(tenantFile, "stale-tenant");
-		fs.writeFileSync(modelsPath, JSON.stringify({ providers: {} }));
+	for (const changedAccount of [false, true]) {
+		test(`401 recovers dynamic command headers only within captured authority: changedAccount=${changedAccount}`, async () => {
+			const bearerFile = path.join(tempDir, "bearer.txt");
+			const tenantFile = path.join(tempDir, "tenant.txt");
+			const initialBearer = "stale-bearer";
+			fs.writeFileSync(bearerFile, initialBearer);
+			fs.writeFileSync(tenantFile, "stale-tenant");
+			fs.writeFileSync(modelsPath, JSON.stringify({ providers: {} }));
+			if (!changedAccount) {
+				await authStorage.credentials.set("dyn-proxy", {
+					type: "oauth",
+					access: initialBearer,
+					refresh: "dynamic-header-refresh",
+					expires: Date.now() + 3_600_000,
+					accountId: "dynamic-header-account",
+				});
+			}
 
-		const registry = new ModelRegistry(authStorage, modelsPath);
-		registry.registerProvider("dyn-proxy", {
-			baseUrl: "https://dyn.example.com/v1",
-			api: "openai-completions",
-			apiKey: `!${stdoutFileCommand(bearerFile)}`,
-			authHeader: true,
-			fetchDynamicModels: async () => [
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			registry.registerProvider(
+				"dyn-proxy",
 				{
-					id: "dyn-model",
-					name: "Dyn",
-					reasoning: false,
-					input: ["text"],
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-					contextWindow: 4096,
-					maxTokens: 1024,
-					headers: { "x-tenant-token": `!${stdoutFileCommand(tenantFile)}` },
+					baseUrl: "https://dyn.example.com/v1",
+					api: "openai-completions",
+					apiKey: `!${stdoutFileCommand(bearerFile)}`,
+					authHeader: true,
+					oauth: changedAccount
+						? undefined
+						: {
+								name: "Dynamic header fixture",
+								async login() {
+									throw new Error("Fixture login forbidden");
+								},
+								async refreshToken(credential) {
+									return {
+										...credential,
+										access: "fresh-bearer",
+										expires: Date.now() + 3_600_000,
+									};
+								},
+								getApiKey(credential) {
+									return credential.access;
+								},
+							},
+					fetchDynamicModels: async () => [
+						{
+							id: "dyn-model",
+							name: "Dyn",
+							reasoning: false,
+							input: ["text"],
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+							contextWindow: 4096,
+							maxTokens: 1024,
+							headers: { "x-tenant-token": `!${stdoutFileCommand(tenantFile)}` },
+						},
+					],
 				},
-			],
+				DYNAMIC_HEADER_SOURCE,
+			);
+
+			await registry.refreshProvider("dyn-proxy", "online");
+			const model = registry.find("dyn-proxy", "dyn-model");
+			if (!model) throw new Error("Expected dynamic model");
+			expect((await registry.resolveModelHeaders(model))?.["x-tenant-token"]).toBe("stale-tenant");
+			expect(await registry.getApiKey(model)).toBe(initialBearer);
+			fs.writeFileSync(bearerFile, "fresh-bearer");
+			fs.writeFileSync(tenantFile, "fresh-tenant");
+
+			const seen: Array<{ auth?: string; tenant?: string }> = [];
+			const context: Context = { systemPrompt: ["s"], messages: [{ role: "user", content: "hi", timestamp: 0 }] };
+			const result = await streamSimple(model, context, {
+				apiKey: registry.resolver(model),
+				fetch: refreshGateFetch(seen),
+				maxTokens: 16,
+			}).result();
+
+			if (!changedAccount) {
+				expect(result.stopReason).not.toBe("error");
+				expect(seen).toEqual([
+					{ auth: "Bearer stale-bearer", tenant: "stale-tenant" },
+					{ auth: "Bearer fresh-bearer", tenant: "fresh-tenant" },
+				]);
+				expect(authStorage.credentials.getOAuth("dyn-proxy")?.access).toBe("fresh-bearer");
+				return;
+			}
+			expect(result.stopReason).toBe("error");
+			expect(seen).toEqual([{ auth: "Bearer stale-bearer", tenant: "stale-tenant" }]);
+			await expect(registry.getApiKey(model)).rejects.toBeInstanceOf(ModelCatalogAuthorityError);
+			await registry.refreshProvider("dyn-proxy", "online");
+			const reacquired = registry.find("dyn-proxy", "dyn-model");
+			if (!reacquired) throw new Error("Rediscovery did not publish the new account");
+			seen.length = 0;
+			const recovered = await streamSimple(reacquired, context, {
+				apiKey: registry.resolver(reacquired),
+				fetch: refreshGateFetch(seen),
+				maxTokens: 16,
+			}).result();
+			expect(recovered.stopReason).not.toBe("error");
+			expect(seen).toEqual([{ auth: "Bearer fresh-bearer", tenant: "fresh-tenant" }]);
 		});
-
-		await registry.refreshProvider("dyn-proxy", "online");
-		const model = registry.find("dyn-proxy", "dyn-model");
-		if (!model) throw new Error("Expected dynamic model");
-		expect((await registry.resolveModelHeaders(model))?.["x-tenant-token"]).toBe("stale-tenant");
-		expect(await registry.getApiKey(model)).toBe("stale-bearer");
-		fs.writeFileSync(bearerFile, "fresh-bearer");
-		fs.writeFileSync(tenantFile, "fresh-tenant");
-
-		const seen: Array<{ auth?: string; tenant?: string }> = [];
-		const context: Context = { systemPrompt: ["s"], messages: [{ role: "user", content: "hi", timestamp: 0 }] };
-		const streamHandle = streamSimple(model, context, {
-			apiKey: registry.resolver(model),
-			fetch: refreshGateFetch(seen),
-			maxTokens: 16,
-		});
-		for await (const _event of streamHandle) {
-			// drain
-		}
-		const result = await streamHandle.result();
-
-		expect(result.stopReason).not.toBe("error");
-		expect(seen).toEqual([
-			{ auth: "Bearer stale-bearer", tenant: "stale-tenant" },
-			{ auth: "Bearer fresh-bearer", tenant: "fresh-tenant" },
-		]);
-	});
+	}
 });

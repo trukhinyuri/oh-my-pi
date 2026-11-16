@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type {
+	Effort,
 	ImageContent,
 	MessageAttribution,
 	ServiceTierByFamily,
@@ -13,6 +14,7 @@ import type { CompactionMethod } from "./compaction-methods";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import type { RuntimeIdentity } from "./runtime-identity";
+import type { SessionModeSet } from "./mode-set";
 
 export const CURRENT_SESSION_VERSION = 3;
 
@@ -296,6 +298,8 @@ export interface SessionInitEntry extends SessionEntryBase {
 	perCallModelIdentity?: string;
 	/** Configured thinking selector, or null when unset; required for per-call revival. */
 	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
+	/** Captured auto-child ceiling; survives cold revival independently of the selected effort. */
+	thinkingLevelCeiling?: Effort;
 	/** Subagent's `subagent:<id>` retry fallback role as installed at spawn; cold revival reinstalls it. Absent when none was installed or on older files. */
 	retryFallback?: RetryFallbackRole;
 	/** Whether the agent definition is read-only, allowing an exact zero-LoC attribution. */
@@ -327,6 +331,8 @@ export interface ModeChangeEntry extends SessionEntryBase {
 	mode: string;
 	/** Optional mode-specific data (e.g. plan file path) */
 	data?: Record<string, unknown>;
+	/** Full mode set; mode/data are its legacy projection. */
+	modes?: SessionModeSet;
 }
 
 /**

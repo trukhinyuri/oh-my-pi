@@ -15,8 +15,9 @@ import {
 	providerTypeKey,
 	type CredentialBlocks,
 } from "./blocks";
+import type { CredentialLoad } from "./load";
 import type { AccountPolicies } from "./policy";
-import { authCredentialEquals, type CredentialPool } from "./pool";
+import { authCredentialEquals, type CredentialPool, type StoredCredential } from "./pool";
 import {
 	orderUsageRankedCandidates,
 	planPriority,
@@ -35,7 +36,8 @@ import {
 	type AuthApiKeyOptions,
 	type AuthCredential,
 	type OAuthCredential,
-	oauthAccountKey,
+	oauthAccountFilter,
+	oauthAccountListExclusive,
 	type StoredAuthCredential,
 } from "./types";
 import type { UsageService } from "./usage";
@@ -45,11 +47,58 @@ import {
 	remainingUsageFraction,
 	scopedUsageLimits,
 	usageResetAtMs,
+	windowDrainUrgency,
 	windowRequiredDrain,
 } from "./usage-report";
 
 /** Temporary block after a transient OAuth refresh failure. */
 export const OAUTH_REFRESH_FAILURE_BACKOFF_MS = 5 * 60 * 1000;
+
+/**
+ * Drain eviction of a warm automatic pin ("use it or lose it"): subscription
+ * capacity that is still unused when its window resets is lost, so a pinned
+ * session should move to a sibling whose long window is about to strand
+ * headroom. Both accounts are measured on the provider's model-independent
+ * umbrella window (`umbrellaRankingContext`), so every model of a session
+ * sees the same comparison and the pin cannot flap between per-model tiers.
+ * The pin is evicted only when the ranked winner's drain urgency
+ * (`headroom × windowDuration / timeUntilReset`) is at least
+ * `DRAIN_EVICTION_MIN_URGENCY`, i.e. the sibling must burn at nominal pace or
+ * faster to use its window, at least `DRAIN_EVICTION_FACTOR` times the pin's
+ * own urgency, and the winner's window resets at least
+ * `DRAIN_EVICTION_MIN_RESET_LEAD_MS` earlier than the pin's (earliest
+ * deadline first: a sibling whose window resets no sooner would strand
+ * nothing the pin's own window does not). The factor is hysteresis: a 2× gap
+ * cannot invert from one request's worth of usage, so pins do not flap.
+ * Urgency is only ever measured, never assumed: an unclocked, unstarted,
+ * stale or absent long window (Antigravity has none) gives no urgency and
+ * therefore never evicts.
+ */
+export const DRAIN_EVICTION_MIN_URGENCY = 1;
+export const DRAIN_EVICTION_FACTOR = 2;
+export const DRAIN_EVICTION_MIN_RESET_LEAD_MS = 60 * 60 * 1000;
+
+/** Ranking context without a model: strategies resolve their shared umbrella windows for it. */
+const umbrellaRankingContext: CredentialRankingContext = {};
+
+/**
+ * Whether drain urgency hands a warm automatic pin's session to `winner`, the
+ * candidate ranking would pick next. Both must be usage-measured with a
+ * measured umbrella urgency; the winner must not be a lower-priority account,
+ * in reserve, out of allowance or hot on its primary window; and its urgency
+ * and reset must clear the thresholds above.
+ */
+function drainEvictsPin(pin: OAuthCandidate, winner: OAuthCandidate): boolean {
+	if (pin.usageMeasured !== true || winner.usageMeasured !== true) return false;
+	if (pin.drainUrgency === undefined || winner.drainUrgency === undefined) return false;
+	if ((winner.accountPriority ?? 0) < (pin.accountPriority ?? 0)) return false;
+	if (winner.inReserve === true || winner.allowanceSpent === true || winner.primaryHot === true) return false;
+	if (winner.drainUrgency.resetsAt + DRAIN_EVICTION_MIN_RESET_LEAD_MS > pin.drainUrgency.resetsAt) return false;
+	return (
+		winner.drainUrgency.urgency >= DRAIN_EVICTION_MIN_URGENCY &&
+		winner.drainUrgency.urgency >= DRAIN_EVICTION_FACTOR * pin.drainUrgency.urgency
+	);
+}
 
 /** OAuth bearer and credential chosen for a request, with its durable row id when available. */
 export type OAuthResolutionResult = { apiKey: string; credential: OAuthCredential; credentialId?: number };
@@ -82,6 +131,8 @@ export interface CredentialSelectorDeps {
 	usage: UsageService;
 	refresher: OAuthRefresher;
 	strategies: RankingStrategyResolver;
+	/** Sessions per credential (this process and peers); absent or disabled keeps hash/usage-only routing. */
+	load?: CredentialLoad;
 }
 
 /** Picks which stored credential serves a request: ordering, usage ranking, OAuth refresh ladder. */
@@ -140,6 +191,67 @@ export class CredentialSelector {
 			order.push((start + i) % total);
 		}
 		return order;
+	}
+
+	/**
+	 * Load lookup for a session's selection: active sessions on each pool index,
+	 * other than `sessionId` itself. Undefined (no load ordering) without a
+	 * session, without a tracker, or with load balancing turned off.
+	 */
+	#loadOf(provider: string, sessionId: string | undefined): ((index: number) => number) | undefined {
+		const load = this.#deps.load;
+		if (!sessionId || !load?.enabled) return undefined;
+		const counts = load.counts(provider, sessionId);
+		const entries = this.#deps.pool.entries(provider);
+		return index => {
+			const id = entries[index]?.id;
+			return id === undefined ? 0 : (counts.get(id) ?? 0);
+		};
+	}
+
+	/**
+	 * Least-loaded first: stable re-order of `order` (positions into
+	 * `selections`) by active sessions, blocked credentials last. Ties keep the
+	 * incoming order (the session's hash start), so an idle pool routes exactly
+	 * as before and N concurrent sessions over N healthy accounts land on N
+	 * distinct accounts instead of hash collisions.
+	 */
+	#loadOrder(
+		provider: string,
+		providerKey: string,
+		sessionId: string | undefined,
+		selections: ReadonlyArray<{ index: number } | undefined>,
+		order: number[],
+		blockScopes?: string | readonly string[],
+	): number[] {
+		const loadOf = this.#loadOf(provider, sessionId);
+		if (!loadOf) return order;
+		const keyed = order.map((pos, rank) => {
+			const selection = selections[pos];
+			return {
+				pos,
+				rank,
+				blocked:
+					selection === undefined ||
+					this.#deps.blocks.isBlocked(provider, providerKey, selection.index, blockScopes),
+				load: selection === undefined ? Number.POSITIVE_INFINITY : loadOf(selection.index),
+			};
+		});
+		keyed.sort(
+			(left, right) =>
+				Number(left.blocked) - Number(right.blocked) || left.load - right.load || left.rank - right.rank,
+		);
+		return keyed.map(entry => entry.pos);
+	}
+
+	/**
+	 * Claim the credential a session is about to use, synchronously, before the
+	 * selector awaits anything else: concurrent selections then see it as load.
+	 * The affinity record that follows a successful resolve overwrites it.
+	 */
+	#claim(provider: string, sessionId: string | undefined, index: number | undefined): void {
+		if (!sessionId || index === undefined) return;
+		this.#deps.load?.note(provider, sessionId, this.#deps.pool.entries(provider)[index]?.id);
 	}
 
 	/**
@@ -202,6 +314,8 @@ export class CredentialSelector {
 		blockScope?: string;
 		/** Scopes a block may live under for this request; reads honour all of them. */
 		blockScopes?: readonly string[];
+		/** Session being placed: its peers' load ranks candidates (see {@link CredentialLoad}). */
+		sessionId?: string;
 	}): Promise<ApiKeyCandidate[]> {
 		const nowMs = Date.now();
 		const { strategy } = args;
@@ -251,6 +365,8 @@ export class CredentialSelector {
 			});
 		});
 
+		// Read load after the usage await so concurrent selections see each other's claims.
+		const loadOf = this.#loadOf(args.provider, args.sessionId);
 		for (let orderPos = 0; orderPos < usageResults.length; orderPos += 1) {
 			const result = usageResults[orderPos];
 			if (!result) continue;
@@ -290,12 +406,22 @@ export class CredentialSelector {
 				planPriority: 0,
 				secondaryUsed: normalizeUsageFraction(secondary),
 				secondaryRequiredDrain: windowRequiredDrain(secondary, nowMs, strategy.windowDefaults.secondaryMs),
+				umbrellaDrainUrgency: usage
+					? windowDrainUrgency(strategy.findWindowLimits(usage, umbrellaRankingContext).secondary, nowMs)
+					: undefined,
 				primaryUsed: normalizeUsageFraction(primary),
 				primaryRequiredDrain: windowRequiredDrain(primary, nowMs, strategy.windowDefaults.primaryMs),
+				load: loadOf?.(selection.index) ?? 0,
 				orderPos,
 			});
 		}
-		return orderUsageRankedCandidates(ranked, false);
+		const candidates = orderUsageRankedCandidates(ranked, false);
+		// Claim in this continuation: the caller's own await would let a concurrent
+		// selection rank before this session's pick counts as load.
+		if (loadOf && args.options?.recordAffinity !== false) {
+			this.#claim(args.provider, args.sessionId, candidates[0]?.selection.index);
+		}
+		return candidates;
 	}
 
 	async selectApiKey(
@@ -316,16 +442,27 @@ export class CredentialSelector {
 		if (credentials.length === 1) return credentials[0];
 
 		const providerKey = providerTypeKey(provider, "api_key");
-		const order = this.#getCredentialOrder(providerKey, sessionId, credentials.length);
+		const claims = options?.recordAffinity !== false;
+		// A session keeps the key it was assigned (prompt-cache affinity); a new or
+		// unpinned session takes the least-loaded key, ties at its hash start.
+		const pin = this.#deps.affinity.get(provider, sessionId);
+		const pinPos = pin?.type === "api_key" ? credentials.findIndex(entry => entry.index === pin.index) : -1;
+		const hashed = this.#getCredentialOrder(providerKey, sessionId, credentials.length);
+		const order =
+			pinPos >= 0
+				? [pinPos, ...hashed.filter(pos => pos !== pinPos)]
+				: this.#loadOrder(provider, providerKey, sessionId, credentials, hashed);
 		const fallback = credentials[order[0]];
 		const strategy = this.#deps.strategies(provider);
 		if (!strategy) {
 			for (const idx of order) {
 				const candidate = credentials[idx];
 				if (!this.#deps.blocks.isBlocked(provider, providerKey, candidate.index)) {
+					if (claims) this.#claim(provider, sessionId, candidate.index);
 					return candidate;
 				}
 			}
+			if (claims) this.#claim(provider, sessionId, fallback?.index);
 			return fallback;
 		}
 
@@ -344,8 +481,12 @@ export class CredentialSelector {
 			rankingContext,
 			blockScope,
 			blockScopes,
+			// The pin wins ties through `orderPos`; only an unpinned session is load-ranked.
+			sessionId: pinPos >= 0 ? undefined : sessionId,
 		});
-		return candidates[0]?.selection ?? fallback;
+		const selected = candidates[0]?.selection ?? fallback;
+		if (claims) this.#claim(provider, sessionId, selected?.index);
+		return selected;
 	}
 
 	#oauthUsagePolicy(
@@ -443,6 +584,8 @@ export class CredentialSelector {
 		blockScope?: string;
 		/** Scopes a block may live under for this request; reads honour all of them. */
 		blockScopes?: readonly string[];
+		/** Session being placed: its peers' load ranks candidates (see {@link CredentialLoad}). */
+		sessionId?: string;
 	}): Promise<OAuthCandidate[]> {
 		const nowMs = Date.now();
 		const { strategy } = args;
@@ -491,6 +634,8 @@ export class CredentialSelector {
 			);
 		});
 
+		// Read load after the usage await so concurrent selections see each other's claims.
+		const loadOf = this.#loadOf(args.provider, args.sessionId);
 		for (let orderPos = 0; orderPos < usageResults.length; orderPos += 1) {
 			const result = usageResults[orderPos];
 			if (!result) continue;
@@ -548,13 +693,24 @@ export class CredentialSelector {
 				secondaryUsed: strategy ? normalizeUsageFraction(secondary) : 0,
 				secondaryRequiredDrain:
 					strategy === undefined ? 0 : windowRequiredDrain(secondary, nowMs, strategy.windowDefaults.secondaryMs),
+				umbrellaDrainUrgency:
+					usage && strategy
+						? windowDrainUrgency(strategy.findWindowLimits(usage, umbrellaRankingContext).secondary, nowMs)
+						: undefined,
 				primaryUsed: strategy ? normalizeUsageFraction(primary) : 0,
 				primaryRequiredDrain:
 					strategy === undefined ? 0 : windowRequiredDrain(primary, nowMs, strategy.windowDefaults.primaryMs),
+				load: loadOf?.(selection.index) ?? 0,
 				orderPos,
 			});
 		}
-		return orderUsageRankedCandidates(ranked, args.planGate !== undefined);
+		const candidates = orderUsageRankedCandidates(ranked, args.planGate !== undefined);
+		// Claim in this continuation: the caller's own await would let a concurrent
+		// selection rank before this session's pick counts as load.
+		if (loadOf && args.options?.recordAffinity !== false) {
+			this.#claim(args.provider, args.sessionId, candidates[0]?.selection.index);
+		}
+		return candidates;
 	}
 
 	/**
@@ -610,13 +766,12 @@ export class CredentialSelector {
 		const blockScopes = credentialBlockScopesForRequest(strategy, rankingContext, blockScope);
 		const planGate = strategy?.planGate?.(rankingContext);
 		const hasPlanRequirement = planGate !== undefined;
-		const accountIds = options?.accountIds?.length ? new Set(options.accountIds) : undefined;
-		const enforceAccounts =
-			accountIds !== undefined &&
-			credentials.some(({ credential }) => {
-				const accountKey = oauthAccountKey(credential);
-				return accountKey !== undefined && accountIds.has(accountKey);
-			});
+		const accountFilter = oauthAccountFilter(
+			credentials.map(entry => entry.credential),
+			options?.accountIds,
+			provider,
+		);
+		const enforceAccounts = accountFilter !== undefined;
 		const hasPriorityPolicy = credentials.some(
 			({ credential }) => this.#deps.policies.forCredential(provider, credential)?.priority !== undefined,
 		);
@@ -678,6 +833,14 @@ export class CredentialSelector {
 		// sibling — this respects the residual value of a same-account shared static prefix that other
 		// workspace traffic may have kept warm, while still rotating away from a clearly-worse account.
 		const baseRankingOrder = credentials.map((_credential, index) => index);
+		// A session without a working warm pin is being placed: it takes the
+		// least-loaded healthy account (this process and peers). A warm pin is
+		// never moved by load, and its per-request path never reads the store.
+		const placing = sessionId !== undefined && (!sessionPreferredIsAvailable || !sessionPreferredIsWarm);
+		const unpinnedOrder =
+			placing && !shouldRank
+				? this.#loadOrder(provider, providerKey, sessionId, credentials, order, blockScopes)
+				: order;
 		const policyOrder = hasPriorityPolicy
 			? [...baseRankingOrder].sort((leftIndex, rightIndex) => {
 					const leftPriority =
@@ -686,7 +849,7 @@ export class CredentialSelector {
 						this.#deps.policies.forCredential(provider, credentials[rightIndex]!.credential)?.priority ?? 0;
 					return rightPriority - leftPriority || leftIndex - rightIndex;
 				})
-			: order;
+			: unpinnedOrder;
 		let rankingOrder = shouldRank && sessionId ? baseRankingOrder : policyOrder;
 		const sessionPreferredRankingPos =
 			shouldRank && sessionId && sessionPreferredIndex !== undefined && !hasPlanRequirement
@@ -711,6 +874,7 @@ export class CredentialSelector {
 					rankingContext,
 					blockScope,
 					blockScopes,
+					sessionId: placing ? sessionId : undefined,
 				})
 			: policyOrder
 					.map(idx => credentials[idx])
@@ -741,16 +905,24 @@ export class CredentialSelector {
 				candidate.selection.index === sessionPreferredIndex,
 		);
 		const preferredCandidate = sessionPreferredCandidate === -1 ? undefined : candidates[sessionPreferredCandidate];
-		// A warm automatic pin normally wins. Three policies may evict it, each only
+		// A warm automatic pin normally wins. Four policies may evict it, each only
 		// while a sibling is confirmed better: reserve (sibling measured outside
-		// reserve), spent allowance (unblocked sibling with allowance left), and
+		// reserve), spent allowance (unblocked sibling with allowance left),
 		// opt-in reclaim (the sibling ranking picks next has higher priority and is
-		// measured at or above its `reclaimAbovePct`).
+		// measured at or above its `reclaimAbovePct`), and drain urgency (the
+		// sibling ranking picks next would strand far more of its window at the
+		// reset than the pin would; see `DRAIN_EVICTION_MIN_URGENCY`).
+		const candidateInAccountIds = (candidate: OAuthCandidate): boolean =>
+			accountFilter?.(candidate.selection.credential) === true;
 		const automaticPinWouldBeEvicted = (excludePreflightFailures: boolean): boolean => {
 			if (sessionPinIsExplicit || preferredCandidate === undefined) return false;
+			// Pass 1 skips unlisted accounts while `enforceAccounts` holds, so when the
+			// pin is itself listed only another listed account can actually replace it.
+			const restrictToAccountIds = enforceAccounts && candidateInAccountIds(preferredCandidate);
 			const rankedWinner = candidates.find(
 				candidate =>
 					candidate !== preferredCandidate &&
+					(!restrictToAccountIds || candidateInAccountIds(candidate)) &&
 					!(excludePreflightFailures && preflightFailures.has(candidate)) &&
 					!this.#deps.blocks.isBlocked(provider, providerKey, candidate.selection.index, blockScopes),
 			);
@@ -760,8 +932,10 @@ export class CredentialSelector {
 			) {
 				return true;
 			}
+			if (rankedWinner !== undefined && drainEvictsPin(preferredCandidate, rankedWinner)) return true;
 			return candidates.some(candidate => {
 				if (candidate === preferredCandidate) return false;
+				if (restrictToAccountIds && !candidateInAccountIds(candidate)) return false;
 				if (excludePreflightFailures && preflightFailures.has(candidate)) return false;
 				if (
 					preferredCandidate.inReserve === true &&
@@ -779,6 +953,10 @@ export class CredentialSelector {
 			});
 		};
 		const pinEvictedBeforePreflight = automaticPinWouldBeEvicted(false);
+		// Remember a pre-preflight promotion so it can be undone when preflight
+		// failures turn an eviction on (the ranked winner changes to a sibling
+		// that does evict the pin).
+		let pinPromotedBeforePreflight = false;
 		if (
 			!hasPlanRequirement &&
 			sessionPreferredCandidate > 0 &&
@@ -786,7 +964,9 @@ export class CredentialSelector {
 		) {
 			const [preferred] = candidates.splice(sessionPreferredCandidate, 1);
 			candidates.unshift(preferred);
+			pinPromotedBeforePreflight = shouldRank && !sessionPinIsExplicit;
 		}
+		if (options?.recordAffinity !== false) this.#claim(provider, sessionId, candidates[0]?.selection.index);
 		// Step (b) of the auth-retry policy: when `forceRefresh` is set, re-mint
 		// the session-preferred credential (or the first candidate when no
 		// session preference exists yet) even if its cached token still looks
@@ -797,6 +977,9 @@ export class CredentialSelector {
 		// Candidate IDs were captured before ranking. Their synchronous rebinds
 		// share one provider re-list; resyncs after refresh await re-read the store.
 		let preflightRows: StoredAuthCredential[] | undefined;
+		// Each candidate's row id: positions shift whenever a row is disabled while
+		// another candidate's work is in flight, ids do not.
+		const candidateIds = new Map<OAuthCandidate, number>();
 		await Promise.all(
 			candidates.map(async candidate => {
 				const force = forceRefreshIndex !== undefined && candidate.selection.index === forceRefreshIndex;
@@ -805,6 +988,7 @@ export class CredentialSelector {
 					preflightFailures.add(candidate);
 					return;
 				}
+				candidateIds.set(candidate, initialCredentialId);
 				const beforeSync = candidate.selection.credential;
 				preflightRows ??= this.#reloadProviderRows(provider);
 				if (!this.#rebindOAuthSelection(preflightRows, candidate.selection, initialCredentialId)) {
@@ -924,8 +1108,21 @@ export class CredentialSelector {
 				}
 			}),
 		);
+		// A dead grant found by one candidate's refresh disables its row and
+		// compacts the pool after candidates that settled earlier were bound by
+		// position; rebind every survivor to its row by id.
+		for (const candidate of candidates) {
+			if (!preflightFailures.has(candidate) && !this.#rebindToLiveRow(provider, candidate, candidateIds)) {
+				preflightFailures.add(candidate);
+			}
+		}
 
 		const pinEvictedAfterPreflight = automaticPinWouldBeEvicted(true);
+		if (pinPromotedBeforePreflight && pinEvictedAfterPreflight && candidates[0] === preferredCandidate) {
+			// Restore the ranked position so the surviving ranked winner is tried first.
+			candidates.shift();
+			candidates.splice(sessionPreferredCandidate, 0, preferredCandidate);
+		}
 		if (
 			!hasPlanRequirement &&
 			preferredCandidate !== undefined &&
@@ -963,13 +1160,17 @@ export class CredentialSelector {
 			}
 		}
 
+		// An exclusive list (see `oauthAccountListExclusive`) is never relaxed:
+		// an unlisted account refuses the model, so a blocked listed one is the
+		// only answer that can succeed once its limit resets.
+		const relaxAccounts = enforceAccounts && !oauthAccountListExclusive(provider);
 		const passes = [{ allowBlocked: false, enforcePlanRequirement, enforceAccounts }];
 		// Discovery may have observed only part of the pool. Try other unblocked
 		// accounts before reusing a blocked discovery match, without relaxing plan gates.
-		if (enforceAccounts) passes.push({ allowBlocked: false, enforcePlanRequirement, enforceAccounts: false });
+		if (relaxAccounts) passes.push({ allowBlocked: false, enforcePlanRequirement, enforceAccounts: false });
 		passes.push({ allowBlocked: true, enforcePlanRequirement, enforceAccounts });
 		if (enforcePlanRequirement) passes.push({ allowBlocked: true, enforcePlanRequirement: false, enforceAccounts });
-		if (enforceAccounts) passes.push({ allowBlocked: true, enforcePlanRequirement: false, enforceAccounts: false });
+		if (relaxAccounts) passes.push({ allowBlocked: true, enforcePlanRequirement: false, enforceAccounts: false });
 		// Blocked candidates rank earliest-unblock first, which would route a
 		// blocked explicit pin to an equally blocked sibling. Once the strict
 		// pass finds no unblocked account, the user's pin goes first.
@@ -980,9 +1181,12 @@ export class CredentialSelector {
 		for (const pass of passes) {
 			for (const candidate of pass.allowBlocked ? lastResortCandidates : candidates) {
 				if (preflightFailures.has(candidate)) continue;
-				const candidateAccountKey = oauthAccountKey(candidate.selection.credential);
-				if (pass.enforceAccounts && (candidateAccountKey === undefined || !accountIds?.has(candidateAccountKey)))
+				// An earlier attempt in these passes may have disabled a row.
+				if (!this.#rebindToLiveRow(provider, candidate, candidateIds)) {
+					preflightFailures.add(candidate);
 					continue;
+				}
+				if (pass.enforceAccounts && !accountFilter?.(candidate.selection.credential)) continue;
 				const resolved = await this.tryOAuth(provider, candidate.selection, providerKey, sessionId, options, {
 					checkUsage,
 					allowBlocked: pass.allowBlocked,
@@ -1024,9 +1228,18 @@ export class CredentialSelector {
 		return latestRows;
 	}
 
+	/** Point `candidate` at its row in the live pool; false when the row is gone or no longer OAuth. */
+	#rebindToLiveRow(provider: string, candidate: OAuthCandidate, candidateIds: Map<OAuthCandidate, number>): boolean {
+		const credentialId = candidateIds.get(candidate);
+		return (
+			credentialId !== undefined &&
+			this.#rebindOAuthSelection(this.#deps.pool.entries(provider), candidate.selection, credentialId)
+		);
+	}
+
 	/** Point `selection` at row `credentialId` in `latestRows`; false when it is gone or no longer OAuth. */
 	#rebindOAuthSelection(
-		latestRows: readonly StoredAuthCredential[],
+		latestRows: readonly StoredCredential[],
 		selection: { credential: OAuthCredential; index: number },
 		credentialId: number,
 	): boolean {

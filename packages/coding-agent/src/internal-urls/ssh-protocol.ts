@@ -47,7 +47,7 @@ import type {
 } from "./types";
 
 /** Largest remote text file `ssh://` will materialize (mirrors the local:// cap). */
-const SSH_TEXT_MAX_BYTES = 1024 * 1024;
+const SSH_TEXT_MAX_BYTES = Number.parseInt(process.env.PI_SSH_TEXT_MAX_BYTES ?? "", 10) || 1024 * 1024;
 
 /**
  * Remote absolute path from the URL. Uses `rawPathname` (pre-normalization) so

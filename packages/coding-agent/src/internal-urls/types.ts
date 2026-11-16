@@ -182,6 +182,8 @@ export interface InternalResource {
 	sourcePath?: string;
 	/** First source-file line of an excerpt; selectors remain relative to `content`. */
 	sourceStartLine?: number;
+	/** Already-authorized full source underlying an excerpt; used only for snapshots. */
+	sourceText?: string;
 	/** Additional notes about resolution */
 	notes?: string[];
 	/** Structured snapshots used only for transcript rendering. */

@@ -1288,6 +1288,9 @@ fn create_runtime() -> Runtime {
   {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
     builder.enable_all();
+    if let Some(&worker_threads) = DEFAULT_RT_WORKER_THREADS.get() {
+      builder.worker_threads(worker_threads);
+    }
     // A Tokio worker polls tasks other threads spawned or woke and may hold a stale memory size.
     #[cfg(all(tokio_unstable, napi_wasi_threads, not(napi_wasi_no_heap_sync)))]
     builder.on_before_task_poll(|_| crate::on_thread_handoff());
@@ -1339,6 +1342,26 @@ static USER_DEFINED_RT: OnceLock<RwLock<Option<Runtime>>> = OnceLock::new();
 
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
 static IS_USER_DEFINED_RT: OnceLock<bool> = OnceLock::new();
+
+#[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
+static DEFAULT_RT_WORKER_THREADS: OnceLock<usize> = OnceLock::new();
+
+#[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
+/// Set the worker count of the default Tokio runtime NAPI-RS builds when the
+/// module registers, in place of Tokio's default (`TOKIO_WORKER_THREADS`, else
+/// one worker per CPU). Unlike [`create_custom_tokio_runtime`] this spawns no
+/// threads, so it is safe to call from `#[module_init]`, which runs while the
+/// dynamic loader still holds its lock; it must run there, before
+/// registration builds the runtime. The first call wins; a runtime supplied
+/// through [`create_custom_tokio_runtime`] takes precedence. Panics if
+/// `worker_threads` is 0.
+pub fn set_default_tokio_worker_threads(worker_threads: usize) {
+  assert!(worker_threads > 0, "worker_threads must be greater than 0");
+  let _ = DEFAULT_RT_WORKER_THREADS.set(worker_threads);
+}
+
+#[cfg(all(feature = "tokio_rt", feature = "noop"))]
+pub fn set_default_tokio_worker_threads(_: usize) {}
 
 #[cfg(all(feature = "tokio_rt", not(feature = "noop")))]
 /// Create a custom Tokio runtime used by the NAPI-RS.

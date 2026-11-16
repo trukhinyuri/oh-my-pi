@@ -7,10 +7,11 @@
  * E2E tests are disabled by default. Set E2E=1 environment variable to enable.
  */
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import path from "node:path";
 import { getOAuthApiKey } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials, OAuthProvider } from "@oh-my-pi/pi-ai/oauth/types";
-import { $flag, getAgentDir, isEnoent } from "@oh-my-pi/pi-utils";
+import { $flag, getConfigDirName, isEnoent } from "@oh-my-pi/pi-utils";
 
 /**
  * E2E tests require explicit opt-in via E2E=1 environment variable.
@@ -27,7 +28,9 @@ export function e2eApiKey(envVar: string): string | undefined {
 	return Bun.env[envVar];
 }
 
-const AUTH_PATH = path.join(getAgentDir(), "testauth.db");
+// Under the developer's home, not getAgentDir(): a `bun test` process that sets
+// no agent dir runs against a temp one (see pi-utils dirs.ts).
+const AUTH_PATH = path.join(os.homedir(), getConfigDirName(), "agent", "testauth.db");
 
 type ApiKeyCredential = {
 	type: "api_key";

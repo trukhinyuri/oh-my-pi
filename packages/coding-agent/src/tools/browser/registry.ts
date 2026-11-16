@@ -10,6 +10,7 @@ import { CmuxSocketClient } from "./cmux/socket-client";
 import {
 	BROWSER_PROTOCOL_TIMEOUT_MS,
 	closeLaunchedBrowser,
+	chromiumSpawnEnv,
 	connectPuppeteer,
 	DEFAULT_VIEWPORT,
 	launchHeadlessBrowser,
@@ -376,6 +377,7 @@ async function openBrowserHandle(kind: BrowserKind, opts: AcquireBrowserOptions)
 		const launchArgs = [...appArgs, `--remote-debugging-port=${port}`];
 		const child = Bun.spawn([exe, ...launchArgs], {
 			cwd: opts.cwd,
+			env: chromiumSpawnEnv(),
 			stdout: "ignore",
 			stderr: "ignore",
 			stdin: "ignore",

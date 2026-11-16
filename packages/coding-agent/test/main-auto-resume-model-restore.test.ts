@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { Terminal as VirtualTerminal } from "@oh-my-pi/pi-utils/vterm";
+import { CHILD_RUNTIME_ENV } from "./helpers/child-runtime";
 
 type Scenario =
 	| "auto"
@@ -158,6 +159,7 @@ async function runScenario(scenario: Scenario): Promise<Observation> {
 			WINDIR: process.env.WINDIR,
 			TZ: "Asia/Tokyo",
 			NO_COLOR: "1",
+			...CHILD_RUNTIME_ENV,
 		},
 		stdin: "ignore",
 		stdout: "pipe",
@@ -244,6 +246,7 @@ describe("implicit auto-resume model restoration", () => {
 				OMP_TUI_NATIVE: "0",
 				PI_TUI_NATIVE: "0",
 				AWS_EC2_METADATA_DISABLED: "true",
+				...CHILD_RUNTIME_ENV,
 			};
 			await Bun.write(
 				path.join(agentDir, "config.yml"),

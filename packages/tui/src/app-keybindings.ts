@@ -66,6 +66,7 @@ interface AppKeybindings {
 	"app.tree.previousBranch": true;
 	"app.tree.nextBranch": true;
 	"app.plan.toggle": true;
+	"app.multitask.toggle": true;
 	"app.history.search": true;
 	"app.links.hint": true;
 	"app.stt.pushToTalk": true;
@@ -273,6 +274,10 @@ export const KEYBINDINGS = {
 		defaultKeys: "alt+shift+p",
 		description: "Toggle plan mode",
 	},
+	"app.multitask.toggle": {
+		defaultKeys: "alt+shift+m",
+		description: "Toggle multitask mode",
+	},
 	"app.history.search": {
 		defaultKeys: "ctrl+r",
 		description: "Search history",
@@ -311,6 +316,7 @@ const KEYBINDING_NAME_MIGRATIONS = {
 	selectModel: "app.model.select",
 	selectModelTemporary: "app.model.selectTemporary",
 	togglePlanMode: "app.plan.toggle",
+	toggleMultitaskMode: "app.multitask.toggle",
 	historySearch: "app.history.search",
 	expandTools: "app.tools.expand",
 	toggleThinking: "app.thinking.toggle",

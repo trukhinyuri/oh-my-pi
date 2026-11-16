@@ -75,55 +75,59 @@ pub struct SearchOptions {
 #[napi(object, object_to_js = false)]
 pub struct GrepOptions<'env> {
 	/// Regex pattern to search for.
-	pub pattern:            String,
+	pub pattern:             String,
 	/// Directory or file to search: a host path or an absolute `scheme://` URL.
-	pub path:               String,
+	pub path:                String,
 	/// Glob filter for file paths (e.g., "*.ts"); a matched directory selects
 	/// every file under it.
-	pub glob:               Option<String>,
+	pub glob:                Option<String>,
 	/// Glob patterns of files and directories to leave out, relative to `path`:
 	/// one without `/` matches at any depth (`*.test.ts`, `vendor`), a leading
 	/// `/` anchors it to `path` (`/vendor`); a matched directory is not
 	/// searched.
-	pub exclude:            Option<Vec<String>>,
+	pub exclude:             Option<Vec<String>>,
 	/// Match simple glob patterns at any depth (default: true; `*.ts` ->
 	/// `**/*.ts`). Set false when `glob` is already relative to `path`.
-	pub recursive:          Option<bool>,
+	pub recursive:           Option<bool>,
 	/// Filter by file type (e.g., "js", "py", "rust").
-	pub r#type:             Option<String>,
+	pub r#type:              Option<String>,
 	/// Case-insensitive search.
-	pub ignore_case:        Option<bool>,
+	pub ignore_case:         Option<bool>,
 	/// Enable multiline matching.
-	pub multiline:          Option<bool>,
+	pub multiline:           Option<bool>,
 	/// Include hidden files (default: true).
-	pub hidden:             Option<bool>,
+	pub hidden:              Option<bool>,
 	/// Respect .gitignore files (default: true).
-	pub gitignore:          Option<bool>,
+	pub gitignore:           Option<bool>,
 	/// Maximum number of matches to return.
-	pub max_count:          Option<u32>,
+	pub max_count:           Option<u32>,
 	/// Skip first N matches.
-	pub offset:             Option<u32>,
+	pub offset:              Option<u32>,
 	/// Lines of context before matches.
-	pub context_before:     Option<u32>,
+	pub context_before:      Option<u32>,
 	/// Lines of context after matches.
-	pub context_after:      Option<u32>,
+	pub context_after:       Option<u32>,
 	/// Lines of context before/after matches (legacy).
-	pub context:            Option<u32>,
+	pub context:             Option<u32>,
 	/// Truncate lines longer than this (characters).
-	pub max_columns:        Option<u32>,
+	pub max_columns:         Option<u32>,
 	/// Output mode (content, filesWithMatches, or count).
-	pub mode:               Option<GrepOutputMode>,
+	pub mode:                Option<GrepOutputMode>,
 	/// Maximum matches collected per file (content mode). Keeps one hot file
 	/// from exhausting the global `max_count` budget before other files are
 	/// reached.
-	pub max_count_per_file: Option<u32>,
+	pub max_count_per_file:  Option<u32>,
+	/// Retrieve source-limit provenance strictly after this exact native path.
+	/// Repeat all other query options unchanged; matches/counts are unaffected.
+	/// Each page reflects the filesystem when queried, not a retained snapshot.
+	pub source_limits_after: Option<String>,
 	/// Abort signal for cancelling the operation.
-	pub signal:             Option<Unknown<'env>>,
+	pub signal:              Option<Unknown<'env>>,
 	/// Timeout in milliseconds for the operation.
-	pub timeout_ms:         Option<u32>,
+	pub timeout_ms:          Option<u32>,
 	/// Filesystem every path is stat'ed, walked, and read through (native when
 	/// absent).
-	pub filesystem:         Option<ShellFilesystem>,
+	pub filesystem:          Option<ShellFilesystem>,
 	/// Stream results instead of returning them: called on the JS thread with
 	/// batches (at most 1024 entries, files in no particular order) of what
 	/// `matches` would hold, while the search runs. A slow callback pauses the
@@ -133,7 +137,7 @@ pub struct GrepOptions<'env> {
 	/// A throw rejects the search with it. Incompatible with `maxCount` and
 	/// `offset`.
 	#[napi(ts_type = "(matches: GrepMatch[]) => void")]
-	pub on_matches:         Option<GrepStreamCallback>,
+	pub on_matches:          Option<GrepStreamCallback>,
 }
 
 /// A context line (before or after a match).
@@ -200,25 +204,64 @@ pub struct GrepMatch {
 	pub match_count:    Option<u32>,
 }
 
+/// Why a source was not searched in full.
+#[derive(Clone, Copy, Debug)]
+#[napi(string_enum)]
+pub enum GrepSourceLimitKind {
+	/// Only a bounded byte prefix was supplied to the scanner.
+	#[napi(value = "bytes")]
+	Bytes,
+	/// Opening/reading a file or listing a selected directory failed.
+	#[napi(value = "unreadable")]
+	Unreadable,
+}
+
+/// Incomplete source coverage, even if the source produced zero matches.
+#[napi(object)]
+pub struct GrepSourceLimit {
+	/// Same spelling as GrepMatch.path; may identify an unreadable directory.
+	pub path:           String,
+	/// Why the source cannot be treated as fully searched.
+	pub kind:           GrepSourceLimitKind,
+	/// Exclusive prefix byte boundary supplied to the scanner; zero if
+	/// unreadable. A separate match limit can stop scanning within this
+	/// window.
+	pub searched_bytes: u32,
+	/// First source line to read to recover unsearched content, overlapping a
+	/// cut final line; one if the scanner may have stopped earlier.
+	pub next_line:      Option<u32>,
+}
+
 /// Result of searching files.
 #[napi(object)]
 pub struct GrepResult {
 	/// Matches or per-file counts, depending on output mode.
-	pub matches:            Vec<GrepMatch>,
+	pub matches:             Vec<GrepMatch>,
 	/// Total matches across all files, or matched file count in filesWithMatches
 	/// mode.
-	pub total_matches:      u32,
+	pub total_matches:       u32,
 	/// Number of files with at least one match.
-	pub files_with_matches: u32,
+	pub files_with_matches:  u32,
 	/// Number of files searched.
-	pub files_searched:     u32,
+	pub files_searched:      u32,
 	/// Whether the limit/offset stopped the search early.
-	pub limit_reached:      Option<bool>,
-	/// Number of files skipped because they exceed the size limit.
-	pub skipped_oversized:  Option<u32>,
+	pub limit_reached:       Option<bool>,
+	/// Number of oversized files that could not be read (not prefix scans).
+	pub skipped_oversized:   Option<u32>,
+	/// Up to 1024 incomplete sources, ordered by UTF-8 path bytes. Present even
+	/// when empty, including onMatches searches; independent of match output.
+	pub source_limits:       Option<Vec<GrepSourceLimit>>,
+	/// Total incomplete sources before provenance paging, including selected
+	/// directories whose traversal failed. Does not count deferred/unvisited
+	/// files. Always present; represented as a JS number without u32
+	/// saturation.
+	pub source_limits_total: Option<f64>,
+	/// More provenance remains: repeat the same query with this exact cursor
+	/// in sourceLimitsAfter. No provenance identities are silently dropped.
+	pub source_limits_next:  Option<String>,
 	/// Paths, relative to the search root, of files skipped as binary although
 	/// their content matches; search one as an explicit path to read it as text.
-	pub binary_matches:     Option<Vec<String>>,
+	pub binary_matches:      Option<Vec<String>>,
 }
 
 const fn to_mode(mode: Option<GrepOutputMode>) -> pi_walker::grep::Mode {
@@ -317,23 +360,24 @@ fn search_sync(content: &[u8], options: SearchOptions) -> SearchResult {
 
 /// Decoded [`GrepOptions`] that cross into the filesystem worker.
 struct GrepRequest {
-	pattern:            String,
-	path:               String,
-	ignore_case:        bool,
-	multiline:          bool,
-	glob:               Option<String>,
-	exclude:            Vec<String>,
-	recursive:          bool,
-	file_type:          Option<String>,
-	mode:               pi_walker::grep::Mode,
-	before:             usize,
-	after:              usize,
-	max_columns:        Option<usize>,
-	offset:             u64,
-	max_count:          Option<u64>,
-	max_count_per_file: Option<u64>,
-	hidden:             bool,
-	gitignore:          bool,
+	pattern:             String,
+	path:                String,
+	ignore_case:         bool,
+	multiline:           bool,
+	glob:                Option<String>,
+	exclude:             Vec<String>,
+	recursive:           bool,
+	file_type:           Option<String>,
+	mode:                pi_walker::grep::Mode,
+	before:              usize,
+	after:               usize,
+	max_columns:         Option<usize>,
+	offset:              u64,
+	max_count:           Option<u64>,
+	max_count_per_file:  Option<u64>,
+	source_limits_after: Option<String>,
+	hidden:              bool,
+	gitignore:           bool,
 }
 
 /// Forward each streamed batch to `onMatches`, awaiting the JS call so the
@@ -390,6 +434,7 @@ async fn grep_async(
 		offset: request.offset,
 		max_count: request.max_count,
 		max_count_per_file: request.max_count_per_file,
+		source_limits_after: request.source_limits_after,
 		walk: pi_walker::walk::Options {
 			hidden: request.hidden,
 			gitignore: request.gitignore,
@@ -432,6 +477,23 @@ async fn grep_async(
 		limit_reached: result.limit_reached.then_some(true),
 		skipped_oversized: (result.skipped_oversized > 0)
 			.then(|| clamp_u32(result.skipped_oversized)),
+		source_limits: Some(
+			result
+				.source_limits
+				.into_iter()
+				.map(|limit| GrepSourceLimit {
+					path:           limit.path,
+					kind:           match limit.kind {
+						pi_walker::grep::SourceLimitKind::Bytes => GrepSourceLimitKind::Bytes,
+						pi_walker::grep::SourceLimitKind::Unreadable => GrepSourceLimitKind::Unreadable,
+					},
+					searched_bytes: clamp_u32(limit.searched_bytes),
+					next_line:      limit.next_line.map(clamp_u32),
+				})
+				.collect(),
+		),
+		source_limits_total: Some(result.source_limits_total as f64),
+		source_limits_next: result.source_limits_next,
 		binary_matches: (!result.binary_matches.is_empty()).then_some(result.binary_matches),
 	})
 }
@@ -546,6 +608,7 @@ pub fn grep<'env>(
 		max_columns,
 		mode,
 		max_count_per_file,
+		source_limits_after,
 		timeout_ms,
 		signal,
 		filesystem,
@@ -578,6 +641,7 @@ pub fn grep<'env>(
 		offset: offset.map_or(0, u64::from),
 		max_count: max_count.map(u64::from),
 		max_count_per_file: max_count_per_file.map(u64::from),
+		source_limits_after,
 		hidden: hidden.unwrap_or(true),
 		gitignore: gitignore.unwrap_or(true),
 	};

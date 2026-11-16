@@ -3,10 +3,11 @@
 use std::{
 	borrow::Cow,
 	collections::{BTreeMap, BTreeSet, HashSet},
-	ffi::OsStr,
+	ffi::{OsStr, OsString},
 	fs,
 	path::{Path, PathBuf},
 	process::{Command, Stdio},
+	sync::atomic::{AtomicU64, Ordering},
 };
 
 use gix::bstr::{BString, ByteSlice};
@@ -736,19 +737,36 @@ impl GitRepo {
 					},
 					Err(err) => {
 						clone_error = Some(err.to_string());
-						cleanup_worktree_add(path, &self.info().common_dir);
+						cleanup_worktree_add(path, &self.info().common_dir).map_err(|cleanup| {
+							Error::backend(
+								"git worktree add",
+								format!("{err}; failed to remove incomplete clone: {cleanup}"),
+							)
+						})?;
 					},
 				}
 			}
 		}
 
-		fs::create_dir_all(path)?;
-		let admin = register_worktree(path, &self.info().common_dir, &head)?;
-		let linked = Self::require(path)?;
-		let linked_repo = linked.gix()?;
-		checkout_tree(&linked, &linked_repo, id, true)?;
-		if options.keep_changes {
-			self.seed_worktree_changes(path, &admin, id)?;
+		let plain = (|| {
+			fs::create_dir_all(path)?;
+			let admin = register_worktree(path, &self.info().common_dir, &head)?;
+			let linked = Self::require(path)?;
+			let linked_repo = linked.gix()?;
+			checkout_tree(&linked, &linked_repo, id, true)?;
+			if options.keep_changes {
+				self.seed_worktree_changes(path, &admin, id)?;
+			}
+			Ok(())
+		})();
+		if let Err(err) = plain {
+			cleanup_worktree_add(path, &self.info().common_dir).map_err(|cleanup| {
+				Error::backend(
+					"git worktree add",
+					format!("{err}; failed to remove incomplete plain checkout: {cleanup}"),
+				)
+			})?;
+			return Err(err);
 		}
 		Ok(WorktreeAddResult { cloned_with: None, clone_error })
 	}
@@ -823,10 +841,17 @@ impl GitRepo {
 		if !source_index.is_file() {
 			return Err(Error::backend("git worktree add", "source index is missing"));
 		}
+		let source_index_file = load_index_or_empty(&repo, "git worktree add")?;
+		let mut gitlinks = collect_gitlinks(&source_index_file);
+		if !keep_changes {
+			let tree = commit_tree(&repo, &id)?;
+			let target_index = repo
+				.index_from_tree(&tree)
+				.map_err(|err| Error::backend("git worktree add", err))?;
+			gitlinks.extend(collect_gitlinks(&target_index));
+		}
 
-		pi_iso::backend(kind)
-			.clone_tree(self.root(), path, &[OsStr::new(".git")])
-			.map_err(|err| Error::backend("git worktree add", err))?;
+		clone_worktree_tree(self.root(), path, kind, &gitlinks)?;
 		let admin = register_worktree(path, &self.info().common_dir, head)?;
 		fs::copy(&source_index, admin.join("index"))?;
 
@@ -2015,6 +2040,148 @@ fn git_metadata_path(path: &Path) -> Cow<'_, str> {
 	}
 }
 
+static CLONE_STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Clone a checkout without ever placing the destination under the tree being
+/// traversed. A destination inside `source` is materialized beside the source
+/// and atomically renamed into place after nested repositories are pruned.
+fn clone_worktree_tree(
+	source: &Path,
+	destination: &Path,
+	kind: pi_iso::BackendKind,
+	gitlinks: &BTreeSet<PathBuf>,
+) -> Result<()> {
+	let source = fs::canonicalize(source)?;
+	let destination_resolved = canonicalize_missing(destination)?;
+	let staging = if destination_resolved.starts_with(&source) {
+		Some(create_clone_staging_dir(&source)?)
+	} else {
+		None
+	};
+	let clone_path = staging.as_deref().unwrap_or(destination);
+	let result = (|| {
+		pi_iso::backend(kind)
+			.clone_tree(&source, clone_path, &[OsStr::new(".git")])
+			.map_err(|err| Error::backend("git worktree add", err))?;
+		prune_nested_git_trees(clone_path, gitlinks)?;
+		if staging.is_some() {
+			if destination.exists() {
+				fs::remove_dir(destination)?;
+			}
+			if let Some(parent) = destination.parent() {
+				fs::create_dir_all(parent)?;
+			}
+			fs::rename(clone_path, destination)?;
+		}
+		Ok(())
+	})();
+	if result.is_err() {
+		let _ = fs::remove_dir_all(clone_path);
+	}
+	result
+}
+
+fn create_clone_staging_dir(source: &Path) -> Result<PathBuf> {
+	let parent = source.parent().ok_or_else(|| {
+		Error::backend(
+			"git worktree add",
+			format!("cannot safely clone a worktree inside filesystem root {}", source.display()),
+		)
+	})?;
+	loop {
+		let sequence = CLONE_STAGING_COUNTER.fetch_add(1, Ordering::Relaxed);
+		let candidate = parent.join(format!(".omp-worktree-clone-{}-{sequence}", std::process::id()));
+		match fs::create_dir(&candidate) {
+			Ok(()) => return Ok(candidate),
+			Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {},
+			Err(err) => return Err(err.into()),
+		}
+	}
+}
+
+/// Resolve an absent path through its nearest existing ancestor so symlinked
+/// parents cannot hide that a clone destination is inside its source.
+fn canonicalize_missing(path: &Path) -> std::io::Result<PathBuf> {
+	let absolute = std::path::absolute(path)?;
+	let mut existing = absolute.as_path();
+	let mut missing = Vec::<OsString>::new();
+	while !existing.exists() {
+		let name = existing.file_name().ok_or_else(|| {
+			std::io::Error::new(
+				std::io::ErrorKind::NotFound,
+				format!("no existing ancestor for {}", absolute.display()),
+			)
+		})?;
+		missing.push(name.to_os_string());
+		existing = existing.parent().ok_or_else(|| {
+			std::io::Error::new(
+				std::io::ErrorKind::NotFound,
+				format!("no existing ancestor for {}", absolute.display()),
+			)
+		})?;
+	}
+	let mut resolved = fs::canonicalize(existing)?;
+	for component in missing.into_iter().rev() {
+		resolved.push(component);
+	}
+	Ok(resolved)
+}
+
+fn collect_gitlinks(index: &gix::index::File) -> BTreeSet<PathBuf> {
+	index
+		.entries()
+		.iter()
+		.filter(|entry| entry.mode == gix::index::entry::Mode::COMMIT)
+		.map(|entry| entry.path(index).to_path_lossy().into_owned())
+		.collect()
+}
+
+/// Remove nested repositories and linked worktrees from a cloned checkout.
+/// Gitlinks become empty, uninitialized directories, including any nested
+/// submodules. A copied gitfile must never alias the source module's index or
+/// core.worktree, nor retain a relative pointer through the clone's `.git` file.
+/// The root itself is deliberately exempt: its `.git` entry is installed only
+/// after this pass by `register_worktree`.
+fn prune_nested_git_trees(root: &Path, gitlinks: &BTreeSet<PathBuf>) -> Result<()> {
+	let mut pending = vec![root.to_path_buf()];
+	while let Some(dir) = pending.pop() {
+		for entry in fs::read_dir(&dir)? {
+			let entry = entry?;
+			if !entry.file_type()?.is_dir() {
+				continue;
+			}
+			let child = entry.path();
+			let relative = child
+				.strip_prefix(root)
+				.map_err(|err| Error::backend("git worktree add", err))?;
+
+			if gitlinks.contains(relative) {
+				fs::remove_dir_all(&child)?;
+				fs::create_dir(&child)?;
+				continue;
+			}
+
+			match fs::symlink_metadata(child.join(".git")) {
+				Ok(metadata) if metadata.is_file() || metadata.is_dir() => {
+					fs::remove_dir_all(&child)?;
+				},
+				Ok(_) => pending.push(child),
+				Err(error) if error.kind() == std::io::ErrorKind::NotFound => pending.push(child),
+				Err(error) => return Err(error.into()),
+			}
+		}
+	}
+
+	for relative in gitlinks {
+		let dir = root.join(relative);
+		if !dir.exists() {
+			fs::create_dir_all(&dir)?;
+		}
+	}
+
+	Ok(())
+}
+
 /// `err` followed by its causes: gix's checkout errors name the operation but
 /// keep the OS error in their source.
 fn with_causes(err: &dyn std::error::Error) -> String {
@@ -2110,13 +2277,19 @@ fn unlock_dir(path: &Path) -> Result<bool> {
 	}
 }
 
-fn cleanup_worktree_add(path: &Path, common: &Path) {
-	let admin = registered_admin(&path.join(".git")).ok().flatten();
+fn cleanup_worktree_add(path: &Path, common: &Path) -> Result<()> {
+	let git_entry = path.join(".git");
+	let admin = match fs::symlink_metadata(&git_entry) {
+		Ok(_) => registered_admin(&git_entry)?,
+		Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+		Err(err) => return Err(err.into()),
+	};
 	// Rooted at `path` itself, so only the failed worktree is unlocked.
-	let _ = force_remove(path, path);
+	force_remove(path, path)?;
 	if let Some(admin) = admin.filter(|admin| admin.starts_with(common.join("worktrees"))) {
-		let _ = fs::remove_dir_all(admin);
+		remove_existing(&admin)?;
 	}
+	Ok(())
 }
 
 /// Remove a file, symlink, or directory tree at `path`; missing is fine.
@@ -3465,7 +3638,7 @@ mod tests {
 			fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
 		}
 
-		cleanup_worktree_add(&linked, &temp.path().join("common"));
+		cleanup_worktree_add(&linked, &temp.path().join("common")).unwrap();
 
 		assert!(!linked.exists());
 	}

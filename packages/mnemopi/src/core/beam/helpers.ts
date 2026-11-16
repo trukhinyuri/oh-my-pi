@@ -773,7 +773,13 @@ export function insertLiveEmbeddings(db: Database, rows: readonly StagedEmbeddin
 
 async function runEmbedding(beam: BeamMemoryState, items: readonly EmbedItem[]): Promise<void> {
 	try {
-		const matrix = await embed(items.map(item => item.content));
+		const signal = beam.ownerSignal;
+		signal?.throwIfAborted();
+		const matrix = await embed(
+			items.map(item => item.content),
+			signal,
+		);
+		signal?.throwIfAborted();
 		if (matrix === null) return;
 		// Persisting the vectors runs synchronously on the caller's event loop; label it so a
 		// stall is attributable. The embedding itself is awaited above, outside the label.
@@ -820,10 +826,10 @@ async function runEmbedding(beam: BeamMemoryState, items: readonly EmbedItem[]):
 /**
  * Schedule background embedding generation for one or more freshly stored memories.
  *
- * Mirrors the `scheduleFactExtraction` pattern in `beam/store.ts`: `remember()`,
- * `rememberBatch()`, and `consolidateToEpisodic()` are synchronous, but `embed()` is
- * async (it may hit an HTTP provider), so the task is fired-and-forgotten and tracked
- * on `beam.pendingExtractions` so tests and graceful shutdown can drain it via
+ * Mirrors the `scheduleFactExtraction` pattern in `beam/store.ts`: retention,
+ * batches, and episodic consolidation schedule asynchronous vector creation
+ * separately from their stored rows. Tasks are tracked on `beam.pendingExtractions`
+ * so tests and graceful shutdown can drain them via
  * `flushExtractions()`. The active runtime options (provider, model, API URL/key) are
  * captured here and re-entered inside the task because the `AsyncLocalStorage` scope
  * set by `Mnemopi.#withRuntimeOptions` has already exited by the time the task runs.

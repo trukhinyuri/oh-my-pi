@@ -6,8 +6,14 @@
  * - `omp --mode json "prompt"` - JSON event stream
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
+import { stripPartialScopeDirectives } from "@oh-my-pi/pi-tui/chat/partial-scope";
+import {
+	advanceCoverageContinuation,
+	assistantHasVisibleProse,
+	createCoverageContinuationState,
+} from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
 import { $flag, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
 import { HINDSIGHT_NOTICE_SOURCE } from "../hindsight/state";
 import type { MCPManager } from "../mcp/manager";
@@ -51,6 +57,12 @@ export interface PrintModeOptions {
 	mcpManager?: MCPManager;
 	/** `--max-time` deadline (epoch ms). It aborts running turns; the background-job wait enforces it itself. */
 	deadline?: number;
+	/**
+	 * Startup work held back until the first model response arrives, such as the
+	 * background model-catalog refresh: it merges and caches the catalog on the main
+	 * thread, so started earlier it delays the first request.
+	 */
+	startDeferredStartupWork?: () => void;
 }
 
 /** Matches the longest built-in provider request deadline while bounding tool-loop stalls. */
@@ -129,12 +141,21 @@ export function printableEvent(event: AgentSessionEvent): unknown {
  */
 class SerialStdout {
 	#tail: Promise<void> = Promise.resolve();
+	/** stdout's reader went away: later lines have nowhere to go. */
+	#disconnected = false;
 
 	writeLine(text: string): void {
 		this.#tail = this.#tail.then(() => {
+			if (this.#disconnected) return;
 			const { promise, resolve, reject } = Promise.withResolvers<void>();
 			process.stdout.write(text, err => {
-				if (err) reject(err);
+				// This callback attributes the error to stdout, not a subprocess pipe.
+				// Its error listener owns graceful disconnect cleanup; do not race it
+				// with a second fatal path or attempt later writes to the closed peer.
+				if (err && postmortem.classifyBrokenPipe(err) === "stdio-write") {
+					this.#disconnected = true;
+					resolve();
+				} else if (err) reject(err);
 				else resolve();
 			});
 			return promise;
@@ -188,6 +209,7 @@ async function runPrintModeCore(
 ): Promise<number> {
 	const { mode, messages = [], initialMessage, initialImages, printThoughts, planYolo = false } = options;
 	session.disableStopTimeTodoReminders();
+	if (cfgAsyncPrintWake.get(session.settings)) session.enableWakesAfterTurn();
 
 	// Emit session header for JSON mode
 	if (mode === "json") {
@@ -405,6 +427,21 @@ async function runPrintModeCore(
 		}
 	});
 
+	// An assistant update or end means the first request is on the wire. The
+	// assistant message can start earlier, while a provider still compresses the
+	// request body, and the refresh would then run ahead of it. A model change the
+	// refresh brings (e.g. a re-clamped context window) applies to the requests
+	// after it settles.
+	const { startDeferredStartupWork } = options;
+	if (startDeferredStartupWork) {
+		const stopWatching = session.subscribe(event => {
+			if (event.type !== "message_update" && event.type !== "message_end") return;
+			if (event.message.role !== "assistant") return;
+			stopWatching();
+			startDeferredStartupWork();
+		});
+	}
+
 	const timeoutMs = resolveMCPTimeoutMs();
 	const strict = $flag("OMP_MCP_REQUIRE_READY");
 	let strictMCPFailure = false;
@@ -415,6 +452,9 @@ async function runPrintModeCore(
 	/** Await manager startup and bind its current tool set; report unavailable server names. */
 	const evaluateReadiness = async (): Promise<string[]> => {
 		if (!options.mcpManager) return [];
+		// Discovery runs after session creation (`deferMCPDiscovery`): until it has
+		// registered the configured servers the barrier would pass vacuously.
+		await options.mcpManager.waitForDiscovery();
 		const readiness = await options.mcpManager.waitForStartup(timeoutMs);
 		// The manager's initial callback may have fired before SDK wiring, or a
 		// reconnect may have fired it without awaiting the session mutation.
@@ -594,10 +634,10 @@ async function runPrintModeCore(
 		!isSilentAbort(assistantMsg) &&
 		!signalTeardownActive();
 
-	// In text mode, output the final response. A terminal failure prints only
-	// the error line below; JSON mode already emitted the assistant message and
-	// stop reason through the event subscription.
-	if (mode === "text" && !terminalFailure && !strictMCPFailure && !asyncWaitExpired && !costCapped) {
+	// Preserve any delivered text even when the outcome is incomplete. The
+	// failure still prints on stderr and exits nonzero; hiding the prefix
+	// would destroy useful output precisely when recovery was exhausted.
+	if (mode === "text" && !strictMCPFailure && !asyncWaitExpired && !costCapped) {
 		if (assistantMsg) {
 			if (
 				assistantMsg.errorMessage &&
@@ -607,12 +647,34 @@ async function runPrintModeCore(
 				process.stderr.write(`${sanitizeText(assistantMsg.errorMessage)}\n`);
 			}
 
+			let proseMsg: AssistantMessage = assistantMsg;
+			if (!assistantHasVisibleProse(assistantMsg)) {
+				const coverageState = createCoverageContinuationState();
+				let terminalAnchor: AssistantMessage | undefined;
+				for (const msg of session.messages) {
+					const step = advanceCoverageContinuation(coverageState, msg);
+					if (msg.role === "assistant") {
+						terminalAnchor = step.episodeAnchor;
+					}
+					if (msg === assistantMsg) {
+						break;
+					}
+				}
+				if (terminalAnchor) {
+					proseMsg = terminalAnchor;
+				}
+			}
 			// Output text content; narration the provider returned as thinking is part of the reply.
-			for (const content of presentNarrationAsAnswer(assistantMsg).content) {
+			for (const content of presentNarrationAsAnswer(proseMsg).content) {
 				if (content.type === "text") {
-					stdout.writeLine(`${sanitizeText(content.text)}\n`);
-				} else if (printThoughts && content.type === "thinking" && content.thinking.trim().length > 0) {
-					stdout.writeLine(`${sanitizeText(content.thinking)}\n`);
+					const cleaned = stripPartialScopeDirectives(content.text);
+					if (cleaned !== content.text && cleaned.trim().length === 0) continue;
+					stdout.writeLine(`${sanitizeText(cleaned)}\n`);
+				} else if (printThoughts && content.type === "thinking") {
+					const cleaned = stripPartialScopeDirectives(content.thinking);
+					if (cleaned.trim().length > 0) {
+						stdout.writeLine(`${sanitizeText(cleaned)}\n`);
+					}
 				}
 			}
 		}

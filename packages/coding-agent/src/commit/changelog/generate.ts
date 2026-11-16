@@ -1,12 +1,13 @@
 import { type } from "@oh-my-pi/omptype";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Api, ApiKey, AssistantMessage, Model } from "@oh-my-pi/pi-ai";
-import { completeSimple, retryTransientCompletion, validateToolCall } from "@oh-my-pi/pi-ai";
+import type { Api, ApiKey, AssistantMessage, Context, Model } from "@oh-my-pi/pi-ai";
+import { retryTransientCompletion, validateToolCall } from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
 import changelogSystemPrompt from "../../commit/prompts/changelog-system.md" with { type: "text" };
 import changelogUserPrompt from "../../commit/prompts/changelog-user.md" with { type: "text" };
 import type { ChangelogGenerationResult } from "../../commit/types";
 import { toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
+import { type AuxiliaryCompletionPolicy, createPolicyCompletion } from "../../auto-thinking/completion";
 import { extractTextContent, extractToolCall, parseJsonPayload } from "../utils";
 
 // Build the changelog entry schema with arktype
@@ -32,6 +33,8 @@ export interface ChangelogPromptInput {
 	apiKey: ApiKey;
 	sessionId: string;
 	thinkingLevel?: ThinkingLevel;
+	/** Model policy the request is admitted under. */
+	policy: AuxiliaryCompletionPolicy;
 	changelogPath: string;
 	isPackageChangelog: boolean;
 	existingEntries?: string;
@@ -44,6 +47,7 @@ export async function generateChangelogEntries({
 	apiKey,
 	sessionId,
 	thinkingLevel,
+	policy,
 	changelogPath,
 	isPackageChangelog,
 	existingEntries,
@@ -57,17 +61,15 @@ export async function generateChangelogEntries({
 		stat,
 		diff,
 	});
+	const context: Context = {
+		systemPrompt: [prompt.render(changelogSystemPrompt)],
+		messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
+		tools: [changelogTool],
+	};
+	const complete = createPolicyCompletion(policy);
 	const response = await retryTransientCompletion(
 		() =>
-			completeSimple(
-				model,
-				{
-					systemPrompt: [prompt.render(changelogSystemPrompt)],
-					messages: [{ role: "user", content: userContent, timestamp: Date.now() }],
-					tools: [changelogTool],
-				},
-				{ apiKey, sessionId, maxTokens: 1200, reasoning: toReasoningEffort(thinkingLevel) },
-			),
+			complete(model, context, { apiKey, sessionId, maxTokens: 1200, reasoning: toReasoningEffort(thinkingLevel) }),
 		{ provider: model.provider },
 	);
 

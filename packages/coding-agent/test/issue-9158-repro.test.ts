@@ -40,7 +40,9 @@ describe("issue #9158 — malformed worker IPC frame must not terminate the pare
 			postmortem.installProcessHandlers();
 			const worker = createWorkerSubprocess({
 				spawnCommand: { cmd: [process.execPath, "-e", ${JSON.stringify(childScript)}] },
-				env: {},
+				// The child runs process.execPath as the Bun runtime; a compiled build
+				// serving as that runtime needs BUN_BE_BUN (stock Bun ignores it).
+				env: { BUN_BE_BUN: "1" },
 				exitLabel: "malformed IPC child",
 				unref: false,
 			});

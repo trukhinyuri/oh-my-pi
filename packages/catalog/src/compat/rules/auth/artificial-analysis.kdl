@@ -1,0 +1,9 @@
+auth "artificial-analysis" {
+	name "Artificial Analysis"
+	env "ARTIFICIAL_ANALYSIS_API_KEY"
+	login "api-key" {
+		auth-url "https://artificialanalysis.ai/api-key-management-redirect"
+		instructions "Create or copy your free Artificial Analysis Data API key."
+		prompt "Paste your Artificial Analysis API key" placeholder="aa_..."
+	}
+}

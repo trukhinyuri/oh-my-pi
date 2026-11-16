@@ -13,6 +13,7 @@ import {
 	isApiKeyResolver,
 	type Model,
 	resolveApiKeyOnce,
+	resolveHasSiblingCredential,
 	seedApiKeyResolver,
 	streamSimple,
 	stripSchemaDescriptions,
@@ -40,6 +41,7 @@ import {
 	getStreamingPartialJson,
 	kCursorExecResolved,
 } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { sanitizeToolErrorDetails } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { schemaDefinesProperty } from "@oh-my-pi/pi-ai/utils/schema/json-schema-validator";
 import { stamp } from "@oh-my-pi/pi-ai/utils/schema/stamps";
 import {
@@ -53,7 +55,15 @@ import {
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
-import { cloneJsonTree, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
+import {
+	cloneJsonTree,
+	isRecord,
+	logger,
+	sanitizeText,
+	structuredCloneJSON,
+	toError,
+	withLoopPhase,
+} from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
@@ -145,6 +155,16 @@ export const STREAM_INTERRUPTED_AFTER_CONTENT_STOP_DETAIL = "stream_interrupted_
 /** Sentinel returned by the abort race in `streamAssistantResponse`. */
 const ABORTED: unique symbol = Symbol("agent-loop-aborted");
 
+/** Sentinel returned by the pre-output steering-restart race in `streamAssistantResponse`. */
+const STEERING_RESTART: unique symbol = Symbol("agent-loop-steering-restart");
+
+/**
+ * Cap on pre-output steering restarts (`steeringRestart: "pre-output"`) per run.
+ * Each restart re-sends the whole context, so a user typing a burst of steers
+ * must not keep a request from ever producing output.
+ */
+const MAX_STEERING_RESTARTS = 3;
+
 /**
  * Cap on consecutive re-samples triggered by a non-terminal stop
  * (`stopDetails.type === "pause_turn"`) without an intervening tool call. Each
@@ -233,6 +253,14 @@ class HarmonyLeakInterruption extends Error {
 	) {
 		super(`Detected GPT-5 Harmony protocol leakage (${signalListLabel(detection.signals)})`);
 		this.name = "HarmonyLeakInterruption";
+	}
+}
+
+/** Thrown when user steering cancelled an output-less request so it is re-issued with the steering. */
+class SteeringRestartInterruption extends Error {
+	constructor() {
+		super("Model request restarted to deliver user steering");
+		this.name = "SteeringRestartInterruption";
 	}
 }
 export function resolveOwnedDialectFromEnv(value: string | undefined): Dialect | undefined {
@@ -1307,6 +1335,7 @@ async function runLoopBody(
 		let harmonyTruncateResumeCount = 0;
 		let pausedTurnContinuations = 0;
 		let dsmlLeakNudges = 0;
+		let steeringRestarts = 0;
 
 		// Soft tool requirement lifecycle (reminder then escalation; see SoftToolRequirement).
 		// The host-owned state survives only a gate stop between Agent.prompt calls.
@@ -1440,14 +1469,18 @@ async function runLoopBody(
 					preparedProviderCall = await prepareProviderCall(currentContext, config, signal);
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					preparedProviderCall.liveSteering = openLiveSteering(config, signal, preparedProviderCall);
+					preparedProviderCall.restartOnUserSteering =
+						config.steeringRestart === "pre-output" && steeringRestarts < MAX_STEERING_RESTARTS;
 					gateResult = (await config.beforeModelCall?.(preparedProviderCall.context, signal)) || undefined;
 				} catch (error) {
 					if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 					if (!turnOpen) {
 						stream.push({ type: "turn_start" });
-						emitTurnInputs();
 						turnOpen = true;
 					}
+					// A pre-output steering restart keeps its turn open, so steering
+					// dequeued for the re-issued request is emitted into that turn.
+					emitTurnInputs();
 					throw error;
 				}
 				if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
@@ -1550,6 +1583,25 @@ async function runLoopBody(
 					if (!inputsEmitted) {
 						if (signal?.aborted && (await endAbortedBeforeModel(turnMessages, turnOpen))) return;
 						emitTurnInputs();
+					}
+					if (err instanceof SteeringRestartInterruption) {
+						// The cancelled request recorded nothing. Steering the provider
+						// took during it never reached the model, so it goes first.
+						steeringRestarts++;
+						const channel = preparedProviderCall.liveSteering;
+						preparedProviderCall.liveSteering = undefined;
+						const taken = [
+							...liveAccepted,
+							...liveDeferred,
+							...(channel?.accepted ?? []),
+							...(channel?.deferred ?? []),
+						];
+						liveAccepted = [];
+						liveDeferred = [];
+						const steering = signal?.aborted ? [] : (await config.getSteeringMessages?.(signal)) || [];
+						pendingMessages = [...pendingMessages, ...taken, ...steering];
+						hasMoreToolCalls = true;
+						continue;
 					}
 					if (!(err instanceof HarmonyLeakInterruption)) throw err;
 					if (err.recovered) {
@@ -1940,6 +1992,8 @@ interface PreparedProviderCall {
 	ownedDialect: Dialect | undefined;
 	/** Steering source offered to the provider for this call. */
 	liveSteering?: LiveSteeringChannel;
+	/** Cancel and re-issue this call when user steering arrives before its first content block. */
+	restartOnUserSteering?: boolean;
 }
 
 /**
@@ -2004,6 +2058,27 @@ function openLiveSteering(
 	});
 }
 
+/**
+ * Resolves `true` once steering is queued while the provider is not listening
+ * for live steering and the next delivery is user-sourced — the trigger for a
+ * pre-output restart. Agent or system steering never restarts a request, so it
+ * ends the watch with `false`. The caller starts the watch only when nothing
+ * was queued as the call began.
+ */
+async function userSteeringArrives(
+	config: AgentLoopConfig,
+	channel: LiveSteeringChannel | undefined,
+	signal: AbortSignal,
+): Promise<boolean> {
+	const { waitForSteeringMessages, hasSteeringMessages } = config;
+	if (!waitForSteeringMessages || !hasSteeringMessages) return false;
+	await waitForSteeringMessages(signal);
+	if (signal.aborted || channel?.listening) return false;
+	const state = await hasSteeringMessages();
+	if (signal.aborted) return false;
+	return typeof state === "boolean" ? state : state.queued && state.source === "user";
+}
+
 async function prepareProviderCall(
 	context: AgentContext,
 	config: AgentLoopConfig,
@@ -2015,33 +2090,38 @@ async function prepareProviderCall(
 		messages = await config.transformContext(messages, signal);
 	}
 
-	const llmMessages = await config.convertToLlm(messages);
-	const normalizedMessages = normalizeMessagesForProvider(llmMessages, model);
+	// Conversion and the request build below are synchronous and scale with the transcript; label them so a slow
+	// request build is reported as `agent.prepare-request` instead of `unknown` by the loop watchdog. Only the
+	// synchronous prefix of `convertToLlm` falls under the label.
+	const llmMessages = await withLoopPhase("agent.prepare-request", () => config.convertToLlm(messages));
 	const ownedDialect: Dialect | undefined =
 		(config.getDialect ? config.getDialect(model) : config.dialect) ?? resolveOwnedDialectFromEnv(Bun.env.PI_DIALECT);
 	const pruneToolDescriptions = !!config.pruneToolDescriptions && !ownedDialect;
-	let llmContext: Context;
-	if (config.appendOnlyContext) {
-		config.appendOnlyContext.syncMessages(normalizedMessages);
-		llmContext = config.appendOnlyContext.build(context, {
-			intentTracing: !!config.intentTracing,
-			intentDescription: config.intentDescription,
-			pruneToolDescriptions,
-		});
-	} else {
-		llmContext = {
-			systemPrompt: context.systemPrompt,
-			messages: normalizedMessages,
-			tools: normalizeTools(context.tools, {
-				injectIntent: !!config.intentTracing,
+	let llmContext: Context = withLoopPhase("agent.prepare-request", () => {
+		const normalizedMessages = normalizeMessagesForProvider(llmMessages, model);
+		let built: Context;
+		if (config.appendOnlyContext) {
+			config.appendOnlyContext.syncMessages(normalizedMessages);
+			built = config.appendOnlyContext.build(context, {
+				intentTracing: !!config.intentTracing,
 				intentDescription: config.intentDescription,
-				pruneDescriptions: pruneToolDescriptions,
-			}),
-		};
-	}
-	// Before the transform too, so a request-size clamp in it measures the withdrawn definitions the provider
-	// re-declares; recomputed below against what the transform returns.
-	if (config.sentToolDefinitions) llmContext = config.sentToolDefinitions.withInactiveTools(llmContext);
+				pruneToolDescriptions,
+			});
+		} else {
+			built = {
+				systemPrompt: context.systemPrompt,
+				messages: normalizedMessages,
+				tools: normalizeTools(context.tools, {
+					injectIntent: !!config.intentTracing,
+					intentDescription: config.intentDescription,
+					pruneDescriptions: pruneToolDescriptions,
+				}),
+			};
+		}
+		// Before the transform too, so a request-size clamp in it measures the withdrawn definitions the provider
+		// re-declares; recomputed below against what the transform returns.
+		return config.sentToolDefinitions ? config.sentToolDefinitions.withInactiveTools(built) : built;
+	});
 	if (config.transformProviderContext) {
 		llmContext = await config.transformProviderContext(llmContext, model);
 	}
@@ -2109,15 +2189,30 @@ async function streamAssistantResponse(
 	// `requestSignal`), so it cancels the request without tripping the loop's
 	// external-abort handling (`abortRacePromise` / `requestSignal.aborted`).
 	const promptToolAbortController = ownedDialect ? new AbortController() : undefined;
+	// Pre-output steering restart (`steeringRestart: "pre-output"`): like the
+	// owned-dialect abort, it cancels only the provider request, so the loop
+	// records nothing for it. The watch closes at the first content event.
+	const steeringRestartAbortController = providerCall.restartOnUserSteering ? new AbortController() : undefined;
 	const providerAbortSignals: AbortSignal[] = [];
 	if (requestSignal) providerAbortSignals.push(requestSignal);
 	if (promptToolAbortController) providerAbortSignals.push(promptToolAbortController.signal);
+	if (steeringRestartAbortController) providerAbortSignals.push(steeringRestartAbortController.signal);
 	const finalRequestSignal =
 		providerAbortSignals.length === 0
 			? undefined
 			: providerAbortSignals.length === 1
 				? providerAbortSignals[0]!
 				: AbortSignal.any(providerAbortSignals);
+	// Only steering that arrives after this call starts restarts it: whatever the
+	// host's steering mode left queued belongs to a later boundary. The watch
+	// itself starts inside the guarded section below so every exit closes it.
+	let watchSteeringRestart = false;
+	if (steeringRestartAbortController && config.hasSteeringMessages) {
+		const queued = await config.hasSteeringMessages();
+		watchSteeringRestart = !(typeof queued === "boolean" ? queued : queued.queued);
+	}
+	let steeringWatchController: AbortController | undefined;
+	let steeringRestartRace: Promise<typeof STEERING_RESTART> | undefined;
 	const requestApiKey = (config.getApiKey ? await config.getApiKey(model) : undefined) ?? config.apiKey;
 	let resolvedCredential: ApiKeyResolution;
 	const resolvedApiKey = await resolveApiKeyOnce(requestApiKey, finalRequestSignal, resolved => {
@@ -2126,7 +2221,7 @@ async function streamAssistantResponse(
 	const apiKey = isApiKeyResolver(requestApiKey)
 		? seedApiKeyResolver(resolvedCredential ?? resolvedApiKey, requestApiKey)
 		: requestApiKey;
-
+	const resolvedHasSiblingCredential = resolveHasSiblingCredential(resolvedCredential);
 	// Re-resolve metadata after credential selection so the per-request value
 	// reflects the credential actually used, not the snapshot from AgentLoopConfig construction.
 	const resolvedMetadata = config.metadataResolver ? config.metadataResolver(model.provider) : config.metadata;
@@ -2225,11 +2320,26 @@ async function streamAssistantResponse(
 	};
 
 	try {
+		if (watchSteeringRestart) {
+			steeringWatchController = new AbortController();
+			const watchSignal = requestSignal
+				? AbortSignal.any([requestSignal, steeringWatchController.signal])
+				: steeringWatchController.signal;
+			const { promise, resolve } = Promise.withResolvers<typeof STEERING_RESTART>();
+			userSteeringArrives(config, providerCall.liveSteering, watchSignal).then(
+				arrived => {
+					if (arrived) resolve(STEERING_RESTART);
+				},
+				error => logger.debug("Steering restart watch failed", { error }),
+			);
+			steeringRestartRace = promise;
+		}
 		return await runInActiveSpan(chatSpan, async () => {
 			onProviderStart?.();
 			let response = await streamFunction(model, llmContext, {
 				...config,
 				apiKey,
+				...(resolvedHasSiblingCredential ? { hasSiblingCredential: resolvedHasSiblingCredential } : {}),
 				metadata: resolvedMetadata,
 				toolChoice: effectiveToolChoice,
 				reasoning: effectiveReasoning,
@@ -2267,6 +2377,34 @@ async function streamAssistantResponse(
 			// without a paired event (Cursor's silent edit-block merge).
 			const openBlocks = new Set<number>();
 			const completedToolCallIds = new Set<string>();
+			const applyStart = (event: Extract<AssistantMessageEvent, { type: "start" }>): void => {
+				partialMessage = event.partial;
+				if (addedPartial) {
+					context.messages[context.messages.length - 1] = partialMessage;
+					completedToolCallIds.clear();
+					// `message` and `assistantMessageEvent.partial` intentionally share one
+					// immutable snapshot of the streaming partial: every message_update
+					// consumer treats both as read-only, so cloning the identical partial
+					// twice per delta was pure waste.
+					const messageSnapshot = snapshotAssistantMessage(partialMessage);
+					turnSnapshot = messageSnapshot;
+					openBlocks.clear();
+					stream.push({
+						type: "message_update",
+						assistantMessageEvent: snapshotAssistantMessageEvent(event, messageSnapshot),
+						message: messageSnapshot,
+					});
+				} else {
+					context.messages.push(partialMessage);
+					addedPartial = true;
+					turnSnapshot = snapshotAssistantMessage(partialMessage);
+					stream.push({ type: "message_start", message: turnSnapshot });
+				}
+			};
+			// While a pre-output restart can still discard this request, its `start`
+			// is held back: a restart then leaves no unpaired `message_start` for
+			// stream consumers, and the first content event replays it.
+			let heldStart: Extract<AssistantMessageEvent, { type: "start" }> | undefined;
 			const argStreams = new Map<number, { id: string; stream: AgentToolArgStream }>();
 			const cancelArgStreams = (): void => {
 				for (const { id, stream: argStream } of argStreams.values()) {
@@ -2334,7 +2472,30 @@ async function streamAssistantResponse(
 			try {
 				while (true) {
 					let next: IteratorResult<AssistantMessageEvent>;
-					if (abortRacePromise) {
+					if (steeringRestartRace) {
+						const result = await Promise.race(
+							abortRacePromise
+								? [responseIterator.next(), abortRacePromise, steeringRestartRace]
+								: [responseIterator.next(), steeringRestartRace],
+						);
+						if (result === ABORTED) {
+							return await finishAbortedStream();
+						}
+						if (result === STEERING_RESTART) {
+							steeringRestartAbortController?.abort(
+								new Error("Model request restarted to deliver user steering"),
+							);
+							try {
+								const cleanup = responseIterator.return?.();
+								if (cleanup) void cleanup.catch(() => {});
+							} catch {
+								// The request is discarded either way.
+							}
+							// Nothing of this request was emitted: its `start` is still held.
+							throw new SteeringRestartInterruption();
+						}
+						next = result;
+					} else if (abortRacePromise) {
 						const result = await Promise.race([responseIterator.next(), abortRacePromise]);
 						if (result === ABORTED) {
 							return await finishAbortedStream();
@@ -2349,6 +2510,15 @@ async function streamAssistantResponse(
 					}
 
 					const event = next.value;
+					if (steeringRestartRace && event.type !== "start") {
+						// First content (or terminal) event: the request has output now.
+						steeringRestartRace = undefined;
+						steeringWatchController?.abort();
+						if (heldStart) {
+							applyStart(heldStart);
+							heldStart = undefined;
+						}
+					}
 					if (event.type === "done" || event.type === "error") {
 						let finalMessage = recoverTransientErrorToolTurn(
 							retainCompletedToolCalls(await response.result(), completedToolCallIds),
@@ -2490,28 +2660,8 @@ async function streamAssistantResponse(
 
 					switch (event.type) {
 						case "start":
-							partialMessage = event.partial;
-							if (addedPartial) {
-								context.messages[context.messages.length - 1] = partialMessage;
-								completedToolCallIds.clear();
-								// `message` and `assistantMessageEvent.partial` intentionally share one
-								// immutable snapshot of the streaming partial: every message_update
-								// consumer treats both as read-only, so cloning the identical partial
-								// twice per delta was pure waste.
-								const messageSnapshot = snapshotAssistantMessage(partialMessage);
-								turnSnapshot = messageSnapshot;
-								openBlocks.clear();
-								stream.push({
-									type: "message_update",
-									assistantMessageEvent: snapshotAssistantMessageEvent(event, messageSnapshot),
-									message: messageSnapshot,
-								});
-							} else {
-								context.messages.push(partialMessage);
-								addedPartial = true;
-								turnSnapshot = snapshotAssistantMessage(partialMessage);
-								stream.push({ type: "message_start", message: turnSnapshot });
-							}
+							if (steeringRestartRace) heldStart = event;
+							else applyStart(event);
 							break;
 
 						case "text_start":
@@ -2725,6 +2875,8 @@ async function streamAssistantResponse(
 			baseUrl: model.baseUrl,
 		});
 		throw err;
+	} finally {
+		steeringWatchController?.abort();
 	}
 }
 
@@ -2941,7 +3093,7 @@ const dsmlLeakMessages = new WeakSet<AssistantMessage>();
  */
 const preparedDispatchByMessage = new WeakMap<AssistantMessage, Map<string, PreparedToolCall>>();
 
-function resolveToolForCall(
+export function resolveToolForCall(
 	tools: AgentTool<any>[] | undefined,
 	toolCall: AgentToolCall,
 	resolveFallbackTool: AgentLoopConfig["resolveFallbackTool"],
@@ -2959,6 +3111,22 @@ function resolveToolForCall(
 		// mid-stream roster change cannot widen what this request can reach.
 		resolveFallbackTool?.(toolCall.name, tools ?? [])
 	);
+}
+
+/**
+ * Whether queued steering, a peer IRC or a background completion may cut a
+ * call to `tool` short. Resolved from the call's actual (possibly
+ * hook-revised) args so an argument-dependent policy governs the call that
+ * runs; a resolver failure preserves the tool's outcome.
+ */
+export function isToolCallInterruptible(tool: AgentTool<any> | undefined, args: Record<string, unknown>): boolean {
+	const mode = tool?.interruptible;
+	if (typeof mode !== "function") return mode === true;
+	try {
+		return mode(args);
+	} catch {
+		return false;
+	}
 }
 
 /** Shortest suggestable segment; below this the match is noise (`id`, `to`). */
@@ -3389,20 +3557,7 @@ async function executeToolCalls(
 			args: toolCall.arguments as Record<string, unknown>,
 		};
 		const { tool, args } = prepared;
-		const interruptibleMode = tool?.interruptible;
-		let interruptible = false;
-		if (typeof interruptibleMode === "function") {
-			try {
-				// Resolved from the prepared (possibly hook-revised) args so an
-				// argument-dependent policy governs the call that actually runs.
-				interruptible = interruptibleMode(args);
-			} catch {
-				// Resolver failures default to preserving the tool's outcome.
-				interruptible = false;
-			}
-		} else {
-			interruptible = interruptibleMode === true;
-		}
+		const interruptible = isToolCallInterruptible(tool, args);
 		return {
 			toolCall,
 			tool,
@@ -3757,7 +3912,7 @@ async function executeToolCalls(
 				caughtError = e;
 				result = {
 					content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }],
-					details: {},
+					details: isRecord(e) && isRecord(e.details) ? sanitizeToolErrorDetails(e.details) : {},
 				};
 				isError = true;
 			}
@@ -3771,6 +3926,7 @@ async function executeToolCalls(
 							args: record.args,
 							result,
 							isError,
+							caughtError,
 							context: currentContext,
 						},
 						record.signal,
@@ -3797,7 +3953,12 @@ async function executeToolCalls(
 					caughtError = e;
 					result = {
 						content: [{ type: "text", text: e instanceof Error ? e.message : String(e) }],
-						details: {},
+						details:
+							isRecord(e) && isRecord(e.details)
+								? sanitizeToolErrorDetails(e.details)
+								: isRecord(result.details)
+									? result.details
+									: {},
 					};
 					isError = true;
 				}

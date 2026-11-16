@@ -76,17 +76,16 @@ Before probing, `maybeStageNodeModulesAddon()` copies each available filename fr
 
 ### Compiled runtime
 
-1. For each filename, `versionedDir`, then the legacy user-data directory.
-2. For each filename, package-local `nativeDir`, then the executable directory.
+With a populated manifest, only that binary's content-addressed files in `versionedDir` are candidates, in the variant order below. Each is extracted immediately before its first load attempt; a modern x64 failure lazily tries the embedded baseline. No legacy cache, package, or neighboring executable addon may substitute a different same-release generation. A mismatched manifest fails closed.
 
-A successfully selected embedded candidate is prepended. Windows staging is disabled in compiled mode.
+Without an embedded manifest, compiled-mode compatibility probing remains: for each filename, `versionedDir`, then the legacy user-data directory; then package-local `nativeDir` and the executable directory. Windows staging is disabled in compiled mode.
 
 ## Embedded manifest and extraction
 
 `embedded-addon.js` is always `embeddedAddon = null` on disk, including the published core. Standalone binary builds replace it in memory with a manifest from `scripts/embed-native.ts` containing:
 
 - `platformTag` and package `version`;
-- `files[]` with `variant`, basename-only `filename`, decompressed `size`, and `zstdPath`, the embedded `<filename>.zst` zstd frame holding that addon.
+- `files[]` with `variant`, content-addressed basename `filename` (`<addon>.<SHA256-of-decompressed-bytes>.node`), decompressed `size`, and `zstdPath`, the original `<addon>.node.zst` frame holding that addon.
 
 Extraction runs only for compiled mode with matching platform and version and a selectable file. Selection is:
 
@@ -94,9 +93,9 @@ Extraction runs only for compiled mode with matching platform and version and a 
 - modern x64: `modern`, then `baseline`;
 - baseline x64: `baseline` only.
 
-The loader creates `versionedDir` and rejects any manifest filename that is not a bare basename. Each manifest file that is already a regular file with the declared size is reused; every other one is decompressed from its zstd frame, checked against the declared size, and written through a temporary file plus rename. Unreadable frames, corrupt frames, and size mismatches are errors.
+The build computes each digest from the same bytes it compresses. The loader creates `versionedDir` and rejects non-basename filenames. A regular file at the content-addressed path with the declared size is reused; directory and file activity timestamps are refreshed best-effort, so read-only metadata does not reject a readable cache. The warm path does not hash, read, copy, or decompress addon bytes. Otherwise the frame is decompressed, size-checked, and published by rename from an exclusively created temporary directory. Different generations never share a destination, and concurrent writers never share a temporary inode.
 
-Extraction errors are accumulated; the loader continues to ordinary candidates.
+Extraction errors are accumulated; only another selectable payload from this binary's manifest can be tried. This cache identity prevents accidental build-generation collisions, not malicious modification by a user who can write the cache.
 
 ## Candidate validation and post-load setup
 
@@ -106,16 +105,18 @@ For each candidate:
 2. `require(candidate)`.
 3. Unless this is workspace development, require `__piNativesBuildVersion()` to return the package version. The build pipeline writes that version into a fixed 64-byte slot (`PI_NATIVES_VERSION_STAMP:<version>` + NUL padding) after linking (`scripts/stamp-native-version.ts`, called from every `scripts/bazel-natives.ts` install, the local cargo build, and the Nix package build), so a release bump edits no Rust input. Addons published before the stamp expose a per-release `__piNativesV<version_with_underscores>` export instead; those are still read as their release for diagnosis.
 4. Call `__ompInstallTokioRuntime()` if the addon provides it.
-5. Best-effort remove valid semantic-version cache directories older than the current version.
+5. Best-effort remove older release cache directories.
 6. Return the bindings.
 
 The version error distinguishes a previous addon still resident in the current process from a stale file on disk. If the loaded exports report an older release but the candidate bytes contain the current stamp (`PI_NATIVES_VERSION_STAMP:<packageVersion>\0`), the diagnostic says to restart. Otherwise it says to reinstall. The loader does not validate all public exports. As a compatibility exception, an addon with no release identity is accepted if it has `countTokens`, `executeShell`, `visibleWidth`, and a `DesktopSession` with `capture`, `execute`, and `close`, and the candidate bytes do not carry the expected current stamp. An unstamped current addon that exposes the stamp reader is not eligible.
 
 Workspace development skips the version check entirely, so a checkout that pulled a newer release boots before its rebuild. That tolerance is not silent: `native/index.js` uses `missingNativeExport(symbol)` for missing ordinary function exports (release-identity functions remain raw passthroughs), which is `undefined` on a current addon and a throwing stub on a stale one naming the symbol, the addon path, the loaded and expected releases, and `bun run build:native`. `nativeAddonStatus()` reports the same identity (`path`, `version`, `packageVersion`, `stale`) for callers that surface it themselves.
 
-Rust module initialization installs crash diagnostics but does not spawn runtime threads under the dynamic-loader lock. The optional post-load hook installs bounded Windows Tokio and Rayon pools. It is best-effort; older addons or hook failures fall back to napi-rs behavior. Set `PI_DEBUG_STARTUP` to emit synchronous `[startup]` markers to stderr, including hook success/failure.
+Rust module initialization installs crash diagnostics but does not spawn runtime threads under the dynamic-loader lock. Outside Windows it records a cap of four async workers, which napi-rs applies when it builds its Tokio runtime at module registration; an explicit `TOKIO_WORKER_THREADS` wins. The optional post-load hook installs bounded Windows Tokio and Rayon pools. It is best-effort; older addons or hook failures fall back to napi-rs behavior. Set `PI_DEBUG_STARTUP` to emit synchronous `[startup]` markers to stderr, including hook success/failure.
 
 Cache cleanup ignores read/delete failures and removes only directories named with an older `major.minor.patch` release and an mtime at least ten minutes old. `prepareNativeVersionDir()` refreshes the directory mtime before extraction or staging to protect concurrent starts. Cleanup preserves current/future versions, prerelease/non-version names, ordinary files, and recently active directories.
+
+Before attempting a selectable embedded payload, generation cleanup preserves all variants in the current manifest, other generations used within ten minutes, and legacy/unrecognized entries. Inactive content-addressed files and abandoned extraction directories are reclaimed even if a later native load fails. POSIX cleanup unlinks rather than truncates mapped files; locked Windows files and permission failures defer reclamation to a later load. This is opportunistic, activity-based retention, not a hard quota on simultaneously active or locked builds.
 
 ## Failure diagnostics
 
@@ -124,19 +125,20 @@ If no candidate succeeds:
 - an unsupported tag throws `Unsupported platform: <tag>`, the supported list, and issue guidance;
 - a supported tag throws `Failed to load pi_natives native addon for <tag>` (including the x64 variant), followed by every candidate/preparation error and mode-specific help.
 
-Compiled help lists expected cache paths, suggests deleting the versioned directory, and prints release-download `curl` commands. Installed-package help suggests reinstalling, the local host build (`bun --cwd=packages/natives run build`), and explicit `scripts/bazel-natives.ts <target> --dest packages/natives/native` builds.
+Embedded-build help lists its exact cache paths and recommends checking directory access or reinstalling the binary; arbitrary release downloads are not valid substitutes for content-addressed payloads. Manifest-less compiled help retains legacy download instructions. Installed-package help suggests reinstalling, the local host build (`bun --cwd=packages/natives run build`), and explicit `scripts/bazel-natives.ts <target> --dest packages/natives/native` builds.
 
 ## Lifecycle
 
 ```text
 entrypoint evaluates or lazy wrapper is invoked
   -> initialize loader context
-  -> extract matching embedded addons, if any
-  -> otherwise stage Windows node_modules addon, if applicable
-  -> require candidates in deterministic order
-       -> validate release stamp outside workspace development
+  -> stage Windows node_modules addon, if applicable
+  -> best-effort clean inactive embedded generations
+  -> for each candidate in deterministic order
+       -> lazily extract that embedded payload, if applicable
+       -> require and validate release stamp outside workspace development
        -> install optional post-load runtime; record addon identity
-       -> best-effort clean older version caches
+       -> best-effort clean older release caches
        -> return bindings
   -> no success: throw unsupported-platform or aggregated load error
 ```

@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 
 use super::{
 	ContextLine, Engine, GrepError, GrepOptions, GrepResult, MAX_FILE_BYTES, Match, Mode,
-	SearchOptions, grep, scan, search,
+	SearchOptions, SourceLimitKind, grep, scan, search,
 };
 use crate::{fs::Fs, walk};
 
@@ -591,6 +591,8 @@ async fn oversized_file_roots_are_streamed_in_full_or_cut_in_multiline_mode() {
 	assert_eq!(res.total_matches, 2, "a named file is searched in full");
 	assert_eq!(res.files_searched, 1);
 	assert_eq!(res.skipped_oversized, 0);
+	assert!(res.source_limits.is_empty(), "a fully streamed file has no byte prefix cap");
+	assert_eq!(res.source_limits_total, 0);
 
 	let files = run(&big, &GrepOptions { mode: Mode::FilesWithMatches, ..options(&engine) }).await;
 	assert_eq!((files.matches.len(), files.total_matches, files.limit_reached), (1, 1, false));
@@ -598,6 +600,9 @@ async fn oversized_file_roots_are_streamed_in_full_or_cut_in_multiline_mode() {
 	let multi = Arc::new(Engine::compile("needle", false, true).expect("compile"));
 	let res = run(&big, &GrepOptions { multiline: true, ..options(&multi) }).await;
 	assert_eq!(res.total_matches, 1, "multiline mode searches the leading window");
+	assert_eq!(res.source_limits.len(), 1);
+	assert_eq!(res.source_limits[0].kind, SourceLimitKind::Bytes);
+	assert_eq!(res.source_limits[0].searched_bytes, MAX_FILE_BYTES);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -971,6 +976,7 @@ async fn oversized_pass_runs_only_while_the_budget_is_open() {
 	let res = run(dir.path(), &GrepOptions { max_count: Some(65), ..options(&engine) }).await;
 	assert_eq!(paths(&res), normals[..65].iter().map(String::as_str).collect::<Vec<_>>());
 	assert_eq!(res.files_searched, 65, "the oversized file stays unsearched");
+	assert!(res.source_limits.is_empty(), "a deferred file was not prefix-searched");
 
 	let res = run(dir.path(), &GrepOptions { max_count: Some(100), ..options(&engine) }).await;
 	let found = paths(&res);
@@ -1228,5 +1234,336 @@ async fn unlistable_root_fails_the_search() {
 			"max_count {max_count:?}: {:?}",
 			result.map(|r| r.files_searched)
 		);
+	}
+}
+
+/// A provider that can list/stat files but refuses to open all except an
+/// optional readable path. This does not depend on chmod or process privileges.
+#[derive(Debug)]
+struct UnreadableFiles(Arc<crate::testing::MemFs>, Option<&'static str>);
+
+#[async_trait::async_trait]
+impl pi_vfs::FileSystem for UnreadableFiles {
+	async fn open(
+		&self,
+		path: &Path,
+		options: &pi_vfs::OpenOptions,
+	) -> std::io::Result<pi_vfs::File> {
+		if self.1.is_some_and(|readable| path.ends_with(readable)) {
+			self.0.open(path, options).await
+		} else {
+			Err(std::io::ErrorKind::PermissionDenied.into())
+		}
+	}
+
+	async fn metadata(&self, path: &Path) -> std::io::Result<pi_vfs::Metadata> {
+		self.0.metadata(path).await
+	}
+
+	async fn read_dir(&self, path: &Path) -> std::io::Result<pi_vfs::ReadDir> {
+		self.0.read_dir(path).await
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_hit_prefixes_are_explicit_in_every_mode_and_stream() {
+	let dir = TempDir::new();
+	let mut beyond = vec![b'x'; MAX_FILE_BYTES as usize];
+	beyond.extend_from_slice(b"\nneedle beyond prefix\n");
+	let tail_file = dir.write("a_tail.txt", &beyond);
+	dir.write("b_zero.txt", vec![b'z'; MAX_FILE_BYTES as usize + 1]);
+	let engine = needle();
+	for mode in [Mode::Content, Mode::Count, Mode::FilesWithMatches] {
+		for max_count in [None, Some(10)] {
+			let opts = GrepOptions { mode, max_count, ..options(&engine) };
+			let result = run(dir.path(), &opts).await;
+			assert!(result.matches.is_empty());
+			assert_eq!((result.total_matches, result.files_searched), (0, 2));
+			assert_eq!(result.source_limits_total, 2);
+			assert_eq!(result.source_limits_next, None);
+			assert_eq!(
+				result
+					.source_limits
+					.iter()
+					.map(|limit| limit.path.as_str())
+					.collect::<Vec<_>>(),
+				["a_tail.txt", "b_zero.txt"],
+			);
+			for limit in &result.source_limits {
+				assert_eq!(limit.kind, SourceLimitKind::Bytes);
+				assert_eq!(limit.searched_bytes, MAX_FILE_BYTES);
+				assert_eq!(limit.next_line, Some(1), "the prefix cuts a single source line");
+			}
+			if max_count.is_none() {
+				let (streamed, batches) = run_sunk(dir.path(), opts).await;
+				let streamed = streamed.expect("stream succeeds without hits");
+				assert!(batches.is_empty());
+				assert_eq!(streamed, result);
+			}
+		}
+	}
+	// A named, line-mode file still searches the tail in full, whereas a
+	// multiline file root must identify its zero-hit prefix explicitly.
+	let full = run(&tail_file, &options(&engine)).await;
+	assert_eq!(full.total_matches, 1);
+	assert!(full.source_limits.is_empty());
+	let multi = Arc::new(Engine::compile("needle", false, true).expect("compile multiline"));
+	for mode in [Mode::Content, Mode::Count, Mode::FilesWithMatches] {
+		let result = run(&tail_file, &GrepOptions { mode, multiline: true, ..options(&multi) }).await;
+		assert_eq!(result.total_matches, 0);
+		assert_eq!(result.source_limits_total, 1);
+		assert_eq!(result.source_limits[0].path, tail_file.to_string_lossy());
+		assert_eq!(result.source_limits[0].searched_bytes, MAX_FILE_BYTES);
+		assert_eq!(result.source_limits[0].next_line, Some(1));
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prefix_continuations_overlap_only_the_cut_line_unless_scanning_stopped() {
+	let dir = TempDir::new();
+	let mut body = b"hay\n".repeat(MAX_FILE_BYTES as usize / 4);
+	body.extend_from_slice(b"needle tail\n");
+	dir.write("big.txt", &body);
+	let engine = needle();
+	let result = run(dir.path(), &options(&engine)).await;
+	assert_eq!(result.source_limits[0].next_line, Some(MAX_FILE_BYTES / 4 + 1));
+	body[..6].copy_from_slice(b"needle");
+	dir.write("big.txt", &body);
+	let result =
+		run(dir.path(), &GrepOptions { mode: Mode::FilesWithMatches, ..options(&engine) }).await;
+	assert_eq!(
+		result.source_limits[0].next_line,
+		Some(1),
+		"a match cap may stop before the byte cap"
+	);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_oversized_sources_retain_identity_with_or_without_a_budget_or_sink() {
+	let content = "x".repeat(MAX_FILE_BYTES as usize + 1);
+	let (mem, _) = crate::testing::MemFs::with_files(&[("mem://h/dir/big.txt", &content)]);
+	let vfs = pi_vfs::Fs::new(Arc::new(UnreadableFiles(mem, None)));
+	let engine = needle();
+	for root in [Path::new("mem://h/dir"), Path::new("mem://h/dir/big.txt")] {
+		let fs = Fs::new(&vfs, root);
+		for mode in [Mode::Content, Mode::Count, Mode::FilesWithMatches] {
+			for max_count in [None, Some(10)] {
+				for streamed in [false, true] {
+					if streamed && max_count.is_some() {
+						continue;
+					}
+					let (tx, _rx) = mpsc::channel(1);
+					let opts =
+						GrepOptions { mode, max_count, sink: streamed.then_some(tx), ..options(&engine) };
+					let result = grep(&fs, root, opts)
+						.await
+						.expect("unreadable source is reported");
+					assert!(result.matches.is_empty());
+					assert_eq!(result.files_searched, 0);
+					assert_eq!(result.skipped_oversized, 1);
+					assert_eq!(result.source_limits_total, 1);
+					assert_eq!(result.source_limits_next, None);
+					let limit = &result.source_limits[0];
+					assert_eq!(
+						limit.path,
+						if root.ends_with("big.txt") {
+							"mem://h/dir/big.txt"
+						} else {
+							"big.txt"
+						}
+					);
+					assert_eq!(limit.kind, SourceLimitKind::Unreadable);
+					assert_eq!(limit.searched_bytes, 0);
+					assert_eq!(limit.next_line, Some(1));
+				}
+			}
+		}
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provenance_pages_recover_every_identity_at_page_boundaries_in_utf8_order() {
+	let engine = needle();
+	let prefix = vec![b'x'; MAX_FILE_BYTES as usize + 1];
+	for file_count in [1023usize, 1024, 1025] {
+		let mem = Arc::new(crate::testing::MemFs::default());
+		let mut names: Vec<_> = (0..file_count - 3)
+			.rev()
+			.map(|i| format!("file_{i:04}.txt"))
+			.collect();
+		names.extend(["\u{10000}.txt".to_owned(), "\u{e000}.txt".to_owned()]);
+		for name in &names {
+			mem.add_file(&format!("mem://h/dir/{name}"), b"");
+		}
+		// The same metadata page includes a successfully searched oversized
+		// prefix with zero matches, not merely unreadable source identities.
+		mem.add_file("mem://h/dir/zero.txt", &prefix);
+		names.push("zero.txt".to_owned());
+		names.sort_unstable();
+		let root = Path::new("mem://h/dir");
+		let vfs = pi_vfs::Fs::new(Arc::new(UnreadableFiles(mem, Some("zero.txt"))));
+		let fs = Fs::new(&vfs, root);
+		for max_count in [None, Some(1)] {
+			for streamed in [false, true] {
+				if streamed && max_count.is_some() {
+					continue;
+				}
+				let mut opts = GrepOptions { max_count, ..options(&engine) };
+				let mut recovered = Vec::new();
+				let mut pages = 0;
+				loop {
+					let (tx, _rx) = mpsc::channel(1);
+					let mut request = opts.clone();
+					request.sink = streamed.then_some(tx);
+					let result = grep(&fs, root, request).await.expect("paged provenance");
+					assert!(result.matches.is_empty());
+					assert_eq!(result.source_limits_total, file_count as u64);
+					assert!(result.source_limits.len() <= 1024);
+					assert_eq!(result.files_searched, 1);
+					if pages == 0 {
+						assert_eq!(result.source_limits.len(), file_count.min(1024));
+						assert_eq!(result.source_limits_next.is_some(), file_count > 1024);
+						let zero = result
+							.source_limits
+							.iter()
+							.find(|limit| limit.path == "zero.txt")
+							.expect("zero-hit prefix remains in provenance");
+						assert_eq!(zero.kind, SourceLimitKind::Bytes);
+						assert_eq!(zero.searched_bytes, MAX_FILE_BYTES);
+					}
+					recovered.extend(result.source_limits.into_iter().map(|limit| limit.path));
+					pages += 1;
+					match result.source_limits_next {
+						Some(cursor) => {
+							assert_eq!(recovered.last(), Some(&cursor));
+							assert_ne!(opts.source_limits_after.as_ref(), Some(&cursor));
+							opts.source_limits_after = Some(cursor);
+						},
+						None => break,
+					}
+				}
+				assert_eq!(pages, file_count.div_ceil(1024));
+				assert_eq!(recovered, names);
+				opts.source_limits_after = names.last().cloned();
+				let exhausted = grep(&fs, root, opts)
+					.await
+					.expect("exhausted provenance page");
+				assert!(exhausted.source_limits.is_empty());
+				assert_eq!(exhausted.source_limits_total, file_count as u64);
+				assert_eq!(exhausted.source_limits_next, None);
+			}
+		}
+	}
+}
+
+/// Root and files are readable, but one selected descendant cannot be listed.
+#[derive(Debug)]
+struct BlockedDescendant(Arc<crate::testing::MemFs>);
+
+#[async_trait::async_trait]
+impl pi_vfs::FileSystem for BlockedDescendant {
+	async fn open(
+		&self,
+		path: &Path,
+		options: &pi_vfs::OpenOptions,
+	) -> std::io::Result<pi_vfs::File> {
+		self.0.open(path, options).await
+	}
+
+	async fn metadata(&self, path: &Path) -> std::io::Result<pi_vfs::Metadata> {
+		self.0.metadata(path).await
+	}
+
+	async fn read_dir(&self, path: &Path) -> std::io::Result<pi_vfs::ReadDir> {
+		if path == Path::new("mem://h/dir/blocked%20child") {
+			Err(std::io::ErrorKind::PermissionDenied.into())
+		} else {
+			self.0.read_dir(path).await
+		}
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn selected_unreadable_descendants_report_directory_coverage_without_losing_matches() {
+	let (mem, _) = crate::testing::MemFs::with_files(&[
+		("mem://h/dir/blocked%20child/hidden.txt", "needle hidden\n"),
+		("mem://h/dir/open.txt", "hay\n"),
+	]);
+	let root = Path::new("mem://h/dir");
+	let vfs = pi_vfs::Fs::new(Arc::new(BlockedDescendant(Arc::clone(&mem))));
+	let fs = Fs::new(&vfs, root);
+	let engine = needle();
+	for has_visible_match in [false, true] {
+		mem.add_file(
+			"mem://h/dir/open.txt",
+			if has_visible_match {
+				b"needle visible\n"
+			} else {
+				b"hay\n"
+			},
+		);
+		for mode in [Mode::Content, Mode::Count, Mode::FilesWithMatches] {
+			for max_count in [None, Some(10)] {
+				for streamed in [false, true] {
+					if streamed && max_count.is_some() {
+						continue;
+					}
+					let (tx, mut rx) = mpsc::channel(1);
+					let result = grep(&fs, root, GrepOptions {
+						mode,
+						max_count,
+						sink: streamed.then_some(tx),
+						..options(&engine)
+					})
+					.await
+					.expect("descendant failure retains partial results");
+					assert_eq!(result.files_searched, 1);
+					assert_eq!(result.total_matches, u64::from(has_visible_match));
+					assert_eq!(result.source_limits_total, 1);
+					assert_eq!(result.source_limits_next, None);
+					assert_eq!(result.source_limits.len(), 1);
+					let limit = &result.source_limits[0];
+					assert_eq!(limit.path, "blocked child", "URL segments use raw match spelling");
+					assert_eq!(limit.kind, SourceLimitKind::Unreadable);
+					assert_eq!(limit.searched_bytes, 0);
+					assert_eq!(limit.next_line, Some(1));
+					if has_visible_match {
+						if streamed {
+							assert!(result.matches.is_empty());
+							assert_eq!(rx.try_recv().expect("visible match streamed")[0].path, "open.txt");
+						} else {
+							assert_eq!(paths(&result), ["open.txt"]);
+						}
+					} else {
+						assert!(result.matches.is_empty(), "empty selected content is not full coverage");
+					}
+				}
+			}
+		}
+	}
+	// Deliberately omitted directories are not traversal failures. Their
+	// hidden matches remain outside the requested search, not incomplete.
+	for max_count in [None, Some(10)] {
+		let result = grep(&fs, root, GrepOptions {
+			max_count,
+			exclude: vec!["blocked child".to_owned()],
+			..options(&engine)
+		})
+		.await
+		.expect("excluded unreadable directory is not visited");
+		assert!(result.source_limits.is_empty());
+		assert_eq!(result.source_limits_total, 0);
+		assert_eq!(paths(&result), ["open.txt"]);
+	}
+	mem.add_file("mem://h/dir/.gitignore", b"blocked child/\n");
+	for max_count in [None, Some(10)] {
+		let mut opts = GrepOptions { max_count, ..options(&engine) };
+		opts.walk.gitignore = true;
+		let result = grep(&fs, root, opts)
+			.await
+			.expect("ignored unreadable directory is not visited");
+		assert!(result.source_limits.is_empty());
+		assert_eq!(result.source_limits_total, 0);
+		assert_eq!(paths(&result), ["open.txt"]);
 	}
 }

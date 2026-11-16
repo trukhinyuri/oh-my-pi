@@ -1,5 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import { FileType } from "@oh-my-pi/pi-natives";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "../../src/config/settings";
@@ -204,6 +206,37 @@ describe("GlobTool.execute", () => {
 		controller.abort();
 		releaseResult.resolve();
 		await expect(execution).rejects.toBeInstanceOf(ToolAbortError);
+	});
+});
+
+describe("suffix recovery walk boundaries", () => {
+	test.each([
+		["absolute", "/missing/file.ts", os.tmpdir()],
+		["Windows absolute", "C:\\missing\\file.ts", os.tmpdir()],
+		["home authored", "~/x", os.tmpdir()],
+		["home root", "file.ts", os.homedir()],
+		["filesystem root", "file.ts", path.parse(process.cwd()).root],
+	])("does not glob for %s", async (_name, authoredPath, cwd) => {
+		const globImpl = vi.fn(async () => ({ matches: [], totalMatches: 0 }));
+		expect(await findUniqueWorkspaceSuffixWithGlobForTest(authoredPath, cwd, undefined, globImpl)).toBeNull();
+		expect(globImpl).not.toHaveBeenCalled();
+	});
+
+	test("still resolves a relative suffix in a project", async () => {
+		const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "suffix-project-"));
+		try {
+			const globImpl = vi.fn(async () => ({
+				matches: [{ path: "nested/file.ts", fileType: FileType.File }],
+				totalMatches: 1,
+			}));
+			expect(await findUniqueWorkspaceSuffixWithGlobForTest("file.ts", cwd, undefined, globImpl)).toEqual({
+				absolutePath: path.join(cwd, "nested/file.ts"),
+				displayPath: "nested/file.ts",
+			});
+			expect(globImpl).toHaveBeenCalledTimes(1);
+		} finally {
+			fs.rmSync(cwd, { recursive: true, force: true });
+		}
 	});
 });
 

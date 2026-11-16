@@ -3759,6 +3759,70 @@ describe("expanded computer APIs", () => {
 		expect(native.calls).toEqual([]);
 	});
 
+	it("names the pointer call's x, y form for a coordinate that is not a finite number, before any native call", async () => {
+		class PointerSession extends FakeNativeSession {
+			readonly calls: string[] = [];
+			override async click(target: string, x: number, y: number): Promise<void> {
+				this.calls.push(`click:${target}:${x},${y}`);
+			}
+			override async moveMouse(target: string, x: number, y: number): Promise<void> {
+				this.calls.push(`moveMouse:${target}:${x},${y}`);
+			}
+			override async drag(target: string, points: DesktopPoint[]): Promise<void> {
+				this.calls.push(`drag:${target}:${JSON.stringify(points)}`);
+			}
+			override async scroll(target: string, x: number, y: number): Promise<void> {
+				this.calls.push(`scroll:${target}:${x},${y}`);
+			}
+			override async holdMouse(target: string, x: number, y: number): Promise<void> {
+				this.calls.push(`holdMouse:${target}:${x},${y}`);
+			}
+			override async axElementAt(target: string, x: number, y: number): Promise<AxNode | null> {
+				this.calls.push(`axElementAt:${target}:${x},${y}`);
+				return axNode;
+			}
+		}
+		const transport = new MemoryTransport();
+		const native = new PointerSession();
+		new ComputerWorkerCore(transport, () => native);
+		const win = "(await desktop.window(42))";
+		const pairs = "an array of [x, y] pairs of finite numbers";
+		for (const [code, message] of [
+			[
+				`await ${win}.click({ x: 5, y: 5 })`,
+				"click(x, y) requires x and y as finite numbers, got object and undefined",
+			],
+			[`await ${win}.doubleClick(5, NaN)`, "doubleClick(x, y) requires x and y as finite numbers, got 5 and NaN"],
+			[`await ${win}.move("10", 5)`, 'move(x, y) requires x and y as finite numbers, got "10" and 5'],
+			[
+				`await ${win}.scroll(5, Infinity, { dy: 3 })`,
+				"scroll(x, y) requires x and y as finite numbers, got 5 and Infinity",
+			],
+			[
+				`await ${win}.holdMouse({ x: 5, y: 5 }, { duration: 1 })`,
+				"holdMouse(x, y) requires x and y as finite numbers, got object and object",
+			],
+			[`await ${win}.drag({ x: 1, y: 2 })`, `drag(points) requires ${pairs}, got object`],
+			[
+				`await ${win}.drag([{ x: 1, y: 2 }, { x: 3, y: 4 }])`,
+				`drag(points) requires ${pairs}, got object at points[0]`,
+			],
+			[`await ${win}.drag([[1, 2], [3, null]])`, `drag(points) requires ${pairs}, got [3, null] at points[1]`],
+			[
+				"await desktop.elementAt({ x: 5, y: 5 })",
+				"elementAt(x, y) requires x and y as finite numbers, got object and undefined",
+			],
+		]) {
+			const result = await runWorker(transport, `pointer-${code}`, code);
+			expect(result.ok ? undefined : result.error).toMatchObject({ isToolError: true, message });
+		}
+		expect(native.calls).toEqual([]);
+		// Global desktop coordinates are negative left of or above the primary display, and need not be whole.
+		const negative = await runWorker(transport, "pointer-negative", "await desktop.elementAt(-1280, 0.5)");
+		expect(negative.ok).toBe(true);
+		expect(native.calls).toEqual(["axElementAt:desktop:-1280,0.5"]);
+	});
+
 	it("leaves a printed observe() tree out of the JavaScript value's echo, but keeps ax readable", async () => {
 		const session = toolSession();
 		const native = new ZoomNativeSession();
@@ -3887,12 +3951,435 @@ describe("expanded computer APIs", () => {
 					{ method, args: [] },
 				]),
 			).toBe(false);
+		for (const method of ["clipboard.snapshot", "clipboard.release"])
+			expect(isReadOnlyComputerCall([{ method, args: [] }])).toBe(true);
+		for (const method of ["clipboard.restore", "dragStart", "dragMove", "dragEnd", "paste"])
+			expect(isReadOnlyComputerCall([{ method, args: [] }])).toBe(false);
+		for (const method of ["dragStart", "dragMove", "dragEnd", "paste"])
+			expect(
+				isReadOnlyComputerCall([
+					{ method: "window", args: [42] },
+					{ method, args: [] },
+				]),
+			).toBe(false);
+		for (const method of ["paste", "scroll"])
+			expect(
+				isReadOnlyComputerCall([
+					{ method: "ref", args: ["e1"] },
+					{ method, args: [] },
+				]),
+			).toBe(false);
 		expect(() =>
 			renderComputerCall([
 				{ method: "display", args: ["all"] },
 				{ method: "menu.select", args: [["File"]] },
 			]),
 		).toThrow("Unknown display method");
+	});
+
+	it("dispatches polymorphic click, doubleClick, and scroll targets (element handles, ref strings, and [x, y] tuples)", async () => {
+		class PolymorphicSession extends FakeNativeSession {
+			readonly events: string[] = [];
+			override async click(target: string, x: number, y: number, opts?: PointerOptions | null): Promise<void> {
+				this.events.push(`click:${target}:${x},${y}:${opts?.button ?? "left"}:${opts?.count ?? 1}`);
+			}
+			override async axClick(ref: string, opts?: PointerOptions | null): Promise<void> {
+				this.events.push(`axClick:${ref}:${opts?.button ?? "left"}:${opts?.count ?? 1}`);
+			}
+			override async scroll(target: string, x: number, y: number, dx: number, dy: number): Promise<void> {
+				this.events.push(`scroll:${target}:${x},${y}:${dx},${dy}`);
+			}
+			override async axNode(ref: string): Promise<AxNode> {
+				return { ...axNode, ref, x: 10, y: 20, width: 30, height: 40 };
+			}
+		}
+		const transport = new MemoryTransport();
+		const native = new PolymorphicSession();
+		new ComputerWorkerCore(transport, () => native);
+		const result = await runWorker(
+			transport,
+			"polymorphic-targets",
+			[
+				"const win = await desktop.window(42);",
+				"const [el] = await win.find({ role: 'button' });",
+				"await win.click(el);",
+				"await win.click('e5', { button: 'right' });",
+				"await win.click([12, 34], { button: 'middle' });",
+				"await win.doubleClick('e5');",
+				"await win.doubleClick([56, 78]);",
+				"await win.scroll('e5', 'down', 2);",
+				"await win.scroll([15, 25], 'up', 1);",
+			].join("\n"),
+		);
+		expect(result.ok ? undefined : result.error).toBeUndefined();
+		expect(native.events).toEqual([
+			"axClick:e1:left:1",
+			"axClick:e5:right:1",
+			"click:42:12,34:middle:1",
+			"axClick:e5:left:2",
+			"click:42:56,78:left:2",
+			"scroll:42:25,40:0,10",
+			"scroll:42:15,25:0,-5",
+		]);
+	});
+
+	it("resolves directional scroll options (direction, pages, pixels) on windows and elements", async () => {
+		class ScrollSession extends FakeNativeSession {
+			readonly scrolls: Array<{ target: string; x: number; y: number; dx: number; dy: number }> = [];
+			override async scroll(target: string, x: number, y: number, dx: number, dy: number): Promise<void> {
+				this.scrolls.push({ target, x, y, dx, dy });
+			}
+			override async axNode(ref: string): Promise<AxNode> {
+				if (ref === "e9")
+					return { ...axNode, ref, x: undefined, y: undefined, width: undefined, height: undefined };
+				return { ...axNode, ref, x: 100, y: 200, width: 50, height: 60 };
+			}
+		}
+		const transport = new MemoryTransport();
+		const native = new ScrollSession();
+		new ComputerWorkerCore(transport, () => native);
+		const ok = await runWorker(
+			transport,
+			"directional-scroll",
+			[
+				"const win = await desktop.window(42);",
+				"await win.scroll(10, 20, { direction: 'down', pages: 2 });",
+				"await win.scroll(10, 20, { direction: 'up', pixels: 350 });",
+				"await win.scroll(10, 20, 'left');",
+				"await win.scroll(10, 20, 'right', 1);",
+				"await win.ref('e1').scroll({ direction: 'down', pages: 1 });",
+			].join("\n"),
+		);
+		expect(ok.ok ? undefined : ok.error).toBeUndefined();
+		expect(native.scrolls).toEqual([
+			{ target: "42", x: 10, y: 20, dx: 0, dy: 10 },
+			{ target: "42", x: 10, y: 20, dx: 0, dy: -4 },
+			{ target: "42", x: 10, y: 20, dx: -3, dy: 0 },
+			{ target: "42", x: 10, y: 20, dx: 5, dy: 0 },
+			{ target: "42", x: 125, y: 230, dx: 0, dy: 5 },
+		]);
+
+		const badDir = await runWorker(
+			transport,
+			"scroll-bad-dir",
+			"await (await desktop.window(42)).scroll(10, 20, { direction: 'diagonal' })",
+		);
+		expect(badDir.ok ? undefined : badDir.error.message).toBe(
+			'scroll direction must be "up", "down", "left", or "right"',
+		);
+
+		const noBounds = await runWorker(
+			transport,
+			"scroll-no-bounds",
+			"await (await desktop.window(42)).ref('e9').scroll('down')",
+		);
+		expect(noBounds.ok ? undefined : noBounds.error.message).toBe("element e9 has no bounds for scroll()");
+	});
+
+	it("diffs consecutive AX snapshots in win.ax({ diff: true }) and win.observe({ diff: true })", async () => {
+		class DiffAxSession extends FakeNativeSession {
+			trees = [
+				'- window "Editor" [ref=e1]\n  - button "Save" [ref=e2]',
+				'- window "Editor" [ref=e1]\n  - button "Save" [ref=e2]',
+				'- window "Editor" [ref=e1]\n  - button "Saved" [ref=e2]\n  - statictext "Done" [ref=e3]',
+			];
+			index = 0;
+			override async axSnapshot(): Promise<{ text: string }> {
+				const text = this.trees[Math.min(this.index, this.trees.length - 1)]!;
+				this.index += 1;
+				return { text };
+			}
+			override async observe(target: string) {
+				const { text } = await this.axSnapshot();
+				return {
+					capture: await this.capture(target),
+					accessibility: { text, nodeCount: 2, truncated: false },
+				};
+			}
+		}
+		const transport = new MemoryTransport();
+		const native = new DiffAxSession();
+		new ComputerWorkerCore(transport, () => native);
+		const result = await runWorker(
+			transport,
+			"ax-diff",
+			[
+				"const win = await desktop.window(42);",
+				"const first = await win.ax({ diff: true });",
+				"const second = await win.ax({ diff: true });",
+				"const obs = await win.observe({ silent: true, diff: true });",
+				"return { first, second, ax: obs.ax, axDiff: obs.axDiff };",
+			].join("\n"),
+		);
+		expect(result.ok).toBe(true);
+		if (!result.ok) return;
+		const val = result.payload.returnValue as {
+			first: string;
+			second: string;
+			ax: string;
+			axDiff: string;
+		};
+		expect(val.first).toBe('- window "Editor" [ref=e1]\n  - button "Save" [ref=e2]');
+		expect(val.second).toBe("[no accessibility changes since previous snapshot]");
+		expect(val.ax).toBe('- window "Editor" [ref=e1]\n  - button "Saved" [ref=e2]\n  - statictext "Done" [ref=e3]');
+		expect(val.axDiff).toBe(
+			[
+				"[ax diff: +2 -1 (~1 unchanged)]",
+				'-   - button "Save" [ref=e2]',
+				'+   - button "Saved" [ref=e2]',
+				'+   - statictext "Done" [ref=e3]',
+			].join("\n"),
+		);
+	});
+
+	it("streams multi-step drags with dragHandle / dragStart / dragMove / dragEnd", async () => {
+		class DragStreamSession extends FakeNativeSession {
+			readonly moves: Array<{ target: string; x: number; y: number }> = [];
+			readonly drags: Array<{ target: string; points: DesktopPoint[]; modifiers?: string[] }> = [];
+			override async moveMouse(target: string, x: number, y: number): Promise<void> {
+				this.moves.push({ target, x, y });
+			}
+			override async drag(target: string, points: DesktopPoint[], opts?: PointerOptions | null): Promise<void> {
+				this.drags.push({ target, points, modifiers: opts?.modifiers });
+			}
+		}
+		const transport = new MemoryTransport();
+		const native = new DragStreamSession();
+		new ComputerWorkerCore(transport, () => native);
+		const result = await runWorker(
+			transport,
+			"drag-handle",
+			[
+				"const win = await desktop.window(42);",
+				"const handle = win.dragHandle({ modifiers: ['shift'] });",
+				"await handle.start(10, 20);",
+				"await handle.moveTo(30, 40);",
+				"const midPoints = handle.points;",
+				"await handle.end(50, 60);",
+				"return { activeAfter: handle.active, midPoints };",
+			].join("\n"),
+		);
+		expect(result.ok).toBe(true);
+		if (!result.ok) return;
+		expect(result.payload.returnValue).toEqual({
+			activeAfter: false,
+			midPoints: [
+				[10, 20],
+				[30, 40],
+			],
+		});
+		expect(native.moves).toEqual([
+			{ target: "42", x: 10, y: 20 },
+			{ target: "42", x: 30, y: 40 },
+		]);
+		expect(native.drags).toEqual([
+			{
+				target: "42",
+				points: [
+					{ x: 10, y: 20 },
+					{ x: 30, y: 40 },
+					{ x: 50, y: 60 },
+				],
+				modifiers: ["shift"],
+			},
+		]);
+
+		const noActive = await runWorker(transport, "drag-no-active", "await (await desktop.window(42)).dragMove(1, 2)");
+		expect(noActive.ok ? undefined : noActive.error.message).toBe(
+			"dragMove(x, y) requires an active drag started with dragStart(x, y) or dragHandle().start(x, y)",
+		);
+	});
+
+	it("supports clipboard snapshots/restore/release and non-clobbering win.paste & verified el.paste", async () => {
+		let currentClip = "user-saved-clipboard";
+		const readSpy = vi.spyOn(clipboard, "readTextFromClipboard").mockImplementation(async () => currentClip);
+		const writeSpy = vi.spyOn(clipboard, "copyToClipboard").mockImplementation(async text => {
+			currentClip = text;
+		});
+		class PasteSession extends FakeNativeSession {
+			readonly chords: Array<{ target: string; keys: string[] }> = [];
+			storedValue = "initial";
+			override async keyChord(target: string, keys: string[]): Promise<void> {
+				this.chords.push({ target, keys });
+			}
+			override async axSetValue(_ref: string, value: string): Promise<void> {
+				this.storedValue = value === "corrupt-me" ? "wrong" : value;
+			}
+			override async axNode(ref: string): Promise<AxNode> {
+				return { ...axNode, ref, value: this.storedValue };
+			}
+		}
+		try {
+			const transport = new MemoryTransport();
+			const native = new PasteSession();
+			new ComputerWorkerCore(transport, () => native);
+			const result = await runWorker(
+				transport,
+				"clipboard-and-paste",
+				[
+					"const snap = await desktop.clipboard.snapshot();",
+					"await desktop.clipboard.write('temporary');",
+					"const during = await desktop.clipboard.read();",
+					"await desktop.clipboard.restore(snap);",
+					"const restored = await desktop.clipboard.read();",
+					"const released = await desktop.clipboard.release(snap.id);",
+					"const win = await desktop.window(42);",
+					"await win.paste('hello world');",
+					"const afterWinPaste = await desktop.clipboard.read();",
+					"await win.ref('e1').paste('verified-value', { verify: true });",
+					"return { snap, during, restored, released, afterWinPaste, elVal: await win.ref('e1').value() };",
+				].join("\n"),
+			);
+			expect(result.ok ? undefined : result.error).toBeUndefined();
+			if (!result.ok) return;
+			expect(result.payload.returnValue).toEqual({
+				snap: { id: "clip_1", length: 20 },
+				during: "temporary",
+				restored: "user-saved-clipboard",
+				released: { released: true },
+				afterWinPaste: "user-saved-clipboard",
+				elVal: "verified-value",
+			});
+			expect(native.chords).toEqual([{ target: "42", keys: ["ctrl", "v"] }]);
+
+			const badVerify = await runWorker(
+				transport,
+				"paste-verify-fail",
+				"await (await desktop.window(42)).ref('e1').paste('corrupt-me', { verify: true })",
+			);
+			expect(badVerify.ok ? undefined : badVerify.error.message).toBe(
+				'paste verification failed on e1: expected "corrupt-me", got "wrong"',
+			);
+		} finally {
+			readSpy.mockRestore();
+			writeSpy.mockRestore();
+		}
+	});
+
+	it("holds pasted clipboard content across the default settle window so async X11/Wayland readers read the new text before restoration", async () => {
+		let systemClipboard = "original-clipboard";
+		let asyncAppRead: string | undefined;
+		let chordSentAt = 0;
+		let restoredAt = 0;
+		const readSpy = vi.spyOn(clipboard, "readTextFromClipboard").mockImplementation(async () => systemClipboard);
+		const writeSpy = vi.spyOn(clipboard, "copyToClipboard").mockImplementation(async (text: string) => {
+			systemClipboard = text;
+			if (text === "original-clipboard" && chordSentAt > 0) {
+				restoredAt = performance.now();
+			}
+		});
+		class AsyncClipboardReaderSession extends FakeNativeSession {
+			override async keyChord(_target: string, _keys: string[]): Promise<void> {
+				chordSentAt = performance.now();
+				queueMicrotask(() => {
+					void Promise.resolve().then(() => {
+						asyncAppRead = systemClipboard;
+					});
+				});
+			}
+		}
+		try {
+			const transport = new MemoryTransport();
+			new ComputerWorkerCore(transport, () => new AsyncClipboardReaderSession());
+			const res = await runWorker(
+				transport,
+				"async-paste-read",
+				"const win = await desktop.window(42); await win.paste('pasted-payload'); return await desktop.clipboard.read();",
+			);
+			expect(res.ok ? undefined : res.error).toBeUndefined();
+			if (!res.ok) return;
+			expect(asyncAppRead).toBe("pasted-payload");
+			expect(restoredAt - chordSentAt).toBeGreaterThanOrEqual(200);
+			expect(res.payload.returnValue).toBe("original-clipboard");
+		} finally {
+			readSpy.mockRestore();
+			writeSpy.mockRestore();
+		}
+	});
+
+	it("verifies el.type with { verify: true } (including setValue fallback) and condenses contiguous statictext nodes with ax({ condense: true })", async () => {
+		class VerifyTypeAndCondenseSession extends FakeNativeSession {
+			text = "prefix:";
+			override async axType(_ref: string, _typed: string): Promise<void> {
+				// Simulate a toolkit where axType drops characters, triggering setValue fallback.
+			}
+			override async axSetValue(_ref: string, value: string): Promise<void> {
+				if (value.includes("corrupt")) {
+					this.text = "unchanged";
+					return;
+				}
+				this.text = value;
+			}
+			override async axNode(ref: string): Promise<AxNode> {
+				return { ...axNode, ref, value: this.text };
+			}
+			override async axSnapshot(_target: string): Promise<{ text: string }> {
+				return {
+					text: [
+						'- window "Demo" [ref=e1] app=Demo',
+						'  - statictext "Hello," [ref=e2]',
+						'  - statictext "world!" [ref=e3]',
+						'  - button "OK" [ref=e4]',
+					].join("\n"),
+				};
+			}
+		}
+		const transport = new MemoryTransport();
+		const native = new VerifyTypeAndCondenseSession();
+		new ComputerWorkerCore(transport, () => native);
+		const ok = await runWorker(
+			transport,
+			"verify-type-condense",
+			[
+				"const win = await desktop.window(42);",
+				"await win.ref('e1').type('added', { verify: true });",
+				"const condensed = await win.ax({ condense: true });",
+				"return { value: await win.ref('e1').value(), condensed };",
+			].join("\n"),
+		);
+		expect(ok.ok ? undefined : ok.error).toBeUndefined();
+		if (!ok.ok) return;
+		expect(ok.payload.returnValue).toEqual({
+			value: "prefix:added",
+			condensed: [
+				'- window "Demo" [ref=e1] app=Demo',
+				'  - statictext "Hello, world!" [ref=e2]',
+				'  - button "OK" [ref=e4]',
+			].join("\n"),
+		});
+
+		const fail = await runWorker(
+			transport,
+			"verify-type-fail",
+			"await (await desktop.window(42)).ref('e1').type('corrupt', { verify: true })",
+		);
+		expect(fail.ok ? undefined : fail.error.message).toBe(
+			'type verification failed on e1: expected text containing "corrupt", got "unchanged"',
+		);
+	});
+
+	it("validates and awaits settleMs after input actions", async () => {
+		const transport = new MemoryTransport();
+		const native = new FakeNativeSession();
+		new ComputerWorkerCore(transport, () => native);
+		const start = performance.now();
+		const ok = await runWorker(
+			transport,
+			"settle-ok",
+			"await (await desktop.window(42)).click(10, 20, { settleMs: 35 })",
+		);
+		const elapsed = performance.now() - start;
+		expect(ok.ok).toBe(true);
+		expect(elapsed).toBeGreaterThanOrEqual(25);
+
+		const bad = await runWorker(
+			transport,
+			"settle-bad",
+			"await (await desktop.window(42)).click(10, 20, { settleMs: -1 })",
+		);
+		expect(bad.ok ? undefined : bad.error.message).toBe(
+			"settleMs must be a finite number of milliseconds in the range 0..10000",
+		);
 	});
 });
 

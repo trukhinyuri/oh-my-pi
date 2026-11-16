@@ -21,6 +21,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, VIBE_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { readModeSet } from "@oh-my-pi/pi-coding-agent/session/mode-set";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type WriteTextAtomicOptions } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
@@ -43,7 +44,8 @@ function stubTool(name: string): AgentTool {
 }
 
 function vibeModeEntryCount(manager: SessionManager): number {
-	return manager.getEntries().filter(entry => entry.type === "mode_change" && entry.mode === "vibe").length;
+	return manager.getEntries().filter(entry => entry.type === "mode_change" && readModeSet(entry).base.id === "vibe")
+		.length;
 }
 
 async function registerOrderSkill(
@@ -681,7 +683,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 		await session.sessionManager.ensureOnDisk();
 		const originalSessionId = session.sessionManager.getSessionId();
 		const targetManager = SessionManager.create(tempDir.path(), tempDir.path());
-		targetManager.appendModeChange("vibe");
+		targetManager.appendModeSetPatch({ base: { id: "vibe" } });
 		await targetManager.ensureOnDisk();
 		const targetFile = targetManager.getSessionFile();
 		if (!targetFile) throw new Error("Expected target session file");
@@ -709,7 +711,7 @@ describe("InteractiveMode vibe mode toggle", () => {
 
 		// Target is a distinct, non-vibe session.
 		const targetManager = SessionManager.create(tempDir.path(), tempDir.path());
-		targetManager.appendModeChange("none");
+		targetManager.appendModeSetPatch({ base: { id: "none" } });
 		await targetManager.ensureOnDisk();
 		const targetFile = targetManager.getSessionFile();
 		if (!targetFile) throw new Error("Expected target session file");

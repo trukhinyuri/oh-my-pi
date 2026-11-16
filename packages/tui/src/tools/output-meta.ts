@@ -22,6 +22,9 @@ export interface TruncationMeta {
 	outputLines: number;
 	outputBytes: number;
 	maxBytes?: number;
+	/** Native producer attests that the ranges contain complete source lines.
+	 * Absent on legacy/estimated ranges and byte windows: display hints only. */
+	rangesExact?: true;
 	/** Line range shown (1-indexed, inclusive). Omitted for middle elision. */
 	shownRange?: { start: number; end: number };
 	/** Head/tail line ranges shown when direction === "middle". */
@@ -106,6 +109,11 @@ export interface MinimizedMeta {
  */
 export interface OutputMeta {
 	truncation?: TruncationMeta;
+	/** Source coverage is independent of the size of the captured output preview. */
+	sourceCoverage?: {
+		complete: boolean;
+		limits: Array<{ kind: "file" | "match" | "column" | "native" | "unreadable"; continuation: string }>;
+	};
 	/** Capture failure of this output itself; aggregate reports keep source failures on their entries. */
 	artifactError?: OutputArtifactError;
 	source?: SourceMeta;
@@ -175,7 +183,7 @@ export function formatFullOutputReference(artifactId: string, artifactElidedByte
 	if (artifactElidedBytes !== undefined && artifactElidedBytes > 0) {
 		return `Read artifact://${artifactId} for a head/tail sample of the output; ${formatBytes(artifactElidedBytes)} from its middle was not saved`;
 	}
-	return `Read artifact://${artifactId} for full output`;
+	return `Read artifact://${artifactId} for full captured output`;
 }
 
 /** Strip the last literal notice or a matching final line; optionally preserve surrounding whitespace. */
@@ -294,7 +302,10 @@ export function formatTruncationMetaNotice(truncation: TruncationMeta, source?: 
 			notice = `Showing ${Math.min(truncation.outputLines, totalLines)} of ${totalLines} lines; middle elided`;
 		}
 		if (truncation.nextOffset != null) {
-			notice += `. Use :${truncation.nextOffset} to continue`;
+			notice +=
+				source && source.type !== "report"
+					? `. Read ${source.value}:${truncation.nextOffset} to continue`
+					: `. Use :${truncation.nextOffset} to continue`;
 		}
 		if (artifactReference) {
 			notice += `. ${artifactReference}`;
@@ -324,7 +335,10 @@ export function formatTruncationMetaNotice(truncation: TruncationMeta, source?: 
 	}
 
 	if (truncation.nextOffset != null) {
-		notice += `. Use :${truncation.nextOffset} to continue`;
+		notice +=
+			source && source.type !== "report"
+				? `. Read ${source.value}:${truncation.nextOffset} to continue`
+				: `. Use :${truncation.nextOffset} to continue`;
 	}
 
 	if (artifactReference) {
@@ -373,6 +387,14 @@ export function formatOutputNotice(meta: OutputMeta | undefined): string {
 	}
 	if (meta.artifactError) {
 		parts.push(formatArtifactErrorNotice(meta.artifactError));
+	}
+	if (meta.sourceCoverage && !meta.sourceCoverage.complete) {
+		const limits = meta.sourceCoverage.limits;
+		parts.push(
+			limits.length
+				? limits.map(limit => `Source ${limit.kind} limit: ${limit.continuation}`).join(". ")
+				: "Source coverage incomplete; no continuation supplied",
+		);
 	}
 
 	// Limit notices

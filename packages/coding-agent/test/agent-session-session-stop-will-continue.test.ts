@@ -8,7 +8,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
-import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
@@ -26,7 +25,7 @@ describe("AgentSession session_stop willContinue", () => {
 	beforeEach(async () => {
 		tempDir = TempDir.createSync("@pi-session-stop-will-continue-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		authStorage.keys.setRuntime("openai", "openai-test-key");
+		authStorage.keys.setRuntime("mock", "mock-test-key");
 		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
 	});
 
@@ -41,11 +40,6 @@ describe("AgentSession session_stop willContinue", () => {
 	});
 
 	it("marks extension agent_end willContinue when session_stop schedules a hidden turn", async () => {
-		const model = getBundledModel("openai", "gpt-5");
-		if (!model) {
-			throw new Error("Expected bundled OpenAI test model to exist");
-		}
-
 		// First settle reaches session_stop; second is the terminal continuation turn.
 		const mock = createMockModel({
 			responses: [
@@ -53,6 +47,9 @@ describe("AgentSession session_stop willContinue", () => {
 				{ content: ["after session_stop continuation"], stopReason: "stop" },
 			],
 		});
+		// This verifies session lifecycle, not provider credentials. A mock model
+		// keeps the hook contract independent of process-global provider policy.
+		const model = mock.model;
 		const agent = new Agent({
 			getApiKey: requestedModel => `${requestedModel.provider}-test-key`,
 			initialState: {

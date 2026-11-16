@@ -54,6 +54,8 @@ export interface AnthropicRequestOptions {
 	maxRetryDelayMs?: number;
 	/** Per-request headers merged after client defaults. */
 	headers?: Record<string, string>;
+	/** Declines in-client 429 retries when a usable sibling credential is available. */
+	hasSiblingCredential?: (signal?: AbortSignal) => boolean | Promise<boolean>;
 }
 
 /**
@@ -94,6 +96,7 @@ export interface AnthropicClientOptions {
 	defaultHeaders?: Record<string, string>;
 	fetch?: FetchImpl;
 	fetchOptions?: AnthropicFetchOptions;
+	hasSiblingCredential?: (signal?: AbortSignal) => boolean | Promise<boolean>;
 }
 
 function createAbortError(): Error {
@@ -261,6 +264,7 @@ export class AnthropicHttpClient {
 		const timeoutMs = options?.timeout ?? opts.timeout ?? DEFAULT_TIMEOUT_MS;
 		const maxRetries = Math.max(0, options?.maxRetries ?? opts.maxRetries ?? DEFAULT_MAX_RETRIES);
 		const maxRetryDelayMs = options?.maxRetryDelayMs ?? opts.maxRetryDelayMs ?? 60_000;
+		const hasSiblingCredential = options?.hasSiblingCredential ?? opts.hasSiblingCredential;
 		const url = `${this.baseURL}${path}`;
 		const headers = this.#buildHeaders(options?.headers);
 		const body = params === undefined ? undefined : JSON.stringify(params);
@@ -284,15 +288,22 @@ export class AnthropicHttpClient {
 			if (response.ok) return response;
 
 			if (attempt < maxRetries && shouldRetryResponse(response)) {
+				// Read the error body once, through the bounded drain (64 KiB cap,
+				// read deadline, caller abort). Every decline below surfaces this
+				// same error; an unbounded `clone().text()` here hangs forever on a
+				// body that never ends and ignores the caller's abort.
+				const error = await AIError.AnthropicApiError.fromResponse(response, callerSignal);
+				// Safety refusals fail closed: no in-client retry, no sibling probe.
+				// A body cut at the cap, still open at the deadline, or errored
+				// mid-read may hide that evidence past its prefix; unknown is not
+				// proven safe, so it is declined the same way, without a safety label.
+				if (AIError.hasSafetyRefusalEvidence(error) || !error.bodyComplete) throw error;
+				if (response.status === 429 && (await hasSiblingCredential?.(callerSignal)) === true) throw error;
 				// Bound the server-directed wait: an over-cap `retry-after` declines
 				// the retry and surfaces the original error (status/body/headers
 				// intact) so higher-level recovery can run. A non-positive cap disables enforcement.
-				// Checked before draining the body so `fromResponse` can still read it.
 				const headerDelayMs = retryDelayFromHeaders(response.headers);
-				if (headerDelayMs !== undefined && maxRetryDelayMs > 0 && headerDelayMs > maxRetryDelayMs) {
-					throw await AIError.AnthropicApiError.fromResponse(response, callerSignal);
-				}
-				await response.body?.cancel().catch(() => {});
+				if (headerDelayMs !== undefined && maxRetryDelayMs > 0 && headerDelayMs > maxRetryDelayMs) throw error;
 				await this.#backoff(attempt, response.headers, callerSignal);
 				continue;
 			}

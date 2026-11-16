@@ -4,6 +4,7 @@ import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import memoryEditDescription from "../prompts/tools/memory-edit.md" with { type: "text" };
 import { sessionMemoryToolRefs } from "../memory-backend/tool-names";
 import type { ToolSession } from ".";
+import { getOrInitializeMnemopiSessionState } from "./mnemopi-state";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
 
@@ -40,7 +41,7 @@ export class MemoryEditTool implements AgentTool<typeof memoryEditSchema> {
 	}
 
 	async execute(_id: string, params: MemoryEditParams): Promise<AgentToolResult> {
-		const state = this.session.getMnemopiSessionState?.();
+		const state = await getOrInitializeMnemopiSessionState(this.session);
 		if (!state) {
 			throw new Error("Mnemopi backend is not initialised for this session.");
 		}
@@ -49,7 +50,7 @@ export class MemoryEditTool implements AgentTool<typeof memoryEditSchema> {
 		}
 
 		const importance = params.importance === undefined ? undefined : Math.max(0, Math.min(1, params.importance));
-		const result = state.editScopedMemory(params.op, params.id, {
+		const result = await state.editScopedMemory(params.op, params.id, {
 			content: params.content,
 			importance,
 			replacementId: params.replacement_id,

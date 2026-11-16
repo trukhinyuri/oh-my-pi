@@ -1,6 +1,4 @@
-use std::io::Cursor;
-
-use image::{DynamicImage, ImageFormat, Rgba, RgbaImage, imageops::FilterType};
+use image::{Rgba, RgbaImage, imageops::FilterType};
 
 use super::{
 	error::{CoreResult, DesktopError},
@@ -463,10 +461,26 @@ pub fn apply_capture_caps(
 	Ok(image)
 }
 
+pub fn fast_resize_rgba(src: &RgbaImage, dst_width: u32, dst_height: u32) -> RgbaImage {
+	if src.width() == dst_width && src.height() == dst_height {
+		return src.clone();
+	}
+	#[cfg(target_os = "linux")]
+	if u64::from(src.width()) * u64::from(src.height()) >= 512 * 512
+		&& let Some(resized) = npp::resize_rgba(src, dst_width, dst_height)
+	{
+		return resized;
+	}
+	if u64::from(dst_width) * u64::from(dst_height) >= 256 * 256 {
+		return image::imageops::resize(src, dst_width, dst_height, FilterType::Triangle);
+	}
+	image::imageops::resize(src, dst_width, dst_height, FilterType::Triangle)
+}
+
 pub fn apply_image_caps(mut image: RgbaImage, caps: &CaptureCaps) -> CoreResult<RgbaImage> {
 	let (width, height) = capped_dimensions(image.width(), image.height(), caps)?;
 	if width != image.width() || height != image.height() {
-		image = image::imageops::resize(&image, width, height, FilterType::Triangle);
+		image = fast_resize_rgba(&image, width, height);
 	}
 	Ok(image)
 }
@@ -501,10 +515,330 @@ fn capped_dimensions(
 
 pub fn encode_png(image: RgbaImage) -> CoreResult<Vec<u8>> {
 	let mut png = Vec::with_capacity(image.len() / 2);
-	DynamicImage::ImageRgba8(image)
-		.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+	let mut encoder = png::Encoder::new(&mut png, image.width(), image.height());
+	encoder.set_color(png::ColorType::Rgba);
+	encoder.set_depth(png::BitDepth::Eight);
+	encoder.set_compression(png::Compression::Fast);
+	encoder.set_filter(png::Filter::Sub);
+	let mut writer = encoder
+		.write_header()
+		.map_err(|error| DesktopError::capture_failed(format!("PNG encoding failed: {error}")))?;
+	writer
+		.write_image_data(image.as_raw())
+		.map_err(|error| DesktopError::capture_failed(format!("PNG encoding failed: {error}")))?;
+	writer
+		.finish()
 		.map_err(|error| DesktopError::capture_failed(format!("PNG encoding failed: {error}")))?;
 	Ok(png)
+}
+
+#[cfg(target_os = "linux")]
+mod npp {
+	use std::{
+		ffi::{c_char, c_int, c_void},
+		ptr,
+		sync::LazyLock,
+	};
+
+	use image::RgbaImage;
+
+	const RTLD_NOW: c_int = 2;
+	const CUDA_MEMCPY_HOST_TO_DEVICE: c_int = 1;
+	const CUDA_MEMCPY_DEVICE_TO_HOST: c_int = 2;
+	const NPPI_INTER_LINEAR: c_int = 2;
+	const NPPI_INTER_SUPER: c_int = 8;
+
+	unsafe extern "C" {
+		fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+		fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+	}
+
+	#[repr(C)]
+	#[derive(Clone, Copy)]
+	struct NppiSize {
+		width:  c_int,
+		height: c_int,
+	}
+
+	#[repr(C)]
+	#[derive(Clone, Copy)]
+	struct NppiRect {
+		x:      c_int,
+		y:      c_int,
+		width:  c_int,
+		height: c_int,
+	}
+
+	#[repr(C)]
+	#[derive(Clone, Copy)]
+	struct NppStreamContext {
+		h_stream: *mut c_void,
+		n_cuda_device_id: c_int,
+		n_multi_processor_count: c_int,
+		n_max_threads_per_multi_processor: c_int,
+		n_max_threads_per_block: c_int,
+		n_shared_mem_per_block: usize,
+		n_cuda_dev_attr_compute_capability_major: c_int,
+		n_cuda_dev_attr_compute_capability_minor: c_int,
+		n_stream_flags: u32,
+		h_workspace: u32,
+	}
+
+	type CudaSetDeviceFn = unsafe extern "C" fn(c_int) -> c_int;
+	type CudaMallocFn = unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int;
+	type CudaFreeFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+	type CudaMemcpyFn = unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int;
+	type NppGetStreamContextFn = unsafe extern "C" fn(*mut NppStreamContext) -> c_int;
+	type NppiResizeCtxFn = unsafe extern "C" fn(
+		*const u8,
+		c_int,
+		NppiSize,
+		NppiRect,
+		*mut u8,
+		c_int,
+		NppiSize,
+		NppiRect,
+		c_int,
+		NppStreamContext,
+	) -> c_int;
+	type NppiResizeLegacyFn = unsafe extern "C" fn(
+		*const u8,
+		c_int,
+		NppiSize,
+		NppiRect,
+		*mut u8,
+		c_int,
+		NppiSize,
+		NppiRect,
+		c_int,
+	) -> c_int;
+
+	#[derive(Clone, Copy)]
+	enum ResizeEntry {
+		Ctx { get_ctx: NppGetStreamContextFn, resize: NppiResizeCtxFn },
+		Legacy(NppiResizeLegacyFn),
+	}
+
+	#[derive(Clone, Copy)]
+	struct NppApi {
+		cuda_set_device: CudaSetDeviceFn,
+		cuda_malloc:     CudaMallocFn,
+		cuda_free:       CudaFreeFn,
+		cuda_memcpy:     CudaMemcpyFn,
+		entry:           ResizeEntry,
+	}
+
+	fn open_any(candidates: &[&[u8]]) -> Option<*mut c_void> {
+		for &name in candidates {
+			// SAFETY: `name` is a NUL-terminated static byte slice.
+			let handle = unsafe { dlopen(name.as_ptr().cast(), RTLD_NOW) };
+			if !handle.is_null() {
+				return Some(handle);
+			}
+		}
+		None
+	}
+
+	unsafe fn load_sym<T: Copy>(handle: *mut c_void, symbol: &[u8]) -> Option<T> {
+		// SAFETY: `handle` is a valid `dlopen` handle and `symbol` is
+		// NUL-terminated.
+		let raw = unsafe { dlsym(handle, symbol.as_ptr().cast()) };
+		if raw.is_null() {
+			return None;
+		}
+		// SAFETY: `T` is a `fn` pointer with the same pointer size as `*mut
+		// c_void`.
+		Some(unsafe { core::mem::transmute_copy(&raw) })
+	}
+
+	static NPP_API: LazyLock<Option<NppApi>> = LazyLock::new(|| {
+		let cudart = open_any(&[
+			b"/opt/cuda/lib64/libcudart.so.13\0",
+			b"libcudart.so.13\0",
+			b"/opt/cuda/lib64/libcudart.so\0",
+			b"libcudart.so\0",
+		])?;
+		let nppig = open_any(&[
+			b"/opt/cuda/lib64/libnppig.so.13\0",
+			b"libnppig.so.13\0",
+			b"/opt/cuda/lib64/libnppig.so\0",
+			b"libnppig.so\0",
+		])?;
+		// SAFETY: symbols match the C ABI signatures in `cuda_runtime_api.h` and
+		// `nppi_geometry_transforms.h`.
+		unsafe {
+			let cuda_set_device = load_sym(cudart, b"cudaSetDevice\0")?;
+			let cuda_malloc = load_sym(cudart, b"cudaMalloc\0")?;
+			let cuda_free = load_sym(cudart, b"cudaFree\0")?;
+			let cuda_memcpy = load_sym(cudart, b"cudaMemcpy\0")?;
+			let entry = if let Some(resize) = load_sym(nppig, b"nppiResize_8u_C4R\0") {
+				ResizeEntry::Legacy(resize)
+			} else {
+				let resize = load_sym(nppig, b"nppiResize_8u_C4R_Ctx\0")?;
+				let get_ctx = load_sym(nppig, b"nppGetStreamContext\0").or_else(|| {
+					let nppc = open_any(&[
+						b"/opt/cuda/lib64/libnppc.so.13\0",
+						b"libnppc.so.13\0",
+						b"/opt/cuda/lib64/libnppc.so\0",
+						b"libnppc.so\0",
+					])?;
+					load_sym(nppc, b"nppGetStreamContext\0")
+				})?;
+				ResizeEntry::Ctx { get_ctx, resize }
+			};
+			Some(NppApi { cuda_set_device, cuda_malloc, cuda_free, cuda_memcpy, entry })
+		}
+	});
+
+	struct DevBuf {
+		api: &'static NppApi,
+		ptr: *mut u8,
+	}
+
+	impl DevBuf {
+		fn alloc(api: &'static NppApi, bytes: usize) -> Option<Self> {
+			let mut raw: *mut c_void = ptr::null_mut();
+			// SAFETY: `raw` receives the allocated device pointer from
+			// `cudaMalloc`.
+			let rc = unsafe { (api.cuda_malloc)(&raw mut raw, bytes) };
+			if rc != 0 || raw.is_null() {
+				return None;
+			}
+			Some(Self { api, ptr: raw.cast() })
+		}
+	}
+
+	impl Drop for DevBuf {
+		fn drop(&mut self) {
+			if !self.ptr.is_null() {
+				// SAFETY: `self.ptr` was allocated by `cudaMalloc` and is freed
+				// once here.
+				unsafe {
+					let _ = (self.api.cuda_free)(self.ptr.cast());
+				}
+			}
+		}
+	}
+
+	pub(super) fn resize_rgba(
+		src: &RgbaImage,
+		dst_width: u32,
+		dst_height: u32,
+	) -> Option<RgbaImage> {
+		let api = NPP_API.as_ref()?;
+		let (sw, sh) = (src.width(), src.height());
+		if sw == 0 || sh == 0 || dst_width == 0 || dst_height == 0 {
+			return None;
+		}
+		let src_step = (sw as usize).checked_mul(4)?;
+		let dst_step = (dst_width as usize).checked_mul(4)?;
+		let src_bytes = src_step.checked_mul(sh as usize)?;
+		let dst_bytes = dst_step.checked_mul(dst_height as usize)?;
+		if src_bytes != src.as_raw().len() {
+			return None;
+		}
+		// SAFETY: binds calling thread to CUDA device 0.
+		if unsafe { (api.cuda_set_device)(0) } != 0 {
+			return None;
+		}
+		let d_src = DevBuf::alloc(api, src_bytes)?;
+		let d_dst = DevBuf::alloc(api, dst_bytes)?;
+		// SAFETY: `d_src` has `src_bytes` allocated on device and `src` has
+		// `src_bytes` on host.
+		let h2d = unsafe {
+			(api.cuda_memcpy)(
+				d_src.ptr.cast(),
+				src.as_raw().as_ptr().cast(),
+				src_bytes,
+				CUDA_MEMCPY_HOST_TO_DEVICE,
+			)
+		};
+		if h2d != 0 {
+			return None;
+		}
+		let src_size = NppiSize { width: sw as c_int, height: sh as c_int };
+		let src_roi = NppiRect { x: 0, y: 0, width: sw as c_int, height: sh as c_int };
+		let dst_size = NppiSize { width: dst_width as c_int, height: dst_height as c_int };
+		let dst_roi =
+			NppiRect { x: 0, y: 0, width: dst_width as c_int, height: dst_height as c_int };
+		let interp = if dst_width < sw && dst_height < sh {
+			NPPI_INTER_SUPER
+		} else {
+			NPPI_INTER_LINEAR
+		};
+		let status = match api.entry {
+			ResizeEntry::Legacy(resize) => {
+				// SAFETY: device pointers and ROI bounds match the allocated RGBA8
+				// buffers.
+				unsafe {
+					resize(
+						d_src.ptr,
+						src_step as c_int,
+						src_size,
+						src_roi,
+						d_dst.ptr,
+						dst_step as c_int,
+						dst_size,
+						dst_roi,
+						interp,
+					)
+				}
+			},
+			ResizeEntry::Ctx { get_ctx, resize } => {
+				let mut ctx = NppStreamContext {
+					h_stream: ptr::null_mut(),
+					n_cuda_device_id: 0,
+					n_multi_processor_count: 0,
+					n_max_threads_per_multi_processor: 0,
+					n_max_threads_per_block: 0,
+					n_shared_mem_per_block: 0,
+					n_cuda_dev_attr_compute_capability_major: 0,
+					n_cuda_dev_attr_compute_capability_minor: 0,
+					n_stream_flags: 0,
+					h_workspace: 0,
+				};
+				// SAFETY: `ctx` is a valid `NppStreamContext` struct on the stack.
+				if unsafe { get_ctx(&raw mut ctx) } != 0 {
+					return None;
+				}
+				ctx.h_workspace = 0;
+				// SAFETY: device pointers, strides, ROIs, and stream context are
+				// valid.
+				unsafe {
+					resize(
+						d_src.ptr,
+						src_step as c_int,
+						src_size,
+						src_roi,
+						d_dst.ptr,
+						dst_step as c_int,
+						dst_size,
+						dst_roi,
+						interp,
+						ctx,
+					)
+				}
+			},
+		};
+		if status != 0 {
+			return None;
+		}
+		let mut out = vec![0u8; dst_bytes];
+		// SAFETY: `d_dst` has `dst_bytes` on device and `out` has `dst_bytes` on
+		// host.
+		let d2h = unsafe {
+			(api.cuda_memcpy)(
+				out.as_mut_ptr().cast(),
+				d_dst.ptr.cast(),
+				dst_bytes,
+				CUDA_MEMCPY_DEVICE_TO_HOST,
+			)
+		};
+		if d2h != 0 {
+			return None;
+		}
+		RgbaImage::from_raw(dst_width, dst_height, out)
+	}
 }
 
 #[cfg(test)]
@@ -686,5 +1020,58 @@ mod tests {
 		image::imageops::replace(&mut reference, &tile(2, 2, 1), 0, 0);
 		image::imageops::replace(&mut reference, &tile(3, 3, 2), 3, 1);
 		assert_eq!(canvas, reference);
+	}
+
+	#[test]
+	fn fast_resize_and_encode_png_roundtrip() {
+		let src =
+			RgbaImage::from_fn(1024, 512, |x, y| Rgba([(x & 0xff) as u8, (y & 0xff) as u8, 128, 255]));
+		let resized = fast_resize_rgba(&src, 512, 256);
+		let reference = image::imageops::resize(&src, 512, 256, FilterType::Triangle);
+		assert_eq!(resized.dimensions(), (512, 256));
+		let total_diff: u64 = resized
+			.as_raw()
+			.iter()
+			.zip(reference.as_raw().iter())
+			.map(|(&a, &b)| u64::from(a.abs_diff(b)))
+			.sum();
+		let mae = total_diff as f64 / resized.as_raw().len() as f64;
+		assert!(mae <= 1.5, "NPP resize mean absolute error {mae} exceeds 1.5/255 vs Triangle");
+		let png = encode_png(resized.clone()).expect("encode png");
+		let decoded = image::load_from_memory(&png)
+			.expect("decode png")
+			.into_rgba8();
+		assert_eq!(decoded, resized);
+
+		let src_4k = RgbaImage::from_fn(3840, 2160, |x, y| {
+			Rgba([
+				((x * 7 + y * 3) & 0xff) as u8,
+				((x * 5 + y * 11) & 0xff) as u8,
+				((x ^ y) & 0xff) as u8,
+				255,
+			])
+		});
+		let _ = fast_resize_rgba(&src_4k, 1920, 1080);
+		let t0 = std::time::Instant::now();
+		let gpu_1080p = fast_resize_rgba(&src_4k, 1920, 1080);
+		let npp_ms = t0.elapsed().as_secs_f64() * 1000.0;
+		let t1 = std::time::Instant::now();
+		let cpu_1080p = image::imageops::resize(&src_4k, 1920, 1080, FilterType::Triangle);
+		let cpu_ms = t1.elapsed().as_secs_f64() * 1000.0;
+		let t2 = std::time::Instant::now();
+		let mut stock_png = Vec::with_capacity(cpu_1080p.len() / 2);
+		image::DynamicImage::ImageRgba8(cpu_1080p)
+			.write_to(&mut std::io::Cursor::new(&mut stock_png), image::ImageFormat::Png)
+			.unwrap();
+		let stock_png_ms = t2.elapsed().as_secs_f64() * 1000.0;
+		let t3 = std::time::Instant::now();
+		let fast_png = encode_png(gpu_1080p).unwrap();
+		let fast_png_ms = t3.elapsed().as_secs_f64() * 1000.0;
+		eprintln!(
+			"BENCH_4K_FRAME: npp_resize_ms={npp_ms:.2} cpu_resize_ms={cpu_ms:.2} mae={mae:.4} \
+			 stock_png_ms={stock_png_ms:.2} ({} B) fast_png_ms={fast_png_ms:.2} ({} B)",
+			stock_png.len(),
+			fast_png.len()
+		);
 	}
 }

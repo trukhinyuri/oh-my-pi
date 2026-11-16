@@ -1,0 +1,42 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+# Keep the vendored receiver fix in both Cargo and Bazel artifacts.
+rust_library(
+    name = "flume",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    crate_features = [
+        "async",
+        "default",
+        "eventual-fairness",
+        "select",
+    ],
+    crate_name = "flume",
+    edition = "2018",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    rustc_flags = ["--cap-lints=allow"],
+    tags = ["noclippy", "norustfmt"],
+    version = "0.12.0",
+    deps = all_crate_deps(normal = True),
+)
+
+# Integration suites exercise actual channel behavior, including the receiver
+# regressions; the library itself has no unit tests.
+[
+    rust_test(
+        name = name + "_test",
+        srcs = ["tests/" + name + ".rs"],
+        crate_features = ["async", "default", "eventual-fairness", "select"],
+        edition = "2018",
+        proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+        rustc_flags = ["--cap-lints=allow"],
+        tags = ["noclippy", "norustfmt"],
+        deps = all_crate_deps(normal_dev = True) + [":flume"],
+    )
+    for name in ["array", "async", "basic", "check_same_channel", "iter", "list", "method_sharing", "mpsc", "stream", "zero"]
+]

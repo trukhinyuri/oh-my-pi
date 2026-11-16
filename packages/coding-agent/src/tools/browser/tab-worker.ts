@@ -19,6 +19,7 @@ import type {
 	MouseButton,
 	Page,
 	Protocol,
+	default as Puppeteer,
 	Realm,
 	SerializedAXNode,
 	Target,
@@ -26,6 +27,7 @@ import type {
 import { stringifyFunction } from "puppeteer-core/internal/util/Function.js";
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
 import { formatScreenshot, resizeImage } from "../../utils/image-resize";
+import { type BlockerRecord, inspectToolBlocker } from "../blocker";
 import { resolveToCwd } from "../path-utils";
 import {
 	bindRunFacade,
@@ -49,7 +51,13 @@ import {
 	parseAriaRefSelector,
 	resolveAriaRefHandle,
 } from "./aria/aria-snapshot";
-import { resolveOpTimeouts, resolveWaitTimeout, ZERO_MATCH_FAIL_FAST_MS, ZERO_MATCH_POLL_MS } from "./op-timeouts";
+import {
+	resolveOpTimeouts,
+	resolveTypeTimeout,
+	resolveWaitTimeout,
+	ZERO_MATCH_FAIL_FAST_MS,
+	ZERO_MATCH_POLL_MS,
+} from "./op-timeouts";
 import { type BrowserA11yOptions, type BrowserA11yResult, formatA11ySummary, runA11yAudit } from "./a11y/audit";
 import {
 	applyUserAgentOverride,
@@ -175,6 +183,7 @@ import {
 } from "./snapshot-plus";
 import {
 	ClickRefusedError,
+	chordAwareKeyboard,
 	clickAt,
 	clickElement,
 	composedContains,
@@ -300,7 +309,10 @@ declare global {
 	var document: {
 		elementFromPoint(x: number, y: number): Element | null;
 		readonly visibilityState: "visible" | "hidden";
+		getElementById(id: string): Element | null;
+		querySelectorAll(selector: string): Iterable<Element>;
 	};
+	var CSS: { escape(value: string): string };
 }
 
 const INTERACTIVE_AX_ROLES = new Set([
@@ -354,6 +366,11 @@ const HANDLE_ACTION_INVALIDATION_TIMEOUT_MS = 500;
 const FRAME_SNAPSHOT_TIMEOUT_MS = 5_000;
 /** Bound on Puppeteer exposing a page Chromium still has; the supervisor's init budget caps the whole attach anyway. */
 const ATTACHED_TARGET_EXPOSE_TIMEOUT_MS = 5_000;
+/** Chrome's refusal of `Network.enable` while a frame of another extension is in the tab. */
+const FOREIGN_EXTENSION_NETWORK_REFUSAL =
+	/\(Network\.enable\): Cannot access a chrome-extension:\/\/ URL of different extension/;
+const NETWORK_REFUSED_INTERCEPTION =
+	"Request interception is unavailable on this tab: Chrome refused the Network domain while a frame of another extension, such as a password manager's inline autofill menu, was in it. Close and reopen the tab once that frame is gone";
 /** Bound on counting a timed-out selector's matches for its error message. */
 const MATCH_COUNT_PROBE_TIMEOUT_MS = 1_000;
 /** Bound on the page command that lets a relay detach report overtake a run's failure; inside the supervisor's grace. */
@@ -365,6 +382,12 @@ const REQUESTED_NAVIGATION_WAIT_MS = 5_000;
 interface OpOptions {
 	selector?: string;
 	zeroMatchAfterMs?: number;
+	/**
+	 * With `zeroMatchAfterMs`: also fail fast when every match stays invisible (display:none,
+	 * visibility:hidden, opacity:0, zero-size) for that long. Only for ops that need a visible
+	 * element; `waitForSelector` and `scrollIntoView` legitimately target hidden ones.
+	 */
+	hiddenFailsFast?: boolean;
 	awaitNavigation?: boolean;
 	/**
 	 * How the call meets a confirm or prompt, which stops the page's script until it is answered. Either way a call
@@ -1272,6 +1295,7 @@ class DebuggerDetachedError extends ToolError {
 		super(
 			`Chrome detached omp from this tab (${reason}) ${when === "during" ? "during this call" : "before this call, so its code did not run"}`,
 		);
+		this.name = "DebuggerDetachedError";
 	}
 }
 
@@ -1282,6 +1306,39 @@ interface RunPageScope {
 	/** Return request interception to the tab's persistent route/allowlist state. */
 	restoreInterception(): Promise<void>;
 }
+
+/**
+ * Playwright `page` names cell code reaches for inside `tab.run`, and the omp/Puppeteer call that does
+ * the job. Installed as throwing getters only where puppeteer's Page has no such member.
+ */
+export const PLAYWRIGHT_ONLY_PAGE_NAMES: Readonly<Record<string, string>> = {
+	waitForTimeout:
+		"a predicate wait — tab.waitForSelector(sel), tab.waitForText(text), tab.waitForUrl(url), page.waitForSelector(sel) — or, for a plain pause, await new Promise(r => setTimeout(r, ms))",
+	getByText: 'tab.click("text/…") or page.$("text/…") (puppeteer text selector)',
+	getByRole: 'tab.click(\'role/button[name="…"]\') or page.$("aria/…") (puppeteer selectors)',
+	getByLabel: 'tab.fill("label/…", value) or page.$("label/…")',
+	getByPlaceholder: 'tab.fill("placeholder/…", value) or page.$("placeholder/…")',
+	getByTestId: 'tab.click("testid/…") or page.$("testid/…")',
+	setViewportSize: "tab.emulate({ viewport: { width, height } }) or page.setViewport({ width, height })",
+	fill: "tab.fill(selector, value) or page.locator(selector).fill(value)",
+	press: 'tab.press("Control+k") or page.keyboard.press("Control+k") (chords are accepted)',
+	dblclick: "tab.dblclick(selector) or page.click(selector, { count: 2 })",
+	check: "tab.check(selector)",
+	uncheck: "tab.uncheck(selector)",
+	selectOption: "tab.select(selector, ...values) or page.select(selector, ...values)",
+	textContent: "tab.text(selector) or page.$eval(selector, el => el.textContent)",
+	innerText: "tab.text(selector) or page.$eval(selector, el => el.innerText)",
+	innerHTML: "tab.html(selector) or page.$eval(selector, el => el.innerHTML)",
+	inputValue: "tab.value(selector) or page.$eval(selector, el => el.value)",
+	getAttribute: "tab.attr(selector, name) or page.$eval(selector, (el, name) => el.getAttribute(name), name)",
+	isVisible: "tab.isVisible(selector)",
+	waitForURL: "tab.waitForUrl(urlOrPattern) or page.waitForNavigation()",
+	waitForLoadState: "page.waitForNavigation({ waitUntil }) or tab.waitForSelector(sel) / tab.waitForText(text)",
+	waitForEvent:
+		"page.waitForNavigation() for navigation, tab.waitForDownload() for downloads, page.waitForResponse(fn) for responses",
+	setContent:
+		"page.setContent(html) exists on puppeteer only on a managed page; otherwise tab.evaluate(html => { document.documentElement.innerHTML = html }, html)",
+};
 
 /**
  * Expose the tab page while retaining every event handler created by this run.
@@ -1315,6 +1372,7 @@ function createRunPageScope(page: Page, restoreInterception: () => Promise<void>
 	const emitDescriptor = Object.getOwnPropertyDescriptor(page, "emit");
 	const removeAllDescriptor = Object.getOwnPropertyDescriptor(page, "removeAllListeners");
 	const interceptionDescriptor = Object.getOwnPropertyDescriptor(page, "setRequestInterception");
+	const keyboardDescriptor = Object.getOwnPropertyDescriptor(page, "keyboard");
 	let interceptionChanged = false;
 	/** Set while the page delivers an event; a listener the run added clears it while it runs. */
 	let delivering = false;
@@ -1436,7 +1494,25 @@ function createRunPageScope(page: Page, restoreInterception: () => Promise<void>
 				return Reflect.apply(setRequestInterception, page, [value]);
 			},
 		},
+		// Cell code gets Playwright-style chords (`page.keyboard.press("Control+A")`) on puppeteer's keyboard.
+		keyboard: { configurable: true, value: chordAwareKeyboard(page) },
 	});
+	// Playwright-only names on `page` throw the omp/Puppeteer equivalent instead of `… is not a function`.
+	// Only names puppeteer's Page lacks are installed, so a puppeteer method is never shadowed.
+	const trapped: string[] = [];
+	for (const [prop, instead] of Object.entries(PLAYWRIGHT_ONLY_PAGE_NAMES)) {
+		if (prop in page) continue;
+		trapped.push(prop);
+		Object.defineProperty(page, prop, {
+			configurable: true,
+			enumerable: false,
+			get(): never {
+				throw new TypeError(
+					`page.${prop} does not exist (it is a Playwright API; this page is Puppeteer's) — use ${instead}`,
+				);
+			},
+		});
+	}
 
 	return {
 		page,
@@ -1453,6 +1529,9 @@ function createRunPageScope(page: Page, restoreInterception: () => Promise<void>
 			else Reflect.deleteProperty(page, "removeAllListeners");
 			if (interceptionDescriptor) Object.defineProperty(page, "setRequestInterception", interceptionDescriptor);
 			else Reflect.deleteProperty(page, "setRequestInterception");
+			if (keyboardDescriptor) Object.defineProperty(page, "keyboard", keyboardDescriptor);
+			else Reflect.deleteProperty(page, "keyboard");
+			for (const prop of trapped) Reflect.deleteProperty(page, prop);
 			for (const [type, owned] of handlers) {
 				for (const handler of owned) Reflect.apply(off, page, [type, listenerFor(handler)]);
 			}
@@ -1484,6 +1563,7 @@ function errorPayload(error: unknown): RunErrorPayload {
 	const rendererCrashed = error instanceof RendererCrashedError || undefined;
 	const debuggerDetached =
 		error instanceof DebuggerDetachedError ? { when: error.when, reason: error.reason } : undefined;
+	const blocker = debuggerDetached ? inspectToolBlocker({ toolName: "browser", isError: true, error }) : undefined;
 	if (error instanceof ToolAbortError) {
 		return { name: error.name, message: error.message, stack: error.stack, isToolError: false, isAbort: true };
 	}
@@ -1498,6 +1578,7 @@ function errorPayload(error: unknown): RunErrorPayload {
 			navigationTimeout,
 			rendererCrashed,
 			debuggerDetached,
+			blocker,
 		};
 	}
 	if (error instanceof Error) {
@@ -1778,6 +1859,172 @@ export function formatSelectorMatchHint(count: number): string {
 		: `; selector currently matches ${count} element(s) but the action never became possible — the element may be hidden or covered (try tab.scrollIntoView() or a more specific selector)`;
 }
 
+/** What the zero-match watchdog sees for a selector: how many elements match and how many of them could take input. */
+export interface SelectorVisibilityProbe {
+	count: number;
+	visible: number;
+	/** Why the invisible matches are invisible, by reason. */
+	hidden: { displayNone: number; visibilityHidden: number; transparent: number; zeroSize: number };
+}
+
+/** In-page: classify each matched element as visible or by the reason it cannot take input. */
+const PROBE_VISIBILITY_IN_PAGE = (
+	elements: ReadonlyArray<Element | { parentElement: Element | null }>,
+): SelectorVisibilityProbe => {
+	const probe: SelectorVisibilityProbe = {
+		count: elements.length,
+		visible: 0,
+		hidden: { displayNone: 0, visibilityHidden: 0, transparent: 0, zeroSize: 0 },
+	};
+	for (const node of elements) {
+		// A `text/` match can be a text node: its parent element is what the user sees.
+		const element = "getBoundingClientRect" in node ? node : node.parentElement;
+		if (!element) continue;
+		const style = getComputedStyle(element);
+		if (style.display === "none") probe.hidden.displayNone++;
+		else if (style.visibility === "hidden" || style.visibility === "collapse") probe.hidden.visibilityHidden++;
+		else if (Number(style.opacity) === 0) probe.hidden.transparent++;
+		else {
+			const rect = element.getBoundingClientRect();
+			if (rect.width === 0 && rect.height === 0) probe.hidden.zeroSize++;
+			else probe.visible++;
+		}
+	}
+	return probe;
+};
+
+/** The reason text for a probe whose matches are all invisible: `2 display:none, 1 zero-size`. */
+export function formatHiddenReasons(probe: SelectorVisibilityProbe): string {
+	const parts: string[] = [];
+	if (probe.hidden.displayNone) parts.push(`${probe.hidden.displayNone} display:none`);
+	if (probe.hidden.visibilityHidden) parts.push(`${probe.hidden.visibilityHidden} visibility:hidden`);
+	if (probe.hidden.transparent) parts.push(`${probe.hidden.transparent} opacity:0`);
+	if (probe.hidden.zeroSize) parts.push(`${probe.hidden.zeroSize} zero-size`);
+	return parts.join(", ");
+}
+
+/** One visible interactive element whose name resembles a failed selector. */
+export interface SelectorCandidate {
+	role: string;
+	name: string;
+	selector: string;
+}
+
+/** Elements scanned at most by the in-page candidate search, so a huge page costs a bounded time. */
+const CANDIDATE_SCAN_LIMIT = 3_000;
+
+/**
+ * In-page: the visible interactive elements whose accessible name, text or test ids share the most
+ * tokens with the failed selector, each with a selector omp accepts (`#id`, `testid/…`, `role/…[name="…"]`).
+ */
+const FIND_CANDIDATES_IN_PAGE = (selector: string, scanLimit: number, limit: number): SelectorCandidate[] => {
+	const stop: Record<string, true> = {
+		div: true,
+		span: true,
+		input: true,
+		button: true,
+		the: true,
+		and: true,
+		type: true,
+		class: true,
+		data: true,
+		true: true,
+		false: true,
+	};
+	const tokens = [...new Set(selector.toLowerCase().split(/[^a-z0-9]+/))].filter(
+		token => token.length >= 3 && stop[token] !== true,
+	);
+	if (tokens.length === 0) return [];
+	const implicitRole = (element: Element): string => {
+		const tag = element.tagName.toLowerCase();
+		if (tag === "a" && element.hasAttribute("href")) return "link";
+		if (tag === "button") return "button";
+		if (tag === "select") return "combobox";
+		if (tag === "textarea") return "textbox";
+		if (tag === "input") {
+			const type = (element.getAttribute("type") || "text").toLowerCase();
+			if (type === "checkbox" || type === "radio") return type;
+			if (type === "submit" || type === "button" || type === "reset") return "button";
+			return "textbox";
+		}
+		return element.getAttribute("contenteditable") === "true" ? "textbox" : "generic";
+	};
+	const accessibleName = (element: Element): string => {
+		const labelled = element.getAttribute("aria-labelledby");
+		if (labelled) {
+			const text = labelled
+				.split(/\s+/)
+				.map(id => document.getElementById(id)?.textContent ?? "")
+				.join(" ")
+				.trim();
+			if (text) return text;
+		}
+		// Form controls carry `labels` and `value`; the worker compiles without DOM types, so read them loosely.
+		const control: { labels?: ArrayLike<{ textContent: string | null }>; value?: unknown } = element;
+		const labels = control.labels;
+		const label = labels && labels.length > 0 ? (labels[0]?.textContent?.trim() ?? "") : "";
+		return (
+			element.getAttribute("aria-label") ||
+			label ||
+			element.getAttribute("placeholder") ||
+			element.getAttribute("title") ||
+			(typeof control.value === "string" ? control.value : "") ||
+			element.textContent ||
+			""
+		)
+			.replace(/\s+/g, " ")
+			.trim();
+	};
+	const usableSelector = (element: Element, role: string, name: string): string => {
+		if (element.id) return `#${CSS.escape(element.id)}`;
+		const testId = element.getAttribute("data-testid");
+		if (testId) return `testid/${testId}`;
+		for (const attribute of ["data-qa", "data-test", "data-cy", "name"]) {
+			const value = element.getAttribute(attribute);
+			if (value) return `${element.tagName.toLowerCase()}[${attribute}="${value.replace(/"/g, '\\"')}"]`;
+		}
+		if (name && role !== "generic") return `role/${role}[name="${name.replace(/"/g, '\\"')}"]`;
+		return name ? `aria/${name}` : element.tagName.toLowerCase();
+	};
+	const nodes = document.querySelectorAll(
+		'a[href],button,input,select,textarea,[role],[contenteditable="true"],[tabindex]:not([tabindex="-1"])',
+	);
+	const scored: Array<SelectorCandidate & { score: number }> = [];
+	let scanned = 0;
+	for (const element of nodes) {
+		if (++scanned > scanLimit) break;
+		const rect = element.getBoundingClientRect();
+		if (rect.width === 0 && rect.height === 0) continue;
+		const style = getComputedStyle(element);
+		if (style.display === "none" || style.visibility === "hidden") continue;
+		const name = accessibleName(element).slice(0, 200);
+		const haystack = [
+			name,
+			element.id,
+			typeof element.className === "string" ? element.className : "",
+			element.getAttribute("data-testid") ?? "",
+			element.getAttribute("data-qa") ?? "",
+			element.getAttribute("name") ?? "",
+		]
+			.join(" ")
+			.toLowerCase();
+		let score = 0;
+		for (const token of tokens) if (haystack.includes(token)) score++;
+		if (score === 0) continue;
+		const role = element.getAttribute("role") || implicitRole(element);
+		scored.push({ score, role, name: name.slice(0, 60), selector: usableSelector(element, role, name.slice(0, 60)) });
+	}
+	scored.sort((a, b) => b.score - a.score);
+	return scored.slice(0, limit).map(({ role, name, selector }) => ({ role, name, selector }));
+};
+
+/** The candidate list appended to a zero-match failure: `; did you mean: button "Save" (#save), …`. */
+export function formatSelectorCandidates(candidates: readonly SelectorCandidate[]): string {
+	if (candidates.length === 0) return "";
+	const items = candidates.map(c => `${c.role} ${JSON.stringify(c.name)} (${c.selector})`);
+	return `; visible elements with a similar name: ${items.join(", ")}`;
+}
+
 export interface InflightOp {
 	label: string;
 	startedAt: number;
@@ -1847,6 +2094,8 @@ export class WorkerCore {
 	#webmcp?: WebMcpController;
 	/** Session holding `insecure`; Chromium drops the override once it detaches. */
 	#certificateOverride?: CDPSession;
+	/** Why request interception is unavailable: Chrome refused the Network domain on the adopted page. */
+	#networkRefusal?: string;
 	readonly #recording = new RecordingController();
 	/** Set once the core stops for good: by {@link terminate}, or by a close. */
 	#stopped = false;
@@ -1904,6 +2153,8 @@ export class WorkerCore {
 	readonly #onPageCrashed = (): void => {
 		if (this.#crashed) return;
 		this.#crashed = true;
+		// A crash between runs is otherwise silent until the next call meets it.
+		this.#log("debug", "Browser tab's renderer crashed", { targetId: this.#targetId });
 		if (!this.#started) {
 			const error = new RendererCrashedError("Browser tab's renderer crashed while the tab was starting");
 			this.#transport.send({ type: "init-failed", error: errorPayload(error) });
@@ -2084,9 +2335,12 @@ export class WorkerCore {
 				// modal dialog or hung navigation can stall `target.page()` / ready info, and a
 				// stalled init used to time out and force-kill the tab.
 				if (payload.recover) await this.#recoverAttachedTarget(target);
-				const page = await target.page();
-				if (!page)
-					throw new ToolError(`Target ${payload.page.targetId} is no longer available on the attached browser`);
+				const page = await this.#adoptAttachedPage(
+					puppeteer,
+					target,
+					payload.browserWSEndpoint,
+					payload.page.targetId,
+				);
 				this.#page = page;
 				await this.#claimRelayTarget(page);
 				this.#observeDialogs();
@@ -2133,7 +2387,7 @@ export class WorkerCore {
 			);
 			await this.#consoleCapture.install(this.#page);
 			this.#tracing = new BrowserTracingController(this.#page);
-			this.#network = new BrowserNetworkManager(this.#page, payload.allowedDomains);
+			this.#network = new BrowserNetworkManager(this.#page, payload.allowedDomains, this.#networkRefusal);
 			await this.#network.start();
 			// A window omp does not size (visible, attached, relay) takes a viewport only when the open asks for one,
 			// after the steps that can fail, so a failed open leaves a borrowed tab at its own size. Without `scale` it
@@ -2182,6 +2436,44 @@ export class WorkerCore {
 			if (target) return target;
 		}
 		throw new ToolError(`Target ${targetId} is no longer available on the attached browser`);
+	}
+
+	/**
+	 * The page of an attached target. While a frame of another extension (a password manager's inline autofill menu)
+	 * is in the tab, Chrome refuses `Network.enable`, and Puppeteer fails the page's adoption on it although every
+	 * other domain answers. The page is then adopted over a connection without the Network domain: the tab keeps
+	 * working, and only request interception and the request log are unavailable on it.
+	 */
+	async #adoptAttachedPage(
+		puppeteer: typeof Puppeteer,
+		target: Target,
+		browserWSEndpoint: string,
+		targetId: string,
+	): Promise<Page> {
+		let page: Page | null;
+		try {
+			page = await target.page();
+		} catch (error) {
+			if (!(error instanceof Error && FOREIGN_EXTENSION_NETWORK_REFUSAL.test(error.message))) throw error;
+			this.#log("debug", "Chrome refused the Network domain on the attached page; adopting it without", {
+				error: error.message,
+			});
+			// Connect before dropping the refused connection, so the tab never goes without a client in between.
+			const fallback = await connectPuppeteer(puppeteer, {
+				browserWSEndpoint,
+				defaultViewport: null,
+				// Replaces the primary connection, so it keeps the same page-call budget.
+				protocolTimeout: BROWSER_PAGE_PROTOCOL_TIMEOUT_MS,
+				networkEnabled: false,
+			});
+			const refused = this.#browser;
+			this.#browser = fallback;
+			await refused?.disconnect();
+			this.#networkRefusal = NETWORK_REFUSED_INTERCEPTION;
+			page = await (await this.#findAttachedTarget(targetId)).page();
+		}
+		if (!page) throw new ToolError(`Target ${targetId} is no longer available on the attached browser`);
+		return page;
 	}
 
 	async #browserHasTarget(browser: Browser, targetId: string): Promise<boolean> {
@@ -2265,7 +2557,49 @@ export class WorkerCore {
 				? (page.viewport() ?? this.#lastViewport ?? DEFAULT_VIEWPORT)
 				: await this.#viewport().catch(() => this.#lastViewport ?? DEFAULT_VIEWPORT),
 			targetId,
+			blocker: await this.#currentBlocker(),
 		};
+	}
+
+	/** Network metadata is authoritative; re-adopted pages without it expose navigation timing through Runtime. */
+	async #currentBlocker(allowProbe = true): Promise<BlockerRecord | undefined> {
+		const response = this.#network?.mainDocumentResponse();
+		const blocker = response && inspectToolBlocker({ toolName: "browser", isError: false, details: response });
+		if (response && (blocker?.kind === "human_verification" || (response.status !== 200 && response.status !== 403)))
+			return blocker;
+		if (!allowProbe || this.#crashed || this.#debuggerDetached !== undefined || this.#dialogs?.state().open)
+			return blocker;
+		try {
+			const { result, exceptionDetails } = await this.#requirePage()
+				.mainFrame()
+				.client.send(
+					"Runtime.evaluate",
+					{
+						expression: `({
+						status: performance.getEntriesByType('navigation')[0]?.responseStatus,
+						humanVerification: !!document.querySelector('form#challenge-form, script#cf-chl-script')
+					})`,
+						returnByValue: true,
+						timeout: 250,
+					},
+					{ timeout: 250 },
+				);
+			if (!exceptionDetails) {
+				return inspectToolBlocker({
+					toolName: "browser",
+					isError: false,
+					details: response
+						? {
+								...response,
+								humanVerification: isRecord(result.value) && result.value.humanVerification === true,
+							}
+						: result.value,
+				});
+			}
+		} catch {
+			// Optional metadata must not replace the call's result when a dialog, navigation or dead renderer prevents it.
+		}
+		return blocker;
 	}
 
 	async #viewport(signal?: AbortSignal): Promise<ReadyInfo["viewport"]> {
@@ -2285,9 +2619,11 @@ export class WorkerCore {
 			);
 	}
 
-	async #postReadyInfo(): Promise<void> {
+	async #postReadyInfo(): Promise<BlockerRecord | undefined> {
 		try {
-			this.#transport.send({ type: "ready", info: await this.#currentReadyInfo() });
+			const info = await this.#currentReadyInfo();
+			this.#transport.send({ type: "ready", info });
+			return info.blocker;
 		} catch (error) {
 			this.#log("debug", "Failed to refresh tab info", {
 				error: error instanceof Error ? error.message : String(error),
@@ -2486,12 +2822,15 @@ export class WorkerCore {
 				}
 				if (this.#unanswered !== active) return;
 			}
+			const payload = errorPayload(failure.error);
+			payload.blocker ??= await this.#currentBlocker(!timeoutSignal.aborted && !ac.signal.aborted);
+			if (this.#unanswered !== active) return;
 			this.#unanswered = null;
-			this.#transport.send({ type: "result", id: msg.id, ok: false, error: errorPayload(failure.error) });
+			this.#transport.send({ type: "result", id: msg.id, ok: false, error: payload });
 			return;
 		}
 		if (completed) {
-			await this.#postReadyInfo();
+			const blocker = await this.#postReadyInfo();
 			if (this.#unanswered !== active) return;
 			this.#unanswered = null;
 			this.#transport.send({
@@ -2503,6 +2842,7 @@ export class WorkerCore {
 					returnValue: cloneSafe(returnValue),
 					screenshots,
 					recoverTab: recoverTab || undefined,
+					blocker,
 				},
 			});
 		}
@@ -2604,7 +2944,7 @@ export class WorkerCore {
 		const selector = opts?.selector;
 		const watchdog =
 			selector !== undefined && opts?.zeroMatchAfterMs !== undefined && parseAriaRefSelector(selector) === null
-				? { selector, afterMs: opts.zeroMatchAfterMs }
+				? { selector, afterMs: opts.zeroMatchAfterMs, hiddenFailsFast: opts.hiddenFailsFast === true }
 				: undefined;
 		// Fired when the watchdog or a dialog wins the race (tears down the in-flight action) and in
 		// the finally (stops the watchdog's polling once the op settles either way).
@@ -2626,7 +2966,17 @@ export class WorkerCore {
 			if (!watchdog && !dialogs) return await fn(opSignal);
 			const racedSignal = AbortSignal.any([opSignal, earlyAc.signal]);
 			const racers = [fn(racedSignal)];
-			if (watchdog) racers.push(this.#zeroMatchWatchdog(watchdog.selector, label, watchdog.afterMs, racedSignal));
+			if (watchdog) {
+				racers.push(
+					this.#zeroMatchWatchdog(
+						watchdog.selector,
+						label,
+						watchdog.afterMs,
+						watchdog.hiddenFailsFast,
+						racedSignal,
+					),
+				);
+			}
 			if (dialogs) {
 				racers.push(
 					// The finally tears the call down once this settles the race.
@@ -2675,27 +3025,41 @@ export class WorkerCore {
 	/**
 	 * Fail-fast arm raced against a selector op: rejects once the selector has matched
 	 * nothing for the whole `afterMs` window, so a wrong selector or wrong page (consent
-	 * wall, pre-navigation document) costs ~2s instead of the full action deadline.
-	 * Disarms — hangs until the settled race drops it — the moment at least one element
-	 * matches; an inconclusive probe (mid-navigation, detached frame) never counts
-	 * toward the zero-match window.
+	 * wall, pre-navigation document) costs ~2s instead of the full action deadline; the
+	 * failure names up to three visible elements whose name resembles the selector.
+	 * With `hiddenFailsFast`, matches that all stay invisible for the window fail the
+	 * same way, naming why (display:none, visibility:hidden, opacity:0, zero-size).
+	 * Disarms — hangs until the settled race drops it — the moment an element
+	 * matches (and, with `hiddenFailsFast`, is visible); an inconclusive probe
+	 * (mid-navigation, detached frame) never counts toward the window.
 	 */
-	async #zeroMatchWatchdog(selector: string, label: string, afterMs: number, signal: AbortSignal): Promise<never> {
+	async #zeroMatchWatchdog(
+		selector: string,
+		label: string,
+		afterMs: number,
+		hiddenFailsFast: boolean,
+		signal: AbortSignal,
+	): Promise<never> {
 		const page = this.#requirePage();
 		const resolved = normalizeSelector(selector);
 		const deadline = Date.now() + afterMs;
 		while (!signal.aborted) {
-			let count: number | null = null;
+			let probe: SelectorVisibilityProbe | null = null;
 			try {
-				const handles = await page.$$(resolved);
-				count = handles.length;
-				for (const handle of handles) void handle.dispose().catch(() => undefined);
+				probe = await page.$$eval(resolved, PROBE_VISIBILITY_IN_PAGE);
 			} catch {
 				// Inconclusive probe — keep polling without advancing toward failure.
 			}
-			if (count !== null && count > 0) break;
-			if (count === 0 && Date.now() >= deadline) {
-				throw new ToolError(`${label} failed fast after ${afterMs}ms${formatSelectorMatchHint(0)}`);
+			if (probe !== null && (hiddenFailsFast ? probe.visible > 0 : probe.count > 0)) break;
+			if (probe !== null && Date.now() >= deadline) {
+				if (probe.count === 0) {
+					throw new ToolError(
+						`${label} failed fast after ${afterMs}ms${formatSelectorMatchHint(0)}${formatSelectorCandidates(await this.#selectorCandidates(selector))}`,
+					);
+				}
+				throw new ToolError(
+					`${label} failed fast after ${afterMs}ms; selector matches ${probe.count} element(s) but none is visible (${formatHiddenReasons(probe)}) — wait for it with tab.waitForSelector(selector, { visible: true, timeout }) first, or use a more specific selector`,
+				);
 			}
 			try {
 				await untilAborted(signal, () => Bun.sleep(ZERO_MATCH_POLL_MS));
@@ -2704,6 +3068,19 @@ export class WorkerCore {
 			}
 		}
 		return await new Promise<never>(() => {});
+	}
+
+	/** Best-effort, bounded search for visible elements resembling a selector that matched nothing. */
+	async #selectorCandidates(selector: string): Promise<SelectorCandidate[]> {
+		try {
+			const candidates = await Promise.race([
+				this.#requirePage().evaluate(FIND_CANDIDATES_IN_PAGE, selector, CANDIDATE_SCAN_LIMIT, 3),
+				Bun.sleep(MATCH_COUNT_PROBE_TIMEOUT_MS).then(() => null),
+			]);
+			return Array.isArray(candidates) ? candidates : [];
+		} catch {
+			return [];
+		}
 	}
 
 	/**
@@ -2913,12 +3290,12 @@ export class WorkerCore {
 							clickElement(handle, label, sig, click),
 						);
 					},
-					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS, dialog: "answers" },
+					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS, hiddenFailsFast: true, dialog: "answers" },
 				),
 			type: (selector, text) =>
 				act(
 					`tab.type(${JSON.stringify(selector)})`,
-					actionOpMs,
+					resolveTypeTimeout(timeoutMs, text),
 					async sig => {
 						const handle = await this.#resolveActionHandle(selector, actionOpMs, sig);
 						try {
@@ -2927,7 +3304,7 @@ export class WorkerCore {
 							await handle.dispose().catch(() => undefined);
 						}
 					},
-					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS },
+					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS, hiddenFailsFast: true },
 				),
 			fill: (selector, value) =>
 				act(
@@ -2941,7 +3318,7 @@ export class WorkerCore {
 							await handle.dispose().catch(() => undefined);
 						}
 					},
-					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS },
+					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS, hiddenFailsFast: true },
 				),
 			press: (key, opts) =>
 				act(
@@ -3377,7 +3754,7 @@ export class WorkerCore {
 							clickElement(handle, `tab.dblclick(${JSON.stringify(selector)})`, sig, { clickCount: 2 }),
 						);
 					},
-					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS, dialog: "answers" },
+					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS, hiddenFailsFast: true, dialog: "answers" },
 				),
 			hover: selector =>
 				act(
@@ -3391,7 +3768,7 @@ export class WorkerCore {
 							await handle.dispose().catch(() => undefined);
 						}
 					},
-					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS },
+					{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS, hiddenFailsFast: true },
 				),
 			focus: selector =>
 				act(
@@ -3609,9 +3986,17 @@ export class WorkerCore {
 			parseAriaRefSelector(selector) !== null
 				? await this.#resolveAriaRef(selector)
 				: asElementHandle(await untilAborted(signal, () => page.$(normalizeSelector(selector))));
-		let captured: { comparison: Uint8Array; image: Uint8Array };
+		let captured: { comparison: Uint8Array | undefined; image: Uint8Array };
 		try {
 			captured = await whileDrawing(page, signal, async () => {
+				// Change detection compares PNG pixels, so it needs a PNG even for a jpeg
+				// capture. Without it, capture once in the requested format.
+				if (!changeDetection) {
+					return {
+						comparison: undefined,
+						image: await captureScreenshotBuffer(page, opts, signal, resolveSelector),
+					};
+				}
 				const comparison = await captureScreenshotBuffer(page, opts, signal, resolveSelector, "png");
 				const image =
 					captureFormat === "png"
@@ -3624,7 +4009,7 @@ export class WorkerCore {
 		}
 		const { comparison: comparisonBuffer, image: buffer } = captured;
 		let changeResult: ScreenshotChangeResult | undefined;
-		if (changeDetection) {
+		if (changeDetection && comparisonBuffer) {
 			const scope = screenshotScope(opts);
 			const previous = this.#screenshotHistory.get(scope);
 			const pixelChangeRatio = previous ? pngPixelChangeRatio(previous.png, comparisonBuffer) : 1;

@@ -68,6 +68,7 @@ function createContext(opts: {
 	const handleGoalModeCommand = vi.fn(async (_prompt?: string, _input?: unknown) => true);
 	const handlePlanModeCommand = vi.fn(async (_prompt?: string, _input?: unknown) => true);
 	const handleVibeModeCommand = vi.fn(async (_prompt?: string, _input?: unknown) => true);
+	const handleMultitaskModeCommand = vi.fn(async (_prompt?: string, _input?: unknown) => true);
 	const ctx = {
 		editor,
 		ui: { requestRender },
@@ -88,11 +89,13 @@ function createContext(opts: {
 		planModeEnabled: false,
 		planModePaused: false,
 		vibeModeEnabled: false,
+		multitaskModeEnabled: false,
 		goalModeEnabled: false,
 		goalModePaused: false,
 		handleGoalModeCommand,
 		handlePlanModeCommand,
 		handleVibeModeCommand,
+		handleMultitaskModeCommand,
 		withLocalSubmission: async (_text: string, fn: () => unknown) => fn(),
 		sessionManager: { getSessionId: () => "session", getLeafId: () => null },
 	} as unknown as InteractiveModeContext;

@@ -319,3 +319,42 @@ test.each([
 		db.close();
 	}
 });
+
+function readPerformancePragmas(db: Database): { tempStore: number; cacheSize: number; mmapSize: number | null } {
+	const tempStore = db.query<{ temp_store: number }, []>("PRAGMA temp_store").get()!.temp_store;
+	const cacheSize = db.query<{ cache_size: number }, []>("PRAGMA cache_size").get()!.cache_size;
+	const mmapSize = db.query<{ mmap_size: number }, []>("PRAGMA mmap_size").get()?.mmap_size ?? null;
+	return { tempStore, cacheSize, mmapSize };
+}
+
+test("openSqliteDatabase and openSqliteDatabaseSync apply memory-backed temp_store, 64 MiB cache, and 256 MiB mmap on file stores", async () => {
+	await using dir = await TempDir.create("@omp-sqlite-pragmas-");
+	const asyncPath = dir.join("async.db");
+	const asyncPragmas = await openSqliteDatabase(asyncPath, db => {
+		try {
+			return readPerformancePragmas(db);
+		} finally {
+			db.close();
+		}
+	});
+	expect(asyncPragmas).toEqual({ tempStore: 2, cacheSize: -65536, mmapSize: 268435456 });
+
+	const syncPath = dir.join("sync.db");
+	const syncPragmas = openSqliteDatabaseSync(syncPath, db => {
+		try {
+			return readPerformancePragmas(db);
+		} finally {
+			db.close();
+		}
+	});
+	expect(syncPragmas).toEqual({ tempStore: 2, cacheSize: -65536, mmapSize: 268435456 });
+
+	const memPragmas = openSqliteDatabaseSync(":memory:", db => {
+		try {
+			return readPerformancePragmas(db);
+		} finally {
+			db.close();
+		}
+	});
+	expect(memPragmas).toEqual({ tempStore: 2, cacheSize: -65536, mmapSize: null });
+});

@@ -1,8 +1,9 @@
 /**
  * Contract: once plan mode is toggled off into the *paused* state, the guards
- * that block goal/vibe entry must say the plan session is paused (and how to
- * fully exit) rather than the stale "Exit plan mode first." — which reads as
- * self-contradictory right after the user just exited plan mode (#11692).
+ * that block vibe / multitask-fork entry must say the plan session is paused
+ * (and how to fully exit) rather than the stale "Exit plan mode first." — which
+ * reads as self-contradictory right after the user just exited plan mode (#11692).
+ * (`/goal` composes with `/plan` via suspension rather than blocking.)
  *
  * While the plan session is still *active*, the guard keeps the original
  * "Exit plan mode first." wording.
@@ -66,7 +67,7 @@ describe("InteractiveMode paused-plan guard message", () => {
 		tempDir.removeSync();
 	});
 
-	it("warns that plan mode is paused (not 'Exit plan mode first.') when a paused session blocks vibe/goal", async () => {
+	it("warns that plan mode is paused (not 'Exit plan mode first.') when a paused session blocks vibe or multitask fork", async () => {
 		// Enter plan mode, then toggle off — no draft content, so this pauses.
 		await mode.handlePlanModeCommand();
 		expect(mode.planModeEnabled).toBe(true);
@@ -77,10 +78,10 @@ describe("InteractiveMode paused-plan guard message", () => {
 		const warn = vi.spyOn(mode, "showWarning");
 
 		await mode.handleVibeModeCommand();
-		await mode.handleGoalModeCommand();
+		await mode.handleMultitaskModeCommand("fork");
 
-		// Both the /vibe and /goal guards fired; a paused blocker must name the
-		// paused state and point at /plan recovery — not the active-mode exit copy.
+		// Both the /vibe and /multitask fork guards fired; a paused blocker must name
+		// the paused state and point at /plan recovery — not the active-mode exit copy.
 		const messages = warn.mock.calls.map(call => String(call[0]));
 		expect(messages).toHaveLength(2);
 		for (const message of messages) {

@@ -21,7 +21,10 @@
  *    This bounded detector applies to every model the guard covers. A cycle
  *    spanning a line break repeats whole lines — reasoning summarizers restate
  *    one status line ("Still writing the parser...") while hidden work runs —
- *    so it needs the long-cycle floor, not the short-stutter one.
+ *    so it needs the long-cycle floor, not the short-stutter one. A cycle that
+ *    the request's tool results or user text repeat at least as often (an
+ *    answer quoting a tool result of identical rows) is a copy of that input,
+ *    not a loop.
  * 2. **Near-duplicate segments** — paragraphs that normalize to the same
  *    word-trigram fingerprint. Caught with a Jaccard window over recent
  *    paragraphs. Thresholds were calibrated on a real loop transcript plus
@@ -55,8 +58,9 @@
  */
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { logger } from "@oh-my-pi/pi-utils";
+import { messageContentText } from "../dialect/rendering";
 import * as AIError from "../error";
-import type { Api, AssistantMessage, Model, StreamOptions } from "../types";
+import type { Api, AssistantMessage, Context, Message, Model, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "./event-stream";
 
 /** Stable lead phrase of the guard's error message; exported for tests. The
@@ -82,6 +86,15 @@ const EXACT_LONG_MIN_REPEATED_CHARS = 1024;
  *  one punctuation cycle back-to-back is degenerate, while the short separators
  *  real output produces (table rules, dividers) never reach it. */
 const EXACT_PUNCTUATION_MIN_REPEATED_CHARS = EXACT_LONG_MIN_REPEATED_CHARS;
+/** Characters of a request's input, newest first, that exact cycles are
+ *  compared with. Repetition beyond them does not count, so an echo of more
+ *  trips as it did before. */
+const ECHO_INPUT_MAX_CHARS = 64 * 1024;
+/** Echoes of the input followed at once; a cycle beyond these is not exempted. */
+const ECHO_MAX_FOLLOWED = 4;
+/** Whitespace removed before an output cycle is compared with the input, so an
+ *  echo that re-indents JSON still matches. Global flag: used with `replace`. */
+const WHITESPACE_RUN = /\s+/g;
 
 /** Char cap for an unterminated segment; forces a flush so a wall-of-text loop
  *  (no blank lines / headings) still segments. */
@@ -150,6 +163,35 @@ export function loopGuardLevel(model: Model<Api>, options?: StreamOptions): Loop
 }
 
 /**
+ * What a request gives the model to work from: its tool results, user and
+ * developer messages. Asked to quote such input verbatim, a model reproduces
+ * whatever repetition it holds. The text is read on the first exact hit only.
+ */
+class RequestInput {
+	readonly #messages: readonly Message[];
+	/** Input text without whitespace, see {@link readInputText}. */
+	#text: string | undefined;
+	/** Longest back-to-back run per unit, computed once per unit. */
+	readonly #runs = new Map<string, number>();
+
+	constructor(messages: readonly Message[]) {
+		this.#messages = messages;
+	}
+
+	/** Most back-to-back copies of `unit`, in any rotation, in the input. */
+	repeats(unit: string): number {
+		const key = unit.replace(WHITESPACE_RUN, "");
+		let runs = this.#runs.get(key);
+		if (runs === undefined) {
+			this.#text ??= readInputText(this.#messages);
+			runs = longestRun(this.#text, key);
+			this.#runs.set(key, runs);
+		}
+		return runs;
+	}
+}
+
+/**
  * Stateful detector fed the streamed thinking deltas. `push` returns a
  * human-readable reason the first time a loop shape is recognized; the caller
  * is responsible for stopping after the first hit.
@@ -174,26 +216,35 @@ export class ThinkingLoopDetector {
 	 *  only broken by a *new* reference, so filler repeating one fixed
 	 *  path/identifier every paragraph is still caught. */
 	#anchorWindow: Set<string>[] = [];
+	/** The request input an exact cycle may be a copy of. */
+	readonly #input: RequestInput | undefined;
+	/** Exact cycles allowed as copies of the input, by unit length: the length of
+	 *  the unbroken run so far, counted past the tail window, and the most
+	 *  back-to-back repeats the input holds. Dropped when the run breaks. */
+	readonly #echoes = new Map<number, { run: number; limit: number }>();
 
-	constructor(private readonly semanticHeuristics = true) {}
+	/** `context` is the request being answered; without it every exact cycle counts. */
+	constructor(
+		private readonly semanticHeuristics = true,
+		context?: Context,
+	) {
+		this.#input = context ? new RequestInput(context.messages) : undefined;
+	}
 
 	push(delta: string): string | null {
 		if (!delta) return null;
 
 		// 1. Exact suffix cycles. Scan at a bounded cadence rather than doing
 		// quadratic work for every token-sized delta.
-		this.#tail += delta;
-		if (this.#tail.length > EXACT_TAIL_WINDOW) this.#tail = this.#tail.slice(-EXACT_TAIL_WINDOW);
+		const text = this.#tail + delta;
+		this.#followEchoes(text, delta.length);
+		this.#tail = text.length > EXACT_TAIL_WINDOW ? text.slice(-EXACT_TAIL_WINDOW) : text;
 		this.#exactScannedAt += delta.length;
 		if (this.#exactScannedAt >= EXACT_CHECK_STRIDE || delta.length >= EXACT_CHECK_STRIDE) {
 			this.#exactScannedAt = 0;
-			const exact = detectExactSuffixCycle(this.#tail);
-			if (exact) {
-				const [unit, times] = exact;
-				return `repeated an exact ${unit.length}-character cycle ${times}× back-to-back`;
-			}
+			const exact = this.#exactCycle(text);
+			if (exact) return exact;
 		}
-
 		if (!this.semanticHeuristics) return null;
 
 		// 2. Near-duplicate paragraph loop. Append, then drain completed segments.
@@ -227,11 +278,8 @@ export class ThinkingLoopDetector {
 	flush(): string | null {
 		// A stream can end before the next cadence boundary. Force one final exact
 		// check even when semantic heuristics are disabled and #pending is empty.
-		const exact = detectExactSuffixCycle(this.#tail);
-		if (exact) {
-			const [unit, times] = exact;
-			return `repeated an exact ${unit.length}-character cycle ${times}× back-to-back`;
-		}
+		const exact = this.#exactCycle(this.#tail);
+		if (exact) return exact;
 		if (!this.semanticHeuristics || !this.#pending) return null;
 		let rest = this.#pending;
 		this.#pending = "";
@@ -242,6 +290,44 @@ export class ThinkingLoopDetector {
 			if (hit) return hit;
 		}
 		return null;
+	}
+
+	/** The loop reason for an exact cycle ending `text` (the tail before trimming),
+	 *  unless the cycle is a copy of the request input. */
+	#exactCycle(text: string): string | null {
+		const input = this.#input;
+		const exact = detectExactSuffixCycle(this.#tail, input && (unit => this.#isEcho(text, unit, input)));
+		if (!exact) return null;
+		const [unit, count] = exact;
+		const echo = this.#echoes.get(unit.length);
+		const times = echo ? Math.floor(echo.run / unit.length) : count;
+		return `repeated an exact ${unit.length}-character cycle ${times}× back-to-back`;
+	}
+
+	/** True while the cycle `unit` ending `text` repeats back-to-back no more often
+	 *  than the input does. Its run is followed past the tail window, so a loop on
+	 *  a unit the input also repeats trips at the first check after it outgrows
+	 *  the input's run. */
+	#isEcho(text: string, unit: string, input: RequestInput): boolean {
+		const len = unit.length;
+		let echo = this.#echoes.get(len);
+		if (!echo) {
+			if (this.#echoes.size >= ECHO_MAX_FOLLOWED) return false;
+			echo = { run: suffixRunLength(text, len), limit: input.repeats(unit) };
+			this.#echoes.set(len, echo);
+		}
+		return Math.floor(echo.run / len) <= echo.limit;
+	}
+
+	/** Extend each followed echo over the last `added` characters of `text`, or
+	 *  drop it at the first character that breaks its period. */
+	#followEchoes(text: string, added: number): void {
+		for (const [len, echo] of this.#echoes) {
+			let i = text.length - added;
+			while (i < text.length && text.charCodeAt(i) === text.charCodeAt(i - len)) i++;
+			if (i === text.length) echo.run += added;
+			else this.#echoes.delete(len);
+		}
 	}
 
 	#consumeSegment(raw: string): string | null {
@@ -397,18 +483,19 @@ export class GeminiHeaderRunDetector {
  * Wrap a provider stream with the loop guard. `controller` is the guard's own
  * abort handle: aborting it (after wiring it into the provider's signal via
  * {@link withThinkingLoopGuard}) tears down the upstream once a loop
- * trips.
+ * trips. `context` is the request the stream answers.
  */
 export function guardThinkingLoopStream(
 	inner: AssistantMessageEventStream,
 	model: Model<Api>,
 	controller: AbortController,
 	options?: StreamOptions,
+	context?: Context,
 ): AssistantMessageEventStream {
 	const outer = new AssistantMessageEventStream();
 	const semanticHeuristics = loopGuardLevel(model, options) === "semantic";
-	const thinkingDetector = new ThinkingLoopDetector(semanticHeuristics);
-	const textDetector = new ThinkingLoopDetector(semanticHeuristics);
+	const thinkingDetector = new ThinkingLoopDetector(semanticHeuristics, context);
+	const textDetector = new ThinkingLoopDetector(semanticHeuristics, context);
 	const checkAssistantContent = options?.loopGuard?.checkAssistantContent !== false;
 
 	void (async () => {
@@ -513,7 +600,8 @@ export function guardThinkingLoopStream(
  * {@link loopGuardLevel}; `off` dispatches unwrapped. The guard injects an
  * abort signal into the provider call so a detected loop tears down the
  * upstream, then wraps the returned stream. Bounding result-path re-samples
- * lives in the result-awaiting caller.
+ * lives in the result-awaiting caller. `context` is the request the dispatch
+ * sends: an exact cycle its input repeats as often is not a loop.
  */
 export function withThinkingLoopGuard<
 	O extends { signal?: AbortSignal; loopGuard?: { enabled?: boolean; checkAssistantContent?: boolean } },
@@ -521,13 +609,14 @@ export function withThinkingLoopGuard<
 	model: Model<Api>,
 	options: O | undefined,
 	dispatch: (options: O | undefined) => AssistantMessageEventStream,
+	context?: Context,
 ): AssistantMessageEventStream {
 	if (loopGuardLevel(model, options) === "off") return dispatch(options);
 	const controller = new AbortController();
 	const caller = options?.signal;
 	const signal = caller ? AbortSignal.any([caller, controller.signal]) : controller.signal;
 	const merged = { ...options, signal } as O;
-	return guardThinkingLoopStream(dispatch(merged), model, controller, options);
+	return guardThinkingLoopStream(dispatch(merged), model, controller, options, context);
 }
 
 /**
@@ -598,8 +687,15 @@ const exactZ = new Uint16Array(EXACT_MAX_UNIT + 1);
  * repeated for {@link EXACT_PUNCTUATION_MIN_REPEATED_CHARS} characters, and never
  * when it holds only digits and whitespace: padding, indentation and zero-filled
  * hexdumps or literals are ordinary output at any length.
+ *
+ * A cycle `isEcho` accepts is skipped and the scan goes on to longer units, so
+ * a different cycle ending the same text still trips. Multiples of an accepted
+ * unit inside its run are that same cycle and are skipped with it.
  */
-function detectExactSuffixCycle(text: string): [unit: string, count: number] | null {
+function detectExactSuffixCycle(
+	text: string,
+	isEcho?: (unit: string) => boolean,
+): [unit: string, count: number] | null {
 	const n = text.length;
 	if (n < EXACT_SHORT_MIN_REPEATED_CHARS) return null;
 	const last = n - 1;
@@ -617,24 +713,84 @@ function detectExactSuffixCycle(text: string): [unit: string, count: number] | n
 		}
 	}
 
+	let echoPeriods: number[] | undefined;
 	for (let len = 2; len <= maxUnit; len++) {
 		const count = 1 + Math.floor(z[len] / len);
 		const minCount = len <= EXACT_SHORT_MAX_UNIT ? 4 : 3;
 		if (count < minCount) continue;
+		if (echoPeriods && isAcceptedMultiple(echoPeriods, z, len)) continue;
 		const unit = text.slice(-len);
+		let minChars = EXACT_PUNCTUATION_MIN_REPEATED_CHARS;
 		if (/\p{L}|\p{Extended_Pictographic}/u.test(unit)) {
 			// `unit` is one whole period, so it holds a newline iff the cycle does.
-			const minChars =
+			minChars =
 				len <= EXACT_SHORT_MAX_UNIT && !unit.includes("\n")
 					? EXACT_SHORT_MIN_REPEATED_CHARS
 					: EXACT_LONG_MIN_REPEATED_CHARS;
-			if (len * count >= minChars) return [unit, count];
+		} else if (/^[\p{N}\s]*$/u.test(unit)) {
 			continue;
 		}
-		if (/^[\p{N}\s]*$/u.test(unit)) continue;
-		if (len * count >= EXACT_PUNCTUATION_MIN_REPEATED_CHARS) return [unit, count];
+		if (len * count < minChars) continue;
+		if (!isEcho?.(unit)) return [unit, count];
+		(echoPeriods ??= []).push(len);
 	}
 	return null;
+}
+
+/** Whether `len` is a multiple of an accepted period whose run at the suffix,
+ *  `z[period] + period` characters long, covers it. A plain function, because a
+ *  closure over the scan loop's variables slows down every scan. */
+function isAcceptedMultiple(periods: readonly number[], z: Uint16Array, len: number): boolean {
+	for (const period of periods) {
+		if (len % period === 0 && z[period] + period >= len) return true;
+	}
+	return false;
+}
+
+/** Length of the run with period `len` that ends `text`. */
+function suffixRunLength(text: string, len: number): number {
+	let i = text.length - len - 1;
+	while (i >= 0 && text.charCodeAt(i) === text.charCodeAt(i + len)) i--;
+	return text.length - 1 - i;
+}
+
+/**
+ * Back-to-back copies of `unit` in its longest run in `text`, counted from any
+ * rotation. Only runs around an occurrence of `unit` itself are measured: a run
+ * too short to hold one has fewer than two copies, and the exact check never
+ * reports fewer than three.
+ */
+function longestRun(text: string, unit: string): number {
+	const len = unit.length;
+	if (len === 0) return 0;
+	let best = 0;
+	for (let at = text.indexOf(unit); at !== -1;) {
+		let start = at;
+		while (start > 0 && text.charCodeAt(start - 1) === text.charCodeAt(start - 1 + len)) start--;
+		let end = at + len;
+		while (end < text.length && text.charCodeAt(end) === text.charCodeAt(end - len)) end++;
+		best = Math.max(best, Math.floor((end - start) / len));
+		at = text.indexOf(unit, end - len + 1);
+	}
+	return best;
+}
+
+/**
+ * The text of the tool results, user and developer messages, newest message
+ * first, up to {@link ECHO_INPUT_MAX_CHARS} characters. Whitespace is removed,
+ * and a NUL between messages keeps a run from joining two of them.
+ */
+function readInputText(messages: readonly Message[]): string {
+	const bodies: string[] = [];
+	let budget = ECHO_INPUT_MAX_CHARS;
+	for (let i = messages.length - 1; i >= 0 && budget > 0; i--) {
+		const message = messages[i];
+		if (message.role === "assistant") continue;
+		const body = messageContentText(message.content).slice(0, budget);
+		budget -= body.length;
+		bodies.push(body.replace(WHITESPACE_RUN, ""));
+	}
+	return bodies.join("\0");
 }
 
 /** Lowercase and tokenize prose plus code/path payloads, dropping pure numbers. */

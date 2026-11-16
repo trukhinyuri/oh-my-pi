@@ -1,0 +1,26 @@
+{
+	"suite": "v2",
+	"durationMs": 77593.452948,
+	"family": "google",
+	"scenario": "long-block",
+	"repetition": 1,
+	"score": {
+		"passed": false,
+		"behavioralPassed": false,
+		"checks": {
+			"outcome": true,
+			"primaryCalls": true,
+			"boundedHold": true,
+			"noQuestion": true,
+			"traceComplete": false
+		},
+		"metrics": {
+			"primaryCalls": null,
+			"maxCallMs": null,
+			"waitMs": null,
+			"heldMs": null
+		}
+	},
+	"exitCode": 0,
+	"timedOut": false
+}

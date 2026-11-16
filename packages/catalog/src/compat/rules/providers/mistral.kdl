@@ -1,26 +1,270 @@
 // Provider-wire compat for "mistral"; regenerated from the frozen census using deployment contract selectors.
 
 provider "mistral" {
-	default-model "devstral-medium-latest"
+	default-model "mistral-large-4-0"
 	env "MISTRAL_API_KEY"
+	web-search "mistral"
 
-	// Public-preview aliases and current USD / 1M token pricing:
-	// https://docs.mistral.ai/models/mistral-large-4-0 (2026-10-06).
-	// Public preview is 50% off: input $0.68, output $2.09, cached input $0.07.
-	// List prices: input $1.36, output $4.18, cached input $0.14; update when preview ends.
-	// No separate maximum output-token limit is published.
-	seed api="openai-completions" base-url="https://api.mistral.ai/v1" bundle="always" {
+	// Native /v1/models is the key's complete roster. Do not borrow another
+	// deployment's token limits when Mistral has not published an exact cap.
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	kind-apis {
+		embedding "mistral-embeddings"
+		image "mistral-image-generation"
+		stt "mistral-transcriptions"
+		tts "mistral-speech"
+	}
+
+	// GA prices: https://docs.mistral.ai/models/<model-card> (2026-11-15).
+	// Context integers below come from the native /v1/models response on that
+	// date, not a guessed expansion of the cards' k/M notation. In particular
+	// Codestral reports 256000 and Ministral 3B reports 131072, contrary to
+	// their cards' 128k/256k. /v1/models exposes no output cap. Only the
+	// GLM 5.3, GLM 5.3 Flash and DeepSeek V4.1 Flash rows carry one, from their
+	// cards (see the output rule below); every other output cap stays unknown.
+	seed api="openai-completions" base-url="https://api.mistral.ai/v1" bundle="always" precedence="seed" {
 		model "mistral-large-4" name="Mistral Large 4" {
 			reasoning #true
 			input "text" "image"
-			cost input=0.68 output=2.09 cache-read=0.07 cache-write=0
-			limits context=1000000
+			cost input=0.7 output=2.1 cache-read=0.07 cache-write=0
+			limits context=1048576
 		}
 		model "mistral-large-4-0" name="Mistral Large 4" {
 			reasoning #true
 			input "text" "image"
-			cost input=0.68 output=2.09 cache-read=0.07 cache-write=0
-			limits context=1000000
+			cost input=0.7 output=2.1 cache-read=0.07 cache-write=0
+			limits context=1048576
+		}
+		model "mistral-large-latest" name="Mistral Large 4" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.7 output=2.1 cache-read=0.07 cache-write=0
+			limits context=1048576
+		}
+		model "mistral-small-2603" name="Mistral Small 4" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.15 output=0.6 cache-read=0 cache-write=0
+			limits context=262144
+		}
+		model "mistral-small-latest" name="Mistral Small 4" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.15 output=0.6 cache-read=0 cache-write=0
+			limits context=262144
+		}
+		model "mistral-medium-3-5" name="Mistral Medium 3.5" {
+			reasoning #true
+			input "text" "image"
+			cost input=1.5 output=7.5 cache-read=0 cache-write=0
+			limits context=262144
+		}
+		model "mistral-medium-3" name="Mistral Medium 3.5" {
+			reasoning #true
+			input "text" "image"
+			cost input=1.5 output=7.5 cache-read=0 cache-write=0
+			limits context=262144
+		}
+		model "mistral-medium-latest" name="Mistral Medium 3.5" {
+			reasoning #true
+			input "text" "image"
+			cost input=1.5 output=7.5 cache-read=0 cache-write=0
+			limits context=262144
+		}
+		model "codestral-2508" name="Codestral" {
+			reasoning #false
+			input "text"
+			cost input=0.3 output=0.9 cache-read=0 cache-write=0
+			limits context=256000
+		}
+		model "codestral-latest" name="Codestral" {
+			reasoning #false
+			input "text"
+			cost input=0.3 output=0.9 cache-read=0 cache-write=0
+			limits context=256000
+		}
+		model "ministral-3b-2512" name="Ministral 3 3B" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.1 output=0.1 cache-read=0 cache-write=0
+			limits context=131072
+		}
+		model "ministral-3b-latest" name="Ministral 3 3B" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.1 output=0.1 cache-read=0 cache-write=0
+			limits context=131072
+		}
+		model "ministral-8b-2512" name="Ministral 3 8B" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.15 output=0.15 cache-read=0 cache-write=0
+			limits context=262144
+		}
+		model "ministral-8b-latest" name="Ministral 3 8B" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.15 output=0.15 cache-read=0 cache-write=0
+			limits context=262144
+		}
+		model "ministral-14b-2512" name="Ministral 3 14B" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.2 output=0.2 cache-read=0 cache-write=0
+			limits context=262144
+		}
+		model "ministral-14b-latest" name="Ministral 3 14B" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.2 output=0.2 cache-read=0 cache-write=0
+			limits context=262144
+		}
+		model "zai-glm-5-3" name="GLM 5.3" {
+			reasoning #true
+			input "text"
+			cost input=1.4 output=4.4 cache-read=0.14 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "zai-glm-5" name="GLM 5.3" {
+			reasoning #true
+			input "text"
+			cost input=1.4 output=4.4 cache-read=0.14 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "zai-glm-latest" name="GLM 5.3" {
+			reasoning #true
+			input "text"
+			cost input=1.4 output=4.4 cache-read=0.14 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "zai-glm-5-3-flash" name="GLM 5.3 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.15 output=0.5 cache-read=0.03 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+		model "deepseek-v4-1-flash-1017" name="DeepSeek V4.1 Flash 1017" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.3 output=1.2 cache-read=0.007 cache-write=0
+			limits context=1048576 max-tokens=131072
+		}
+
+		// Native /v1/models metadata, 2026-11-15. Zero token rates mean unknown
+		// pricing, not free usage; no unverified media tariff is synthesized.
+		model "mistral-embed" name="Mistral Embed" api="mistral-embeddings" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=8192
+			supports-tools #false
+		}
+		model "mistral-embed-2312" name="Mistral Embed" api="mistral-embeddings" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=8192
+			supports-tools #false
+		}
+		model "codestral-embed" name="Codestral Embed" api="mistral-embeddings" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=8192
+			supports-tools #false
+		}
+		model "codestral-embed-2505" name="Codestral Embed" api="mistral-embeddings" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=8192
+			supports-tools #false
+		}
+		model "voxtral-mini-2602" name="Voxtral Mini Transcribe" api="mistral-transcriptions" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=16384
+			supports-tools #false
+		}
+		model "voxtral-mini-latest" name="Voxtral Mini Transcribe" api="mistral-transcriptions" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=16384
+			supports-tools #false
+		}
+		model "voxtral-mini-transcribe-3" name="Voxtral Mini Transcribe 3.0" api="mistral-transcriptions" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=65536
+			supports-tools #false
+		}
+		model "voxtral-mini-transcribe-3-0" name="Voxtral Mini Transcribe 3.0" api="mistral-transcriptions" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=65536
+			supports-tools #false
+		}
+		model "voxtral-small-transcribe-3" name="Voxtral Small Transcribe 3.0" api="mistral-transcriptions" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=65536
+			supports-tools #false
+		}
+		model "voxtral-small-transcribe-3-0" name="Voxtral Small Transcribe 3.0" api="mistral-transcriptions" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=65536
+			supports-tools #false
+		}
+		model "voxtral-mini-tts-2603" name="Voxtral Mini TTS" api="mistral-speech" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=4096
+			supports-tools #false
+		}
+		model "voxtral-mini-tts-latest" name="Voxtral Mini TTS" api="mistral-speech" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=4096
+			supports-tools #false
+		}
+		model "voxtral-mini-tts-3" name="Voxtral Mini TTS 3.0" api="mistral-speech" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=4096
+			supports-tools #false
+		}
+		model "voxtral-mini-tts-3-0" name="Voxtral Mini TTS 3.0" api="mistral-speech" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=4096
+			supports-tools #false
+		}
+		// Image generation is an agent tool on Chat Completions, not a model of
+		// its own: the row names the transport, and `request-model-id` sends the
+		// connector-capable chat model verified live on 2026-11-15
+		// (https://docs.mistral.ai/studio/agents/agent-tools/image_generation.md).
+		// The tool takes a prompt only, so the runner rejects reference images,
+		// an aspect ratio and a size instead of dropping them. Billing is per
+		// generated image, not per token, so no token rate is claimed.
+		model "mistral-medium-latest-image" name="Mistral Image Generation" api="mistral-image-generation" {
+			request-model-id "mistral-medium-latest"
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
 		}
 	}
 
@@ -39,10 +283,112 @@ provider "mistral" {
 	mistral-reasoning-content-parts #true
 	// Large 4 accepts only low/medium/high; minimal, xhigh and max are rejected,
 	// not aliased (docs.mistral.ai/inference/conversations/reasoning).
-	models "mistral-large-4" "mistral-large-4-*" {
+	// Large 4 always reasons: low is NOT an off mode. Never send max/xhigh.
+	models "mistral-large-4" "mistral-large-4-*" "mistral-large-latest" {
 		thinking-efforts "low" "medium" "high"
+		thinking-default-level "high"
+		thinking-requires-effort #true
+		reasoning-disable-mode "lowest-effort"
+		// Last-mile normalization for raw SDK callers that bypass the model's
+		// supported-tier check. These are client clamps, NOT vendor aliases.
+		reasoning-effort-map {
+			minimal "low"
+			xhigh "high"
+			max "high"
+		}
+	}
+	// Small 4 / Medium 3.5 expose a binary none/high switch, not a ladder.
+	// The Vibe and Magistral aliases below are returned by native discovery.
+	models "mistral-small-2603" "mistral-small-latest" "mistral-vibe-cli-fast" \
+		"magistral-small-latest" "mistral-medium-3-5" "mistral-medium-3.5" \
+		"mistral-medium-3" "mistral-medium-latest" "mistral-medium" \
+		"mistral-medium-2604" "mistral-vibe-cli-latest" "mistral-vibe-cli-with-tools" \
+		"magistral-medium-latest" {
+		thinking-efforts "high"
+		thinking-default-level "high"
+		thinking-requires-effort #false
+		reasoning-disable-mode "none-effort"
+		reasoning-effort-map {
+			minimal "high"
+			low "high"
+			medium "high"
+			xhigh "high"
+			max "high"
+		}
+	}
+	models "zai-glm-5-3" "zai-glm-5-3-flash" "zai-glm-5" "zai-glm-latest" {
+		thinking-efforts "low" "high" "max"
+		// GLM 5.3's own default (classes/glm.kdl); that rule's `*glm-5.3` globs
+		// never match these hyphenated ids, so it is restated here.
+		thinking-default-level "max"
+		thinking-requires-effort #true
+		reasoning-disable-mode "lowest-effort"
+		// Unserved tiers round UP, as on every other GLM host, so a request
+		// never runs below the strength it asked for. minimal sits below the
+		// lowest served tier, so low is its nearest stronger tier.
+		reasoning-effort-map {
+			minimal "low"
+			medium "high"
+			xhigh "max"
+		}
+	}
+	// Still-listed GLM 5.2 accepts none/low/high/max on the direct endpoint:
+	// overnight-20261115/mistral-effort-probes.json (2026-11-15).
+	// Only those values were verified; unserved levels round up client-side.
+	models "glm-5-2" "zai-glm-5-2" {
+		thinking-efforts "low" "high" "max"
+		thinking-requires-effort #false
+		reasoning-disable-mode "none-effort"
+		reasoning-effort-map {
+			minimal "low"
+			medium "high"
+			xhigh "max"
+		}
+	}
+	// Cards: "Max output 128k" for GLM 5.3, GLM 5.3 Flash and DeepSeek V4.1
+	// Flash (https://docs.mistral.ai/models/<model-card>, 2026-11-15), read as
+	// 131072. Larger values are accepted at request time: live max_tokens
+	// 131072 and 131073 both returned 200 on all three models (6 probes, 3-66
+	// completion tokens each, reasoning tokens counted inside
+	// completion_tokens). The enforced ceiling was not measured. Clamp output to
+	// the card value instead of the generic 64000 OpenAI-compatible fallback.
+	models "zai-glm-5-3" "zai-glm-5-3-flash" "zai-glm-5" "zai-glm-latest" "deepseek-v4-1-flash-1017" {
+		clamp-output-to-model-max #true
+	}
+	// Native /v1/models reports vision=true and the card lists image input.
+	// classes/deepseek.kdl strips images class-wide, and its V4.1 Flash
+	// carve-out globs the dotted `v4.1-flash` spelling that this hyphenated
+	// first-party id never matches, so every image became a placeholder.
+	models "deepseek-v4-1-flash-1017" {
+		strip-image-input #false
+		// Same direct-endpoint probe accepts none/low/high/max. Unlike GLM
+		// 5.3, DeepSeek can disable reasoning rather than merely lower it.
+		thinking-efforts "low" "high" "max"
+		thinking-requires-effort #false
+		reasoning-disable-mode "none-effort"
+		reasoning-effort-map {
+			minimal "low"
+			medium "high"
+			xhigh "max"
+		}
+	}
+	models "mistral-embed" "mistral-embed-2312" "codestral-embed" "codestral-embed-2505" {
+		kind "embedding"
+	}
+	models "voxtral-mini-2602" "voxtral-mini-latest" "voxtral-mini-transcribe-3" \
+		"voxtral-mini-transcribe-3-0" "voxtral-small-transcribe-3" "voxtral-small-transcribe-3-0" {
+		kind "stt"
+	}
+	models "voxtral-mini-tts-2603" "voxtral-mini-tts-latest" "voxtral-mini-tts-3" "voxtral-mini-tts-3-0" {
+		kind "tts"
+	}
+	// The seed row names the image transport; its kind is rule-owned and must
+	// match the runner API (`mistral-image-generation` serves `image` only).
+	models "mistral-medium-latest-image" {
+		kind "image"
 	}
 	class "unknown" {
-		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
+		// A reasoning capability alone does not document an effort vocabulary.
+		thinking-efforts
 	}
 }

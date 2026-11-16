@@ -203,7 +203,12 @@ fn eof_on_an_empty_line_exits() {
 		Ok(p) => p,
 		Err(e) => panic!("spawn failed: {e}"),
 	};
-	let r = keys(&mut pty, "\x04").and_then(|()| pty.wait(TIMEOUT));
+	// Before ZLE enters raw mode, the terminal consumes ^D as canonical EOF.
+	let r = pty
+		.wait_raw(TIMEOUT)
+		.and_then(|()| pty.read_until("> ", TIMEOUT).map(|_| ()))
+		.and_then(|()| keys(&mut pty, "\x04"))
+		.and_then(|()| pty.wait(TIMEOUT));
 	match r {
 		Ok(status) => assert_eq!(status.code(), Some(0)),
 		Err(e) => panic!("shell did not exit on ^D: {e}"),

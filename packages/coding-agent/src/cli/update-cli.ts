@@ -332,13 +332,43 @@ export function isSourceCheckout(): boolean {
 /**
  * Whether the running omp may install its own updates: not a source checkout
  * (git updates it), not kept by a managing app (Tern updates its omp itself),
- * and not in the Nix store. Judged from the running build alone, without the
- * package-manager probes `omp update` runs.
+ * not in the Nix store, and not launched through a wrapper script. Judged from
+ * the running build alone, without the package-manager probes `omp update` runs.
  */
 export async function canSelfUpdate(): Promise<boolean> {
 	if (isSourceCheckout()) return false;
 	if (isPathInDirectory(isCompiledBinary() ? process.execPath : import.meta.dir, NIX_STORE_DIR)) return false;
+	if (isWrapperLaunch()) return false;
 	return (await managedInstallName(process.execPath)) === undefined;
+}
+
+/**
+ * Whether PATH's `omp` is a shebang script that starts this compiled binary
+ * from elsewhere: a site wrapper that sets up the environment, then execs a
+ * binary someone else installs. A self-update would overwrite the wrapper with
+ * the release binary and silently drop whatever the wrapper does, so updates
+ * belong to whoever installs the wrapper. bun/npm launchers are scripts by
+ * design, which is why only a compiled build counts a script as a wrapper.
+ */
+function isWrapperLaunch(): boolean {
+	if (process.platform === "win32" || !isCompiledBinary()) return false;
+	const ompPath = resolveOmpPath();
+	const launcher = ompPath ? tryRealpath(ompPath) : undefined;
+	if (!launcher || launcher === tryRealpath(process.execPath)) return false;
+	return startsWithShebang(launcher);
+}
+
+function startsWithShebang(filePath: string): boolean {
+	let fd: number | undefined;
+	try {
+		fd = fs.openSync(filePath, "r");
+		const head = Buffer.alloc(2);
+		return fs.readSync(fd, head, 0, 2, 0) === 2 && head.toString("latin1") === "#!";
+	} catch {
+		return false;
+	} finally {
+		if (fd !== undefined) fs.closeSync(fd);
+	}
 }
 
 function isSymlinkPath(p: string): boolean {
@@ -580,11 +610,15 @@ export function resolveUpdateTargetFromPath(
 				ompLinkTarget,
 			}) !== "binary";
 		const binaryPath = ompIsSymlink && !managerLauncher ? (ompRealpath ?? ompPath) : ompPath;
+		// A plain-file shebang script on PATH is a wrapper in front of the real
+		// binary, never the standalone binary the installer placed: validation
+		// refuses to overwrite it rather than dropping what the wrapper does.
+		const ompIsScriptLauncher = ompIsRegularFile && process.platform !== "win32" && startsWithShebang(ompPath);
 		return {
 			method,
 			path: binaryPath,
 			replacesSymlink: ompIsSymlink && binaryPath === ompPath,
-			validateExistingTarget: ompIsSymlink && !managerLauncher,
+			validateExistingTarget: (ompIsSymlink && !managerLauncher) || ompIsScriptLauncher,
 		};
 	}
 	if (method === "bun" || method === "npm") return { method, path: ompPath };
@@ -1072,10 +1106,10 @@ async function validateExistingUpdateTarget(targetPath: string): Promise<void> {
 	if (!hasShebang && (await reportedVersionAtPath(targetPath)) !== undefined) return;
 
 	const reason = hasShebang
-		? "is a shebang script, not an OMP binary"
+		? "is a shebang script (a wrapper or dispatcher), not an OMP binary"
 		: "does not report an OMP version when run directly";
 	throw new Error(
-		`Refusing to replace ${targetPath}: the resolved foreign symlink target ${reason}. Point PATH directly at the OMP binary you want to update, or reinstall with: ${installerHint()}`,
+		`Refusing to replace ${targetPath}: the update target ${reason}. Update the binary it launches through whatever installs it, point PATH directly at the OMP binary you want to update, or reinstall with: ${installerHint()}`,
 	);
 }
 

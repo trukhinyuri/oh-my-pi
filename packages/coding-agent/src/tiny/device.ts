@@ -79,6 +79,13 @@ export function resolveTinyModelDevicePreference(
 export function tinyModelDeviceLoadOrder(preference: TinyModelDevicePreference): readonly TinyOnnxDevice[] {
 	if (preference.device === CPU_DEVICE || preference.device === MLX_DEVICE) return CPU_ONLY_ORDER;
 	if (usesDarwinWorkerWebGpu(preference.device)) return DARWIN_WEBGPU_UNSAFE_ORDER;
+	if (
+		process.platform === "linux" &&
+		process.arch === "arm64" &&
+		(preference.device === "cuda" || preference.device === "gpu" || preference.device === "auto")
+	) {
+		return CPU_ONLY_ORDER;
+	}
 	return [preference.device, CPU_DEVICE];
 }
 
@@ -112,7 +119,7 @@ export const TINY_MODEL_DEVICE_SETTING_OPTIONS = [
 	{ value: MLX_DEVICE, label: "MLX", description: "Apple silicon GPU via mlx-lm (Python subprocess; macOS arm64)" },
 	{ value: "metal", label: "Metal", description: "Alias for MLX" },
 	{ value: "webgpu", label: "WebGPU", description: "WebGPU/Metal backend" },
-	{ value: "cuda", label: "CUDA", description: "NVIDIA CUDA (Linux x64)" },
+	{ value: "cuda", label: "CUDA", description: "NVIDIA CUDA (Linux x64 / arm64)" },
 	{ value: "dml", label: "DirectML", description: "DirectML backend (Windows)" },
 	{ value: "coreml", label: "CoreML", description: "Apple CoreML (opt-in; can fail to load)" },
 	{ value: "auto", label: "Auto", description: "Let ONNX Runtime choose a provider" },

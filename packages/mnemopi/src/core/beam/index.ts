@@ -115,6 +115,7 @@ function autoMigrateAnnotations(db: Database, dbPath: string | undefined): void 
 export class BeamMemory implements BeamMemoryState {
 	readonly db: Database;
 	readonly dbPath?: string;
+	readonly ownerSignal?: AbortSignal;
 	readonly sessionId: string;
 	readonly authorId: string | null;
 	readonly authorType: string | null;
@@ -168,6 +169,7 @@ export class BeamMemory implements BeamMemoryState {
 		this.authorType = options.authorType ?? null;
 		this.channelId = options.channelId ?? this.sessionId;
 		this.dbPath = options.dbPath;
+		this.ownerSignal = options.ownerSignal;
 		this.config = normalizeConfig(options);
 		this.useCloud = this.config.useCloud;
 		this.eventEmitter = options.eventEmitter;
@@ -286,8 +288,8 @@ export class BeamMemory implements BeamMemoryState {
 		return recallEnhanced(this, query, topK, options);
 	}
 
-	formatContext(results: readonly RecallResult[], format = "bullet"): string {
-		return formatContext(this, results, format);
+	formatContext(results: readonly RecallResult[], format = "bullet", previewChars?: number): string {
+		return formatContext(this, results, format, previewChars);
 	}
 
 	factRecall(query: string, topK = 30): RecallResult[] {

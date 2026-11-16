@@ -200,6 +200,9 @@ describe("wait", () => {
 		vi.advanceTimersByTime(1_500);
 		expect((await woke).useless).toBeUndefined();
 		expect(notice(await elapse(tool, 5_000))).toBeUndefined();
+		await elapse(tool, 10_000);
+		await tool.execute("wait-timed", { delayMs: 0 });
+		expect(notice(await elapse(tool, 5_000))).toBeUndefined();
 		build.resolve("done");
 	});
 

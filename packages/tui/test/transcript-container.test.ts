@@ -541,7 +541,7 @@ describe("TranscriptContainer", () => {
 
 		stableRender[0] = "changed";
 		fullRender[0] = "changed";
-		expect(transcript.renderViewport(80, 2, frame)).toEqual(["tail"]);
+		expect(transcript.renderViewport(80, 2, frame)).toEqual(["changed", "tail"]);
 		expect(emitted.rows).toEqual(["one"]);
 
 		// Restoring the old prefix does not unfreeze publication.
@@ -549,6 +549,116 @@ describe("TranscriptContainer", () => {
 		fullRender.splice(0, 2, "one", "two", "tail");
 		block.publish(stableRender);
 		expect(transcript.peekFinalizedBatch(80, 0)).toBeUndefined();
+	});
+
+	for (const { name, revised, expected } of [
+		{ name: "insert", revised: ["new", "one", "two", "tail"], expected: ["new", "one", "two", "tail"] },
+		{ name: "delete", revised: ["two", "tail"], expected: ["two", "tail"] },
+		{ name: "replace", revised: ["replacement", "two", "tail"], expected: ["replacement", "two", "tail"] },
+		{ name: "same-height replacement", revised: ["replacement", "two"], expected: ["replacement", "two"] },
+		{ name: "delete all stable rows", revised: ["tail"], expected: ["tail"] },
+		{
+			name: "insert with trailing blanks",
+			revised: ["new", "one", "two", "tail", "", ""],
+			expected: ["new", "one", "two", "tail"],
+		},
+		{ name: "unchanged prefix", revised: ["one", "two", "tail", "fresh"], expected: ["tail", "fresh"] },
+	]) {
+		it(`preserves changed content after stable publication drift: ${name}`, () => {
+			const transcript = new TranscriptContainer();
+			const block = new AppendBlock(["one", "two", "tail"], ["one", "two"]);
+			transcript.addChild(block);
+			transcript.renderViewport(80, 3, frame);
+			const emitted = transcript.peekFinalizedBatch(80, 1)!;
+			expect(emitted.rows).toEqual(["one", "two"]);
+			transcript.acknowledgeFinalizedBatch(emitted.id);
+
+			// Native history is immutable. An unchanged prefix stays excluded;
+			// changed/displaced content may repeat, as with a settled row split.
+			block.finalize(revised);
+			expect(transcript.renderViewport(80, 20, frame)).toEqual(expected);
+			const remainder = transcript.peekFlushBatch(80)!;
+			expect(remainder.rows.filter(row => row !== "")).toEqual(expected);
+			expect(emitted.rows).toEqual(["one", "two"]);
+			transcript.acknowledgeFinalizedBatch(remainder.id);
+			expect(transcript.peekFlushBatch(80)).toBeUndefined();
+		});
+	}
+
+	it("detects a same-height changed prefix when finalization precedes its next paint", () => {
+		const transcript = new TranscriptContainer();
+		const block = new AppendBlock(["one", "two", "tail"], ["one", "two"]);
+		transcript.addChild(block);
+		const emitted = transcript.peekFinalizedBatch(80, 1)!;
+		transcript.acknowledgeFinalizedBatch(emitted.id);
+		block.finalize(["replacement", "two"]);
+		// No viewport render runs between the change and the retirement check.
+		const remainder = transcript.peekFlushBatch(80)!;
+		expect(remainder.rows).toEqual(["replacement", "two", ""]);
+		expect(emitted.rows).toEqual(["one", "two"]);
+		transcript.acknowledgeFinalizedBatch(remainder.id);
+		expect(transcript.peekFlushBatch(80)).toBeUndefined();
+	});
+
+	for (const width of [80, 60]) {
+		it(`relocates a frozen first append when its pending offer is acknowledged at width ${width}`, () => {
+			const transcript = new TranscriptContainer();
+			const rows = ["one", "two"];
+			const block = new AppendBlock(rows, ["one"]);
+			transcript.addChild(block);
+			const offer = transcript.peekFinalizedBatch(80, 0)!;
+			expect(offer.rows).toEqual(["one"]);
+			rows.unshift("new");
+			transcript.renderViewport(80, 20, frame);
+			const rerendered = transcript.rerenderOfferedBatch(width)!;
+			transcript.acknowledgeFinalizedBatch(rerendered.id);
+			expect(transcript.canRemoveBlock(block)).toBe(false);
+			block.finalize(rows);
+			const remainder = transcript.peekFlushBatch(width)!;
+			expect(remainder.rows).toEqual(["new", "one", "two", ""]);
+			transcript.acknowledgeFinalizedBatch(remainder.id);
+			expect(transcript.peekFlushBatch(width)).toBeUndefined();
+		});
+	}
+
+	it("retains an intermediate emitted prefix without duplicating unchanged history on freeze", () => {
+		const transcript = new TranscriptContainer();
+		const rows = ["one", "two", "three", "four"];
+		const block = new AppendBlock(rows, ["one", "two", "three"]);
+		transcript.addChild(block);
+		const offer = transcript.peekFinalizedBatch(80, 2)!;
+		expect(offer.rows).toEqual(["one", "two"]);
+		transcript.acknowledgeFinalizedBatch(offer.id);
+		rows[2] = "THREE";
+		expect(transcript.renderViewport(80, 20, frame)).toEqual(["THREE", "four"]);
+		expect(transcript.emittedStableRows()).toEqual([2]);
+		expect(transcript.canRemoveBlock(block)).toBe(false);
+		block.finalize(rows);
+		const remainder = transcript.peekFlushBatch(80)!;
+		expect(remainder.rows).toEqual(["THREE", "four", ""]);
+		transcript.acknowledgeFinalizedBatch(remainder.id);
+		expect(transcript.peekFlushBatch(80)).toBeUndefined();
+	});
+
+	it("preserves the larger pressure seam when a settled stable prefix is recolored", () => {
+		const transcript = new TranscriptContainer();
+		const rows = ["one", "two", "three", "four"];
+		const block = new AppendBlock(rows, ["one"]);
+		transcript.addChild(block);
+		const first = transcript.peekFinalizedBatch(80, 0)!;
+		expect(first.rows).toEqual(["one"]);
+		transcript.acknowledgeFinalizedBatch(first.id);
+		block.finalize(rows);
+		const split = transcript.peekFinalizedBatch(80, 1)!;
+		expect(split.rows).toEqual(["two", "three"]);
+		transcript.acknowledgeFinalizedBatch(split.id);
+		rows[0] = "\x1b[1mone\x1b[22m";
+		expect(transcript.renderViewport(80, 20, frame)).toEqual(["four"]);
+		expect(transcript.canRemoveBlock(block)).toBe(false);
+		const remainder = transcript.peekFlushBatch(80)!;
+		expect(remainder.rows).toEqual(["four", ""]);
+		transcript.acknowledgeFinalizedBatch(remainder.id);
+		expect(transcript.peekFlushBatch(80)).toBeUndefined();
 	});
 
 	it("emits only the stable current head under row pressure", () => {

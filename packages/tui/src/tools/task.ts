@@ -767,7 +767,7 @@ function renderAgentProgress(
 			advisor: progress.advisor,
 			spinnerFrame,
 			frozen,
-			roleBadge: agentTypeBadge(progress.agent, theme),
+			roleBadge: `${agentTypeBadge(progress.agent, theme)}${progress.waveIndex !== undefined ? ` ${theme.fg(progress.isCritical ? "warning" : "dim", `[W${progress.waveIndex + 1}${progress.isCritical ? "·CRIT" : ""}]`)}` : ""}`,
 			statusBadge,
 			description: fullDescription,
 			preview:
@@ -1104,8 +1104,12 @@ function renderAgentResult(
 		formatTaskId(result.id),
 		Math.max(0, maxWidth - visibleWidth(`${indent}${icon} ${statusBadge}`)),
 	);
+	const waveBadge =
+		result.waveIndex !== undefined
+			? ` ${theme.fg(result.isCritical ? "warning" : "dim", `[W${result.waveIndex + 1}${result.isCritical ? "·CRIT" : ""}]`)}`
+			: "";
 	const roleBadge = truncateTaskRow(
-		agentTypeBadge(result.agent, theme),
+		`${agentTypeBadge(result.agent, theme)}${waveBadge}`,
 		Math.max(0, maxWidth - visibleWidth(`${indent}${icon} ${displayId}${statusBadge}`)),
 	);
 	const badges = `${roleBadge}${statusBadge}`;
@@ -1477,6 +1481,20 @@ export function renderResult(
 		// result (a mixed call's async subset) render as a supplement below.
 		const shouldRenderProgress =
 			Boolean(details.progress && details.progress.length > 0) && details.results.length === 0;
+		if (
+			details.dagSummary &&
+			details.dagSummary.totalWaves > 1 &&
+			(shouldRenderProgress || (details.results && details.results.length > 0))
+		) {
+			const dagHeader = `DAG Waves: ${details.dagSummary.totalWaves} · Fever: ${details.dagSummary.feverZone.toUpperCase()} (BCI=${details.dagSummary.bufferConsumptionIndex.toFixed(2)}, CC=${(details.dagSummary.criticalChainProgress * 100).toFixed(0)}%) · Critical Path: ${details.dagSummary.criticalPathNames.join(" -> ")}`;
+			const feverColor: ThemeColor =
+				details.dagSummary.feverZone === "red"
+					? "error"
+					: details.dagSummary.feverZone === "yellow"
+						? "warning"
+						: "dim";
+			lines.push(truncateTaskRow(theme.fg(feverColor, dagHeader), contentWidth, ""));
+		}
 		if (shouldRenderProgress && details.progress) {
 			const ordered = orderProgressForDisplay(details.progress);
 			// Collapsed view keeps the live edge: finished rows sort to the top of
@@ -2280,6 +2298,12 @@ export interface TaskItem {
 	tools?: string[];
 	/** Run this spawn in an isolated worktree (batch form; flat form carries it top-level). */
 	isolated?: boolean;
+	/** Batch form: sibling task names in the same tasks[] call that must settle before this task starts (DAG wave depth <= 4). */
+	dependsOn?: string[];
+	/** Batch form: `"all"` (default AND-join) or `"any"` (Set-Based OR-join: runs if at least one upstream dependency succeeds). */
+	dependsOnMode?: "all" | "any";
+	/** Target remote SSH host name, or `"auto"` for policy-driven remote placement (requires `isolated: true`). */
+	host?: string;
 }
 
 /**
@@ -2317,6 +2341,12 @@ export interface TaskParams {
 	context?: string;
 	/** Run in an isolated worktree (flat form; per-item in batch form). */
 	isolated?: boolean;
+	/** Batch form: sibling task names in the same tasks[] call that must settle before this task starts (DAG wave depth <= 4). */
+	dependsOn?: string[];
+	/** Batch form: `"all"` (default AND-join) or `"any"` (Set-Based OR-join). */
+	dependsOnMode?: "all" | "any";
+	/** Target remote SSH host name, or `"auto"` for policy-driven remote placement (flat form; per-item in batch form). */
+	host?: string;
 }
 
 /**
@@ -2391,6 +2421,8 @@ export interface AgentProgress {
 	assignment?: string;
 	description?: string;
 	lastIntent?: string;
+	/** First external blocker reported by a tool in this run. */
+	blocker?: unknown;
 	currentTool?: string;
 	currentToolArgs?: string;
 	/** Argument key selected for the display preview, when known. */
@@ -2490,6 +2522,11 @@ export interface AgentProgress {
 	 * `extractedToolData.task` after that.
 	 */
 	inflightTaskDetails?: TaskToolDetails;
+	waveIndex?: number;
+	totalWaves?: number;
+	isCritical?: boolean;
+	totalFloat?: number;
+	dependsOn?: string[];
 }
 
 /** Result from a single agent execution */
@@ -2506,6 +2543,8 @@ export interface SingleResult {
 	output: string;
 	stderr: string;
 	truncated: boolean;
+	/** Full-output transport failed; output retains the owner's in-memory capture. */
+	artifactError?: "write";
 	/**
 	 * Parsed structured completion and validation metadata, when this invocation
 	 * selected an output schema or strict schema mode.
@@ -2574,6 +2613,8 @@ export interface SingleResult {
 	nestedPatchPaths?: string[];
 	/** Data extracted by registered subprocess tool handlers (keyed by tool name) */
 	extractedToolData?: Record<string, unknown[]>;
+	/** External blocker retained from tool execution, independent of the final prose. */
+	blocker?: unknown;
 	/**
 	 * Terminal retry failure, when the subagent exited because the auto-retry
 	 * loop gave up (retry-after exceeded the cap, or all attempts exhausted).
@@ -2586,6 +2627,11 @@ export interface SingleResult {
 	};
 	/** Output metadata for agent:// URL integration */
 	outputMeta?: { lineCount: number; charCount: number };
+	waveIndex?: number;
+	totalWaves?: number;
+	isCritical?: boolean;
+	totalFloat?: number;
+	dependsOn?: string[];
 }
 
 /** Tool details for TUI rendering */
@@ -2601,6 +2647,14 @@ export interface TaskToolDetails {
 		state: "running" | "completed" | "failed";
 		jobId: string;
 		type: "task";
+	};
+	dagSummary?: {
+		totalWaves: number;
+		criticalPathNames: string[];
+		criticalPathLength: number;
+		feverZone: "green" | "yellow" | "red";
+		bufferConsumptionIndex: number;
+		criticalChainProgress: number;
 	};
 }
 

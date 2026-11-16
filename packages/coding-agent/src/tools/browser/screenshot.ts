@@ -165,7 +165,10 @@ async function waitForRenderFrame(page: Page, signal: AbortSignal | undefined): 
  * change, and `Page.captureScreenshot` waits for a fresh frame, so capturing such
  * a page would wait until the op times out. A DevTools screencast makes Chromium
  * draw the page for capture without showing or activating it and without changing
- * its visibility. A browser that refuses the screencast is captured without it.
+ * its visibility. Chromium sends the next screencast frame only after the previous
+ * one is acked, so every frame is acked, as `recording.ts` does; without acks the
+ * screencast stalls after its first frames and no longer keeps the page drawing.
+ * A browser that refuses the screencast is captured without it.
  */
 export async function whileDrawing<T>(
 	page: Page,
@@ -173,10 +176,14 @@ export async function whileDrawing<T>(
 	capture: () => Promise<T>,
 ): Promise<T> {
 	let session: CDPSession | undefined;
+	const ackFrame = (event: { sessionId: number }): void => {
+		void session?.send("Page.screencastFrameAck", { sessionId: event.sessionId }).catch(() => undefined);
+	};
 	try {
 		try {
 			const screencast = await untilAbortedOrReleased(signal, page.createCDPSession(), late => late.detach());
 			session = screencast;
+			screencast.on("Page.screencastFrame", ackFrame);
 			await untilAborted(signal, () =>
 				screencast.send("Page.startScreencast", { format: "jpeg", quality: 1, maxWidth: 1, maxHeight: 1 }),
 			);
@@ -188,6 +195,7 @@ export async function whileDrawing<T>(
 	} finally {
 		if (session) {
 			await session.send("Page.stopScreencast").catch(() => undefined);
+			session.off("Page.screencastFrame", ackFrame);
 			await session.detach().catch(() => undefined);
 		}
 	}

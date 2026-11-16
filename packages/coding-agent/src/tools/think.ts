@@ -14,6 +14,16 @@ export function supportsExternalThinking(model: Model | null | undefined): boole
 	if (model.reasoning && (requiresThinking || (model.thinking?.requiresEffort && !model.thinking.suppressWhenOff))) {
 		return false;
 	}
+	// Lowest-effort transports still reason at their minimum level; sending
+	// `none` cannot replace their native reasoning with a scratchpad.
+	if (
+		model.reasoning &&
+		compat !== undefined &&
+		"reasoningDisableMode" in compat &&
+		compat.reasoningDisableMode === "lowest-effort"
+	) {
+		return false;
+	}
 	// Transports that reject `reasoning.effort` (xAI Grok 4 and the other
 	// reasoning-only Responses models) cannot honour `forceReasoningOff`, so the
 	// scratchpad would run alongside native reasoning instead of replacing it.

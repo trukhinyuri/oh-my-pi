@@ -1,7 +1,13 @@
 import { type MessagePort, parentPort } from "node:worker_threads";
-import { AuthStorage, type SessionRestrictionLease } from "@oh-my-pi/pi-ai";
-import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
+import {
+	AuthStorage,
+	type MarkUsageLimitOptions,
+	type SessionRestrictionLease,
+	type UsageLimitMarkResult,
+} from "@oh-my-pi/pi-ai";
+import { ConfigurationError, MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { ModelRegistry } from "../../src/config/model-registry";
+import { getProviderInFlight, incrementProviderInFlight } from "../../src/routing/capacity";
 import { anthropicSlowModeLanes } from "../../src/session/anthropic-slow-mode";
 import type { WorkerThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
@@ -15,6 +21,13 @@ export interface AuthProbe {
 	accountId(provider: string, sessionId: string): Promise<string | undefined>;
 	restrict(provider: string, sessionId: string, identityKeys: string[]): Promise<number>;
 	unrestrict(provider: string, sessionId: string, handle: number): Promise<void>;
+	restrictError(
+		provider: string,
+		sessionId: string,
+		identityKeys: string[],
+	): Promise<{ configurationError: boolean; message: string }>;
+	permits(provider: string, sessionId: string, credentialId: number): Promise<boolean>;
+	inherit(sourceSessionId: string, targetSessionId: string): Promise<number>;
 	sameStorage(storage: AuthStorage): Promise<boolean>;
 	watchGenerations(): Promise<void>;
 	generations(): Promise<number[]>;
@@ -29,6 +42,16 @@ export interface AuthProbe {
 		apiKey: string | undefined;
 	}>;
 	observeWrapUp(lane: string): Promise<{ remoteLane: boolean; stage: string | undefined }>;
+	/** `limits.markReached` through the worker's storage; the result crosses back from main. */
+	markReached(
+		provider: string,
+		sessionId: string | undefined,
+		options: MarkUsageLimitOptions,
+	): Promise<UsageLimitMarkResult>;
+	inFlight(provider: string): Promise<number>;
+	acquireInFlight(provider: string): Promise<number>;
+	releaseInFlight(handle: number): Promise<void>;
+	pollCredentials(): Promise<boolean>;
 }
 
 /** Test-only boot globals next to the services' own. */
@@ -48,6 +71,7 @@ function isTestGlobals(value: unknown): value is AuthTestGlobals {
 
 function buildProbe(storage: AuthStorage): AuthProbe {
 	const leases: SessionRestrictionLease[] = [];
+	const inFlightReleases: Array<() => void> = [];
 	const seen: number[] = [];
 	let unwatch: (() => void) | undefined;
 	let firstRegistry: ModelRegistry | undefined;
@@ -72,6 +96,19 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 			if (lease === undefined) throw new Error(`no lease ${handle}`);
 			storage.sessions.unrestrict(provider, sessionId, lease);
 		},
+		restrictError: async (provider, sessionId, identityKeys) => {
+			try {
+				storage.sessions.restrict(provider, sessionId, identityKeys);
+				return { configurationError: false, message: "restricted" };
+			} catch (error) {
+				return {
+					configurationError: error instanceof ConfigurationError,
+					message: error instanceof Error ? error.message : String(error),
+				};
+			}
+		},
+		permits: async (provider, sessionId, credentialId) => storage.sessions.permits(provider, sessionId, credentialId),
+		inherit: async (sourceSessionId, targetSessionId) => storage.sessions.inherit(sourceSessionId, targetSessionId),
 		sameStorage: async other => other === storage,
 		watchGenerations: async () => {
 			unwatch = storage.credentials.onGeneration(generation => {
@@ -109,6 +146,15 @@ function buildProbe(storage: AuthStorage): AuthProbe {
 			const controller = anthropicSlowModeLanes.lane(lane);
 			return { remoteLane: controller instanceof RemoteSlowModeLane, stage: controller.status()?.stage };
 		},
+		markReached: (provider, sessionId, options) => storage.limits.markReached(provider, sessionId, options),
+		inFlight: async provider => getProviderInFlight(provider),
+		acquireInFlight: async provider => inFlightReleases.push(incrementProviderInFlight(provider)) - 1,
+		releaseInFlight: async handle => {
+			const release = inFlightReleases[handle];
+			if (!release) throw new Error(`no in-flight handle ${handle}`);
+			release();
+		},
+		pollCredentials: () => storage.credentials.poll(),
 	};
 }
 

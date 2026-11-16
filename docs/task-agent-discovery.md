@@ -322,12 +322,22 @@ Account selection is independent of model and service-tier selection: an exact, 
 `task.agentAccountPools[agentName]` entry maps provider ids to OAuth identity keys (the `identityKey`
 values broker [client account pools](./auth-broker-gateway.md#client-account-pools-routing-not-authorization)
 use, such as `email:<address>|org:<id>` for Anthropic; [`omp usage accounts`](./cli-reference.md)
-lists them). For each listed provider the child authenticates
-only with those accounts: ranking, the parent's copied account affinity, restored pins, fallback
+lists them). Keys match exactly: `email:<address>` alone does not stand for every organization of
+that address. The entry `*` names every OAuth account stored for the provider, checked at each key
+lookup, so an account logged in after the agent was spawned is used without a config edit. A key
+prefixed with `!` excludes that account: `["*", "!k"]` is every account except `k`, a list made only
+of exclusions means the same, and a list of identity keys with exclusions is those keys minus the
+exclusions. Identity keys listed beside `*` are redundant and accepted, which gives one list two
+readings: `["*", "!k", "a", "b"]` is all-except-`k` here, and the allow-list `{a, b}` on a build
+that predates `*` and `!`, where both match no account. Use that form while older omp processes are
+still running, since every running omp reloads `config.yml` live. A provider the entry does not
+name stays unrestricted. A bare or doubled `!`, `!*`, whitespace, an empty key, or a key both listed
+and excluded fails settings load. For each listed provider the child authenticates
+only with the admitted accounts: ranking, the parent's copied account affinity, restored pins, fallback
 passes, credential rotation, and saved-reset restores stay inside the pool, and runtime,
 environment, and stored API keys
 are not used; a `models.yml` `apiKey` for the provider fails the request instead of sending a pooled
-token to that endpoint. When no pooled account can serve, the request fails with `No API key for
+token to that endpoint. When no admitted account can serve, the request fails with `No API key for
 provider: … restricted to its OAuth account pool` instead of borrowing another account; an empty
 list allows no account. Saved resets about to expire are still salvaged on every account, because
 salvage serves the account that holds the reset. Pools do not pick models, so model and retry-fallback policy still decide

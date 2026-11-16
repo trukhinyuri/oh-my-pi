@@ -1,5 +1,5 @@
-import { completeSimple } from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
+import { createPolicyCompletion } from "../../../../auto-thinking/completion";
 import type { CustomCommandContext } from "../../../../extensibility/custom-commands/types";
 import summaryPrompt from "./prompts/text-summary.md" with { type: "text" };
 import { normalizeTextReviewContextSummary } from "./text-review";
@@ -17,7 +17,9 @@ export async function generateTextReviewContextSummary(
 
 	const timeout = AbortSignal.timeout(60_000);
 	const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-	const message = await completeSimple(
+	// The command runs on the session's model; a session-scoped registry carries its policy owner.
+	const complete = createPolicyCompletion({ registry: ctx.modelRegistry, role: "default" });
+	const message = await complete(
 		model,
 		{
 			systemPrompt: [prompt.render(summaryPrompt)],

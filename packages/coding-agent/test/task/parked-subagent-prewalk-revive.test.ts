@@ -115,10 +115,24 @@ it("revives a parked subagent on its prewalk handoff target, keeping its todo li
 		createMockModel({
 			id: TARGET,
 			reasoning: true,
-			handler: context =>
-				(context.tools ?? []).some(tool => tool.name === "yield")
-					? { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] }
-					: { content: ["label"] },
+			handler: context => {
+				if (!(context.tools ?? []).some(tool => tool.name === "yield")) return { content: ["label"] };
+				const completed = context.messages.some(
+					message =>
+						message.role === "assistant" &&
+						message.content.some(
+							part =>
+								part.type === "toolCall" &&
+								part.name === "todo" &&
+								(part.arguments as { op?: string }).op === "done",
+						),
+				);
+				if (!completed)
+					return {
+						content: [{ type: "toolCall", name: "todo", arguments: { op: "done", task: "Write the file" } }],
+					};
+				return { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] };
+			},
 		}),
 		{ thinking },
 	);
@@ -156,7 +170,7 @@ it("revives a parked subagent on its prewalk handoff target, keeping its todo li
 			enableMCP: false,
 			enableIrc: false,
 		});
-		expect(result.exitCode).toBe(0);
+		expect(result.exitCode, JSON.stringify(result)).toBe(0);
 
 		const handle = AgentRegistry.global().get(AGENT_ID)?.session;
 		if (!handle) throw new Error("Expected a kept-alive subagent session");
@@ -230,7 +244,7 @@ it("revives a parked per-call worker on its exact model, not on a session-local 
 			enableMCP: false,
 			enableIrc: false,
 		});
-		expect(result.exitCode).toBe(0);
+		expect(result.exitCode, JSON.stringify(result)).toBe(0);
 
 		const handle = AgentRegistry.global().get(AGENT_ID)?.session;
 		if (!handle) throw new Error("Expected a kept-alive subagent session");

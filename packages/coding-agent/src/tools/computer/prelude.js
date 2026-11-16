@@ -54,8 +54,12 @@
 		"doubleClick",
 		"move",
 		"drag",
+		"dragStart",
+		"dragMove",
+		"dragEnd",
 		"scroll",
 		"type",
+		"paste",
 		"press",
 		"raise",
 		"ax",
@@ -74,6 +78,8 @@
 		"perform",
 		"press",
 		"type",
+		"paste",
+		"scroll",
 		"click",
 		"doubleClick",
 		"focus",
@@ -89,8 +95,12 @@
 		"doubleClick",
 		"move",
 		"drag",
+		"dragStart",
+		"dragMove",
+		"dragEnd",
 		"scroll",
 		"type",
+		"paste",
 		"press",
 	];
 
@@ -99,6 +109,46 @@
 			if (snapshot[field] !== undefined)
 				Object.defineProperty(target, field, { value: snapshot[field], enumerable: true });
 		}
+	};
+	const makeDragHandle = (via, defaultOptions) => {
+		let active = false;
+		let points = [];
+		return Object.freeze({
+			get active() {
+				return active;
+			},
+			get points() {
+				return [...points];
+			},
+			start: async (x, y, opts) => {
+				const res = await callValue(via(step("dragStart", [x, y, opts ?? defaultOptions])));
+				active = Boolean(res?.active ?? true);
+				points = Array.isArray(res?.points) ? res.points : [[x, y]];
+				return res;
+			},
+			moveTo: async (x, y) => {
+				const res = await callValue(via(step("dragMove", [x, y])));
+				points = Array.isArray(res?.points) ? res.points : [...points, [x, y]];
+				return res;
+			},
+			move: async (x, y) => {
+				const res = await callValue(via(step("dragMove", [x, y])));
+				points = Array.isArray(res?.points) ? res.points : [...points, [x, y]];
+				return res;
+			},
+			end: async (x, y) => {
+				try {
+					return await callValue(via(step("dragEnd", [x, y])));
+				} finally {
+					active = false;
+					points = [];
+				}
+			},
+			cancel: () => {
+				active = false;
+				points = [];
+			},
+		});
 	};
 	const defineElementMethods = (target, ref) => {
 		const via = next => [step("ref", [ref]), next];
@@ -161,6 +211,7 @@
 		defineMethod(win, "toString", () => `<window ${snapshot.id} ${snapshot.app}>`);
 		const via = next => [step("window", [snapshot.id]), next];
 		defineValueMethods(win, windowValueMethods, via);
+		defineMethod(win, "dragHandle", options => makeDragHandle(via, options));
 		for (const [namespace, methods] of [["menu", ["items", "select"]]]) {
 			const nested = {};
 			// Separate menu titles travel as one array, so a trailing undefined title is not trimmed away.
@@ -200,11 +251,13 @@
 			desktopValueMethods.filter(method => method !== "displays" && method !== "windows"),
 			via,
 		);
+		defineMethod(target, "dragHandle", options => makeDragHandle(via, options));
 		return Object.freeze(target);
 	};
 
 	const computer = {};
 	defineValueMethods(computer, desktopValueMethods, next => [next]);
+	computer.dragHandle = options => makeDragHandle(next => [next], options);
 	computer.display = async selector => makeDisplay(await callValue([step("display", [selector])]));
 	for (const [namespace, methods] of [
 		["apps", ["list"]],
@@ -229,6 +282,9 @@
 	computer.clipboard = Object.freeze({
 		read: () => callValue([step("clipboard.read", [])]),
 		write: text => callValue([step("clipboard.write", [text])]),
+		snapshot: () => callValue([step("clipboard.snapshot", [])]),
+		restore: handleOrId => callValue([step("clipboard.restore", [handleOrId])]),
+		release: handleOrId => callValue([step("clipboard.release", [handleOrId])]),
 	});
 	computer.run = async (fnOrCode, options) => {
 		if (typeof fnOrCode !== "function" && typeof fnOrCode !== "string") {

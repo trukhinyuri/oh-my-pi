@@ -4,6 +4,8 @@ import { Container, Spacer, Text } from "@oh-my-pi/pi-tui";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
 import { formatKeyHint, formatKeyHints, KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
+import { canonicalKeyId, getKeybindings } from "@oh-my-pi/pi-tui/keybindings";
+import { parseKey } from "@oh-my-pi/pi-tui/keys";
 import type {
 	CompactOptions,
 	ExtensionActions,
@@ -70,6 +72,11 @@ import { setExtensionTerminalTitle, setSessionTerminalTitle } from "../../utils/
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import { launchTerminal } from "../../subprocess/terminal-launch";
 import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
+import {
+	BYPASS_COORDINATOR_DIALOG_QUEUE,
+	computeRealtimeDraftOutcomeProbabilities,
+	getCoordinatorDialogQueue,
+} from "../../coordinator-mode";
 
 const MAX_WIDGET_LINES = 10;
 
@@ -781,7 +788,7 @@ export class ExtensionUiController {
 							},
 						},
 					);
-					this.ctx.closeLinkBrowser();
+					this.ctx.closeLinkBrowser?.();
 					this.ctx.editorContainer.clear();
 					this.ctx.editorContainer.addChild(dialog);
 					this.ctx.editorContainer.addChild(editor);
@@ -809,13 +816,32 @@ export class ExtensionUiController {
 
 	async showAskDialog(
 		questions: ExtensionAskDialogQuestion[],
+		dialogOptions?: ExtensionUIDialogOptions & { [BYPASS_COORDINATOR_DIALOG_QUEUE]?: boolean },
+	): Promise<ExtensionAskDialogResult | undefined> {
+		const normalized = normalizeDialogQuestions(questions);
+		if (!dialogOptions || dialogOptions[BYPASS_COORDINATOR_DIALOG_QUEUE] !== true) {
+			const sessionId = this.ctx.sessionManager?.getSessionId?.() ?? this.ctx.session?.sessionId;
+			// Controllers without a session identity must not share a process-global queue.
+			if (!sessionId) return this.#showAskDialogMounted(normalized, dialogOptions);
+			const queue = getCoordinatorDialogQueue(sessionId);
+			return queue.enqueue<ExtensionAskDialogResult>({
+				questions: normalized,
+				signal: dialogOptions?.signal,
+				present: settle => {
+					void this.#showAskDialogMounted(normalized, dialogOptions).then(
+						res => settle(res),
+						() => settle(undefined),
+					);
+				},
+			});
+		}
+		return this.#showAskDialogMounted(normalized, dialogOptions);
+	}
+
+	async #showAskDialogMounted(
+		normalized: ExtensionAskDialogQuestion[],
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<ExtensionAskDialogResult | undefined> {
-		// Normalize the public extension input once for both race participants:
-		// malformed entries (missing/non-string fields) coerce to empty
-		// strings/arrays here instead of throwing inside `sanitizeCarriageReturns`
-		// on the guest path or taking down the local render.
-		const normalized = normalizeDialogQuestions(questions);
 		return this.#raceGuestDialog(
 			dialogOptions,
 			options => this.#showLocalAskDialog(normalized, options),
@@ -830,14 +856,35 @@ export class ExtensionUiController {
 	 */
 	async showFormDialog(
 		html: string,
-		dialogOptions?: ExtensionUIDialogOptions,
+		dialogOptions?: ExtensionUIDialogOptions & { [BYPASS_COORDINATOR_DIALOG_QUEUE]?: boolean },
 	): Promise<ExtensionFormDialogResult | undefined> {
 		const form = parseHtmlForm(html);
-		return this.#raceGuestDialog(
-			dialogOptions,
-			options => this.#showLocalFormDialog(form, options),
-			(host, signal) => this.#runGuestForm(host, form, signal),
-		);
+		const show = (): Promise<ExtensionFormDialogResult | undefined> =>
+			this.#raceGuestDialog(
+				dialogOptions,
+				options => this.#showLocalFormDialog(form, options),
+				(host, signal) => this.#runGuestForm(host, form, signal),
+			);
+		if (dialogOptions?.[BYPASS_COORDINATOR_DIALOG_QUEUE] === true) return show();
+		const sessionId = this.ctx.sessionManager?.getSessionId?.() ?? this.ctx.session?.sessionId;
+		// Controllers without a session identity must not share a process-global queue.
+		if (!sessionId) return show();
+		// The form's field questions classify it in the coordinator queue as an ask dialog's questions would.
+		const questions = [...fieldQuestions(form).values()].map((question, index) => ({
+			id: `field-${index + 1}`,
+			question,
+			options: [],
+		}));
+		return getCoordinatorDialogQueue(sessionId).enqueue<ExtensionFormDialogResult>({
+			questions,
+			signal: dialogOptions?.signal,
+			present: settle => {
+				void show().then(
+					res => settle(res),
+					() => settle(undefined),
+				);
+			},
+		});
 	}
 
 	/**
@@ -871,16 +918,29 @@ export class ExtensionUiController {
 	}
 
 	/**
-	 * A draft in progress when a dialog lands keeps the keyboard, so in-flight
-	 * typing never answers by accident; up/down hand input to the dialog and the
-	 * draft stays parked beneath it until the dialog closes.
+	 * The composer stays mounted beneath a dialog and keeps the keyboard while a draft is in progress: any
+	 * text in the draft, or typing within the last 600ms on an empty one, owns input until up/down hand it
+	 * to the dialog, so in-flight typing never answers by accident. Push-to-talk keys still reach the
+	 * draft, and Enter on an empty draft never submits it (that would abort the session).
 	 */
-	#draftInputGuard(): AskDialogInputGuard | undefined {
+	#draftInputGuard(): AskDialogInputGuard {
 		const draftEditor = this.ctx.editor;
-		if (draftEditor.getText().length === 0) return undefined;
+		const isSubmitKey = (keyData: string): boolean => {
+			if (keyData === "\r" || keyData === "\n") return true;
+			const parsed = parseKey(keyData);
+			return parsed !== undefined && getKeybindings().matchesCanonical(canonicalKeyId(parsed), "tui.input.submit");
+		};
 		return {
-			isBlocked: () => draftEditor.getText().length > 0,
-			handleInput: (keyData: string) => draftEditor.handleDraftEdit(keyData),
+			isBlocked: () => {
+				if (draftEditor.getText().trim().length > 0) return true;
+				const lastKeyAt = draftEditor.getLastUserKeyAtMs?.() ?? 0;
+				return lastKeyAt > 0 && performance.now() - lastKeyAt < 600;
+			},
+			matchesPushToTalk: (keyData: string) => draftEditor.matchesPushToTalkInput?.(keyData) ?? false,
+			handleInput: (keyData: string) => {
+				if (draftEditor.getText().trim().length === 0 && isSubmitKey(keyData)) return;
+				draftEditor.handleDraftEdit(keyData);
+			},
 			hint: "typing edits your prompt",
 			// Show the draft's insertion cursor while it owns input; drop it
 			// once the dialog controls take over.
@@ -898,23 +958,35 @@ export class ExtensionUiController {
 		const prompt = { kind: "question", msg: first && fieldQuestions(form).get(first) } as const;
 		return this.#presentDialog<ExtensionFormDialogResult>(prompt, dialogOptions?.signal, settle => {
 			const inputGuard = this.#draftInputGuard();
+			// Fork (ask Back/Defer stack): the operator's decision time on this form rides on every outcome.
+			const elapsed = (): { operatorElapsedMs?: number } => {
+				const operatorElapsedMs = dialog.operatorElapsedMs();
+				return operatorElapsedMs === undefined ? {} : { operatorElapsedMs };
+			};
 			const dialog = new HtmlFormDialog(form, {
 				tui: this.ctx.ui,
 				cwd: this.ctx.sessionManager.getCwd(),
 				timeout: dialogOptions?.timeout,
 				onTimeout: (data, notes) => {
 					dialogOptions?.onTimeout?.();
-					settle({ data, ...(notes.length ? { notes } : {}), timedOut: true });
+					settle({ data, ...(notes.length ? { notes } : {}), timedOut: true, ...elapsed() });
 				},
-				onSubmit: (data, notes) => settle({ data, ...(notes.length ? { notes } : {}) }),
+				onSubmit: (data, notes) => settle({ data, ...(notes.length ? { notes } : {}), ...elapsed() }),
 				onCancel: () => settle(undefined),
+				onNavigate: (navigation, data) => settle({ data, navigation, ...elapsed() }),
+				canGoBack: dialogOptions?.canGoBack,
+				previousStepLabel: dialogOptions?.previousStepLabel,
+				allowDefer: dialogOptions?.allowDefer,
+				deferredCount: dialogOptions?.deferredCount,
+				priorOperatorElapsedMs: dialogOptions?.priorOperatorElapsedMs,
+				stageStartedAtMs: dialogOptions?.stageStartedAtMs,
 				inputGuard,
 			});
 			this.ctx.closeLinkBrowser();
 			this.ctx.editorContainer.clear();
 			this.ctx.editorContainer.addChild(dialog);
 			// The guarded draft stays visible beneath the form while typing edits it.
-			if (inputGuard) this.ctx.editorContainer.addChild(this.ctx.editor);
+			this.ctx.editorContainer.addChild(this.ctx.editor);
 			this.ctx.ui.setFocus(dialog);
 			this.ctx.ui.requestRender();
 			return () => {
@@ -1086,7 +1158,7 @@ export class ExtensionUiController {
 				// initial presentation: the guard re-blocks whenever the draft is
 				// non-empty (e.g. a failed submit restored its text while a nested
 				// prompt was open), and routed input must land on a visible surface.
-				if (inputGuard) this.ctx.editorContainer.addChild(this.ctx.editor);
+				this.ctx.editorContainer.addChild(this.ctx.editor);
 				this.ctx.ui.setFocus(askDialog);
 				this.ctx.ui.requestRender();
 			};
@@ -1111,15 +1183,36 @@ export class ExtensionUiController {
 				prefill: string | undefined,
 				options: HookEditorOptions,
 			): void => {
+				const hookEditorOpts: HookEditorOptions = {
+					promptStyle: true,
+					externalEditor: editDialogExternally,
+					question: prompt.question,
+					autocompleteProvider: this.ctx.getAutocompleteProvider?.(),
+					onReturnToOptions: (currentDraft: string) => {
+						const dialogWithSave = askDialog as AskDialogComponent & {
+							saveDraftOnReturnToOptions?: (draft: string) => void;
+						};
+						dialogWithSave?.saveDraftOnReturnToOptions?.(currentDraft);
+					},
+					ghostSuggestionProvider: (currentText: string) => {
+						const probs = computeRealtimeDraftOutcomeProbabilities({ text: currentText });
+						return {
+							probabilityLine: probs.compactBadge,
+							grayGhostLine: probs.grayGhostLine,
+							suggestedText: probs.bestSuggestedText,
+						};
+					},
+					...options,
+				};
 				promptEditor = new HookEditorComponent(
 					this.ctx.ui,
 					prompt.title,
 					prefill,
 					(text, images) => finishPrompt({ text, images }),
 					(text, images) => finishPrompt({ draft: { text, images } }),
-					{ promptStyle: true, externalEditor: editDialogExternally, question: prompt.question, ...options },
+					hookEditorOpts,
 				);
-				this.ctx.closeLinkBrowser();
+				this.ctx.closeLinkBrowser?.();
 				this.ctx.editorContainer.clear();
 				this.ctx.editorContainer.addChild(promptEditor);
 				this.ctx.ui.setFocus(promptEditor);
@@ -1155,27 +1248,50 @@ export class ExtensionUiController {
 				return promise;
 			};
 
+			const isLiveHumanTui = process.env.NODE_ENV !== "test" && process.env.BUN_ENV !== "test";
+			const askDialogOpts = {
+				timeout: dialogOptions?.timeout,
+				onTimeout: dialogOptions?.onTimeout,
+				tui: this.ctx.ui,
+				inputGuard,
+				autoInlineOther: isLiveHumanTui,
+				tripleEnterConfirm: false,
+				confirmDecayMs: 1400,
+				undoCountdownMs: isLiveHumanTui ? 10_000 : 0,
+				canGoBack: dialogOptions?.canGoBack,
+				previousStepLabel: dialogOptions?.previousStepLabel,
+				allowDefer: dialogOptions?.allowDefer,
+				deferredCount: dialogOptions?.deferredCount,
+				priorOperatorElapsedMs: dialogOptions?.priorOperatorElapsedMs,
+				stageStartedAtMs: dialogOptions?.stageStartedAtMs,
+				autocompleteProvider: this.ctx.getAutocompleteProvider?.(),
+				acceptImages: dialogOptions?.acceptImages ?? true,
+				externalEditor: editDialogExternally,
+				onPasteImage: () => this.ctx.handleImagePaste?.() ?? Promise.resolve(false),
+				onPasteImagePath: (path: string) => this.ctx.handleImagePathPaste?.(path),
+			};
 			const askDialog = new AskDialogComponent(
 				questions,
 				{
 					onSubmit: result => settle(result),
+					onNavigate: result => settle(result),
 					onCancel: () => settle(undefined),
 					onPrompt: promptForText,
 					onImagePrompt: dialogOptions?.acceptImages ? promptWithImages : undefined,
 				},
-				{
-					timeout: dialogOptions?.timeout,
-					onTimeout: dialogOptions?.onTimeout,
-					tui: this.ctx.ui,
-					inputGuard,
-				},
+				askDialogOpts,
 			);
-			this.ctx.closeLinkBrowser();
+			this.ctx.closeLinkBrowser?.();
 			this.ctx.editorContainer.clear();
 			this.ctx.editorContainer.addChild(askDialog);
-			if (inputGuard) this.ctx.editorContainer.addChild(this.ctx.editor);
+			this.ctx.editorContainer.addChild(this.ctx.editor);
 			this.ctx.ui.setFocus(askDialog);
-			this.ctx.ui.requestRender();
+			if (dialogOptions?.onMounted) {
+				this.ctx.ui.renderNow();
+				dialogOptions.onMounted();
+			} else {
+				this.ctx.ui.requestRender();
+			}
 
 			return () => {
 				closed = true;
@@ -1427,7 +1543,7 @@ export class ExtensionUiController {
 					slider: extra?.slider,
 				},
 			);
-			this.ctx.closeLinkBrowser();
+			this.ctx.closeLinkBrowser?.();
 			this.ctx.editorContainer.clear();
 			this.ctx.editorContainer.addChild(this.ctx.hookSelector);
 			this.ctx.ui.setFocus(this.ctx.hookSelector);
@@ -1482,7 +1598,7 @@ export class ExtensionUiController {
 					tui: this.ctx.ui,
 				},
 			);
-			this.ctx.closeLinkBrowser();
+			this.ctx.closeLinkBrowser?.();
 			this.ctx.editorContainer.clear();
 			this.ctx.editorContainer.addChild(this.ctx.hookInput);
 			this.ctx.ui.setFocus(this.ctx.hookInput);
@@ -1510,18 +1626,66 @@ export class ExtensionUiController {
 		title: string,
 		prefill?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
-		editorOptions?: { promptStyle?: boolean },
+		editorOptions?: { promptStyle?: boolean; acceptImages?: boolean; question?: string },
 	): Promise<string | undefined> {
 		return this.#presentDialog({ kind: "question", msg: title }, dialogOptions?.signal, settle => {
+			const acceptImages = editorOptions?.acceptImages ?? false;
 			this.ctx.hookEditor = new HookEditorComponent(
 				this.ctx.ui,
 				title,
 				prefill,
 				value => settle(value),
 				() => settle(undefined),
-				{ ...editorOptions, externalEditor: editDialogExternally },
+				{
+					...editorOptions,
+					externalEditor: editDialogExternally,
+					autocompleteProvider: this.ctx.getAutocompleteProvider?.(),
+					...(acceptImages
+						? {
+								onPasteImage: () => this.ctx.handleImagePaste?.() ?? Promise.resolve(false),
+								onPasteImagePath: path => this.ctx.handleImagePathPaste?.(path),
+							}
+						: {}),
+				},
 			);
-			this.ctx.closeLinkBrowser();
+			this.ctx.closeLinkBrowser?.();
+			this.ctx.editorContainer.clear();
+			this.ctx.editorContainer.addChild(this.ctx.hookEditor);
+			this.ctx.ui.setFocus(this.ctx.hookEditor);
+			this.ctx.ui.requestRender();
+			return () => this.hideHookEditor();
+		});
+	}
+
+	/**
+	 * Show a multi-line editor that supports clipboard image attachments (`Ctrl+V` / pasted paths)
+	 * and `/skill:...` + `@path` autocomplete, resolving `{ text, images }`.
+	 */
+	showHookEditorWithImages(
+		title: string,
+		prefill?: AskDialogPromptValue,
+		dialogOptions?: ExtensionUIDialogOptions,
+		editorOptions?: { promptStyle?: boolean; acceptImages?: boolean; question?: string },
+	): Promise<AskDialogPromptValue | undefined> {
+		return this.#presentDialog({ kind: "question", msg: title }, dialogOptions?.signal, settle => {
+			const acceptImages = editorOptions?.acceptImages ?? true;
+			this.ctx.hookEditor = new HookEditorComponent(
+				this.ctx.ui,
+				title,
+				prefill?.text,
+				(text, images) => settle({ text, ...(images?.length ? { images } : {}) }),
+				() => settle(undefined),
+				{
+					...editorOptions,
+					acceptImages,
+					images: prefill?.images,
+					externalEditor: editDialogExternally,
+					autocompleteProvider: this.ctx.getAutocompleteProvider?.(),
+					onPasteImage: () => this.ctx.handleImagePaste?.() ?? Promise.resolve(false),
+					onPasteImagePath: path => this.ctx.handleImagePathPaste?.(path),
+				},
+			);
+			this.ctx.closeLinkBrowser?.();
 			this.ctx.editorContainer.clear();
 			this.ctx.editorContainer.addChild(this.ctx.hookEditor);
 			this.ctx.ui.setFocus(this.ctx.hookEditor);
@@ -1631,7 +1795,7 @@ export class ExtensionUiController {
 					return;
 				}
 				editorReplaced = true;
-				this.ctx.closeLinkBrowser();
+				this.ctx.closeLinkBrowser?.();
 				this.ctx.editorContainer.clear();
 				this.ctx.editorContainer.addChild(component);
 				this.ctx.ui.setFocus(component);

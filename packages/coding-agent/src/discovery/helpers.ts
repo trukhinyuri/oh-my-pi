@@ -130,8 +130,14 @@ export function getUserPath(ctx: LoadContext, source: SourceId, subpath: string)
 export function getProjectPath(ctx: LoadContext, source: SourceId, subpath: string): string | null {
 	const paths = SOURCE_PATHS[source];
 	if (!paths.projectDir) return null;
+	if (normalizePathForComparison(ctx.cwd) === normalizePathForComparison(ctx.home)) return null;
+	const projectBase = path.join(ctx.cwd, paths.projectDir);
+	const userBase = resolveUserPath(ctx, source, "");
+	if (userBase && normalizePathForComparison(projectBase) === normalizePathForComparison(userBase)) {
+		return null;
+	}
 
-	return path.join(ctx.cwd, paths.projectDir, subpath);
+	return path.join(projectBase, subpath);
 }
 
 /**

@@ -63,6 +63,7 @@ import type {
 	AsideMessage,
 	PrepareQueuedMessages,
 	QueuedMessageGate,
+	QueuedMessageGrouping,
 	QueuedMessageQueue,
 	SpeculativeToolExecutionConfig,
 	StreamFn,
@@ -147,6 +148,16 @@ export interface AgentOptions {
 	 * - "wait": defer steering until the current turn completes
 	 */
 	interruptMode?: "immediate" | "wait";
+
+	/**
+	 * Restart an in-flight model request that has produced no output yet when
+	 * user steering arrives, so the steer reaches the model without waiting for
+	 * the whole response. Applies only while the provider is not listening for
+	 * live steering on that request; capped per run.
+	 * - "off": queued steering waits for the next boundary (default)
+	 * - "pre-output": cancel and re-issue the request before its first content block
+	 */
+	steeringRestart?: "off" | "pre-output";
 
 	/**
 	 * API format for Kimi Code provider: "openai" or "anthropic" (default: "anthropic")
@@ -452,11 +463,12 @@ export class Agent {
 	/** Messages {@link withdrawUndeliveredQueuedMessages} took back, keyed to the run that must not record them. */
 	#withdrawnMessages = new WeakMap<AgentMessage, AbortController>();
 	#steeringWaiters = new Set<() => void>();
-	#queuedMessageGrouping?: (previous: AgentMessage, next: AgentMessage) => boolean;
+	#queuedMessageGrouping?: QueuedMessageGrouping;
 
 	#steeringMode: "all" | "one-at-a-time";
 	#followUpMode: "all" | "one-at-a-time";
 	#interruptMode: "immediate" | "wait";
+	#steeringRestart: "off" | "pre-output";
 	#sessionId?: string;
 	#deadline?: number;
 	#promptCacheKey?: string;
@@ -579,6 +591,7 @@ export class Agent {
 		this.#steeringMode = opts.steeringMode || "one-at-a-time";
 		this.#followUpMode = opts.followUpMode || "one-at-a-time";
 		this.#interruptMode = opts.interruptMode || "immediate";
+		this.#steeringRestart = opts.steeringRestart ?? "off";
 		this.streamFn = opts.streamFn || streamSimple;
 		this.#sessionId = opts.sessionId;
 		this.#deadline = opts.deadline;
@@ -1360,6 +1373,14 @@ export class Agent {
 		return this.#interruptMode;
 	}
 
+	setSteeringRestart(mode: "off" | "pre-output") {
+		this.#steeringRestart = mode;
+	}
+
+	getSteeringRestart(): "off" | "pre-output" {
+		return this.#steeringRestart;
+	}
+
 	setTools(t: AgentTool<any>[]) {
 		this.#state.tools = t;
 	}
@@ -1577,6 +1598,42 @@ export class Agent {
 		return messages;
 	}
 
+	/** Queue-transfer ownership gate: preparation/delivery effects cannot be undone by a UI take. */
+	hasClaimedQueuedMessages(queue: "steering" | "followUp"): boolean {
+		if (this.#queuedMessageClaims[queue]) return true;
+		for (const delivery of this.#queuedMessageDeliveries) {
+			if (delivery.queue === queue && delivery.next < delivery.messages.length) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Restore an unstarted transfer into the pending tail without cancelling a
+	 * different batch's in-flight preparation. Claimed messages remain owned by
+	 * their turn; surviving original neighbors preserve the restored order.
+	 */
+	restoreFollowUpMessages(messages: readonly AgentMessage[], original: readonly AgentMessage[]): void {
+		if (messages.length === 0) return;
+		const first = original.indexOf(messages[0]!);
+		let index = 0;
+		let foundNext = false;
+		for (let i = first + messages.length; i < original.length; i++) {
+			const at = this.#followUpQueue.indexOf(original[i]!);
+			if (at < 0) continue;
+			index = at;
+			foundNext = true;
+			break;
+		}
+		if (!foundNext) {
+			for (let i = 0; i < first; i++) {
+				const at = this.#followUpQueue.indexOf(original[i]!);
+				if (at >= 0) index = at + 1;
+			}
+		}
+		this.#followUpQueue.splice(index, 0, ...messages);
+		this.#emitQueueChanged();
+	}
+
 	/** Non-consuming view of the pending follow-up queue. See
 	 *  {@link peekSteeringQueue}. */
 	peekFollowUpQueue(): readonly AgentMessage[] {
@@ -1597,18 +1654,20 @@ export class Agent {
 
 	/**
 	 * Join adjacent queued records into one delivery unit in one-at-a-time mode.
-	 * The predicate must be synchronous and side-effect-free. By default each
-	 * record is independent; all mode, queue inspection, and removal stay unchanged.
+	 * The predicate receives the queue being drained and must be synchronous and
+	 * side-effect-free. By default each record is independent; all mode, queue
+	 * inspection, and removal stay unchanged.
 	 */
-	setQueuedMessageGrouping(predicate: ((previous: AgentMessage, next: AgentMessage) => boolean) | undefined): void {
+	setQueuedMessageGrouping(predicate: QueuedMessageGrouping | undefined): void {
 		this.#queuedMessageGrouping = predicate;
 	}
 
-	#dequeueMessages(queue: readonly AgentMessage[], mode: "all" | "one-at-a-time"): AgentMessage[] {
-		if (mode === "all") return queue.slice();
+	/** Number of leading records the next dequeue of `queue` delivers together. */
+	#deliveryCount(queue: readonly AgentMessage[], mode: "all" | "one-at-a-time", name: QueuedMessageQueue): number {
+		if (mode === "all") return queue.length;
 		let count = Math.min(1, queue.length);
-		while (count < queue.length && this.#queuedMessageGrouping?.(queue[count - 1], queue[count])) count++;
-		return queue.slice(0, count);
+		while (count < queue.length && this.#queuedMessageGrouping?.(queue[count - 1], queue[count], name)) count++;
+		return count;
 	}
 
 	/**
@@ -1619,7 +1678,8 @@ export class Agent {
 	 */
 	#nextDeliveryBatch(queue: QueuedMessageQueue): AgentMessage[] {
 		const mode = queue === "steering" ? this.#steeringMode : this.#followUpMode;
-		let batch = this.#dequeueMessages(queue === "steering" ? this.#steeringQueue : this.#followUpQueue, mode);
+		const take = (items: readonly AgentMessage[]) => items.slice(0, this.#deliveryCount(items, mode, queue));
+		let batch = take(queue === "steering" ? this.#steeringQueue : this.#followUpQueue);
 		const gate = this.queuedMessageGate;
 		if (!gate || batch.length === 0) return batch;
 		let claimedEarlier: AgentMessage[] | undefined;
@@ -1635,7 +1695,7 @@ export class Agent {
 			if (queue === "steering") this.#steeringQueue = kept;
 			else this.#followUpQueue = kept;
 			dropped = true;
-			batch = this.#dequeueMessages(kept, mode);
+			batch = take(kept);
 		}
 		if (claimedEarlier) {
 			const final = new Set(batch);
@@ -2037,6 +2097,7 @@ export class Agent {
 			serviceTier: this.#serviceTier,
 			hideThinkingSummary: this.#hideThinkingSummary,
 			interruptMode: this.#interruptMode,
+			steeringRestart: this.#steeringRestart,
 			sessionId: this.#sessionId,
 			deadline: this.#deadline,
 			promptCacheKey: this.#promptCacheKey,
@@ -2126,9 +2187,7 @@ export class Agent {
 			hasSteeringMessages: () =>
 				steeringQueueState(
 					this.#steeringQueue,
-					this.#steeringMode === "one-at-a-time"
-						? Math.min(1, this.#steeringQueue.length)
-						: this.#steeringQueue.length,
+					this.#deliveryCount(this.#steeringQueue, this.#steeringMode, "steering"),
 				),
 			waitForSteeringMessages: signal => this.#waitForSteeringMessages(signal),
 			onLiveSteeringTaken: messages => this.#adoptLiveSteering(messages),

@@ -3,8 +3,15 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { type CompactionSummaryMessage, INTERRUPTED_THINKING_MESSAGE_TYPE } from "../../src/session/messages";
+import {
+	applyModeSetPatch,
+	EMPTY_MODE_SET,
+	legacyModeOf,
+	readModeSet,
+	type SessionModeSetPatch,
+} from "../../src/session/mode-set";
 import { buildSessionContext, type StrippedToolCallsMarker } from "../../src/session/session-context";
-import type { SessionEntry } from "../../src/session/session-entries";
+import type { ModeChangeEntry, SessionEntry } from "../../src/session/session-entries";
 
 const timestamp = "2026-07-09T00:00:00.000Z";
 
@@ -378,5 +385,60 @@ describe("buildSessionContext failed replay tails", () => {
 		);
 
 		expect(context.messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
+	});
+});
+
+describe("buildSessionContext mode sets", () => {
+	function modeEntry(
+		id: string,
+		parentId: string | null,
+		fields: Pick<ModeChangeEntry, "mode" | "data" | "modes">,
+	): ModeChangeEntry {
+		return { type: "mode_change", id, parentId, timestamp, ...fields };
+	}
+
+	function v1Entries(patches: SessionModeSetPatch[]): ModeChangeEntry[] {
+		const entries: ModeChangeEntry[] = [];
+		let modes = EMPTY_MODE_SET;
+		for (const patch of patches) {
+			modes = applyModeSetPatch(modes, patch);
+			entries.push(modeEntry(`m${entries.length}`, entries.at(-1)?.id ?? null, { ...legacyModeOf(modes), modes }));
+		}
+		return entries;
+	}
+
+	it("maps a legacy-only session from its last mode_change snapshot", () => {
+		const context = buildSessionContext([
+			modeEntry("m1", null, { mode: "plan", data: { planFilePath: "local://PLAN.md" } }),
+			modeEntry("m2", "m1", { mode: "multitask", data: { previousTools: ["read"] } }),
+		]);
+
+		expect(context.modes).toEqual({ base: { id: "none" }, overlays: { multitask: {} }, baselineTools: ["read"] });
+	});
+
+	it("keeps both overlays when plan enters and exits around them", () => {
+		const entries = v1Entries([
+			{ base: { id: "plan", paused: false, planFilePath: "local://PLAN.md" } },
+			{ overlays: { multitask: {} } },
+			{ overlays: { psi: {} } },
+			{ base: { id: "none" } },
+		]);
+
+		expect(buildSessionContext(entries).modes).toEqual({
+			base: { id: "none" },
+			overlays: { multitask: {}, psi: {} },
+		});
+	});
+
+	it("patches on top of a legacy snapshot instead of dropping it", () => {
+		const legacy = modeEntry("m0", null, { mode: "multitask", data: { previousTools: ["read"] } });
+		const patched = applyModeSetPatch(readModeSet(legacy), { overlays: { psi: {} } });
+		const entries = [legacy, modeEntry("m1", "m0", { ...legacyModeOf(patched), modes: patched })];
+
+		expect(buildSessionContext(entries).modes).toEqual({
+			base: { id: "none" },
+			overlays: { multitask: {}, psi: {} },
+			baselineTools: ["read"],
+		});
 	});
 });

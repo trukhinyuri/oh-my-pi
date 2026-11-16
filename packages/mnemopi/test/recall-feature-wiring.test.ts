@@ -52,8 +52,8 @@ describe("polyphonic recall wiring", () => {
 	it("surfaces a graph-linked memory that linear recall cannot reach", async () => {
 		const dbPath = tempDbPath();
 		const writer = memory(dbPath, { proactiveLinking: true });
-		writer.remember("Alice owns the durable launch checklist");
-		writer.remember("The durable launch checklist lives in the Notion workspace");
+		await writer.remember("Alice owns the durable launch checklist");
+		await writer.remember("The durable launch checklist lives in the Notion workspace");
 
 		const linear = await memory(dbPath, { polyphonicRecall: false }).recallEnhanced("Alice", 10, {
 			includeFacts: true,
@@ -76,11 +76,11 @@ describe("polyphonic recall wiring", () => {
 	it("keeps fused scores within 0..1 when one memory has many graph hits", async () => {
 		const dbPath = tempDbPath();
 		const writer = memory(dbPath, { proactiveLinking: true, polyphonicRecall: true });
-		const id = writer.remember(
+		const id = await writer.remember(
 			"Alice is a builder. Alice has a garden. Alice uses Rust daily. Alice works at Acme. Alice owns the launch checklist.",
 			{ extractEntities: true },
 		);
-		writer.remember("Alice owns the durable launch checklist");
+		await writer.remember("Alice owns the durable launch checklist");
 		expect(writer.beam.db.query("SELECT COUNT(*) AS n FROM facts WHERE source_msg_id = ?").get(id)).toEqual({
 			n: 4,
 		});
@@ -100,10 +100,10 @@ describe("polyphonic recall wiring", () => {
 	it("backfills consolidated facts written while the flag was off, once", async () => {
 		const dbPath = tempDbPath();
 		const writer = memory(dbPath);
-		const id = writer.remember("Our primary database keeps the billing ledger", { veracity: "stated" });
+		const id = await writer.remember("Our primary database keeps the billing ledger", { veracity: "stated" });
 		// The extraction text names the subject the stored content never mentions (cf. `extractText`).
 		writer.beam.extractAndStoreFacts("PostgreSQL runs the billing ledger", 0, id);
-		writer.sleep();
+		await writer.sleep();
 		const tables = writer.beam.db
 			.query("SELECT name FROM sqlite_master WHERE name IN ('consolidated_facts', 'conflicts')")
 			.all();
@@ -127,7 +127,7 @@ describe("polyphonic recall wiring", () => {
 		const dbPath = tempDbPath();
 		const writer = memory(dbPath, { polyphonicRecall: true });
 		for (const tool of ["Rust", "Go", "Zig", "OCaml", "Haskell", "Elixir"]) {
-			const id = writer.remember(`Alice uses ${tool} for the launch tooling`);
+			const id = await writer.remember(`Alice uses ${tool} for the launch tooling`);
 			writer.beam.extractAndStoreFacts(`Alice uses ${tool} for the launch tooling`, 0, id);
 		}
 
@@ -140,7 +140,7 @@ describe("polyphonic recall wiring", () => {
 	it("retries a failed fact backfill on the next polyphonic recall", async () => {
 		const dbPath = tempDbPath();
 		const writer = memory(dbPath);
-		const id = writer.remember("Our primary database keeps the billing ledger", { veracity: "stated" });
+		const id = await writer.remember("Our primary database keeps the billing ledger", { veracity: "stated" });
 		writer.beam.extractAndStoreFacts("PostgreSQL runs the billing ledger", 0, id);
 		const reader = memory(dbPath, { polyphonicRecall: true });
 		const warn = spyOn(logger, "warn").mockImplementation(() => {});
@@ -163,7 +163,7 @@ describe("polyphonic recall wiring", () => {
 
 	it("returns topK rows when enough candidates exist", async () => {
 		const mem = memory(":memory:", { polyphonicRecall: true });
-		for (let i = 0; i < 130; i++) mem.remember(`Alice deploy runbook note ${i}`);
+		for (let i = 0; i < 130; i++) await mem.remember(`Alice deploy runbook note ${i}`);
 
 		// No token budget applies: 120 rows overflow the engine's default 4000-token context.
 		expect(await mem.recallEnhanced("Alice deploy runbook", 120)).toHaveLength(120);
@@ -188,7 +188,7 @@ describe("polyphonic graph voice bounds", () => {
 
 	it("bounds the walk on a densely linked bank", async () => {
 		const mem = memory(":memory:", { proactiveLinking: true, polyphonicRecall: true });
-		for (let i = 0; i < 48; i++) mem.remember(`Alice deploy runbook note ${i}`, { extractEntities: true });
+		for (let i = 0; i < 48; i++) await mem.remember(`Alice deploy runbook note ${i}`, { extractEntities: true });
 
 		const edgeQueries = countEdgeQueries(mem.beam.db);
 		try {
@@ -254,14 +254,14 @@ describe("enhanced recall cache wiring", () => {
 	it("serves a repeated query from the cache and drops it after a write", async () => {
 		const dbPath = tempDbPath();
 		const mem = memory(dbPath, { enhancedRecall: true });
-		mem.remember("The deploy runbook lives in the ops wiki");
+		await mem.remember("The deploy runbook lives in the ops wiki");
 
 		const first = await mem.recallEnhanced("deploy runbook", 5, { includeFacts: true, channelId: "bank-a" });
 		const second = await mem.recallEnhanced("deploy runbook", 5, { includeFacts: true, channelId: "bank-a" });
 		expect(second).toEqual(first);
 		expect(mem.beam.caches.queryCache?.stats()).toMatchObject({ hits: 1, misses: 1 });
 
-		mem.remember("The deploy runbook now also covers rollbacks");
+		await mem.remember("The deploy runbook now also covers rollbacks");
 		const afterWrite = await mem.recallEnhanced("deploy runbook", 5, { includeFacts: true, channelId: "bank-a" });
 		expect(contents(afterWrite)).toContain("The deploy runbook now also covers rollbacks");
 		expect(mem.beam.caches.queryCache?.stats()).toMatchObject({ hits: 1, misses: 2 });
@@ -270,7 +270,7 @@ describe("enhanced recall cache wiring", () => {
 	it("reports the cache-hit and cache-miss recall-count updates to the loop watchdog", async () => {
 		const dbPath = tempDbPath();
 		const mem = memory(dbPath, { enhancedRecall: true });
-		mem.remember("The deploy runbook lives in the ops wiki");
+		await mem.remember("The deploy runbook lives in the ops wiki");
 
 		// The recall-count UPDATE is synchronous and can wait out SQLite's busy timeout
 		// behind another writer; without a label that stall is logged as "unknown".
@@ -295,10 +295,10 @@ describe("enhanced recall cache wiring", () => {
 	it("drops cached results when another connection writes to the same bank", async () => {
 		const dbPath = tempDbPath();
 		const mem = memory(dbPath, { enhancedRecall: true });
-		mem.remember("The deploy runbook lives in the ops wiki");
+		await mem.remember("The deploy runbook lives in the ops wiki");
 		await mem.recallEnhanced("deploy runbook", 5);
 
-		memory(dbPath).remember("The deploy runbook was rewritten by another session", { scope: "global" });
+		await memory(dbPath).remember("The deploy runbook was rewritten by another session", { scope: "global" });
 
 		expect(contents(await mem.recallEnhanced("deploy runbook", 5))).toContain(
 			"The deploy runbook was rewritten by another session",
@@ -309,7 +309,7 @@ describe("enhanced recall cache wiring", () => {
 		const dbPath = tempDbPath();
 		const mem = memory(dbPath, { enhancedRecall: true });
 		const other = memory(dbPath);
-		mem.remember("The deploy runbook lives in the ops wiki");
+		await mem.remember("The deploy runbook lives in the ops wiki");
 		await mem.recallEnhanced("deploy runbook", 5);
 
 		// The other connection commits right before this connection bumps recall counts
@@ -319,7 +319,7 @@ describe("enhanced recall cache wiring", () => {
 		const spy = spyOn(mem.beam.db, "run").mockImplementation(((sql: string, ...params: unknown[]) => {
 			if (!interleaved && sql.includes("recall_count = COALESCE(recall_count, 0) + 1")) {
 				interleaved = true;
-				other.remember("The deploy runbook was rewritten by another session", { scope: "global" });
+				other.beam.remember("The deploy runbook was rewritten by another session", { scope: "global" });
 			}
 			return run(sql, ...(params as []));
 		}) as typeof mem.beam.db.run);
@@ -335,9 +335,9 @@ describe("enhanced recall cache wiring", () => {
 	it("never serves a ranking computed for different options", async () => {
 		const dbPath = tempDbPath();
 		const mem = memory(dbPath, { enhancedRecall: true });
-		mem.remember("The deploy runbook lives in the ops wiki");
-		mem.remember("The deploy runbook links the pager rotation");
-		memory(dbPath, { sessionId: "bank-b", channelId: "bank-b" }).remember(
+		await mem.remember("The deploy runbook lives in the ops wiki");
+		await mem.remember("The deploy runbook links the pager rotation");
+		await memory(dbPath, { sessionId: "bank-b", channelId: "bank-b" }).remember(
 			"The deploy runbook for bank-b uses a canary",
 		);
 		const query = "deploy runbook";

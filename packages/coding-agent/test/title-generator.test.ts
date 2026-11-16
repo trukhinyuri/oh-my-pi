@@ -6,7 +6,6 @@ import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/mo
 import { formatModelStringWithRouting, resolveModelOverride } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { tinyTitleClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
-import { DEFAULT_SPINNER_INTERVAL_MS } from "@oh-my-pi/pi-tui/spinner-clock";
 import {
 	disposeTerminalTitleState,
 	generateSessionTitle,
@@ -17,6 +16,7 @@ import {
 	setTerminalTitlePullRequest,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
+	TITLE_SPINNER_MIN_INTERVAL_MS,
 } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
 import { setNativeRendering } from "@oh-my-pi/pi-tui/native/state";
 import { isWsl, logger, setTerminalHeadless } from "@oh-my-pi/pi-utils";
@@ -953,9 +953,10 @@ describe("terminal title runtime", () => {
 		resetEmitted();
 
 		// Enter `working` to start the spinner interval, then advance the fake
-		// clock across several tick intervals (interval is 80ms).
+		// clock across several tick intervals (the title ticks every
+		// `TITLE_SPINNER_MIN_INTERVAL_MS`).
 		setTerminalTitleState("working");
-		vi.advanceTimersByTime(400);
+		vi.advanceTimersByTime(TITLE_SPINNER_MIN_INTERVAL_MS * 5);
 
 		for (const title of emittedTitles()) expect(title).toBe("Long extension task");
 		for (const payload of writes) {
@@ -1007,7 +1008,7 @@ describe("terminal title runtime", () => {
 			expect(emittedTitles()).toEqual(["π ⠋ windows-project"]);
 
 			resetEmitted();
-			vi.advanceTimersByTime(DEFAULT_SPINNER_INTERVAL_MS * 2);
+			vi.advanceTimersByTime(TITLE_SPINNER_MIN_INTERVAL_MS * 2);
 			const titles = emittedTitles();
 			expect(titles.length).toBeGreaterThan(0);
 			expect(titles.every(title => SPINNER_FRAMES.some(frame => title.includes(frame)))).toBe(true);
@@ -1030,7 +1031,7 @@ describe("terminal title runtime", () => {
 			expect(emittedTitles()).toEqual(["π : wsl-project"]);
 
 			resetEmitted();
-			vi.advanceTimersByTime(400);
+			vi.advanceTimersByTime(TITLE_SPINNER_MIN_INTERVAL_MS * 5);
 			expect(emittedTitles()).toEqual([]);
 		} finally {
 			if (originalWslDistro === undefined) delete process.env.WSL_DISTRO_NAME;
@@ -1100,7 +1101,7 @@ describe("terminal title runtime", () => {
 			expect(windowsTitleMock?.titles).toEqual([]);
 			setTerminalTitleState("working");
 			resetEmitted();
-			vi.advanceTimersByTime(400);
+			vi.advanceTimersByTime(TITLE_SPINNER_MIN_INTERVAL_MS * 5);
 			expect(emittedTitles()).toEqual([]);
 			expect(vi.getTimerCount()).toBe(0);
 		} finally {
@@ -1128,7 +1129,7 @@ describe("terminal title runtime", () => {
 			expect(emittedTitles().at(-1)).toBe("π : windows-project-2");
 			expect(vi.getTimerCount()).toBe(0);
 			resetEmitted();
-			vi.advanceTimersByTime(400);
+			vi.advanceTimersByTime(TITLE_SPINNER_MIN_INTERVAL_MS * 5);
 			expect(emittedTitles()).toEqual([]);
 		} finally {
 			Object.defineProperty(process, "platform", { value: originalPlatform, configurable: true });
@@ -1195,7 +1196,7 @@ describe("terminal title runtime", () => {
 			setNativeRendering(true);
 			resetEmitted();
 			// The terminal shows run state itself: no brand, no spinner ticks.
-			vi.advanceTimersByTime(400);
+			vi.advanceTimersByTime(TITLE_SPINNER_MIN_INTERVAL_MS * 5);
 			setTerminalTitlePullRequest(412);
 			expect(emittedTitles()).toEqual(["Ack path refactor · #412"]);
 

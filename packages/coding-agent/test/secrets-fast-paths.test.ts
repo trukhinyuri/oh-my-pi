@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import type { Message } from "@oh-my-pi/pi-ai";
-import { obfuscateMessages } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
+import type { AssistantMessage, Message, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import { obfuscateMessages, obfuscateProviderContext } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { type SecretEntry, SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import {
 	SecretValueSet,
@@ -25,6 +25,128 @@ describe("SecretObfuscator batch scans", () => {
 
 		expect(output).not.toContain("tok_abc123");
 		expect(output).not.toContain(key);
+	});
+});
+
+describe("SecretObfuscator scans across batches", () => {
+	const key = "lazy-placeholder-key-0123456789";
+	const entries: SecretEntry[] = [
+		{ type: "plain", content: "hunter2-plain-secret" },
+		{ type: "regex", content: "tok_[a-z0-9]+" },
+	];
+	const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+	const user = (content: string, timestamp: number): Message => ({ role: "user", content, timestamp });
+	const assistant = (content: AssistantMessage["content"], timestamp: number): AssistantMessage => ({
+		role: "assistant",
+		content,
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: "claude-test",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "toolUse",
+		timestamp,
+	});
+	const toolResult = (toolCallId: string, text: string, timestamp: number, image = false): ToolResultMessage => ({
+		role: "toolResult",
+		toolCallId,
+		toolName: "bash",
+		content: image
+			? [
+					{ type: "text", text },
+					{ type: "image", data: PNG_1X1, mimeType: "image/png" },
+				]
+			: [{ type: "text", text }],
+		isError: false,
+		timestamp,
+	});
+
+	/**
+	 * The context of each request of one session: tool results, an image, a
+	 * regex secret that mints (and resolves the lazy key), a literal secret, an
+	 * edit of earlier messages, a compaction, and a secret first seen after it.
+	 */
+	function requests(): Message[][] {
+		const first = [
+			user("start the task", 1),
+			assistant(
+				[
+					{ type: "thinking", thinking: "plan the read", thinkingSignature: "sig-1" },
+					{ type: "text", text: "reading" },
+					{ type: "toolCall", id: "call_1", name: "bash", arguments: { command: "cat a.txt" } },
+				],
+				2,
+			),
+			toolResult("call_1", "file a contents", 3),
+		];
+		const second = [
+			...first,
+			assistant(
+				[
+					{ type: "text", text: "found a token" },
+					{ type: "toolCall", id: "call_2", name: "bash", arguments: { command: "echo tok_abc123" } },
+				],
+				4,
+			),
+			toolResult("call_2", "tok_abc123 printed", 5, true),
+		];
+		const third = [...second, user(`the key is ${key} and the password is hunter2-plain-secret`, 6)];
+		const edited = [user("start the task, edited", 1), ...third.slice(1, 2), toolResult("call_1", "file a, v2", 3)];
+		const fourth = [...edited, ...third.slice(3)];
+		const compacted = [user("summary: earlier work printed tok_abc123", 7), ...fourth.slice(-3)];
+		const fifth = [...compacted, user("a new token tok_zzz999 appears", 8)];
+		return [first, second, third, fourth, compacted, fifth];
+	}
+
+	/** Both outbound passes a request makes: converted messages, then the provider context. */
+	function redactRequest(obfuscator: SecretObfuscator, messages: Message[], flush: boolean): string {
+		// Two empty batches retire every retained scan, so the next batch scans from scratch.
+		const recompute = () => {
+			if (!flush) return;
+			obfuscator.batch(() => undefined);
+			obfuscator.batch(() => undefined);
+		};
+		recompute();
+		const converted = obfuscateMessages(obfuscator, messages);
+		recompute();
+		const provider = obfuscateProviderContext(obfuscator, { systemPrompt: ["system"], messages: converted });
+		return JSON.stringify([converted, provider.messages]);
+	}
+
+	it("redacts every request exactly as a from-scratch scan does", () => {
+		const incremental = new SecretObfuscator(entries, () => key);
+		const reference = new SecretObfuscator(entries, () => key);
+
+		const outputs = requests().map(messages => {
+			const expected = redactRequest(reference, messages, true);
+			expect(redactRequest(incremental, messages, false)).toBe(expected);
+			return expected;
+		});
+
+		const all = outputs.join("\n");
+		expect(all).not.toContain("tok_abc123");
+		expect(all).not.toContain("tok_zzz999");
+		expect(all).not.toContain("hunter2-plain-secret");
+		expect(all).not.toContain(key);
+		expect(all).toContain(PNG_1X1);
+	});
+
+	it("rescans a retained string once a later batch registers a literal it contains", () => {
+		const obfuscator = new SecretObfuscator([{ type: "regex", content: "tok_[a-z0-9]+" }], () => key);
+		const keyMessage = user(`the key is ${key}`, 1);
+		// The key is not a secret until a regex mint resolves it.
+		expect(JSON.stringify(obfuscateMessages(obfuscator, [keyMessage]))).toContain(key);
+
+		obfuscateMessages(obfuscator, [user("use tok_abc123 here", 2)]);
+
+		expect(JSON.stringify(obfuscateMessages(obfuscator, [keyMessage]))).not.toContain(key);
 	});
 });
 

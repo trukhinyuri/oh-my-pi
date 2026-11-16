@@ -31,6 +31,7 @@ export const BUILTIN_TOOL_NAMES = [
 	"reflect",
 	"learn",
 	"manage_skill",
+	"council",
 ] as const;
 
 export type BuiltinToolName = (typeof BUILTIN_TOOL_NAMES)[number];
@@ -86,9 +87,14 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 	learn: { summary: "Capture reusable lessons in long-term memory", defaultState: "off" },
 	manage_skill: { summary: "Create, update, or delete managed skills", defaultState: "off" },
 	security_scan: { summary: "Run security scans", defaultState: "off" },
+	council: {
+		summary: "Consult a council persona for an independent, checked position",
+		defaultState: "detected",
+		detectedWhen: "the council daemon is set up (`council.enabled` and its ipc.token)",
+	},
 };
 
-export const HIDDEN_TOOL_NAMES = ["yield", "goal", "think"] as const;
+export const HIDDEN_TOOL_NAMES = ["yield", "goal", "think", "operator_guard"] as const;
 
 export type HiddenToolName = (typeof HIDDEN_TOOL_NAMES)[number];
 

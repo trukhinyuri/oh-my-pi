@@ -463,6 +463,8 @@ export interface MCPToolDetails {
 	mcpToolName: string;
 	/** Whether the call resulted in an error */
 	isError?: boolean;
+	/** External blocker metadata, interpreted by the session layer. */
+	blocker?: unknown;
 	/** Raw content from MCP response */
 	rawContent?: MCPContent[];
 	/** Server-supplied structured data, independent of the model-facing text rendering. */

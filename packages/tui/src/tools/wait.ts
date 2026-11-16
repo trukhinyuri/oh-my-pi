@@ -88,6 +88,8 @@ export interface JobSnapshot {
 	widget?: JobWidgetView;
 	resultText?: string;
 	errorText?: string;
+	/** External blocker retained from the terminal job result. */
+	blocker?: unknown;
 	/** Source-output metadata retained for per-job warnings and persisted row rendering. */
 	meta?: OutputMeta;
 	/** Capture error in historical snapshots; new snapshots store source metadata in `meta`. */
@@ -127,6 +129,8 @@ export interface CancelOutcome {
 export interface AgentActivitySnapshot {
 	id: string;
 	parentId?: string;
+	/** Execution home (`"remote:<host>"` when running on a remote SSH worker). */
+	home?: string;
 	/** Latest activity gist recorded by the registry (display-only). */
 	activity?: string;
 	/** Time since the agent was registered. */
@@ -148,6 +152,8 @@ export interface AgentActivitySnapshot {
 /** Details shared by messaging receipts and job/wait results. */
 export interface CoordinationDetails {
 	meta?: OutputMeta;
+	/** First external blocker among newly consumed job results. */
+	blocker?: unknown;
 	op: CoordinationOp;
 	from?: string;
 	to?: string;
@@ -158,6 +164,18 @@ export interface CoordinationDetails {
 	agents?: AgentActivitySnapshot[];
 	/** `wait` was cut short by steering, a peer message, or a completion notice that injects next. */
 	interrupted?: boolean;
+	/** `wait` with `until` / `delayMs`: the wake it scheduled after this turn, or the delay it held within it. */
+	timer?: WaitTimerDetails;
+}
+
+/** Outcome of a timed `wait`; neither state is a problem to report. */
+export interface WaitTimerDetails {
+	/** `scheduled`: the session wakes itself after this turn ends; `elapsed`: the delay was held inside the turn. */
+	state: "scheduled" | "elapsed";
+	/** Wake time, epoch milliseconds. */
+	wakeAt: number;
+	/** The requested delay exceeded the timer limit and was shortened to it. */
+	clamped?: boolean;
 }
 
 // =============================================================================
@@ -863,6 +881,37 @@ function describeJobsResult(
 
 const waitResultMemo = new OwnerMemo<NativeToolView | undefined>();
 
+/** A timed wait's wake on the local wall clock (the date joins it when the wake is not today), and what it means. */
+function describeTimer(timer: WaitTimerDetails): string {
+	const at = new Date(timer.wakeAt);
+	const pad = (n: number): string => String(n).padStart(2, "0");
+	const time = `${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`;
+	const when =
+		at.toDateString() === new Date().toDateString()
+			? time
+			: `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${time}`;
+	if (timer.state === "elapsed") return `waited until ${when}`;
+	return `wake scheduled for ${when}${timer.clamped ? " (timer limit)" : ""}`;
+}
+
+/** Wake texts of timed waits saved before `timer` existed; resumed sessions still hold them. */
+const LEGACY_TIMER_TEXT =
+	/^(Wake scheduled for|Delay elapsed \(held in-session until) (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z)/;
+
+/** The timed-wait outcome of a result, from its details or, for an older saved result, from its text. */
+function waitTimerOf(result: ToolRenderResult<CoordinationDetails>): WaitTimerDetails | undefined {
+	if (result.details?.timer) return result.details.timer;
+	if (result.details?.jobs?.length || result.details?.agents?.length) return undefined;
+	const text = resultText(result);
+	const legacy = LEGACY_TIMER_TEXT.exec(text);
+	if (!legacy) return undefined;
+	return {
+		state: legacy[1] === "Wake scheduled for" ? "scheduled" : "elapsed",
+		wakeAt: Date.parse(legacy[2]!),
+		...(text.includes("(delay clamped to the timer limit)") ? { clamped: true } : {}),
+	};
+}
+
 /** Render either a received message or a background-job snapshot. */
 export const waitToolRenderer = {
 	inline: true,
@@ -888,6 +937,14 @@ export const waitToolRenderer = {
 					inline: true,
 				};
 			}
+			const timer = waitTimerOf(result);
+			if (timer) {
+				return {
+					head: toolHead("Wait", describeTimer(timer)),
+					tone: timer.state === "scheduled" ? "info" : "success",
+					inline: true,
+				};
+			}
 			return describeJobsResult(result, options.isPartial);
 		});
 	},
@@ -903,6 +960,21 @@ export const waitToolRenderer = {
 		if (result.details?.interrupted && !result.isError) {
 			return new Text(
 				renderStatusLine({ icon: "info", title: "Wait", meta: ["interrupted by message"] }, uiTheme),
+				0,
+				0,
+			);
+		}
+		const timer = waitTimerOf(result);
+		if (timer && !result.isError) {
+			return new Text(
+				renderStatusLine(
+					{
+						icon: timer.state === "scheduled" ? "info" : "success",
+						title: "Wait",
+						meta: [describeTimer(timer)],
+					},
+					uiTheme,
+				),
 				0,
 				0,
 			);

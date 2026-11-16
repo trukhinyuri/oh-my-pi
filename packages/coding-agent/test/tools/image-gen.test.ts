@@ -9,6 +9,7 @@ import { buildFactoryDroidModel } from "@oh-my-pi/pi-catalog/discovery";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { resolveModelRoleValue } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import type { CustomToolContext, CustomToolResult } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
@@ -55,6 +56,13 @@ function createRegistry(models: Model<Api>[], credentials: Record<string, string
 		kind === "all" ? [...models] : models.filter(model => modelKind(model) === kind);
 	registry.getAll = () => [...models];
 	registry.find = (provider, modelId) => models.find(model => model.provider === provider && model.id === modelId);
+	// Fixture models never pass through discovery, so they carry no catalog authority binding and
+	// credential-scoped providers (Factory Droid) would reject them. The catalog is stubbed above;
+	// credentials resolve from the same stub storage. Authority binding has its own tests.
+	registry.getApiKeyWithCredentialForProvider = async (provider, sessionId) => {
+		const apiKey = await authStorage.keys.get(provider, sessionId);
+		return apiKey === undefined ? undefined : { apiKey };
+	};
 	return registry;
 }
 
@@ -166,6 +174,61 @@ describe("imageGenTool catalog routing", () => {
 
 		expect(urls).toEqual(["https://openrouter.example/v1/images"]);
 		expect(result.details?.model).toBe("requested-image");
+	});
+
+	it("admits the same exact image specialist implicitly and explicitly under global AA", async () => {
+		const allowed = catalogModel("deepinfra", "allowed-image", "openai-images");
+		const denied = catalogModel("deepinfra", "denied-image", "openai-images");
+		const urls: string[] = [];
+		const settings = Settings.isolated({
+			modelRoles: { image: "deepinfra/allowed-image" },
+			modelAAEligibility: {
+				version: 1,
+				minimumExclusive: 50,
+				snapshot: {
+					id: "image-role-fixture",
+					fetchedAt: 1,
+					sourceUrl: "https://artificialanalysis.ai/models",
+					rawSha256: "a".repeat(64),
+					rawArtifact: "fixture.json",
+					methodology: "fixture",
+					referenceLabel: "fixture",
+				},
+				models: {},
+				specialists: [{ selector: "deepinfra/allowed-image", kind: "image", roles: ["image"] }],
+			},
+		});
+		const ctx = createContext({
+			models: [allowed, denied],
+			settings,
+			fetch: async input => {
+				urls.push(input.toString());
+				return imageResponse();
+			},
+		});
+		for (const selector of [undefined, "deepinfra/allowed-image"]) {
+			const result = await imageGenTool.execute(
+				"specialist-role",
+				{ subject: "permitted image", ...(selector ? { model: selector } : {}) },
+				undefined,
+				ctx,
+			);
+			collectPaths(result);
+			expect(result.details?.model).toBe("allowed-image");
+		}
+		expect(urls).toHaveLength(2);
+		await expect(
+			imageGenTool.execute(
+				"denied-specialist",
+				{ subject: "not permitted", model: "deepinfra/denied-image" },
+				undefined,
+				ctx,
+			),
+		).rejects.toThrow("selector did not match");
+		expect(
+			resolveModelRoleValue("deepinfra/allowed-image", [allowed], { settings, role: "default" }).model,
+		).toBeUndefined();
+		expect(urls).toHaveLength(2);
 	});
 
 	it("tries the session model's same-provider image swap before the default image chain", async () => {

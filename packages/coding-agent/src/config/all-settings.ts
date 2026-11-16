@@ -22,8 +22,12 @@ import * as lspSettings from "../lsp/settings";
 import * as execSettings from "../exec/settings";
 import * as evalSettings from "../eval/settings";
 import * as taskSettings from "../task/settings";
+import * as remoteSettings from "../remote/settings";
 import * as planModeSettings from "../plan-mode/settings";
+import * as multitaskModeSettings from "../multitask-mode/settings";
+import * as psiModeSettings from "../psi-mode/settings";
 import * as goalsSettings from "../goals/settings";
+import * as operatorGuardSettings from "../operator-guard/settings";
 import * as titleSettings from "../utils/title-settings";
 import * as extensibilitySettings from "../extensibility/settings";
 import * as webSettings from "../web/settings";
@@ -36,18 +40,22 @@ import * as ttsSettings from "../tts/settings";
 import * as sttSettings from "../stt/settings";
 import * as liveSettings from "../live/settings";
 import * as collabSettings from "../collab/settings";
+import * as councilGatewaySettings from "../council/gateway/settings";
 import * as commandsSettings from "../commands/settings";
 import * as streamSettings from "../stream/settings";
 import * as commitSettings from "../commit/settings";
 import * as cliGcSettings from "../cli/gc-settings";
 import * as telemetrySettings from "../telemetry-settings";
 import * as spotlightSettings from "../spotlight/settings";
+import * as councilSettings from "../council/settings";
+import * as routingSettings from "../routing/settings";
 import * as auxiliaryModelPolicy from "./auxiliary-model-policy";
 
 const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
 	configModelSettings,
 	modesSettings,
 	sessionSettings,
+	routingSettings,
 	telemetrySettings,
 	advisorSettings,
 	sessionContextSettings,
@@ -64,8 +72,12 @@ const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
 	execSettings,
 	evalSettings,
 	taskSettings,
+	remoteSettings,
 	planModeSettings,
+	multitaskModeSettings,
+	psiModeSettings,
 	goalsSettings,
+	operatorGuardSettings,
 	titleSettings,
 	extensibilitySettings,
 	webSettings,
@@ -76,11 +88,13 @@ const DOMAINS: readonly Readonly<Record<string, unknown>>[] = [
 	secretsSettings,
 	sttSettings,
 	collabSettings,
+	councilGatewaySettings,
 	commandsSettings,
 	streamSettings,
 	commitSettings,
 	cliGcSettings,
 	spotlightSettings,
+	councilSettings,
 	auxiliaryModelPolicy,
 ];
 

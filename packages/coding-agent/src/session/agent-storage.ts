@@ -552,7 +552,12 @@ FROM model_usage_legacy
 			this.#upsertModelUsageStmt.run(modelKey);
 			this.#modelUsageCache = null;
 		} catch (error) {
-			logger.warn("AgentStorage failed to record model usage", { modelKey, error: String(error) });
+			const message = String(error);
+			if (message.includes("finalized") || message.includes("closed database")) {
+				logger.debug("AgentStorage failed to record model usage", { modelKey, error: message });
+			} else {
+				logger.warn("AgentStorage failed to record model usage", { modelKey, error: message });
+			}
 		}
 	}
 
@@ -570,7 +575,12 @@ FROM model_usage_legacy
 			this.#modelUsageCache = rows.map(row => row.model_key);
 			return this.#modelUsageCache;
 		} catch (error) {
-			logger.warn("AgentStorage failed to get model usage order", { error: String(error) });
+			const message = String(error);
+			if (message.includes("finalized") || message.includes("closed database")) {
+				logger.debug("AgentStorage failed to get model usage order", { error: message });
+			} else {
+				logger.warn("AgentStorage failed to get model usage order", { error: message });
+			}
 			return [];
 		}
 	}
@@ -583,7 +593,12 @@ FROM model_usage_legacy
 		try {
 			this.#usageStmts[kind].upsert.run(name);
 		} catch (error) {
-			logger.warn("AgentStorage failed to record usage", { kind, name, error: String(error) });
+			const message = String(error);
+			if (message.includes("finalized") || message.includes("closed database")) {
+				logger.debug("AgentStorage failed to record usage", { kind, name, error: message });
+			} else {
+				logger.warn("AgentStorage failed to record usage", { kind, name, error: message });
+			}
 		}
 	}
 
@@ -617,7 +632,12 @@ FROM model_usage_legacy
 			for (const row of rows) counts[row.name] = row.count;
 			return counts;
 		} catch (error) {
-			logger.warn("AgentStorage failed to list usage", { kind, error: String(error) });
+			const message = String(error);
+			if (message.includes("finalized") || message.includes("closed database")) {
+				logger.debug("AgentStorage failed to list usage", { kind, error: message });
+			} else {
+				logger.warn("AgentStorage failed to list usage", { kind, error: message });
+			}
 			return {};
 		}
 	}

@@ -1,8 +1,10 @@
-import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Api, ApiKey, AuthStorage, Model } from "@oh-my-pi/pi-ai";
+import type { AuthStorage, Context } from "@oh-my-pi/pi-ai";
 import { completeSimple } from "@oh-my-pi/pi-ai";
 import { toError } from "@oh-my-pi/pi-utils";
 import { toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
+import { createAuxiliaryRequestPolicy } from "../../auto-thinking/completion";
+import type { ModelRegistry } from "../../config/model-registry";
+import type { Settings } from "../../config/settings";
 import type { ResolvedCommitModel } from "../model-selection";
 import { extractTextContent } from "../utils";
 import { type CommitInferenceCache, computeCommitCacheKey } from "./cache";
@@ -38,15 +40,11 @@ export interface CommitInference {
 /** User-visible phase updates emitted during generation. */
 export type CommitProgress = (message: string) => void;
 
-interface InferenceTarget {
-	model: Model<Api>;
-	apiKey: ApiKey;
-	thinkingLevel?: ThinkingLevel;
-}
-
 /** Omp's model/provider adapter for llm-git's parser-aware one-shot algorithm. */
 export class OmpCommitInference implements CommitInference {
-	readonly #targets: Record<CommitInferenceRole, InferenceTarget>;
+	readonly #targets: Record<CommitInferenceRole, ResolvedCommitModel>;
+	readonly #registry: ModelRegistry;
+	readonly #settings: Settings;
 	readonly #config: ConventionalGenerationConfig;
 	readonly #cache: CommitInferenceCache | null;
 	readonly #authStorage: AuthStorage | null;
@@ -58,6 +56,9 @@ export class OmpCommitInference implements CommitInference {
 		primary: ResolvedCommitModel;
 		smol: ResolvedCommitModel;
 		forcePrimaryForEveryRole?: boolean;
+		/** Registry and settings that own the model policy every request is admitted under. */
+		registry: ModelRegistry;
+		settings: Settings;
 		config: ConventionalGenerationConfig;
 		cache: CommitInferenceCache | null;
 		/** Closed on dispose; broker-backed storage runs a background sync loop that pins the event loop. */
@@ -72,6 +73,8 @@ export class OmpCommitInference implements CommitInference {
 			map: secondary,
 			fast: secondary,
 		};
+		this.#registry = options.registry;
+		this.#settings = options.settings;
 		this.#config = options.config;
 		this.#cache = options.cache;
 		this.#authStorage = options.authStorage ?? null;
@@ -110,6 +113,23 @@ export class OmpCommitInference implements CommitInference {
 			user: request.userPrompt,
 			reasoning,
 		});
+		const context: Context = {
+			systemPrompt: request.systemPrompt.trim() ? [request.systemPrompt] : undefined,
+			messages: [{ role: "user", content: request.userPrompt, timestamp: Date.now() }],
+		};
+		// Admitted once per operation: a policy refusal is not a transient failure to retry, and every
+		// attempt reuses the one effort decision. A cache hit above sends nothing and needs neither.
+		const admitted = await createAuxiliaryRequestPolicy({
+			registry: this.#registry,
+			settings: this.#settings,
+			...target.policy,
+		})(target.model, context, {
+			apiKey: target.apiKey,
+			sessionId: this.#sessionId,
+			maxTokens: 16_384,
+			reasoning,
+			signal: this.#signal,
+		});
 		let lastError: Error | undefined;
 		for (let attempt = 1; attempt <= Math.max(1, this.#config.maxRetries); attempt += 1) {
 			this.#signal?.throwIfAborted();
@@ -118,20 +138,7 @@ export class OmpCommitInference implements CommitInference {
 				this.#onProgress?.(request.progressLabel);
 				const timeout = AbortSignal.timeout(120_000);
 				const signal = this.#signal ? AbortSignal.any([this.#signal, timeout]) : timeout;
-				const message = await completeSimple(
-					target.model,
-					{
-						systemPrompt: request.systemPrompt.trim() ? [request.systemPrompt] : undefined,
-						messages: [{ role: "user", content: request.userPrompt, timestamp: Date.now() }],
-					},
-					{
-						apiKey: target.apiKey,
-						sessionId: this.#sessionId,
-						maxTokens: 16_384,
-						reasoning,
-						signal,
-					},
-				);
+				const message = await completeSimple(target.model, context, { ...admitted, signal });
 				responseText = extractTextContent(message);
 				if (message.stopReason === "error") throw new Error(message.errorMessage ?? "Provider error");
 				if (!responseText.trim()) throw new Error("Empty model response");

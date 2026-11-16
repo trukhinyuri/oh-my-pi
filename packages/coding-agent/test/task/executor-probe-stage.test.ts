@@ -19,6 +19,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import { createSessionDefaults } from "../helpers/session-defaults";
+import { inspectToolBlocker } from "../../src/tools/blocker";
 
 const agent: AgentDefinition = { name: "task", description: "test", systemPrompt: "test", source: "bundled" };
 
@@ -85,6 +86,45 @@ const yieldEvents = [
 
 describe("executor completion-probe stage and tool results", () => {
 	afterEach(() => vi.restoreAllMocks());
+
+	it("carries a real tool result blocker through progress and the terminal subagent result", async () => {
+		const fault =
+			"HTTP/2 429\nratelimit-name: unauthenticated_traffic_per_ip\nretry-after: 1552\n\nToo many requests";
+		vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+		vi.spyOn(probeModule, "isCompletionProbeEnabled").mockReturnValue(false);
+		const expected = inspectToolBlocker({ toolName: "bash", isError: true, text: fault });
+		const snapshots: AgentProgress[] = [];
+		const session = scriptedSession(async emit => {
+			emit({ type: "tool_execution_start", toolCallId: "limited", toolName: "bash", args: {} });
+			emit({
+				type: "tool_execution_end",
+				toolCallId: "limited",
+				toolName: "bash",
+				result: { content: [{ type: "text", text: fault }] },
+				isError: true,
+			});
+			for (const event of toolPair("ordinary", "read", undefined, "ordinary source")) emit(event);
+			for (const event of yieldEvents) emit(event);
+		});
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({ session } as CreateAgentSessionResult);
+		const result = await runSubprocess({
+			cwd: "/tmp",
+			agent,
+			task: "inspect endpoint",
+			description: "blocker propagation",
+			index: 0,
+			id: `blocker-producer-${crypto.randomUUID()}`,
+			settings: Settings.isolated(),
+			modelRegistry: { refresh: async () => {} } as ModelRegistry,
+			enableLsp: false,
+			eventBus: new EventBus(),
+			onProgress: progress => snapshots.push({ ...progress }),
+		});
+		expect(expected).toBeDefined();
+		expect(result.blocker).toEqual(expected);
+		expect(snapshots.at(-1)?.blocker).toEqual(expected);
+		expect(result.output).not.toContain("HTTP/2 429");
+	});
 
 	it("publishes stage/watch from the probe, holds 99% and the stage after yield, and reports tool results", async () => {
 		let onEstimate: probeModule.CompletionProbeOptions["onEstimate"] | undefined;

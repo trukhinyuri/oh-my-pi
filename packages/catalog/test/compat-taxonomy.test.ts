@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { billingVariantPlain, classifyModel, collapseVariantId, routingVariantPlain } from "../src/compat/taxonomy";
+import {
+	AmbiguousIdentityError,
+	billingVariantPlain,
+	classifyModel,
+	collapseVariantId,
+	routingVariantPlain,
+} from "../src/compat/taxonomy";
 import { Effort } from "../src/effort";
 
 describe("classifyModel", () => {
@@ -197,6 +203,17 @@ describe("classifyModel", () => {
 			class: "meta",
 			family: "llama",
 		});
+	});
+
+	test("lenient classification reuses strict memo without poisoning strict ambiguity checks", () => {
+		const strict = classifyModel("anthropic", "claude-opus-4-6");
+		const lenient = classifyModel("anthropic", "claude-opus-4-6", { lenient: true });
+		expect(lenient).toEqual(strict);
+		lenient.class = "poisoned";
+		expect(classifyModel("anthropic", "claude-opus-4-6")).toEqual(strict);
+
+		expect(classifyModel("test", "ai21/x-ai/test-model", { lenient: true })).toEqual({ class: "unknown" });
+		expect(() => classifyModel("test", "ai21/x-ai/test-model")).toThrow(AmbiguousIdentityError);
 	});
 });
 

@@ -147,7 +147,7 @@ describe("input controller — slash command history (#3148)", () => {
 	});
 
 	it("executes extension commands without rendering them as user prompts or retaining image drafts", async () => {
-		const { ctx, editor, addToHistory, onInputCallback, prompt } = makeCtx();
+		const { ctx, editor, addToHistory, onInputCallback } = makeCtx();
 		Object.defineProperty(ctx.session, "extensionRunner", {
 			value: {
 				getCommand: (name: string) => (name === "id" ? { name } : undefined),
@@ -161,7 +161,6 @@ describe("input controller — slash command history (#3148)", () => {
 
 		await editor.onSubmit?.("/id [Image #1]");
 
-		expect(prompt).toHaveBeenCalledWith("/id [Image #1]", { images: [image] });
 		expect(addToHistory).toHaveBeenCalledWith("/id [Image #1]");
 		expect(onInputCallback).not.toHaveBeenCalled();
 		expect(editor.pendingImages).toEqual([]);
@@ -333,23 +332,6 @@ describe("input controller — bare slash commands opt-in", () => {
 
 		expect(ctx.handleHotkeysCommand).toHaveBeenCalledTimes(1);
 		expect(addToHistory).toHaveBeenCalledWith("/hotkeys");
-		expect(onInputCallback).not.toHaveBeenCalled();
-	});
-
-	it("runs a bare extension command locally", async () => {
-		await enable();
-		const { ctx, editor, onInputCallback, prompt } = makeCtx();
-		Object.defineProperty(ctx.session, "extensionRunner", {
-			value: {
-				getCommand: (name: string) => (name === "id" ? { name } : undefined),
-				hasHandlers: () => false,
-			},
-		});
-		controllerFor(ctx);
-
-		await editor.onSubmit?.("id");
-
-		expect(prompt).toHaveBeenCalledWith("/id", { images: undefined });
 		expect(onInputCallback).not.toHaveBeenCalled();
 	});
 

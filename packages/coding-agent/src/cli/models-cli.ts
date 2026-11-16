@@ -21,6 +21,14 @@ import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { ConfigError } from "../config/config-file";
 import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
+import { cfgModelPreset } from "../config/model-settings";
+import { getModelPreset } from "../config/model-presets";
+import {
+	ModelPresetExecutionScope,
+	withGlobalModelEligibility,
+	type ModelPresetExecution,
+} from "../config/model-preset-execution";
+import type { ModelEligibilityEffort } from "../routing/model-eligibility";
 import { discoverAndLoadExtensions, ExtensionRunner, emitSessionShutdownEvent } from "../extensibility/extensions";
 import { discoverAuthStorage } from "../sdk";
 import { SessionManager } from "../session/session-manager";
@@ -85,6 +93,14 @@ interface ModelJson {
 	input: ("text" | "image")[];
 	cost: Model<Api>["cost"];
 	pricingStatus: ModelPricingStatus;
+	/** Eligibility is distinct from the provider's supported thinking capability above. */
+	eligibility?: {
+		permittedEfforts: readonly ModelEligibilityEffort[];
+		role?: "cyber";
+		snapshotId: string;
+		referenceLabel: string;
+		configurationMismatch?: string;
+	};
 }
 
 interface ModelsJson {
@@ -113,9 +129,13 @@ function byProviderThenId(left: Model<Api>, right: Model<Api>): number {
 	return left.id.localeCompare(right.id);
 }
 
-function toModelJson(model: Model<Api>): ModelJson {
+function toModelJson(model: Model<Api>, scope?: ModelPresetExecutionScope): ModelJson {
 	// Scalar legs report the card in force now, not the one current when the row was built.
 	const { input, output, cacheRead, cacheWrite } = getEffectiveTokenCost(model.cost);
+	const snapshot = scope?.eligibilitySnapshot;
+	let permittedEfforts = scope?.allowedEfforts(model);
+	const cyberOnly = permittedEfforts?.length === 0 && (scope?.allowedEfforts(model, "cyber")?.length ?? 0) > 0;
+	if (cyberOnly) permittedEfforts = scope?.allowedEfforts(model, "cyber");
 	return {
 		provider: model.provider,
 		kind: modelKind(model),
@@ -129,6 +149,19 @@ function toModelJson(model: Model<Api>): ModelJson {
 		input: model.input,
 		cost: { ...model.cost, input, output, cacheRead, cacheWrite },
 		pricingStatus: getModelPricingStatus(model),
+		...(snapshot && permittedEfforts !== undefined
+			? {
+					eligibility: {
+						permittedEfforts,
+						snapshotId: snapshot.id,
+						referenceLabel: snapshot.referenceLabel,
+						...(snapshot.configurationMismatchLabel
+							? { configurationMismatch: snapshot.configurationMismatchLabel }
+							: {}),
+						...(cyberOnly ? { role: "cyber" as const } : {}),
+					},
+				}
+			: {}),
 	};
 }
 
@@ -199,8 +232,10 @@ export function renderProviderModels(
 	pattern: string | undefined,
 	json: boolean,
 	kind: ModelKind | "all" = "chat",
+	executionScope?: ModelPresetExecutionScope,
 ): void {
-	const available = source.getAvailable(kind);
+	const inventory = source.getAvailable(kind);
+	const available = executionScope?.active ? inventory.filter(model => executionScope.allowsModel(model)) : inventory;
 	const needle = pattern?.toLowerCase();
 	let filtered = available;
 
@@ -232,7 +267,12 @@ export function renderProviderModels(
 				`Warning: models.yml validation failed — custom providers disabled\n${configError.message}\n`,
 			);
 		}
-		const output: ModelsJson = { models: filtered.slice().sort(byProviderThenId).map(toModelJson) };
+		const output: ModelsJson = {
+			models: filtered
+				.slice()
+				.sort(byProviderThenId)
+				.map(model => toModelJson(model, executionScope)),
+		};
 		writeLine(JSON.stringify(output));
 		return;
 	}
@@ -242,7 +282,11 @@ export function renderProviderModels(
 	}
 
 	if (available.length === 0) {
-		writeLine("No models available. Set API keys in environment variables.");
+		writeLine(
+			executionScope?.active && inventory.length > 0
+				? "No models permitted by the active execution policy; provider inventory is unchanged."
+				: "No models available. Set API keys in environment variables.",
+		);
 		return;
 	}
 	if (filtered.length === 0) {
@@ -270,7 +314,14 @@ export function renderProviderModels(
 			model.id,
 			formatLimit(model.contextWindow),
 			formatLimit(model.maxTokens),
-			model.thinking ? getSupportedEfforts(model).join(",") : model.reasoning ? "yes" : "-",
+			executionScope?.eligibilitySnapshot
+				? executionScope.allowedEfforts(model)?.join(",") ||
+					((executionScope.allowedEfforts(model, "cyber")?.length ?? 0) > 0 ? "cyber only" : "-")
+				: model.thinking
+					? getSupportedEfforts(model).join(",")
+					: model.reasoning
+						? "yes"
+						: "-",
 			// Wire truth, not the declared `input`: the transport drops image parts for
 			// models the catalog marks text-only (`compat.stripImageInput`, #9697).
 			sendsImageInputOnWire(model) ? "yes" : "no",
@@ -280,7 +331,7 @@ export function renderProviderModels(
 				{ header: "model" },
 				{ header: "context", align: "right" },
 				{ header: "max-out", align: "right" },
-				{ header: "thinking" },
+				{ header: executionScope?.eligibilitySnapshot ? "allowed thinking" : "thinking" },
 				{ header: "images" },
 			],
 			rows,
@@ -312,6 +363,8 @@ export interface RunModelsListingOptions {
 	disabledExtensionIds?: string[];
 	/** When true, exclude ambient factories and resolve only `additionalExtensionPaths`. */
 	disableExtensionDiscovery?: boolean;
+	/** Captured selection policy; does not change provider discovery or global settings. */
+	execution?: ModelPresetExecution;
 }
 
 export async function runModelsListing(options: RunModelsListingOptions): Promise<void> {
@@ -376,7 +429,14 @@ export async function runModelsListing(options: RunModelsListingOptions): Promis
 				`${chalk.yellow(`Warning: ${provider} model discovery failed (${status}): ${detail}`)}\n`,
 			);
 		}
-		renderProviderModels(modelRegistry, action, pattern, json, kind);
+		renderProviderModels(
+			modelRegistry,
+			action,
+			pattern,
+			json,
+			kind,
+			options.execution ? new ModelPresetExecutionScope(options.execution) : undefined,
+		);
 	} finally {
 		await emitSessionShutdownEvent(extensionRunner);
 	}
@@ -400,6 +460,15 @@ export async function runModelsCommand(command: ModelsCommandArgs): Promise<void
 
 	const cwd = getProjectDir();
 	const settings = await Settings.init({ cwd, configFiles: command.flags.config });
+	let execution: ModelPresetExecution | undefined;
+	const presetName = cfgModelPreset.get(settings);
+	if (presetName) {
+		const preset = getModelPreset(settings, presetName);
+		if (preset.kind !== "found") throw new Error(`Cannot list model preset ${presetName}: ${preset.kind}`);
+		if (preset.preset.availability) throw new Error(preset.preset.availability.reason);
+		execution = preset.preset.execution;
+	}
+	execution = withGlobalModelEligibility(settings, execution);
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	try {
 		const modelRegistry = new ModelRegistry(authStorage);
@@ -420,6 +489,7 @@ export async function runModelsCommand(command: ModelsCommandArgs): Promise<void
 			pattern,
 			json,
 			kind,
+			execution,
 			additionalExtensionPaths: cliExtensionPaths,
 			settingsExtensions: cfgExtensions.get(settings),
 			disabledExtensionIds: cfgDisabledExtensions.get(settings),

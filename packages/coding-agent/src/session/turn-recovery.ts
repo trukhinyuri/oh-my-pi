@@ -2,6 +2,7 @@ import {
 	type Agent,
 	AgentBusyError,
 	type AgentMessage,
+	type AgentTool,
 	isSyntheticToolResultMessage,
 	type ThinkingLevel,
 } from "@oh-my-pi/pi-agent-core";
@@ -26,18 +27,30 @@ import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
+import {
+	assistantDiscardIdentity,
+	AssistantRecoveryCommitError,
+	discardAllowsContinuation,
+	type AssistantDiscardResult,
+	type AssistantDiscardTarget,
+} from "./assistant-discard";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { getModelPresetExecutionScope } from "../config/model-preset-execution";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
-
+import { cfgEnabledModels } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
+import { cfgRoutingEnabled, cfgRoutingExpandCandidates, routeModels } from "../routing";
 import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
+import retryContinueTemplate from "../prompts/system/retry-continue.md" with { type: "text" };
 import streamStallContinueTemplate from "../prompts/system/stream-stall-continue.md" with { type: "text" };
 import thinkingLoopRedirectTemplate from "../prompts/system/thinking-loop-redirect.md" with { type: "text" };
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
+import { resolveToolTier } from "../tools/approval";
+import { stripPartialScopeDirectives } from "@oh-my-pi/pi-tui/chat/partial-scope";
 import {
 	AUTO_THINKING,
 	type ConfiguredThinkingLevel,
@@ -53,6 +66,7 @@ import type {
 	UsageFallbackConfirmation,
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
+import { isOutcomeUnknownToolResult, processExitCutOffToolCalls } from "./exit-diagnostics";
 import {
 	assistantTurnProducedOutput,
 	isEmptyAssistantStop,
@@ -79,7 +93,6 @@ import {
 	validateRetryFallbackChains,
 } from "./retry-fallback-chains";
 import { describeUsageFallback } from "./retry-fallback-reason";
-import { getLatestCompactionEntry } from "./session-context";
 import { EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
@@ -122,7 +135,7 @@ const HTTP2_STREAM_RESET_ERROR_RE =
 // Same transport-failure class as the stall/reset entries: retriable, and
 // eligible for preserved-turn continuation on resolved tool turns.
 const PREMATURE_STREAM_CLOSE_ERROR_RE =
-	/(?:stream closed before a (?:finish_reason|terminal response event)|Codex stream ended before terminal completion event|Cursor stream ended before turnEnded)/i;
+	/(?:stream closed before a (?:finish_reason|terminal response event)|Codex stream ended before terminal completion event|Cursor stream ended before turnEnded|stream ended without a finish reason)/i;
 
 /**
  * Bare abort sentinels with no provider reason: our own `"Request was aborted"`
@@ -246,6 +259,27 @@ function toolReplayStart(messages: readonly AgentMessage[]): number | undefined 
 	return start;
 }
 
+/**
+ * Whether every tool call of `assistant` resolves to the `read` approval tier.
+ * Tools are matched by name or custom wire name, as the agent loop matches them;
+ * a call to a tool that is not in `tools`, or whose approval throws, is not read-only.
+ */
+function allToolCallsReadOnly(assistant: AssistantMessage, tools: readonly AgentTool[]): boolean {
+	for (const block of assistant.content) {
+		if (block.type !== "toolCall") continue;
+		const tool =
+			tools.find(candidate => candidate.name === block.name) ??
+			tools.find(candidate => candidate.customWireName !== undefined && candidate.customWireName === block.name);
+		if (!tool) return false;
+		try {
+			if (resolveToolTier(tool, block.arguments) !== "read") return false;
+		} catch {
+			return false;
+		}
+	}
+	return true;
+}
+
 /** Result shape shared with automatic maintenance recovery. */
 export interface RecoveryCompactionResult {
 	continuationScheduled: boolean;
@@ -305,6 +339,8 @@ export interface TurnRecoveryHost {
 	}): void;
 	waitForSessionMessagePersistence(message: AssistantMessage): Promise<void>;
 	appendSessionMessage(message: AssistantMessage): void;
+	/** Preserve a terminal failure for outcome consumers after its context turn is pruned. */
+	retainTerminalFailure(message: AssistantMessage): void;
 	persistedAssistantEntryId(message: AssistantMessage): string | undefined;
 	sessionMessageAlreadyPersisted(message: AssistantMessage): boolean;
 	setModelWithProviderSessionReset(model: Model): Promise<void>;
@@ -335,10 +371,14 @@ export interface TurnRecoveryHost {
 			/** Skip `snapcompact` — a byte/payload-limit 413 recovery must not
 			 *  retry with an even larger, media-heavy request (#11482). */
 			excludeMediaMethods?: boolean;
+			recoveryDiscard?: AssistantDiscardTarget;
+			recoveryIsCurrent?: () => boolean;
+			recoveryMessage?: AssistantMessage;
 		},
 	): Promise<RecoveryCompactionResult>;
 	shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
 	withBashBranchTransition<T>(operation: () => T): T;
+	withAsyncBashBranchTransition<T>(operation: () => Promise<T>, committed: (result: T) => boolean): Promise<T>;
 }
 
 /** Construction-time retry state restored from model selection. */
@@ -389,6 +429,9 @@ type UsageLimitOutcome = {
 /** Request-time provider for the main Agent; not serialized into session history. */
 export const kUsageLimitRequestProvider = Symbol("usage-limit-request-provider");
 type IssuedProviderAssistantMessage = AssistantMessage & { [kUsageLimitRequestProvider]?: string };
+type PreparedAssistantDiscard =
+	| { status: "ready"; identity: string; target?: AssistantDiscardTarget; isCurrent: () => boolean }
+	| AssistantDiscardResult;
 
 /** Owns terminal-stop recovery, automatic retries, and fallback routing. */
 export class TurnRecovery {
@@ -405,6 +448,12 @@ export class TurnRecovery {
 	readonly #refusalWalkTried = new Set<string>();
 	/** Per-model account walk allowance, snapshotted once and cleared when the retry saga ends. */
 	readonly #accountPolicyRotationsRemaining = new Map<string, number>();
+	/**
+	 * `provider\0model\0credentialId` of every usage-limit failure in the current retry saga.
+	 * The same key failing again means the previous attempt's claimed credential switch did not
+	 * happen; cleared with the saga in `resolveRetry()`.
+	 */
+	readonly #usageLimitedCredentials = new Set<string>();
 	#requestBodyReadTimeoutRecoveryPromptSequence: number | undefined;
 	#retryPromise: Promise<void> | undefined;
 	#retryResolve: (() => void) | undefined;
@@ -415,6 +464,7 @@ export class TurnRecovery {
 	};
 	#usageReserveApproval: { model: string; sessionId: string } | undefined;
 	#pendingRetryErrors: PendingRetryError[] = [];
+	#retryContinuationMessages: Set<AgentMessage> | undefined;
 	#usageLimitOutcomes = new WeakMap<AssistantMessage, Promise<UsageLimitOutcome>>();
 	#emptyStopRetryCount = 0;
 	#unexpectedStopRetryCount = 0;
@@ -554,6 +604,7 @@ export class TurnRecovery {
 
 	/** Resets per-prompt recovery counters and terminal-stop acceptance. */
 	resetForNewPrompt(): void {
+		this.#clearRetryContinuationMessages();
 		this.#emptyStopRetryCount = 0;
 		this.#unexpectedStopRetryCount = 0;
 		this.#malformedFunctionCallRetryCount = 0;
@@ -635,15 +686,7 @@ export class TurnRecovery {
 	/** Closes a failed retry saga when no compaction continuation took ownership. */
 	async onErrorSettledWithoutRetry(message: AssistantMessage, compaction: RecoveryCompactionResult): Promise<void> {
 		if (message.stopReason !== "error" || this.#retryAttempt === 0 || compaction.continuationScheduled) return;
-		const attempt = this.#retryAttempt;
-		this.#retryAttempt = 0;
-		await this.#host.emitSessionEvent({
-			type: "auto_retry_end",
-			success: false,
-			attempt,
-			finalError: message.errorMessage,
-		});
-		this.#clearPendingRetryErrors();
+		await this.#closeRetrySaga({ success: false, attempt: this.#retryAttempt, finalError: message.errorMessage }, {});
 	}
 
 	/** Persists an otherwise skipped terminal empty error turn. */
@@ -791,18 +834,13 @@ export class TurnRecovery {
 		return true;
 	}
 
-	/** Removes a persisted failed assistant turn after its persistence slot settles; returns the dropped branch entry id. */
-	dropPersistedAssistantTurn(message: AssistantMessage): Promise<string | undefined> {
-		return this.#dropPersistedAssistantTurn(message);
-	}
-
-	/** Runs recovery compaction and restores the failed turn when no rewrite occurs. */
-	runRecoveryCompactionWithRollback(
+	/** Run compaction from staged input; authoritative history is never removed for an attempt. */
+	runRecoveryCompaction(
 		reason: "overflow" | "incomplete",
 		message: AssistantMessage,
 		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
 	): Promise<RecoveryCompactionResult> {
-		return this.#runRecoveryCompactionWithRollback(reason, message, options);
+		return this.#runRecoveryCompaction(reason, message, options);
 	}
 
 	/**
@@ -833,17 +871,41 @@ export class TurnRecovery {
 	async recordUsageLimitOutcome(message: AssistantMessage): Promise<boolean> {
 		if (message.stopReason !== "error") return false;
 		const id = this.#classifyRetryMessage(message);
+		if (!AIError.is(id, AIError.Flag.AccountPolicy) && AIError.is(id, AIError.Flag.ContentBlocked)) {
+			return false;
+		}
 		const activeModel = this.#host.model();
-		if (!activeModel || !AIError.is(id, AIError.Flag.UsageLimit)) return false;
+		if (!activeModel) return false;
 		// Only the request-time provider proves a delayed error belongs to the old pool.
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
 		if (requestProvider !== undefined && requestProvider !== activeModel.provider) return false;
+		if (!AIError.is(id, AIError.Flag.UsageLimit)) {
+			if (
+				AIError.isConcurrencyCapExclusion(message.errorStatus, message.errorMessage) ||
+				!AIError.isRateLimitOr429Outcome(message.errorStatus, message.errorMessage)
+			) {
+				return false;
+			}
+			const hasSibling = await this.#host.modelRegistry.authStorage.limits.hasSibling(
+				activeModel.provider,
+				this.#host.sessionId(),
+				{
+					baseUrl: activeModel.baseUrl,
+					modelId: activeModel.id,
+					credentialId: message.credentialId,
+				},
+			);
+			if (!hasSibling) return false;
+		}
 
 		let recorded = this.#usageLimitOutcomes.get(message);
 		if (!recorded) {
 			const errorMessage = message.errorMessage || "Unknown error";
 			const parsedRetryAfterMs = this.#parseRetryAfterMsFromError(errorMessage);
 			const retryAfterMs = parsedRetryAfterMs ?? calculateRateLimitBackoffMs(parseRateLimitReason(errorMessage));
+			// The row that served the failed request, not whatever the session's
+			// sticky points at by now.
+			const failedCredentialId = message.provider === activeModel.provider ? message.credentialId : undefined;
 			recorded = (async (): Promise<UsageLimitOutcome> => {
 				const outcome = await this.#host.modelRegistry.authStorage.limits.markReached(
 					activeModel.provider,
@@ -855,10 +917,16 @@ export class TurnRecovery {
 						providerTimed: parsedRetryAfterMs !== undefined,
 						baseUrl: activeModel.baseUrl,
 						modelId: activeModel.id,
+						credentialId: failedCredentialId,
+						accountIds: this.#host.modelRegistry.getModelAccountIds(activeModel.provider, activeModel.id),
 					},
 				);
+				const switchedCredential =
+					outcome.switched && failedCredentialId !== undefined && outcome.availableCredentialIds?.length
+						? await this.#nextCredentialIsFreeSibling(activeModel, outcome.availableCredentialIds)
+						: outcome.switched;
 				return {
-					switchedCredential: outcome.switched,
+					switchedCredential,
 					retryAfterMs,
 					retryAtMs: outcome.retryAtMs,
 					blockedUntilMs: outcome.blockedUntilMs,
@@ -870,6 +938,42 @@ export class TurnRecovery {
 			this.#usageLimitOutcomes.set(message, recorded);
 		}
 		return (await recorded).switchedCredential;
+	}
+
+	/**
+	 * Whether the retry's credential resolve lands on one of the mark's free
+	 * siblings. The mark only knows some sibling is unblocked; selection decides
+	 * who serves, and it keeps a model's discovered accounts (`accountAccess`)
+	 * ahead of every other account, blocked or not. When the only free sibling
+	 * is one the model does not list, the next request goes back to the
+	 * exhausted account, so trusting the mark burned the retry budget there
+	 * before the fallback chain ran. Resolve exactly as the retry will, without
+	 * recording it as the session's sticky. An unresolvable answer keeps the
+	 * mark's claim: the retry's own resolve then reports the cause.
+	 */
+	async #nextCredentialIsFreeSibling(model: Model, availableCredentialIds: readonly number[]): Promise<boolean> {
+		const accountAccess =
+			this.#host.modelRegistry.find(model.provider, model.id)?.accountAccess ?? model.accountAccess;
+		try {
+			const next = await this.#host.modelRegistry.authStorage.keys.getWithCredential(
+				model.provider,
+				this.#host.sessionId(),
+				{
+					baseUrl: model.baseUrl,
+					modelId: model.id,
+					accountIds: accountAccess && Object.keys(accountAccess),
+					recordAffinity: false,
+				},
+			);
+			return next?.credentialId === undefined || availableCredentialIds.includes(next.credentialId);
+		} catch (error) {
+			logger.debug("Usage-limit sibling check could not resolve the next credential", {
+				provider: model.provider,
+				model: model.id,
+				error: String(error),
+			});
+			return true;
+		}
 	}
 
 	/** Prompts after transient overlap with a prior agent run. `onClaimed` fires synchronously
@@ -899,13 +1003,55 @@ export class TurnRecovery {
 
 	/** Resolve the pending retry promise; the saga is over, and so is its refusal walk. */
 	resolveRetry(): void {
+		this.#clearRetryContinuationMessages();
 		this.#refusalWalkTried.clear();
 		this.#accountPolicyRotationsRemaining.clear();
+		this.#usageLimitedCredentials.clear();
 		if (this.#retryResolve) {
 			this.#retryResolve();
 			this.#retryResolve = undefined;
 			this.#retryPromise = undefined;
 		}
+	}
+
+	#clearRetryContinuationMessages(): void {
+		const owned = this.#retryContinuationMessages;
+		if (!owned) return;
+		this.#retryContinuationMessages = undefined;
+		const messages = this.#host.agent.state.messages;
+		if (messages.some(message => owned.has(message))) {
+			this.#host.agent.replaceMessages(messages.filter(message => !owned.has(message)));
+		}
+	}
+
+	/**
+	 * Capture ownership before a queued-input handoff. The retry promise can
+	 * resolve at compaction handoff while its budget/audits still belong to
+	 * this saga; the pending-audit array survives until the saga is cleared.
+	 */
+	captureRetryInterruption(finalError: string): (() => Promise<void>) | undefined {
+		if (this.#retryAttempt === 0 && this.#pendingRetryErrors.length === 0) return undefined;
+		const owner = this.#pendingRetryErrors;
+		return async () => {
+			if (this.#pendingRetryErrors !== owner) return;
+			const attempt = Math.max(this.#retryAttempt, owner.at(-1)?.attempt ?? 0);
+			const resolve = this.#retryResolve;
+			const controller = this.#retryAbortController;
+			// Detach synchronously: callbacks or new input during event delivery
+			// must start a new saga, not inherit or be reset by this one.
+			this.#retryAbortController = undefined;
+			this.#retryResolve = undefined;
+			this.#retryPromise = undefined;
+			this.#retryAttempt = 0;
+			this.#clearPendingRetryErrors();
+			this.resolveRetry();
+			controller?.abort();
+			try {
+				await this.#host.emitSessionEvent({ type: "auto_retry_end", success: false, attempt, finalError });
+			} finally {
+				resolve?.();
+			}
+		};
 	}
 
 	/**
@@ -922,21 +1068,31 @@ export class TurnRecovery {
 		end: RetrySagaEnd,
 		record: { terminalTurn?: AssistantMessage; retryErrors?: RetryErrorCompletion },
 	): Promise<void> {
+		const owner = this.#pendingRetryErrors;
+		const resolve = this.#retryResolve;
 		let retryErrors: RetryErrorUpdate[] | undefined;
 		try {
 			if (record.terminalTurn) await this.persistTerminalEmptyErrorTurn(record.terminalTurn);
-			if (record.retryErrors) retryErrors = await this.#markPendingRetryErrors(record.retryErrors);
+			if (record.retryErrors && this.#pendingRetryErrors === owner) {
+				retryErrors = await this.#markPendingRetryErrors(record.retryErrors);
+			}
 		} finally {
 			try {
-				await this.#host.emitSessionEvent({
-					type: "auto_retry_end",
-					...end,
-					...(retryErrors ? { retryErrors } : {}),
-				});
+				if (this.#pendingRetryErrors === owner) {
+					await this.#host.emitSessionEvent({
+						type: "auto_retry_end",
+						...end,
+						...(retryErrors ? { retryErrors } : {}),
+					});
+				}
 			} finally {
-				this.#clearPendingRetryErrors();
-				this.#retryAttempt = 0;
-				this.resolveRetry();
+				if (this.#pendingRetryErrors === owner) {
+					this.#clearPendingRetryErrors();
+					this.#retryAttempt = 0;
+					this.resolveRetry();
+				} else {
+					resolve?.();
+				}
 			}
 		}
 	}
@@ -1024,23 +1180,17 @@ export class TurnRecovery {
 
 	async #markPendingRetryErrors(completion: RetryErrorCompletion): Promise<RetryErrorUpdate[]> {
 		if (this.#pendingRetryErrors.length === 0) return [];
-		const branch = this.#host.sessionManager.getBranchView();
-		const branchById = new Map<string, SessionEntry>();
-		for (const entry of branch) {
-			branchById.set(entry.id, entry);
-		}
 		const retryErrors: RetryErrorUpdate[] = [];
 		for (const pending of this.#pendingRetryErrors) {
-			let entry = branchById.get(pending.entryId);
-			if (entry?.type !== "message" || entry.message.role !== "assistant") {
-				entry = branch.findLast(
-					candidate =>
-						candidate.type === "message" &&
-						candidate.message.role === "assistant" &&
-						sessionMessagePersistenceKey(candidate.message) === pending.persistenceKey,
-				);
-			}
-			if (entry?.type !== "message" || entry.message.role !== "assistant") continue;
+			// A committed recovery boundary may have moved this billed attempt
+			// off the active branch. Audit the captured record, never a lookalike.
+			const entry = this.#host.sessionManager.getEntry(pending.entryId);
+			if (
+				entry?.type !== "message" ||
+				entry.message.role !== "assistant" ||
+				sessionMessagePersistenceKey(entry.message) !== pending.persistenceKey
+			)
+				continue;
 			let retryRecovery: AssistantRetryRecovery;
 			if (completion.status === "recovered") {
 				retryRecovery = {
@@ -1100,7 +1250,10 @@ export class TurnRecovery {
 
 		if (this.#acceptTerminalEmptyStopForPrompt && assistantMessage.stopReason === "stop") {
 			this.#acceptTerminalEmptyStopForPrompt = false;
-			this.#discardAcceptedTerminalEmptyStop(assistantMessage);
+			// The accepted empty turn leaves the branch: bash queued during it stays on that
+			// discarded branch instead of leaking into the next turn's context.
+			const discarded = await this.discardAssistantTurn(assistantMessage, { retainBashOnDiscardedBranch: true });
+			if (!discardAllowsContinuation(discarded)) return "terminal";
 			this.#emptyStopRetryCount = 0;
 			return undefined;
 		}
@@ -1130,6 +1283,14 @@ export class TurnRecovery {
 			}
 			assistantMessage.errorMessage = finalError;
 			if (providerEmptyOutput) assistantMessage.errorId = AIError.create();
+			this.#host.retainTerminalFailure({
+				...assistantMessage,
+				stopReason: "error",
+				errorMessage: finalError,
+				// Retained cap only: distinguish it from a provider's transient
+				// EmptyResponse so structured tasks keep their bounded yield ladder.
+				errorId: AIError.create(AIError.Flag.EmptyResponse),
+			});
 			logger.warn(finalError, {
 				attempts,
 				model: assistantMessage.model,
@@ -1149,14 +1310,11 @@ export class TurnRecovery {
 			// provider usage can anchor the next prompt at the full failed-request size
 			// and re-trigger compaction at the same boundary. Remove every capped
 			// empty output; toolUse orphans still need this for Anthropic history.
-			await this.#dropAssistantTurnDurably(assistantMessage);
+			await this.discardAssistantTurn(assistantMessage);
 			return "terminal";
 		}
-		// The reparented leaf must be durably persisted before the retry continues:
-		// the loader rebuilds the active branch from the last physical entry, so an
-		// in-memory-only reparent lets the empty stop resurface on reload or after
-		// a mid-retry process kill.
-		await this.#dropAssistantTurnDurably(assistantMessage);
+		// One confirmed journal operation owns cleanup; there is no second rewind.
+		if (!discardAllowsContinuation(await this.discardAssistantTurn(assistantMessage))) return "terminal";
 		this.#host.agent.appendMessage({
 			role: "developer",
 			content: [{ type: "text", text: this.#emptyStopRetryReminder() }],
@@ -1177,20 +1335,25 @@ export class TurnRecovery {
 		});
 	}
 	async #handleUnexpectedAssistantStop(assistantMessage: AssistantMessage): Promise<boolean> {
-		const mode = cfgFeaturesUnexpectedStopDetection.get(this.#host.settings);
-		if (mode === "none") {
-			return false;
-		}
 		if (!isUnexpectedStopCandidate(assistantMessage)) {
 			this.#unexpectedStopRetryCount = 0;
 			return false;
 		}
 
-		const text = assistantMessage.content
+		const rawText = assistantMessage.content
 			.filter((content): content is TextContent => content.type === "text")
 			.map(content => content.text)
 			.join("\n");
-
+		const text = stripPartialScopeDirectives(rawText);
+		const directiveOnlyStop =
+			assistantMessage.stopReason === "stop" &&
+			!assistantMessage.errorMessage &&
+			hasNonWhitespace(rawText) &&
+			!hasNonWhitespace(text);
+		const mode = cfgFeaturesUnexpectedStopDetection.get(this.#host.settings);
+		if (mode === "none" && !directiveOnlyStop) {
+			return false;
+		}
 		// A thinking-only terminal turn has no visible assistant message, so both
 		// mechanical and smart modes retry it directly, whether or not the provider
 		// exposed its reasoning text. Only a turn with visible text is gated on the
@@ -1244,12 +1407,28 @@ export class TurnRecovery {
 
 		this.#unexpectedStopRetryCount++;
 		if (this.#unexpectedStopRetryCount > UNEXPECTED_STOP_MAX_RETRIES) {
+			const attempts = this.#unexpectedStopRetryCount - 1;
 			logger.warn("Assistant returned unexpected stop after retry cap", {
 				attempts: this.#unexpectedStopRetryCount - 1,
 				model: assistantMessage.model,
 				provider: assistantMessage.provider,
 			});
 			this.#unexpectedStopRetryCount = 0;
+			const finalError = "Assistant returned no final output after unexpected-stop retry cap";
+			assistantMessage.errorMessage = finalError;
+			this.#host.retainTerminalFailure({
+				...assistantMessage,
+				stopReason: "error",
+				errorMessage: finalError,
+				errorId: AIError.create(AIError.Flag.EmptyResponse),
+			});
+			await this.#closeRetrySaga(
+				{ success: false, attempt: this.#retryAttempt > 0 ? this.#retryAttempt : attempts, finalError },
+				{},
+			);
+			// A reasoning-only stop is not a successful answer. Match capped empty
+			// stops: report the terminal failure and remove the non-deliverable turn.
+			await this.discardAssistantTurn(assistantMessage);
 			return false;
 		}
 
@@ -1283,168 +1462,148 @@ export class TurnRecovery {
 		});
 	}
 
-	removeAssistantMessageFromActiveContext(
-		assistantMessage: AssistantMessage,
-		reason = "assistant-context-cleanup",
-	): void {
+	/** Return one matching live position, never the newest of several equal clones. */
+	/** Remove exactly `message` from the live context when it is the trailing turn; history is untouched. */
+	#dropLiveTrailingTurn(message: AssistantMessage): void {
 		const messages = this.#host.agent.state.messages;
-		const lastMessage = messages[messages.length - 1];
-		const lastAssistant: AssistantMessage | undefined = lastMessage?.role === "assistant" ? lastMessage : undefined;
-		if (lastAssistant !== undefined && this.#isSameAssistantMessage(lastAssistant, assistantMessage)) {
-			this.#host.agent.replaceMessages(messages.slice(0, -1));
-			return;
+		const index = this.#activeDiscardIndex(message, assistantDiscardIdentity(message));
+		if (index < 0 || index !== messages.length - 1) return;
+		this.#host.agent.replaceMessages(messages.slice(0, index));
+	}
+
+	#activeDiscardIndex(
+		message: AssistantMessage,
+		identity: string,
+		messages = this.#host.agent.state.messages,
+	): number {
+		const exact = messages.indexOf(message);
+		if (exact >= 0) {
+			return messages.lastIndexOf(message) === exact && assistantDiscardIdentity(message) === identity ? exact : -2;
 		}
-		// A miss means the failed turn is still in active context (or was never
-		// there); log just enough to explain why the identity check failed.
-		logger.debug("agent active context assistant removal missed", {
-			reason,
-			lastRole: lastMessage?.role,
-			candidateTimestamp: assistantMessage.timestamp,
-			lastTimestamp: lastAssistant?.timestamp,
-			candidateStopReason: assistantMessage.stopReason,
-			lastStopReason: lastAssistant?.stopReason,
-		});
-	}
-
-	/**
-	 * Drop a recoverable assistant turn from the persisted session branch once a
-	 * recovery path (context promotion or compaction) is committed. Waits for the
-	 * in-flight `message_end` persistence slot first so the branch entry exists
-	 * before we reparent past it. Active context removal is the caller's
-	 * responsibility — recovery paths clear it eagerly so the retry never
-	 * replays the failed turn, while no-recovery paths leave the persisted entry
-	 * (and the user-visible transcript line) in place.
-	 */
-	async #dropPersistedAssistantTurn(assistantMessage: AssistantMessage): Promise<string | undefined> {
-		await this.#host.waitForSessionMessagePersistence(assistantMessage);
-		return this.discardAssistantTurn(assistantMessage);
-	}
-
-	/**
-	 * Drop the failed turn from active context and the persisted branch, then
-	 * durably persist the reparented leaf so the empty stop cannot resurface on
-	 * reload or after a mid-retry process kill.
-	 */
-	async #dropAssistantTurnDurably(assistantMessage: AssistantMessage): Promise<void> {
-		const droppedEntryId = await this.#dropPersistedAssistantTurn(assistantMessage);
-		if (droppedEntryId) await this.#host.sessionManager.discardEntryDurably(droppedEntryId);
-	}
-
-	/**
-	 * Drop the failed assistant turn from persisted history, run
-	 * {@link #runAutoCompaction} for an `overflow` / `incomplete` recovery, and
-	 * restore the assistant entry if compaction did not actually commit
-	 * anything (no usable model/preparation, hook cancel, compaction error,
-	 * or a no-progress automatic-continuation block before any summary was
-	 * written).
-	 *
-	 * Compaction has to see a clean branch — otherwise its `prepareCompaction`
-	 * pass would keep the failed turn in the kept region and the retry would
-	 * replay it. But a return that was not paired with a fresh compaction
-	 * summary or a successful history rewrite means no recovery is in progress,
-	 * even if queued user input gets drained next. Restoring the failed turn
-	 * before that continuation preserves the visible stop reason and rebuilds the
-	 * active assistant tail that `Agent.continue()` needs to dequeue follow-ups.
-	 */
-	async #runRecoveryCompactionWithRollback(
-		reason: "overflow" | "incomplete",
-		assistantMessage: AssistantMessage,
-		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
-	): Promise<RecoveryCompactionResult> {
-		const compactionEntryBefore = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
-		await this.dropPersistedAssistantTurn(assistantMessage);
-		const result = await this.#host.runAutoCompaction(reason, true, {
-			autoContinue: options.autoContinue,
-			triggerContextTokens: options.triggerContextTokens,
-			phase: "mid_turn",
-			excludeMediaMethods: options.excludeMediaMethods,
-		});
-		const compactionEntryAfter = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
-		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {
-			this.#restoreFailedAssistantTurn(assistantMessage);
-		}
-		return result;
-	}
-
-	#restoreFailedAssistantTurn(assistantMessage: AssistantMessage): void {
-		if (!isEmptyErrorTurn(assistantMessage)) this.#host.sessionManager.appendMessage(assistantMessage);
-		const lastMessage = this.#host.agent.state.messages.at(-1);
-		if (
-			lastMessage?.role === "assistant" &&
-			this.#isSameAssistantMessage(lastMessage as AssistantMessage, assistantMessage)
-		) {
-			return;
-		}
-		this.#host.agent.appendMessage(assistantMessage);
-	}
-
-	#discardAcceptedTerminalEmptyStop(assistantMessage: AssistantMessage): void {
-		const branch = this.#host.sessionManager.getBranchView();
-		const branchIndex = branch.findLastIndex(
-			entry =>
-				entry.type === "message" &&
-				entry.message.role === "assistant" &&
-				this.#isSameAssistantMessage(entry.message, assistantMessage),
-		);
-		const branchEntry = branchIndex >= 0 ? branch[branchIndex] : undefined;
-		// A branch entry's parent is the entry before it on the branch.
-		const parentEntry =
-			branchEntry?.parentId === null || branchEntry?.parentId === undefined ? undefined : branch[branchIndex - 1];
-		const prunePrompt = parentEntry?.type === "custom_message";
-
-		this.removeAssistantMessageFromActiveContext(assistantMessage, "accepted-terminal-empty-stop");
-		if (prunePrompt && this.#host.agent.state.messages.at(-1)?.role === "custom") {
-			this.#host.agent.replaceMessages(this.#host.agent.state.messages.slice(0, -1));
-		}
-
-		if (!branchEntry) return;
-		const targetParentId = prunePrompt ? parentEntry.parentId : branchEntry.parentId;
-		this.#host.withBashBranchTransition(() => {
-			if (targetParentId === null) {
-				this.#host.sessionManager.resetLeaf();
-			} else {
-				this.#host.sessionManager.branch(targetParentId);
+		let found = -1;
+		for (let index = 0; index < messages.length; index++) {
+			const candidate = messages[index]!;
+			if (
+				candidate.role !== "assistant" ||
+				candidate.timestamp !== message.timestamp ||
+				candidate.provider !== message.provider ||
+				candidate.model !== message.model
+			)
+				continue;
+			if (assistantDiscardIdentity(candidate) !== identity) {
+				if (candidate === message) return -2;
+				continue;
 			}
-		});
-		this.#host.sessionManager.appendCustomEntry("accepted-terminal-empty-stop");
+			if (found >= 0) return -2;
+			found = index;
+		}
+		return found;
 	}
 
-	/**
-	 * Drop an assistant turn from BOTH the live agent context and the persisted
-	 * session branch (reparenting the leaf to the turn's parent), so a discarded
-	 * turn does not resurface on reload. Used for empty/reasoning-only stops and
-	 * the Gemini header-runaway interrupt, which must not replay a partial,
-	 * loop-fueling thinking block.
-	 */
-	discardAssistantTurn(assistantMessage: AssistantMessage): string | undefined {
-		this.removeAssistantMessageFromActiveContext(assistantMessage);
-
-		const branch = this.#host.sessionManager.getBranchView();
-		const persistedEntryId = this.#host.persistedAssistantEntryId(assistantMessage);
-		const branchEntry =
-			(persistedEntryId === undefined
-				? undefined
-				: branch.find(
-						entry =>
-							entry.id === persistedEntryId && entry.type === "message" && entry.message.role === "assistant",
-					)) ??
-			branch.findLast(
-				entry =>
-					entry.type === "message" &&
-					entry.message.role === "assistant" &&
-					this.#isSameAssistantMessage(entry.message as AssistantMessage, assistantMessage),
-			);
-		if (!branchEntry) {
-			return undefined;
+	async #discardFailure(
+		message: AssistantMessage,
+		cause: unknown,
+		isCurrent: () => boolean,
+	): Promise<AssistantDiscardResult> {
+		const error = cause instanceof Error ? cause : new Error(String(cause));
+		if (error.name === "AbortError" && !isCurrent()) return { status: "cancelled" };
+		logger.error("Assistant recovery stopped without confirmed cleanup", { error: error.message });
+		if (isCurrent()) {
+			const finalError = `Assistant recovery stopped: ${error.message}. History was retained; automatic continuation is blocked.`;
+			this.#host.retainTerminalFailure({
+				...message,
+				stopReason: "error",
+				errorMessage: finalError,
+				errorId: AIError.create(),
+			});
+			await this.#closeRetrySaga({ success: false, attempt: this.#retryAttempt, finalError }, {});
 		}
-		this.#host.withBashBranchTransition(() => {
-			if (branchEntry.parentId === null) {
-				this.#host.sessionManager.resetLeaf();
+		return { status: "failed", error };
+	}
+
+	async #prepareAssistantDiscard(message: AssistantMessage): Promise<PreparedAssistantDiscard> {
+		const manager = this.#host.sessionManager;
+		const sessionId = manager.getSessionId();
+		const generation = this.#host.promptGeneration();
+		const sequence = this.#host.promptSequence();
+		const isCurrent = () =>
+			!this.#host.isDisposed() &&
+			!this.#host.abortInProgress() &&
+			this.#host.sessionManager === manager &&
+			manager.getSessionId() === sessionId &&
+			this.#host.promptGeneration() === generation &&
+			this.#host.promptSequence() === sequence;
+		if (!isCurrent()) return { status: "cancelled" };
+		const identity = assistantDiscardIdentity(message);
+		try {
+			await this.#host.waitForSessionMessagePersistence(message);
+			await manager.flush();
+			if (!isCurrent()) return { status: "cancelled" };
+			const branch = manager.getBranchView();
+			const suppliedId = this.#host.persistedAssistantEntryId(message);
+			let entryId: string | undefined;
+			if (suppliedId !== undefined) {
+				const entry = branch.find(candidate => candidate.id === suppliedId);
+				if (!entry) return { status: "retained" };
+				if (
+					entry.type !== "message" ||
+					entry.message.role !== "assistant" ||
+					assistantDiscardIdentity(entry.message) !== identity
+				) {
+					throw new Error("Persisted assistant identity no longer matches the recovery target");
+				}
+				entryId = entry.id;
 			} else {
-				this.#host.sessionManager.branch(branchEntry.parentId);
+				for (const entry of branch) {
+					if (
+						entry.type !== "message" ||
+						entry.message.role !== "assistant" ||
+						entry.message.timestamp !== message.timestamp ||
+						assistantDiscardIdentity(entry.message) !== identity
+					)
+						continue;
+					if (entryId !== undefined) throw new Error("Assistant recovery identity is ambiguous");
+					entryId = entry.id;
+				}
 			}
-		});
-		return branchEntry.id;
+			const activeIndex = this.#activeDiscardIndex(message, identity);
+			if (activeIndex === -2) throw new Error("Live assistant recovery identity is ambiguous");
+			if (activeIndex < 0 && entryId !== undefined) {
+				const canonical = manager.buildSessionContext().messages;
+				const index = this.#activeDiscardIndex(message, identity, canonical);
+				if (index === -2) throw new Error("Persisted recovery context is ambiguous");
+				// Another context owner already removed or covered this turn.
+				// Never reconstruct live history merely to make it discardable.
+				return { status: index < 0 ? "absent" : "retained" };
+			}
+			if (activeIndex >= 0 && activeIndex !== this.#host.agent.state.messages.length - 1) {
+				return { status: "retained" };
+			}
+			if (message.content.some(block => block.type === "toolCall")) return { status: "retained" };
+			if (entryId === undefined) {
+				if (activeIndex < 0) return { status: "absent" };
+				if (!isEmptyErrorTurn(message) && !this.isClassifierRefusal(message)) {
+					throw new Error("Assistant recovery target has no confirmed persisted identity");
+				}
+				return { status: "ready", identity, isCurrent };
+			}
+			if (manager.getLeafId() !== entryId) return { status: "retained" };
+			const target: AssistantDiscardTarget = {
+				entryId,
+				identity,
+				isCurrent: () => {
+					const index = this.#activeDiscardIndex(message, identity);
+					return isCurrent() && (index === -1 || index === this.#host.agent.state.messages.length - 1);
+				},
+				canStage: () => {
+					const index = this.#activeDiscardIndex(message, identity);
+					return index === -1 || index === this.#host.agent.state.messages.length - 1;
+				},
+			};
+			return { status: "ready", identity, target, isCurrent };
+		} catch (error) {
+			return this.#discardFailure(message, error, isCurrent);
+		}
 	}
 
 	#isSameAssistantMessage(left: AssistantMessage, right: AssistantMessage): boolean {
@@ -1459,6 +1618,69 @@ export class TurnRecovery {
 		);
 	}
 
+	/** Await persistence and one durable boundary, then remove only the pinned live turn. */
+	async discardAssistantTurn(
+		message: AssistantMessage,
+		options?: { retainBashOnDiscardedBranch?: boolean },
+	): Promise<AssistantDiscardResult> {
+		const prepared = await this.#prepareAssistantDiscard(message);
+		if (prepared.status !== "ready") return prepared;
+		try {
+			const commitLive = () => {
+				const index = this.#activeDiscardIndex(message, prepared.identity);
+				if (index === -2) throw new Error("Live recovery target changed after journal confirmation");
+				if (index >= 0) {
+					this.#host.agent.replaceMessages(
+						this.#host.agent.state.messages.filter((_, offset) => offset !== index),
+					);
+				}
+			};
+			if (prepared.target) {
+				const target = prepared.target;
+				const appendBoundary = () =>
+					this.#host.sessionManager.appendAssistantDiscardBoundary(target, undefined, commitLive);
+				const committed = options?.retainBashOnDiscardedBranch
+					? await this.#host.withAsyncBashBranchTransition(appendBoundary, moved => moved)
+					: await appendBoundary();
+				if (!committed) {
+					return { status: "retained" };
+				}
+			} else {
+				if (!prepared.isCurrent()) return { status: "cancelled" };
+				commitLive();
+			}
+			return { status: prepared.isCurrent() ? (prepared.target ? "discarded" : "absent") : "cancelled" };
+		} catch (error) {
+			return this.#discardFailure(message, error, prepared.isCurrent);
+		}
+	}
+
+	async #runRecoveryCompaction(
+		reason: "overflow" | "incomplete",
+		message: AssistantMessage,
+		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
+	): Promise<RecoveryCompactionResult> {
+		const prepared = await this.#prepareAssistantDiscard(message);
+		if (prepared.status !== "ready") {
+			return { continuationScheduled: false, automaticContinuationBlocked: prepared.status !== "absent" };
+		}
+		try {
+			return await this.#host.runAutoCompaction(reason, true, {
+				autoContinue: options.autoContinue,
+				triggerContextTokens: options.triggerContextTokens,
+				phase: "mid_turn",
+				excludeMediaMethods: options.excludeMediaMethods,
+				recoveryDiscard: prepared.target,
+				recoveryIsCurrent: prepared.isCurrent,
+				recoveryMessage: message,
+			});
+		} catch (error) {
+			if (!(error instanceof AssistantRecoveryCommitError)) throw error;
+			await this.#discardFailure(message, error, prepared.isCurrent);
+			return { continuationScheduled: false, automaticContinuationBlocked: true };
+		}
+	}
+
 	/**
 	 * Classify retry decisions against the active session model. Test stream
 	 * shims and provider adapters can emit generic assistant metadata, but retry
@@ -1466,14 +1688,23 @@ export class TurnRecovery {
 	 */
 	#classifyRetryMessage(message: AssistantMessage): number {
 		const activeModel = this.#host.model();
-		if (!activeModel || message.api === activeModel.api) {
+		if (
+			!activeModel ||
+			(message.api === activeModel.api &&
+				message.provider === activeModel.provider &&
+				message.model === activeModel.id)
+		) {
 			return AIError.classifyMessage(message);
 		}
 
 		const id = AIError.classifyMessage({
 			api: activeModel.api,
+			provider: activeModel.provider,
+			model: activeModel.id,
+			stopDetails: message.stopDetails,
 			errorId: message.errorId,
 			errorMessage: message.errorMessage,
+			errorClassificationMessage: message.errorClassificationMessage,
 			errorStatus: message.errorStatus,
 		});
 		message.errorId = id;
@@ -1534,8 +1765,14 @@ export class TurnRecovery {
 		const generation = this.#host.promptGeneration();
 		const promptSequence = this.#host.promptSequence();
 		const replayUnsafe = this.#hasReplayUnsafeOutput(message);
-		const terminal = (): RequestBodyReadTimeoutRecovery => {
-			if (!replayUnsafe) this.removeAssistantMessageFromActiveContext(message, "request-body-timeout-terminal");
+		const terminal = async (): Promise<RequestBodyReadTimeoutRecovery> => {
+			if (replayUnsafe) return "handled-terminal";
+			const discarded = await this.discardAssistantTurn(message);
+			// An abort cancels the durable discard and leaves the persisted history as it is, but the
+			// failed turn still leaves the live context, as on every other terminal outcome.
+			if (discarded.status === "cancelled" && !this.#host.isDisposed() && this.#host.abortInProgress()) {
+				this.#dropLiveTrailingTurn(message);
+			}
 			return "handled-terminal";
 		};
 		const retrySettings = cfgRetry.get(this.#host.settings);
@@ -1810,6 +2047,7 @@ export class TurnRecovery {
 	#getRetryFallbackResolutionContext(): RetryFallbackResolutionContext {
 		return {
 			chains: this.#getRetryFallbackChains(),
+			fallbackTargetsOnly: this.#host.settings.getRetryFallbackPolicy() !== undefined,
 			getModelRole: role => this.#host.settings.getModelRole(role),
 			modelLookup: this.#host.modelRegistry,
 		};
@@ -2084,6 +2322,7 @@ export class TurnRecovery {
 		this.#usageReserveApproval = undefined;
 		return this.applyRetryFallbackCandidate(fallback.role, fallback.selector, currentSelector, {
 			pinFallback: true,
+			usagePreflight: true,
 			apiKey: fallback.apiKey,
 			signal,
 			reason: describeUsageFallback(health, cfgRetryUsageReservePct.get(this.#host.settings)),
@@ -2118,11 +2357,67 @@ export class TurnRecovery {
 		const stale = () => signal.aborted || !modelsAreEqual(this.#host.model(), currentModel);
 		const ceiling = this.#host.thinkingLevelCeiling();
 		for (const role of this.retryFallbackChainKeys(currentSelector, currentModel)) {
-			for (const candidate of this.findRetryFallbackCandidates(role, currentSelector, currentModel)) {
+			const chainCandidates = this.findRetryFallbackCandidates(role, currentSelector, currentModel);
+			let orderedCandidates = chainCandidates;
+			const expand =
+				(cfgEnabledModels.get(this.#host.settings)?.length ?? 0) > 0 &&
+				cfgRoutingExpandCandidates.get(this.#host.settings);
+			if (cfgRoutingEnabled.get(this.#host.settings) && (chainCandidates.length > 1 || expand)) {
+				try {
+					const routed = await routeModels({
+						role,
+						patterns: [currentSelector, ...chainCandidates.map(candidate => candidate.raw)],
+						settings: this.#host.settings,
+						registry: this.#host.modelRegistry,
+						authStorage: this.#host.modelRegistry.authStorage,
+						sessionId: this.#host.sessionId(),
+						effortCeiling: ceiling,
+						contextFitsModel: candidateModel => this.#host.contextFitsModel(candidateModel),
+						expandCandidates: expand,
+						primaryIneligible: true,
+						signal,
+					});
+					if (stale()) return undefined;
+					if (routed.patterns.length > 0) {
+						const reordered: RetryFallbackSelector[] = [];
+						const seenRaw = new Set<string>();
+						const byRaw = new Map(chainCandidates.map(c => [c.raw, c]));
+						for (const pattern of routed.patterns) {
+							if (pattern === currentSelector) continue;
+							const existing = byRaw.get(pattern);
+							const parsed = existing ?? parseRetryFallbackSelector(pattern, this.#host.modelRegistry);
+							if (!parsed) continue;
+							if (parsed.provider === currentModel.provider && parsed.id === currentModel.id) {
+								continue;
+							}
+							if (seenRaw.has(parsed.raw)) continue;
+							seenRaw.add(parsed.raw);
+							reordered.push(parsed);
+						}
+						for (const candidate of chainCandidates) {
+							if (!seenRaw.has(candidate.raw)) {
+								seenRaw.add(candidate.raw);
+								reordered.push(candidate);
+							}
+						}
+						if (reordered.length > 0) {
+							orderedCandidates = reordered;
+						}
+					}
+				} catch {
+					if (stale()) return undefined;
+				}
+			}
+			for (const candidate of orderedCandidates) {
 				if (this.isRetryFallbackSelectorSuppressed(candidate)) continue;
 				const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
 				if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
+				// Catalog lookup admits inventory a strict AA contract cannot dispatch: a model with no
+				// admitted effort would only fail at the request gate, so it is skipped, never tried.
+				// Failover is omp's own pick: a model the operator admitted by hand does not qualify here.
+				if (getModelPresetExecutionScope(this.#host.settings)?.allowsAutomaticModel(candidateModel) === false)
+					continue;
 				if (cfgOffline.get(this.#host.settings) && candidateModel.provider !== currentModel.provider) continue;
 				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidateModel, ceiling)) continue;
 				// Skip a candidate whose window cannot hold the live context so we
@@ -2216,7 +2511,14 @@ export class TurnRecovery {
 		role: string,
 		selector: RetryFallbackSelector,
 		currentSelector: string,
-		options?: { pinFallback?: boolean; apiKey?: string; signal?: AbortSignal; reason?: string },
+		options?: {
+			pinFallback?: boolean;
+			/** The pin comes from the usage preflight alone, so recovered quota may lift it. */
+			usagePreflight?: boolean;
+			apiKey?: string;
+			signal?: AbortSignal;
+			reason?: string;
+		},
 	): Promise<boolean> {
 		const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 		const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
@@ -2276,6 +2578,7 @@ export class TurnRecovery {
 		this.#host.sessionManager.appendModelChange(candidateSelector, EPHEMERAL_MODEL_CHANGE_ROLE, true);
 		this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
 		this.#host.setThinkingLevel(nextThinkingLevel);
+		const pinnedByUsagePreflight = options?.pinFallback === true && options?.usagePreflight === true;
 		if (!this.#activeRetryFallback) {
 			this.#activeRetryFallback = {
 				role,
@@ -2283,10 +2586,18 @@ export class TurnRecovery {
 				originalThinkingLevel: currentThinkingLevel,
 				lastAppliedFallbackThinkingLevel: nextThinkingLevel,
 				pinned: options?.pinFallback === true,
+				pinnedByUsagePreflight,
 			};
 		} else {
-			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
-			this.#activeRetryFallback.pinned = this.#activeRetryFallback.pinned || options?.pinFallback === true;
+			const active = this.#activeRetryFallback;
+			active.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
+			if (options?.pinFallback === true) {
+				// Recovered quota lifts a pin only while the usage preflight is its sole
+				// author: a refusal pin judges the request, which a quota reset does not change.
+				active.pinnedByUsagePreflight =
+					pinnedByUsagePreflight && (!active.pinned || active.pinnedByUsagePreflight === true);
+				active.pinned = true;
+			}
 		}
 		await this.#host.syncAfterModelChange(previousEditMode, { retryFallback: true });
 		await this.#host.emitSessionEvent({
@@ -2342,6 +2653,13 @@ export class TurnRecovery {
 			!!sourceModel &&
 			sourceModel.provider === latestAssistant.provider &&
 			sourceModel.id === latestAssistant.model;
+		type EligibleFallbackCandidate = {
+			role: string;
+			selector: RetryFallbackSelector;
+			candidate: Model;
+			canRedeemFallbackCredit: boolean;
+		};
+		const eligibleCandidates: EligibleFallbackCandidate[] = [];
 		for (const role of this.retryFallbackChainKeys(currentSelector)) {
 			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
 				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
@@ -2352,6 +2670,8 @@ export class TurnRecovery {
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate) continue;
+				// Same AA admission as the usage walk: an unadmitted chain entry is skipped, never dispatched.
+				if (getModelPresetExecutionScope(this.#host.settings)?.allowsAutomaticModel(candidate) === false) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
 				// A candidate that would leave the request exactly as it is — same
 				// routed model, same effective thinking level — is not a switch, and
@@ -2363,55 +2683,6 @@ export class TurnRecovery {
 				// failure — an unbounded retry loop against a model that cannot work.
 				if (this.#isNoOpRetryFallback(candidate, selector)) continue;
 				if (options?.excludeProvider === candidate.provider) continue;
-				// Redeeming Anthropic fallback credit replays the refused request's frozen
-				// body; the server validates thinking blocks across the boundary itself
-				// using the credit token.
-				const canRedeemFallbackCredit =
-					creditHandle !== undefined &&
-					candidate.api === "anthropic-messages" &&
-					candidate.provider === failedMessage.provider &&
-					creditTargets.includes(candidate.id) &&
-					Date.now() < creditHandle.expiresAt;
-				// Anthropic signatures and redacted blocks are model-bound, while the
-				// latest assistant response must remain byte-identical. While another
-				// attempt on the model that signed them is still allowed, prefer it to a
-				// same-provider model switch, which satisfies neither constraint; a later
-				// cross-provider candidate's message transform can demote the foreign
-				// thinking safely. A refusal, an account-policy denial, a non-retryable
-				// error, a wait past `retry.maxDelayMs` or a spent budget makes no such
-				// attempt, and, when `retry.rateLimitWalksChain` is on, a rate limit on
-				// the signer makes only a futile one, so the chain moves to the
-				// candidate.
-				// A classifier refusal is one of those: the source model declines the same
-				// request again, and Anthropic's documented retry for a refusal resends
-				// the history unchanged on another Claude model, which drops the thinking
-				// blocks it cannot read (preserved thinking, "Switching models
-				// mid-conversation").
-				// While the refusal's fallback credit can still be redeemed, only its
-				// targets pass, so an earlier non-target entry cannot forfeit the credit.
-				// An Anthropic-compatible proxy that will not verify a sibling model's
-				// signature is covered by the transport, not by skipping the hop: the
-				// `Invalid signature in thinking block` 400 escalates to a retry that
-				// replays no thinking and succeeds, and the session stops replaying it
-				// afterwards.
-				const creditLive =
-					creditHandle !== undefined && creditTargets.length > 0 && Date.now() < creditHandle.expiresAt;
-				const refusalKeepsCredit = options?.refusalWalk === true && creditLive;
-				if (
-					(signerRetryRemains || refusalKeepsCredit) &&
-					!canRedeemFallbackCredit &&
-					candidate.api === "anthropic-messages" &&
-					latestAssistant?.api === "anthropic-messages" &&
-					latestAssistant.provider === candidate.provider &&
-					latestAssistant.model !== candidate.id &&
-					latestAssistant.content.some(
-						block =>
-							(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
-							block.type === "redactedThinking",
-					)
-				) {
-					continue;
-				}
 				// A candidate whose effort floor exceeds the per-spawn ceiling would be
 				// clamped UP past the cap by its model floor — skip it entirely.
 				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidate, ceiling)) continue;
@@ -2421,48 +2692,98 @@ export class TurnRecovery {
 				if (!this.#host.contextFitsModel(candidate, options?.preserveFailedTurn ? undefined : failedMessage)) {
 					continue;
 				}
-				// A session restricted to an OAuth account pool throws for a provider
-				// none of its pooled accounts can serve; that candidate is unavailable,
-				// exactly like one without a credential.
-				let apiKey: string | undefined;
-				try {
-					apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
-				} catch (error) {
-					if (!(error instanceof AIError.MissingApiKeyError)) throw error;
-				}
-				if (!apiKey) continue;
-				const previousEditMode = this.#host.resolveActiveEditMode();
-				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
-				const previousTools = [...this.#host.agent.state.tools];
-				const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
-					...options,
-					reason: `Request failed: ${failedMessage.errorMessage ?? "provider returned an error without details"}`,
-				});
-				// Redemption replays the refused request's frozen `system` and `tools`. If the
-				// swap rebuilt either, the fallback model would be prompted with, and call tools
-				// through, a surface the agent no longer runs: send a fresh request instead.
-				const { systemPrompt, tools } = this.#host.agent.state;
-				const requestSurfaceUnchanged =
-					this.#host.resolveActiveEditMode() === previousEditMode &&
-					Bun.deepEquals(systemPrompt, previousSystemPrompt) &&
-					tools.length === previousTools.length &&
-					tools.every((tool, index) => tool === previousTools[index]);
-				if (
-					applied &&
-					options?.pinFallback === true &&
+				// Redeeming Anthropic fallback credit replays the refused request's frozen
+				// body; the server validates thinking blocks across the boundary itself
+				// using the credit token.
+				const canRedeemFallbackCredit =
 					creditHandle !== undefined &&
-					canRedeemFallbackCredit &&
-					requestSurfaceUnchanged
-				) {
-					this.#activeFallbackCreditRedemption = {
-						targetSelector: `${candidate.provider}/${candidate.id}`,
-						handle: creditHandle,
-					};
-				}
-				return applied;
+					candidate.api === "anthropic-messages" &&
+					candidate.provider === failedMessage.provider &&
+					creditTargets.includes(candidate.id) &&
+					Date.now() < creditHandle.expiresAt;
+				eligibleCandidates.push({ role, selector, candidate, canRedeemFallbackCredit });
 			}
 		}
 
+		const hasSignedAnthropicThinking =
+			latestAssistant?.api === "anthropic-messages" &&
+			latestAssistant.content.some(
+				block =>
+					(block.type === "thinking" && Boolean(block.thinkingSignature?.trim())) ||
+					block.type === "redactedThinking",
+			);
+		const orderedCandidates: EligibleFallbackCandidate[] = [];
+		const deferredBehindCreditTarget: EligibleFallbackCandidate[] = [];
+		for (let index = 0; index < eligibleCandidates.length; index++) {
+			const entry = eligibleCandidates[index]!;
+			const { candidate, canRedeemFallbackCredit } = entry;
+			const isDifferentSameProviderAnthropic =
+				!canRedeemFallbackCredit &&
+				hasSignedAnthropicThinking &&
+				candidate.api === "anthropic-messages" &&
+				latestAssistant?.provider === candidate.provider &&
+				latestAssistant.model !== candidate.id;
+			if (isDifferentSameProviderAnthropic) {
+				// While another attempt on the model that signed the thinking is still
+				// allowed, prefer that retry to a same-provider model switch.
+				if (signerRetryRemains) continue;
+				// On a refusal walk, defer a non-target sibling (e.g. Opus 5.5 for Fable)
+				// only when a later candidate in this chain can actually redeem the credit
+				// (e.g. Opus 4.8 / Opus 5); otherwise walk straight to it without dropping
+				// the chain on the floor when no credit target is configured.
+				if (
+					options?.refusalWalk === true &&
+					eligibleCandidates.slice(index + 1).some(later => later.canRedeemFallbackCredit)
+				) {
+					deferredBehindCreditTarget.push(entry);
+					continue;
+				}
+			}
+			orderedCandidates.push(entry);
+		}
+		orderedCandidates.push(...deferredBehindCreditTarget);
+
+		for (const { role, selector, candidate, canRedeemFallbackCredit } of orderedCandidates) {
+			// A session restricted to an OAuth account pool throws for a provider
+			// none of its pooled accounts can serve; that candidate is unavailable,
+			// exactly like one without a credential.
+			let apiKey: string | undefined;
+			try {
+				apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
+			} catch (error) {
+				if (!(error instanceof AIError.MissingApiKeyError)) throw error;
+			}
+			if (!apiKey) continue;
+			const previousEditMode = this.#host.resolveActiveEditMode();
+			const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
+			const previousTools = [...this.#host.agent.state.tools];
+			const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
+				...options,
+				reason: `Request failed: ${failedMessage.errorMessage ?? "provider returned an error without details"}`,
+			});
+			// Redemption replays the refused request's frozen `system` and `tools`. If the
+			// swap rebuilt either, the fallback model would be prompted with, and call tools
+			// through, a surface the agent no longer runs: send a fresh request instead.
+			const { systemPrompt, tools } = this.#host.agent.state;
+			const requestSurfaceUnchanged =
+				this.#host.resolveActiveEditMode() === previousEditMode &&
+				Bun.deepEquals(systemPrompt, previousSystemPrompt) &&
+				tools.length === previousTools.length &&
+				tools.every((tool, index) => tool === previousTools[index]);
+			if (
+				applied &&
+				options?.pinFallback === true &&
+				creditHandle !== undefined &&
+				canRedeemFallbackCredit &&
+				requestSurfaceUnchanged
+			) {
+				this.#activeFallbackCreditRedemption = {
+					targetSelector: `${candidate.provider}/${candidate.id}`,
+					handle: creditHandle,
+				};
+			}
+			return applied;
+		}
 		return false;
 	}
 
@@ -2492,6 +2813,7 @@ export class TurnRecovery {
 		// failure — switching to the base model would just re-trigger it.
 		if (this.isClassifierRefusal(message)) return false;
 		const id = this.#classifyRetryMessage(message);
+		if (!AIError.is(id, AIError.Flag.AccountPolicy) && AIError.is(id, AIError.Flag.ContentBlocked)) return false;
 		if (AIError.isContextOverflow(message, model.contextWindow ?? 0)) return false;
 		if (AIError.is(id, AIError.Flag.UsageLimit)) return false;
 		if (AIError.is(id, AIError.Flag.AuthFailed)) return false;
@@ -2530,7 +2852,13 @@ export class TurnRecovery {
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return false;
 		if (this.isClassifierRefusal(message)) return false;
 		const id = this.#classifyRetryMessage(message);
-		if (AIError.is(id, AIError.Flag.Abort) || AIError.is(id, AIError.Flag.UserInterrupt)) return false;
+		if (
+			AIError.is(id, AIError.Flag.Abort) ||
+			AIError.is(id, AIError.Flag.UserInterrupt) ||
+			(!AIError.is(id, AIError.Flag.AccountPolicy) && AIError.is(id, AIError.Flag.ContentBlocked))
+		) {
+			return false;
+		}
 		if (!retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit))) return false;
 		// Text-ambiguous overflows waive the veto; usage-backed do not — see AIError.isTextAmbiguousContextOverflow (#9235).
 		const contextWindow = model.contextWindow ?? 0;
@@ -2601,15 +2929,19 @@ export class TurnRecovery {
 	}
 
 	async #maybeRestoreRetryFallbackPrimary(): Promise<boolean> {
-		if (!this.#activeRetryFallback) return false;
-		if (this.#activeRetryFallback.pinned) return false;
+		const fallback = this.#activeRetryFallback;
+		if (!fallback) return false;
+		// A pin the usage preflight alone set records quota, not a verdict on the
+		// primary: it lifts once a fresh probe reports the primary healthy again.
+		const usagePinned = fallback.pinned && fallback.pinnedByUsagePreflight === true;
+		if (fallback.pinned && !(usagePinned && cfgRetryUsageAwareFallback.get(this.#host.settings))) return false;
 		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
 
 		const {
 			originalSelector: originalSelectorRaw,
 			originalThinkingLevel,
 			lastAppliedFallbackThinkingLevel,
-		} = this.#activeRetryFallback;
+		} = fallback;
 		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#host.modelRegistry);
 		if (!originalSelector) {
 			// Defensive: the stored selector is always produced by
@@ -2640,6 +2972,7 @@ export class TurnRecovery {
 		const primaryModel =
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		if (!primaryModel) return false;
+		if (usagePinned && !(await this.#usagePinnedPrimaryRecovered(primaryModel, fallback))) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId());
 		if (!apiKey) return false;
@@ -2662,6 +2995,32 @@ export class TurnRecovery {
 		// while on the fallback rendered the fallback's policy, which the primary must not keep.
 		await this.#host.syncAfterModelChange(previousEditMode);
 		return true;
+	}
+
+	/**
+	 * Whether the primary a usage-preflight pin left has quota again. Anything
+	 * short of a healthy report (reserve, depleted, unknown, a failed probe)
+	 * keeps the fallback: the pin exists to stop spending that quota.
+	 */
+	async #usagePinnedPrimaryRecovered(primaryModel: Model, fallback: ActiveRetryFallbackState): Promise<boolean> {
+		let health: ModelUsageHealth;
+		try {
+			health = await this.#host.modelRegistry.authStorage.health.model(primaryModel.provider, {
+				modelId: primaryModel.id,
+				sessionId: this.#host.sessionId(),
+				baseUrl: primaryModel.baseUrl,
+				reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
+			});
+		} catch (error) {
+			logger.debug("Usage-pinned fallback restore probe failed; keeping the fallback", {
+				provider: primaryModel.provider,
+				model: primaryModel.id,
+				error: String(error),
+			});
+			return false;
+		}
+		// The probe awaited: a model change or another hop may have replaced the chain.
+		return health.state === "healthy" && this.#activeRetryFallback === fallback;
 	}
 
 	#parseRetryAfterMsFromError(errorMessage: string): number | undefined {
@@ -2715,6 +3074,7 @@ export class TurnRecovery {
 		const generation = this.#host.promptGeneration();
 		if (this.#retryAttempt === 0) this.#genericAbortStreak = 0;
 		this.#retryAttempt++;
+		if (this.#retryAttempt === 1) this.#usageLimitedCredentials.clear();
 		this.#genericAbortStreak =
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)
 				? this.#genericAbortStreak + 1
@@ -2727,6 +3087,7 @@ export class TurnRecovery {
 			this.#retryPromise = promise;
 			this.#retryResolve = resolve;
 		}
+		const retryOwner = this.#pendingRetryErrors;
 
 		// All attempts on the current model are spent. Don't fail yet: the
 		// fallback chain below gets one last consult. Credential rotation can
@@ -2809,7 +3170,20 @@ export class TurnRecovery {
 		// hits its quota. Past the budget only a confirmed reset may continue: a
 		// rotation that keeps claiming a usable sibling would otherwise retry forever.
 		if (!staleOpenAIResponsesReplayError && recordedUsageLimitOutcome) {
-			const rotated = recordedUsageLimitOutcome.switchedCredential && !retryBudgetExhausted;
+			// `switchedCredential` says a sibling looked free, not that the retry
+			// used it. A usage limit again on the same account for the same model
+			// in this saga proves the claimed switch never happened: retrying it
+			// once more only re-hits the same quota, so fall through to the
+			// wait/fallback decision. Another model on that account can sit under a
+			// different quota, so its failure proves nothing about this switch.
+			const failedCredential =
+				message.credentialId === undefined
+					? undefined
+					: `${message.provider}\0${message.model}\0${message.credentialId}`;
+			const repeatedCredential =
+				failedCredential !== undefined && this.#usageLimitedCredentials.has(failedCredential);
+			if (failedCredential !== undefined) this.#usageLimitedCredentials.add(failedCredential);
+			const rotated = recordedUsageLimitOutcome.switchedCredential && !retryBudgetExhausted && !repeatedCredential;
 			let restored = false;
 			if (!rotated) {
 				const resetAbortController = new AbortController();
@@ -2840,7 +3214,7 @@ export class TurnRecovery {
 				} catch (error) {
 					if (!resetAbortController.signal.aborted) throw error;
 					if (this.#retryAbortController !== resetAbortController) return false;
-					return this.#endCancelledRetry();
+					return this.#endCancelledRetry(retryOwner);
 				} finally {
 					if (this.#retryAbortController === resetAbortController) this.#retryAbortController = undefined;
 				}
@@ -2945,6 +3319,7 @@ export class TurnRecovery {
 					await this.#host.modelRegistry.authStorage.limits.rotate(currentModel.provider, this.#host.sessionId(), {
 						error: errorMessage,
 						modelId: currentModel.id,
+						accountIds: this.#host.modelRegistry.getModelAccountIds(currentModel.provider, currentModel.id),
 						signal: rotateAbortController.signal,
 						waitForSibling: rotationsRemaining > 0,
 					})
@@ -2955,7 +3330,7 @@ export class TurnRecovery {
 			} catch (error) {
 				if (!rotateAbortController.signal.aborted) throw error;
 				if (this.#retryAbortController !== rotateAbortController) return false;
-				return this.#endCancelledRetry();
+				return this.#endCancelledRetry(retryOwner);
 			} finally {
 				if (this.#retryAbortController === rotateAbortController) this.#retryAbortController = undefined;
 			}
@@ -2983,10 +3358,13 @@ export class TurnRecovery {
 						recordedUsageLimitOutcome?.retryAfterMs ?? parsedRetryAfterMs ?? Infinity,
 						siblingAvailabilityWaitMs,
 					));
+		// `retry.maxDelayMs <= 0` turns the cap off, as in the fail-fast check
+		// below: any sibling wait fits while a retry is left. Once the budget is
+		// spent, the fallback chain keeps its last-resort consult.
 		const waitForSiblingCredential =
 			siblingAvailabilityWaitMs !== undefined &&
 			effectiveUsageLimitWaitMs !== undefined &&
-			effectiveUsageLimitWaitMs <= retrySettings.maxDelayMs;
+			(retrySettings.maxDelayMs > 0 ? effectiveUsageLimitWaitMs <= retrySettings.maxDelayMs : !retryBudgetExhausted);
 		const longUsageLimitFallback =
 			currentModel !== undefined &&
 			resolveModelPolicy(currentModel).catalog.longUsageLimitFallback === true &&
@@ -3048,6 +3426,9 @@ export class TurnRecovery {
 			// chains say.
 			const refusalWalkKey = this.#refusalWalkKey(currentSelector);
 			const refusalWalkRepeats = classifierRefusal && this.#refusalWalkTried.has(refusalWalkKey);
+			// Classifier and output-filter refusals walk `fallbackChains` at most once per
+			// model per turn; strict AA policies still enforce exact model+effort admission
+			// on every candidate via `allowsModel(candidate)` inside `#tryRetryModelFallback`.
 			if (
 				allowModelFallback &&
 				retrySettings.modelFallback &&
@@ -3209,14 +3590,37 @@ export class TurnRecovery {
 			errorId: message.errorId,
 		});
 		if (this.#host.abortInProgress() || this.#host.promptGeneration() !== generation) {
-			return this.#endCancelledRetry();
+			return this.#endCancelledRetry(retryOwner);
 		}
 
 		// Resolved stream-stall tools and proven-unexecuted malformed/refused
 		// calls keep their assistant/result pair. Continuation then sees explicit
 		// synthetic results and cannot repeat a side effect.
 		if (!preserveFailedTurn) {
-			this.removeAssistantMessageFromActiveContext(message, "auto-retry");
+			const discarded = await this.discardAssistantTurn(message);
+			if (!discardAllowsContinuation(discarded)) return false;
+			if (this.#host.isDisposed() || this.#host.abortInProgress() || this.#host.promptGeneration() !== generation)
+				return this.#endCancelledRetry(retryOwner);
+			const tail = this.#host.agent.state.messages.at(-1);
+			// Model/thinking controls written by a configured fallback protect
+			// the failed record from removal. Give that exact non-actionable
+			// tail a continuation input without discarding the controls.
+			if (
+				discarded.status === "retained" &&
+				tail?.role === "assistant" &&
+				assistantDiscardIdentity(tail) === assistantDiscardIdentity(message) &&
+				!tail.content.some(block => block.type === "toolCall")
+			) {
+				const continuation: AgentMessage = {
+					role: "developer",
+					content: [{ type: "text", text: retryContinueTemplate }],
+					attribution: "agent",
+					timestamp: Date.now(),
+				};
+				// Register before append: a synchronous observer may abort here.
+				(this.#retryContinuationMessages ??= new Set()).add(continuation);
+				this.#host.agent.appendMessage(continuation);
+			}
 		}
 
 		// A thinking/response loop retried into identical context loops again. Inject a
@@ -3240,24 +3644,14 @@ export class TurnRecovery {
 				return false;
 			}
 			// Aborted during sleep - emit end event so UI can clean up
-			return this.#endCancelledRetry();
+			return this.#endCancelledRetry(retryOwner);
 		}
 		if (this.#retryAbortController === retryAbortController) {
 			this.#retryAbortController = undefined;
 		}
 
-		// The identity-keyed removal above can miss when a context rebuild
-		// recreated the failed turn's message object between settle and retry
-		// (fresh identity, same failed tail — issue #5382). Agent.continue()
-		// rejects any assistant tail, so a missed removal fails the scheduled
-		// retry locally before a provider request is ever made. Re-check the
-		// tail after the backoff (covering rebuilds during the sleep too) and
-		// strip a still-failed assistant tail by position. Never when preserving
-		// the failed turn — the kept turn ends in synthetic tool results that
-		// continue() accepts — and never once a newer prompt owns the session.
-		if (!preserveFailedTurn && this.#host.promptGeneration() === generation) {
-			this.#stripFailedAssistantTail();
-		}
+		// Never remove a different tail after backoff. New input/lifecycle owns it.
+		if (this.#host.isDisposed() || this.#host.promptGeneration() !== generation) return false;
 
 		// Retry via continue() outside the agent_end event callback chain. A
 		// continuation that still fails locally must close the retry saga —
@@ -3267,9 +3661,9 @@ export class TurnRecovery {
 			source: "automatic-retry",
 			delayMs: 1,
 			generation,
-			shouldContinue: () => this.#retryAttempt > 0,
+			shouldContinue: () => this.#pendingRetryErrors === retryOwner && this.#retryAttempt > 0,
 			onError: error =>
-				void this.#failRetryAfterLocalContinueError(message, error).catch(failure =>
+				void this.#failRetryAfterLocalContinueError(message, error, retryOwner).catch(failure =>
 					logger.error("Closing a retry saga after a failed local continuation threw", {
 						error: failure instanceof Error ? failure.message : String(failure),
 					}),
@@ -3280,39 +3674,11 @@ export class TurnRecovery {
 	}
 
 	/** Closes a retry saga whose credential wait or backoff sleep was aborted. */
-	async #endCancelledRetry(): Promise<false> {
-		const attempt = this.#retryAttempt;
-		this.#retryAttempt = 0;
+	async #endCancelledRetry(owner: PendingRetryError[]): Promise<false> {
+		if (this.#pendingRetryErrors !== owner) return false;
 		this.#retryAbortController = undefined;
-		await this.#host.emitSessionEvent({
-			type: "auto_retry_end",
-			success: false,
-			attempt,
-			finalError: "Retry cancelled",
-		});
-		this.#clearPendingRetryErrors();
-		this.resolveRetry();
+		await this.#closeRetrySaga({ success: false, attempt: this.#retryAttempt, finalError: "Retry cancelled" }, {});
 		return false;
-	}
-
-	/**
-	 * Positional backstop for {@link removeAssistantMessageFromActiveContext}:
-	 * when the identity check missed, the failed assistant turn is still the
-	 * active tail and the scheduled continue() would reject it. An
-	 * error/aborted-stopped assistant tail is never legal continuation input
-	 * and no recovery path wants it replayed on the wire, so drop it by
-	 * position; any healthy tail is left untouched.
-	 */
-	#stripFailedAssistantTail(): void {
-		const messages = this.#host.agent.state.messages;
-		const tail = messages[messages.length - 1];
-		if (tail?.role !== "assistant") return;
-		if (tail.stopReason !== "error" && tail.stopReason !== "aborted") return;
-		logger.debug("agent active context failed assistant tail stripped positionally", {
-			stopReason: tail.stopReason,
-			timestamp: tail.timestamp,
-		});
-		this.#host.agent.replaceMessages(messages.slice(0, -1));
 	}
 
 	/**
@@ -3321,8 +3687,12 @@ export class TurnRecovery {
 	 * closing `auto_retry_end` so subscribers stop showing retry progress, and
 	 * resolve the retry promise so the in-flight prompt() unwinds (issue #5382).
 	 */
-	async #failRetryAfterLocalContinueError(message: AssistantMessage, error: unknown): Promise<void> {
-		if (this.#retryAttempt === 0) return;
+	async #failRetryAfterLocalContinueError(
+		message: AssistantMessage,
+		error: unknown,
+		owner: PendingRetryError[],
+	): Promise<void> {
+		if (this.#pendingRetryErrors !== owner || this.#retryAttempt === 0) return;
 		const attempt = this.#retryAttempt;
 		this.#retryAttempt = 0;
 		const localError = error instanceof Error ? error.message : String(error);
@@ -3499,7 +3869,8 @@ export class TurnRecovery {
 	 * results (and the aborted boundary) instead of the whole turn, leaving the
 	 * tool-calling assistant as the tail — the continuation then re-executes
 	 * the same tool calls directly rather than paying a model call to re-issue
-	 * them.
+	 * them. A batch a process exit cut off is replayed only when every call in
+	 * it is read-only (see `#replayableToolBatchStart`).
 	 *
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
@@ -3509,7 +3880,7 @@ export class TurnRecovery {
 		const messages = this.#host.agent.state.messages;
 		const activeTurnEnd = prunedTerminalFailure ? undefined : retryableAssistantTurnEnd(messages);
 		if (activeTurnEnd !== undefined) {
-			const replayStart = toolReplayStart(messages);
+			const replayStart = this.#replayableToolBatchStart(messages);
 			if (replayStart !== undefined) {
 				await this.#stripForToolReplay(messages, replayStart);
 			} else {
@@ -3529,7 +3900,7 @@ export class TurnRecovery {
 			if (retryableAssistantTurnEnd(transcriptMessages) === undefined) return false;
 			// The boundary is already gone from active context; when the intact
 			// failed batch is still the tail, replay the tools directly.
-			const replayStart = toolReplayStart(messages);
+			const replayStart = this.#replayableToolBatchStart(messages);
 			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart);
 		}
 
@@ -3563,6 +3934,56 @@ export class TurnRecovery {
 		return prompt;
 	}
 	/**
+	 * {@link toolReplayStart}, narrowed for a batch a process exit cut off. A call
+	 * that was still running when its process exited may have finished, so such a
+	 * batch runs again only when every call in it is read-only (`read` tier, like
+	 * `wait` and `ask`). Otherwise it keeps its results and the continuation is a
+	 * model call that sees them. A live interrupt (Esc) records no exit, so its
+	 * batch replays as before.
+	 */
+	#replayableToolBatchStart(messages: readonly AgentMessage[]): number | undefined {
+		const start = toolReplayStart(messages);
+		if (start === undefined) return undefined;
+		const anchor = messages[start - 1] as AssistantMessage;
+		if (!this.#toolBatchCutOffByExit(messages, start, anchor)) return start;
+		return allToolCallsReadOnly(anchor, this.#host.agent.state.tools) ? start : undefined;
+	}
+	/**
+	 * Whether a process exit cut off the tool batch of `anchor` whose results start
+	 * at `start`: a result is the "outcome unknown" record exit recovery writes after a
+	 * recorded exit or the one `--restore` assumes (a fork writes one too), or a
+	 * `session_exit` was recorded before one of the results.
+	 */
+	#toolBatchCutOffByExit(messages: readonly AgentMessage[], start: number, anchor: AssistantMessage): boolean {
+		for (let index = start; index < messages.length && messages[index]!.role === "toolResult"; index++) {
+			if (isOutcomeUnknownToolResult(messages[index]!)) return true;
+		}
+		const anchorEntry = this.#persistedEntryOf(anchor);
+		return (
+			anchorEntry !== undefined &&
+			processExitCutOffToolCalls(this.#host.sessionManager.getBranchView(), anchorEntry.id)
+		);
+	}
+	/** The active branch's entry for `assistant`, by its persisted entry id or by content. */
+	#persistedEntryOf(assistant: AssistantMessage): SessionEntry | undefined {
+		const branch = this.#host.sessionManager.getBranchView();
+		const persistedEntryId = this.#host.persistedAssistantEntryId(assistant);
+		return (
+			(persistedEntryId === undefined
+				? undefined
+				: branch.find(
+						entry =>
+							entry.id === persistedEntryId && entry.type === "message" && entry.message.role === "assistant",
+					)) ??
+			branch.findLast(
+				entry =>
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					this.#isSameAssistantMessage(entry.message as AssistantMessage, assistant),
+			)
+		);
+	}
+	/**
 	 * Strip the failed tool batch (and any aborted boundary) for a tool replay:
 	 * reparent the persisted leaf onto the anchor assistant entry — so the
 	 * dropped results cannot resurface on reload or pair duplicate toolCallIds
@@ -3580,22 +4001,7 @@ export class TurnRecovery {
 				});
 			}
 		}
-		const anchor = messages[replayStart - 1] as AssistantMessage;
-		const branch = this.#host.sessionManager.getBranchView();
-		const persistedEntryId = this.#host.persistedAssistantEntryId(anchor);
-		const anchorEntry =
-			(persistedEntryId === undefined
-				? undefined
-				: branch.find(
-						entry =>
-							entry.id === persistedEntryId && entry.type === "message" && entry.message.role === "assistant",
-					)) ??
-			branch.findLast(
-				entry =>
-					entry.type === "message" &&
-					entry.message.role === "assistant" &&
-					this.#isSameAssistantMessage(entry.message as AssistantMessage, anchor),
-			);
+		const anchorEntry = this.#persistedEntryOf(messages[replayStart - 1] as AssistantMessage);
 		if (anchorEntry) {
 			this.#host.withBashBranchTransition(() => {
 				this.#host.sessionManager.branch(anchorEntry.id);

@@ -11,7 +11,7 @@ import {
 import { formatQuery, GOOGLE_QUERY_SYNTAX, parseSearchQuery } from "../query";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
-import { SearchProvider } from "./base";
+import { assertHostedSearchPreset, SearchProvider } from "./base";
 import { withHardTimeout } from "./utils";
 
 const DEFAULT_NUM_RESULTS = 10;
@@ -216,6 +216,7 @@ function readResponse(payload: unknown, modelId: string, resultLimit: number): S
 
 /** Execute API-billed web search through the selected OpenAI Responses model. */
 export async function searchOpenAIResponses(params: SearchParams): Promise<SearchResponse> {
+	assertHostedSearchPreset(params);
 	if (params.modelRegistry.authStorage.keys.source(params.model.provider)?.kind === "oauth") {
 		throw new SearchProviderError(
 			"openai",

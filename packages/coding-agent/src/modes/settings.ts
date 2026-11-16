@@ -590,7 +590,7 @@ export const cfgTuiSpinnerInterval = register({
 		group: "Display",
 		label: "Spinner Interval (ms)",
 		description:
-			"Milliseconds between frames of every spinner, the terminal title included; 0 shows static glyphs. Unset follows Motion",
+			"Milliseconds between frames of every spinner; 0 shows static glyphs. The terminal title follows it but ticks at most once per second. Unset follows Motion",
 		options: [
 			{ value: "0", label: "Static", description: "No animation" },
 			{ value: "80", label: "80 ms", description: "12.5 frames/s" },
@@ -917,6 +917,33 @@ export const cfgSteeringMode = register({
 	},
 });
 
+export const cfgSteeringCoalesceUser = register({
+	id: "steering.coalesceUser",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Coalesce User Steers",
+		description:
+			"In one-at-a-time mode, deliver consecutive queued user steers together in one turn instead of one model call each",
+	},
+});
+
+export const cfgSteeringRestartPendingRequest = register({
+	id: "steering.restartPendingRequest",
+	type: "enum",
+	values: ["off", "pre-output"] as const,
+	default: "off",
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Restart Pending Request on Steer",
+		description:
+			"pre-output: cancel and re-send a model request that has produced no output yet when you steer (the cancelled request may still be billed)",
+	},
+});
+
 export const cfgFollowUpMode = register({
 	id: "followUpMode",
 	type: "enum",
@@ -1194,6 +1221,41 @@ export const cfgComposerPredictionAlternatives = register({
 			return `Ask for up to four distinct predictions instead of one, most likely first. The ghost text shows the first one your draft matches; after inserting one, press ${formatKeyHint("tab")} again to pick another. The same single request returns a few more output tokens`;
 		},
 		condition: "composerPredictionsEnabled",
+	},
+});
+
+export const cfgComposerPredictionsOnResume = register({
+	id: "composer.predictionsOnResume",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Predict on Resume",
+		description:
+			"Also predict when you open a conversation whose last turn finished without a prediction: resuming at startup or with /resume, or returning from a subagent. That request may miss the prompt cache, but it warms the cache for your next message",
+		condition: "composerPredictionsEnabled",
+	},
+});
+
+export const cfgComposerPredictionTimeoutSeconds = register({
+	id: "composer.predictionTimeoutSeconds",
+	type: "number",
+	default: 15,
+	ui: {
+		tab: "interaction",
+		group: "Input",
+		label: "Prediction Timeout",
+		description:
+			"Seconds to wait for a prediction before dropping it. Long conversations, slow models, and predictions on resume may need more",
+		condition: "composerPredictionsEnabled",
+		options: [
+			{ value: "10", label: "10 seconds" },
+			{ value: "15", label: "15 seconds" },
+			{ value: "30", label: "30 seconds" },
+			{ value: "45", label: "45 seconds" },
+			{ value: "60", label: "1 minute" },
+		],
 	},
 });
 

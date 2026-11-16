@@ -26,7 +26,9 @@ import { LspTool } from "../lsp";
 import type { MCPManagerApi, MCPToolScope } from "../mcp";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import type { MnemopiSessionState } from "../mnemopi/state";
+import { cfgOperatorGuardMode, type OperatorGuardRuntime, OperatorGuardTool } from "../operator-guard";
 import type { PlanModeState } from "../plan-mode/state";
+import type { MultitaskModeState } from "../multitask-mode/state";
 import type { CallContext, SpotlightSession } from "../spotlight/types";
 import type { AgentLifecycleApi } from "../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../registry/agent-registry";
@@ -63,6 +65,7 @@ import { GrepTool } from "./grep";
 import { IdaTool } from "./ida";
 import { isIrcEnabled } from "../irc/messaging";
 import { FindTool, isFindEnabled } from "./jfind";
+import { CouncilTool } from "../council/tool";
 import { LearnTool } from "./learn";
 import { ManageSkillTool } from "./manage-skill";
 import { MemoryEditTool } from "./memory-edit";
@@ -367,7 +370,12 @@ export interface ToolSession {
 	 * cost ledger (`appendModelUsage`) without changing advisor-local IDs.
 	 */
 	sessionManager?: Pick<SessionManager, "appendCustomEntry" | "ensureOnDisk" | "flush" | "getBranch" | "getEntries"> &
-		Partial<Pick<SessionManager, "getSessionId" | "getLeafId" | "appendModelUsage" | "getArtifactContent">>;
+		Partial<
+			Pick<
+				SessionManager,
+				"getSessionId" | "getLeafId" | "appendModelUsage" | "getArtifactContent" | "allocateArtifactPath"
+			>
+		>;
 	/** Get eval kernel owner ID for session-scoped retained-kernel cleanup. */
 	getEvalKernelOwnerId?: () => string | null;
 	/** Current enabled eval prelude definitions. */
@@ -388,6 +396,8 @@ export interface ToolSession {
 	getHindsightSessionState?: () => HindsightSessionState | undefined;
 	/** Get Mnemopi runtime state for this agent session. */
 	getMnemopiSessionState?: () => MnemopiSessionState | undefined;
+	/** Retry backend startup through the real session lifecycle after a failed start. */
+	ensureMnemopiSessionState?: () => Promise<MnemopiSessionState | undefined>;
 	/** Agent identity used for IRC routing. Returns the registry id (e.g. "Main", "AuthLoader"). */
 	getAgentId?: () => string | null;
 	/** Parent cache identity for sibling sharing; the child stores it independently of its initial model, and each request consumes it only when its own model opts in. */
@@ -486,12 +496,16 @@ export interface ToolSession {
 	settings: Settings;
 	/** Plan mode state (if active) */
 	getPlanModeState?: () => PlanModeState | undefined;
+	/** Multitask mode state (if active) */
+	getMultitaskModeState?: () => MultitaskModeState | undefined;
 	/** Path of the session's active plan reference (e.g. `local://<title>.md`); defaults to `local://PLAN.md`. */
 	getPlanReferencePath?: () => string;
 	/** Goal mode state (if active or paused) */
 	getGoalModeState?: () => GoalModeState | undefined;
 	/** Goal runtime for the active agent session. */
 	getGoalRuntime?: () => GoalRuntime | undefined;
+	/** Operator Guard runtime for the active agent session. */
+	getOperatorGuardRuntime?: () => OperatorGuardRuntime | undefined;
 	/** Get cumulative session usage statistics (input/output tokens, cost). */
 	getUsageStatistics?: () => UsageStatistics;
 	/** Current per-turn token budget {total, spent, hard} for the eval `budget` helper. */
@@ -578,10 +592,18 @@ export interface ToolSession {
 	queueDeferredMessage?(message: CustomMessage): void;
 	/** Queue a broker supervised-process completion for the owning session. */
 	queueLaunchCompletion?(notification: DaemonCompletionNotification): Promise<void>;
+	/** True only when the owning host keeps the session open and can run a post-turn wake. */
+	canWakeAfterTurn?(): boolean;
+	/** Track full delivery settlement; the returned callback clears the future-wake marker at turn admission. */
+	trackWaitTimerWake?(wake: Promise<void>): (() => void) | void;
+	/** Deliver a timer notice without interrupting a live turn; wake an idle session when its host permits it. */
+	queueWaitTimerWake?(wakeAt: number, admitTurn: () => boolean): Promise<void>;
 	/** Register cleanup that runs when this session is disposed; returns a handle that removes the cleanup. */
 	registerDisposeCallback?(callback: () => void): (() => void) | void;
 	/** Register cleanup that runs when this ToolSession adopts a different session ID. */
 	registerSessionChangeCallback?(callback: () => void): (() => void) | void;
+	/** Cancel pending timer wakes when a task is interrupted, superseded by user input or its context is replaced. */
+	registerWaitTimerCancelCallback?(callback: () => void): (() => void) | void;
 	/** Queue late LSP diagnostics (arrived after an edit/write returned) to be shown
 	 *  in the transcript and delivered to the model at the next yield, like background
 	 *  job results. */
@@ -641,12 +663,14 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	reflect: MemoryReflectTool.createIf,
 	learn: LearnTool.createIf,
 	manage_skill: ManageSkillTool.createIf,
+	council: CouncilTool.createIf,
 };
 
 export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = {
 	think: () => new ThinkTool(),
 	yield: s => new YieldTool(s),
 	goal: s => new GoalTool(s),
+	operator_guard: s => new OperatorGuardTool(s),
 };
 
 export type ToolName = BuiltinToolName;
@@ -686,10 +710,14 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 			: undefined;
 	const goalEnabled = cfgGoalEnabled.get(session.settings);
 	const goalModeActive = !restrictToolNames && goalEnabled && session.getGoalModeState?.()?.enabled === true;
+	const operatorGuardActive = !restrictToolNames && cfgOperatorGuardMode.get(session.settings) !== "off";
 	const externalThinkingActive =
 		cfgExternalThinking.get(session.settings) && supportsExternalThinking(session.getActiveModel?.());
 	if (goalModeActive && requestedTools && !requestedTools.includes("goal")) {
 		requestedTools.push("goal");
+	}
+	if (operatorGuardActive && requestedTools && !requestedTools.includes("operator_guard")) {
+		requestedTools.push("operator_guard");
 	}
 	const backends = resolveEvalBackends(session);
 	const allowPython = backends.python;
@@ -746,6 +774,9 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 		if (goalModeActive && !requestedTools.includes("goal")) {
 			requestedTools.push("goal");
 		}
+		if (operatorGuardActive && !requestedTools.includes("operator_guard")) {
+			requestedTools.push("operator_guard");
+		}
 		if (
 			requestedTools.includes("grep") &&
 			!requestedTools.includes("ast_grep") &&
@@ -798,6 +829,9 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 			if (!goalEnabled || restrictToolNames) return false;
 			const goalState = session.getGoalModeState?.();
 			return goalState === undefined || goalState.enabled === true || goalState.goal.status === "dropped";
+		}
+		if (name === "operator_guard") {
+			return !restrictToolNames && cfgOperatorGuardMode.get(session.settings) !== "off";
 		}
 		if (name === "lsp") return enableLsp && cfgLspEnabled.get(session.settings);
 		// Without an edit tool, bash is the remaining way to modify existing files.
@@ -864,6 +898,7 @@ export async function resolveBuiltinToolPlan(session: ToolSession, toolNames?: s
 		...(externalThinkingActive ? ["think"] : []),
 		...(includeYield ? ["yield"] : []),
 		...(goalModeActive ? ["goal"] : []),
+		...(operatorGuardActive ? ["operator_guard"] : []),
 	];
 	return { requestedTools, names, isAllowed: isToolAllowed };
 }

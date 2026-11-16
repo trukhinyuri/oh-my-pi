@@ -33,7 +33,12 @@ describe.skipIf(process.platform === "win32")("worktree add checkout hooks", () 
 
 	async function add(name: string) {
 		const worktree = path.join(root, name);
-		const result = await $`bun ${cli} worktree add --detach ${worktree} HEAD`.cwd(repo).quiet().nothrow();
+		// The CLI opens agent storage: keep it in this test's temp root, not ~/.omp/agent.
+		const result = await $`bun ${cli} worktree add --detach ${worktree} HEAD`
+			.cwd(repo)
+			.env({ ...process.env, PI_CODING_AGENT_DIR: path.join(root, "agent") })
+			.quiet()
+			.nothrow();
 		return { worktree, result };
 	}
 

@@ -1,5 +1,32 @@
 def _make_browser():
+    import json
     import re
+
+    class _EntryList(list):
+        """`tab.console()` / `tab.errors()` as the list of entries, keeping `entries`, `next_seq`/`nextSeq`
+        and `dropped` as attributes."""
+
+        entries = None
+        nextSeq = None
+        next_seq = None
+        dropped = None
+
+        @classmethod
+        def wrap(cls, value):
+            if not isinstance(value, dict) or not isinstance(value.get("entries"), list):
+                return value
+            entries = cls(value["entries"])
+            entries.entries = entries
+            entries.nextSeq = value.get("nextSeq")
+            entries.next_seq = value.get("nextSeq")
+            entries.dropped = value.get("dropped")
+            return entries
+
+        def __getitem__(self, key):
+            # The capture's own keys still read as on the dict the host sent: r["entries"], r["nextSeq"].
+            if isinstance(key, str) and key in ("entries", "nextSeq", "next_seq", "dropped"):
+                return getattr(self, key)
+            return super().__getitem__(key)
 
     def _require_name(name, label):
         if not isinstance(name, str) or not name:
@@ -471,10 +498,10 @@ def _make_browser():
             return await self._method("downloads", args, kwargs)
 
         async def console(self, *args, **kwargs):
-            return await self._method("console", args, kwargs)
+            return _EntryList.wrap(await self._method("console", args, kwargs))
 
         async def errors(self, *args, **kwargs):
-            return await self._method("errors", args, kwargs)
+            return _EntryList.wrap(await self._method("errors", args, kwargs))
 
         async def clearConsole(self, *args, **kwargs):
             return await self._method("clearConsole", args, kwargs)
@@ -598,6 +625,7 @@ def _make_browser():
             name=None,
             url=None,
             app=None,
+            relay_url=None,
             argv=None,
             target=None,
             viewport=None,
@@ -621,6 +649,7 @@ def _make_browser():
                     "name": name,
                     "url": url,
                     "app": app,
+                    "relay_url": relay_url,
                     "argv": argv,
                     "target": target,
                     "viewport": viewport,
@@ -651,11 +680,46 @@ def _make_browser():
             value = details.get("value")
             return value if isinstance(value, list) else []
 
-        async def targets(self, *, app=None, timeout=None):
+        async def targets(self, *, app=None, relay_url=None, timeout=None):
             """List the user's own pages `target` can adopt (Tern browser blocks or relay Chrome tabs)."""
-            details = await _invoke("targets", {"app": app, "timeout": timeout})
+            details = await _invoke("targets", {"app": app, "relay_url": relay_url, "timeout": timeout})
             value = details.get("value")
             return value if isinstance(value, list) else []
+
+        async def target(self, matcher, *, app=None, timeout=None):
+            """Exactly one target whose url or title contains `matcher` (str), matches it (re.Pattern) or
+            satisfies it (callable); zero or several matches raise with the candidate list."""
+            import re as _re
+
+            if isinstance(matcher, str):
+                test = lambda t: matcher in (t.get("url") or "") or matcher in (t.get("title") or "")
+            elif isinstance(matcher, _re.Pattern):
+                test = lambda t: bool(matcher.search(t.get("url") or "") or matcher.search(t.get("title") or ""))
+            elif callable(matcher):
+                test = lambda t: bool(matcher(t))
+            else:
+                raise TypeError(
+                    "browser.target() expects a url/title substring, a compiled regex, or a predicate: "
+                    'browser.target("mail.google.com")'
+                )
+            targets = await self.targets(app=app, timeout=timeout)
+            matches = [t for t in targets if isinstance(t, dict) and test(t)]
+            if len(matches) == 1:
+                return matches[0]
+            pool = matches if len(matches) > 1 else targets
+            shown = [
+                f"{json.dumps(t.get('title') or '')} {t.get('url') or ''} (target {t.get('target')})"
+                for t in pool[:12]
+                if isinstance(t, dict)
+            ]
+            listing = (":\n  " + "\n  ".join(shown)) if shown else ""
+            more = len(pool) - len(shown)
+            tail = f"\n  … {more} more" if more > 0 else ""
+            if not matches:
+                raise LookupError(f"browser.target({matcher!r}) matched none of {len(targets)} target(s){listing}{tail}")
+            raise LookupError(
+                f"browser.target({matcher!r}) matched {len(matches)} targets; narrow it to one{listing}{tail}"
+            )
 
         async def close(self, *, name=None, all=None, kill=None, timeout=None):
             """Close one or all managed browser tabs."""

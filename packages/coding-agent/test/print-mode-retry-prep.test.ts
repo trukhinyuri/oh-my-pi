@@ -72,6 +72,7 @@ function createMockSession(): { session: AgentSession; spies: RetryPrepSpies } {
 
 function failingManager(): MCPManager {
 	return {
+		waitForDiscovery: async () => {},
 		waitForStartup: async () => ({ pending: [], failed: [{ name: "srv", error: "boom" }] }),
 		getTools: () => [],
 	} as unknown as MCPManager;

@@ -21,6 +21,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { updateModelPresetExecution } from "@oh-my-pi/pi-coding-agent/config/model-preset-execution";
 import type { AgentCompactionThresholdOverride } from "@oh-my-pi/pi-coding-agent/config/compaction-threshold";
 import type {
 	BeforeSubagentSpawnEvent,
@@ -728,6 +729,38 @@ describe("structured subagent primitive", () => {
 				patterns: ["anthropic/claude-opus-4-5"],
 			},
 		]);
+		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
+	});
+
+	it("rejects an extension rewriting a protected role even to another globally allowed model", async () => {
+		mockDiscovery({ ...AGENT, model: ["@slow"] });
+		const protectedSession = session({ modelRoles: { slow: "anthropic/claude-opus-4-5", smol: "openai/gpt-4o" } });
+		updateModelPresetExecution(protectedSession.settings, {
+			policy: { allowedModels: ["anthropic/claude-opus-4-5", "openai/gpt-4o"] },
+			fallbackChains: { slow: [], smol: [] },
+		});
+		protectedSession.emitBeforeSubagentSpawn = async () => ({ model: "openai/gpt-4o" });
+		const run = vi.spyOn(executorModule, "runSubprocess");
+		await expect(runStructuredSubagent(request({ session: protectedSession }))).rejects.toThrow(
+			"rejects extension model rewrite",
+		);
+		expect(run).not.toHaveBeenCalled();
+		expect(artifactsDirsFromRegistry()).toEqual([]);
+	});
+
+	it("passes the captured profile to a child when a hook preserves native routing", async () => {
+		mockDiscovery({ ...AGENT, model: ["@slow"] });
+		const protectedSession = session({ modelRoles: { slow: "anthropic/claude-opus-4-5" } });
+		const execution = { policy: { allowedModels: ["anthropic/claude-opus-4-5"] }, fallbackChains: { slow: [] } };
+		updateModelPresetExecution(protectedSession.settings, execution);
+		protectedSession.emitBeforeSubagentSpawn = async event => ({ model: event.patterns });
+		const dispatched: executorModule.ExecutorOptions[] = [];
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			dispatched.push(options);
+			return result();
+		});
+		const settled = await runStructuredSubagent(request({ session: protectedSession, retainArtifacts: true }));
+		expect(dispatched[0]?.modelPresetExecution).toEqual(execution);
 		await fs.rm(settled.artifactsDir, { recursive: true, force: true });
 	});
 

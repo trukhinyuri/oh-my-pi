@@ -18,6 +18,8 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { composeOverlayTools, type OverlayModeId } from "../src/modes/mode-composition";
+import type { SessionModeSetPatch } from "../src/session/mode-set";
 
 function refusal(result: SessionModeResult): string {
 	if (result.ok) throw new Error("Expected the transition to be refused");
@@ -58,7 +60,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	afterAll(() => registry.authStorage.close());
 
 	async function createSession(extension: ExtensionFactory, settings: Record<string, unknown> = {}) {
-		const dir = TempDir.createSync("omp-session-modes-");
+		const dir = TempDir.createSync("@omp-session-modes-");
 		cleanups.push(() => dir.removeSync());
 		await Settings.init({ inMemory: true, cwd: dir.path() });
 		const { session } = await createAgentSession({
@@ -71,6 +73,12 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				"plan.enabled": true,
 				"goal.enabled": true,
 				"goal.continuationModes": [],
+				"multitask.enabled": true,
+				"multitask.defaultOnStartup": false,
+				"psi.enabled": true,
+				"plan.defaultOnStartup": false,
+				"async.enabled": true,
+				"todo.enabled": true,
 				"compaction.enabled": false,
 				...settings,
 			}),
@@ -93,7 +101,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	}
 
 	/** A real TUI over a loaded extension that records `mode_changed` and keeps a context. */
-	async function tui(extra?: ExtensionFactory, settings?: Record<string, unknown>) {
+	async function tui(extra?: ExtensionFactory, settings?: Record<string, unknown>, seed?: SessionModeSetPatch) {
 		const events: ModeChangedEvent[] = [];
 		let ctx: ExtensionContext | undefined;
 		const { session, provider } = await createSession(pi => {
@@ -106,6 +114,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 				events.push(event);
 			});
 		}, settings);
+		if (seed) session.sessionManager.appendModeSetPatch(seed);
 		const mode = new InteractiveMode(session, "test");
 		vi.spyOn(mode.statusLine, "watchBranch").mockImplementation(() => {});
 		cleanups.push(() => mode.stop());
@@ -175,6 +184,182 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(session.getEnabledToolNames()).toEqual(tools);
 		expect(changed(await modes.set({ mode: "vibe", action: "exit" }))).toBe(false);
 		expect(events).toHaveLength(2);
+	});
+
+	it("composes multitask with plan and goal, suspends it under vibe, and reports transitions", async () => {
+		const { session, modes, events } = await tui();
+		const tools = session.getEnabledToolNames();
+		expect(changed(await modes.set({ mode: "multitask", action: "enter" }))).toBe(true);
+		expect(modes.getState().multitask).toEqual({ status: "active" });
+		expect(session.getMultitaskModeState()).toEqual({ enabled: true });
+		expect(changed(await modes.set({ mode: "multitask", action: "enter" }))).toBe(false);
+		expect(changed(await modes.set({ mode: "plan", action: "enter" }))).toBe(true);
+		expect(modes.getState().plan.status).toBe("active");
+		expect(modes.getState().multitask).toEqual({ status: "active" });
+		expect(changed(await modes.set({ mode: "plan", action: "exit" }))).toBe(true);
+		expect(modes.getState().plan).toEqual({ status: "inactive" });
+		expect(modes.getState().multitask).toEqual({ status: "active" });
+		expect(changed(await modes.set({ mode: "vibe", action: "enter" }))).toBe(true);
+		expect(modes.getState().multitask.status).toBe("suspended");
+		expect(session.getMultitaskModeState()?.enabled).toBe(false);
+		expect(refusal(await modes.set({ mode: "multitask", action: "enter" }))).toBe("conflict");
+		expect(changed(await modes.set({ mode: "vibe", action: "exit" }))).toBe(true);
+		expect(modes.getState().multitask.status).toBe("active");
+		expect(changed(await modes.set({ mode: "goal", action: "enter", objective: "ship" }))).toBe(true);
+		expect(session.getEnabledToolNames()).toContain("goal");
+		expect(changed(await modes.set({ mode: "goal", action: "drop" }))).toBe(true);
+		expect(events[0]?.previous.multitask.status).toBe("inactive");
+		expect(events[0]?.state.multitask.status).toBe("active");
+		expect(changed(await modes.set({ mode: "multitask", action: "exit" }))).toBe(true);
+		expect(modes.getState().multitask).toEqual({ status: "inactive" });
+		expect(session.getMultitaskModeState()).toBeUndefined();
+		expect(session.getEnabledToolNames()).toEqual(tools);
+		expect(changed(await modes.set({ mode: "multitask", action: "exit" }))).toBe(false);
+	});
+
+	it("exposes psi through the extension API and includes it in mode_changed", async () => {
+		const { modes, events } = await tui();
+		await modes.set({ mode: "psi", action: "enter" });
+		expect(modes.getState().psi.status).toBe("active");
+		expect(events.at(-1)?.previous.psi.status).toBe("inactive");
+		expect(events.at(-1)?.state.psi.status).toBe("active");
+		await modes.set({ mode: "vibe", action: "enter" });
+		expect(modes.getState().psi.status).toBe("suspended");
+		expect(refusal(await modes.set({ mode: "psi", action: "enter" }))).toBe("conflict");
+		await modes.set({ mode: "vibe", action: "exit" });
+		expect(modes.getState().psi.status).toBe("active");
+		await modes.set({ mode: "psi", action: "exit" });
+		expect(events.at(-1)?.previous.psi.status).toBe("active");
+		expect(events.at(-1)?.state.psi.status).toBe("inactive");
+	});
+
+	it("uses the same baseline for every overlay entry and exit order", async () => {
+		const { session, modes } = await tui();
+		const orders: Array<Array<"multitask" | "psi" | "goal">> = [
+			["multitask", "psi", "goal"],
+			["multitask", "goal", "psi"],
+			["psi", "multitask", "goal"],
+			["psi", "goal", "multitask"],
+			["goal", "multitask", "psi"],
+			["goal", "psi", "multitask"],
+		];
+		await session.setActiveToolsByName(["read"]);
+		const caps = {
+			hasBuiltInTool: (name: string) => session.hasBuiltInTool(name),
+			asyncEnabled: true,
+			todoEnabled: true,
+		};
+		for (const enters of orders) {
+			for (const exits of orders) {
+				const active = new Set<OverlayModeId>();
+				for (const overlay of enters) {
+					const result =
+						overlay === "goal"
+							? await modes.set({ mode: "goal", action: "enter", objective: "ship" })
+							: await modes.set({ mode: overlay, action: "enter" });
+					expect(result.ok).toBe(true);
+					active.add(overlay);
+					expect(session.getEnabledToolNames()).toEqual(composeOverlayTools(["read"], active, caps));
+				}
+				for (const overlay of exits) {
+					const result =
+						overlay === "goal"
+							? await modes.set({ mode: "goal", action: "drop" })
+							: await modes.set({ mode: overlay, action: "exit" });
+					expect(result.ok).toBe(true);
+					active.delete(overlay);
+					expect(session.getEnabledToolNames()).toEqual(composeOverlayTools(["read"], active, caps));
+				}
+				expect(session.getEnabledToolNames()).toEqual(["read"]);
+			}
+		}
+	});
+
+	it("retains psi eval when multitask enters and releases it when only psi exits", async () => {
+		const { session, modes } = await tui();
+		await session.setActiveToolsByName(["read"]);
+		await modes.set({ mode: "psi", action: "enter" });
+		await modes.set({ mode: "multitask", action: "enter" });
+		expect(session.getEnabledToolNames()).toContain("eval");
+		await modes.set({ mode: "psi", action: "exit" });
+		expect(session.getEnabledToolNames()).not.toContain("eval");
+		expect(session.getEnabledToolNames()).toContain("task");
+		await modes.set({ mode: "multitask", action: "exit" });
+		expect(session.getEnabledToolNames()).toEqual(["read"]);
+	});
+
+	it("suspends the startup multitask overlay under vibe and resumes it on exit", async () => {
+		const { session, mode, modes } = await tui(undefined, { "multitask.defaultOnStartup": true });
+		expect(modes.getState().multitask.status).toBe("active");
+		await mode.handleVibeModeCommand();
+		expect(modes.getState().multitask.status).toBe("suspended");
+		expect(session.getMultitaskModeState()?.enabled).toBe(false);
+		expect(session.getEnabledToolNames()).not.toContain("task");
+		await mode.handleVibeModeCommand();
+		expect(modes.getState().multitask.status).toBe("active");
+		expect(session.getEnabledToolNames()).toContain("task");
+	});
+
+	it("restores plan plus both overlays, without writing redundant transitions", async () => {
+		const { session, modes } = await tui(undefined, undefined, {
+			base: { id: "plan", paused: false, planFilePath: "local://PLAN.md" },
+			overlays: { multitask: {}, psi: {} },
+			baselineTools: ["read"],
+		});
+		expect(modes.getState()).toMatchObject({
+			plan: { status: "active" },
+			multitask: { status: "active" },
+			psi: { status: "active" },
+		});
+		expect(session.sessionManager.getEntries().filter(entry => entry.type === "mode_change")).toHaveLength(1);
+	});
+
+	it("restores vibe with suspended overlays and removes only a disabled slot", async () => {
+		const { session, modes } = await tui(
+			undefined,
+			{ "psi.enabled": false },
+			{
+				base: { id: "vibe" },
+				overlays: { multitask: { suspendedBy: "vibe" }, psi: { suspendedBy: "vibe" } },
+				baselineTools: ["read"],
+			},
+		);
+		expect(modes.getState()).toMatchObject({
+			vibe: { status: "active" },
+			multitask: { status: "suspended" },
+			psi: { status: "inactive" },
+		});
+		expect(session.sessionManager.getModeSetAtLeaf().overlays).toEqual({ multitask: { suspendedBy: "vibe" } });
+		await modes.set({ mode: "vibe", action: "exit" });
+		expect(modes.getState().multitask.status).toBe("active");
+	});
+
+	it("blocks multitask fork under plan even if multitask was already armed, but allows it under goal", async () => {
+		const { mode, modes } = await tui();
+		const fork = vi.spyOn(mode, "handleTanCommand").mockResolvedValue(true);
+		await modes.set({ mode: "multitask", action: "enter" });
+		await modes.set({ mode: "plan", action: "enter" });
+		await mode.handleMultitaskModeCommand("fork Work");
+		expect(fork).not.toHaveBeenCalled();
+		await modes.set({ mode: "plan", action: "exit" });
+		await modes.set({ mode: "goal", action: "enter", objective: "ship" });
+		await mode.handleMultitaskModeCommand("fork Work");
+		expect(fork).toHaveBeenCalledWith("Work", undefined);
+	});
+
+	it("goal accounting preserves persisted overlays and resume restores all slots", async () => {
+		const { session, modes } = await tui();
+		await modes.set({ mode: "multitask", action: "enter" });
+		await modes.set({ mode: "goal", action: "enter", objective: "ship" });
+		session.goalRuntime.onTurnStart("accounting-test", { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+		await session.goalRuntime.flushUsage("suppressed", { input: 42, output: 0, cacheRead: 0, cacheWrite: 0 });
+		const snapshot = session.sessionManager.getModeSetAtLeaf();
+		expect(snapshot.overlays.multitask).toEqual({});
+		expect(snapshot.overlays.goal?.goal.tokensUsed).toBe(42);
+		const resumed = await tui(undefined, undefined, snapshot);
+		expect(resumed.modes.getState().multitask.status).toBe("active");
+		expect(resumed.modes.getState().goal.status).toBe("paused");
+		expect(resumed.session.getEnabledToolNames()).toContain("goal");
 	});
 
 	it("refuses a transition during a turn without touching it, then applies once idle", async () => {
@@ -270,17 +455,20 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		const seen: Array<[string, boolean]> = [];
 		const live: { session?: AgentSession } = {};
 		const completed = Promise.withResolvers<void>();
-		const { session, provider, modes } = await tui(pi => {
-			pi.on("mode_changed", event => {
-				seen.push([event.state.goal.status, live.session!.getEnabledToolNames().includes("goal")]);
-				if (event.state.goal.status === "inactive") completed.resolve();
-			});
-		});
+		const { session, provider, modes } = await tui(
+			pi => {
+				pi.on("mode_changed", event => {
+					seen.push([event.state.goal.status, live.session!.getEnabledToolNames().includes("goal")]);
+					if (event.state.goal.status === "inactive") completed.resolve();
+				});
+			},
+			{ "goal.requireChecks": false, "goal.verifier": "off", "goal.userAcceptance": "off" },
+		);
 		live.session = session;
 		let calls = 0;
 		provider.fallback = () =>
 			calls++ === 0
-				? { content: [{ type: "toolCall", name: "goal", arguments: { op: "complete" } }] }
+				? { content: [{ type: "toolCall", name: "goal", arguments: { op: "complete", evidence: "Finished." } }] }
 				: { content: ["done"] };
 		changed(await modes.set({ mode: "goal", action: "enter", objective: "Finish quickly" }));
 		await session.prompt("finish");
@@ -358,6 +546,8 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(modes.getState()).toEqual({
 			plan: { status: "inactive" },
 			vibe: { status: "inactive" },
+			multitask: { status: "inactive" },
+			psi: { status: "inactive" },
 			goal: { status: "inactive" },
 			loop: { status: "inactive" },
 		});

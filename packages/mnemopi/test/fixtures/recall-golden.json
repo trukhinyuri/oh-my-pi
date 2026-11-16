@@ -1,0 +1,7242 @@
+[
+	{
+		"mode": "linear",
+		"api": "recall",
+		"preview": 500,
+		"query": "deployment caching stories for the data store rollout",
+		"rows": [
+			{
+				"label": "m015 report caching backup 备份 backup current cep",
+				"tier": "working",
+				"score": 0.3716,
+				"keyword": 1
+			},
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.4388,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m040 data_store 😀 ceph and 🚀status deploys rep",
+				"tier": "working",
+				"score": 0.4108,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.3908,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m035 previous report cache cached ticket 🚀statu",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m049 data_store stories stories latency caching ",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.3764,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m017 rollout the stories the backups vendors bac",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recallEnhanced",
+		"preview": 500,
+		"query": "deployment caching stories for the data store rollout",
+		"rows": [
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.4388,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m040 data_store 😀 ceph and 🚀status deploys rep",
+				"tier": "working",
+				"score": 0.4108,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m088 stories\treport\tvendor\tvendors\townership\ttic",
+				"tier": "working",
+				"score": 0.3156,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m084 ownership\tdeployment\townership\tcaching\tback",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m020 cache 备份 ticket deploy with caching latency",
+				"tier": "working",
+				"score": 0.3496,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m044 legacy cached backups data_store legacy tic",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.3908,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.3764,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.3575,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m049 data_store stories stories latency caching ",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m009 备份 with 数据库备份 deployments owner and cache d",
+				"tier": "working",
+				"score": 0.3661,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m035 previous report cache cached ticket 🚀statu",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recall",
+		"preview": 500,
+		"query": "backup",
+		"rows": [
+			{
+				"label": "m015 report caching backup 备份 backup current cep",
+				"tier": "working",
+				"score": 0.3716,
+				"keyword": 1
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 0.9
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			},
+			{
+				"label": "m000 and reports 备份 vendor ownership caching 备份 ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.3699,
+				"keyword": 0.9
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.3621,
+				"keyword": 0.8
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3525,
+				"keyword": 0.9
+			},
+			{
+				"label": "m078 ceph ownership owner 数据库 vendor ceph replic",
+				"tier": "working",
+				"score": 0.3525,
+				"keyword": 0.9
+			},
+			{
+				"label": "m049 data_store stories stories latency caching ",
+				"tier": "working",
+				"score": 0.3473,
+				"keyword": 0.9
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.3377,
+				"keyword": 0.9
+			},
+			{
+				"label": "m057 vendor ceph deployment with deployment owne",
+				"tier": "working",
+				"score": 0.336,
+				"keyword": 0.9
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3227,
+				"keyword": 0.8
+			},
+			{
+				"label": "m068 report\treport\t😀\tticket\twith\t数据库备份\t数据库\tdepl",
+				"tier": "working",
+				"score": 0.3215,
+				"keyword": 0.7
+			},
+			{
+				"label": "m035 previous report cache cached ticket 🚀statu",
+				"tier": "working",
+				"score": 0.3115,
+				"keyword": 0.8
+			},
+			{
+				"label": "m063 reports\trollout\townership\tprevious\tdeployme",
+				"tier": "working",
+				"score": 0.3115,
+				"keyword": 0.8
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recallEnhanced",
+		"preview": 500,
+		"query": "backup",
+		"rows": [
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 0.9
+			},
+			{
+				"label": "m088 stories\treport\tvendor\tvendors\townership\ttic",
+				"tier": "working",
+				"score": 0.304,
+				"keyword": 0.8
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.3699,
+				"keyword": 0.9
+			},
+			{
+				"label": "m078 ceph ownership owner 数据库 vendor ceph replic",
+				"tier": "working",
+				"score": 0.3525,
+				"keyword": 0.9
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3525,
+				"keyword": 0.9
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.3377,
+				"keyword": 0.9
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m008 ceph ownership current budget story and own",
+				"tier": "working",
+				"score": 0.2807,
+				"keyword": 0.7
+			},
+			{
+				"label": "m051 data_store the ownership budget 😀 backup l",
+				"tier": "working",
+				"score": 0.2865,
+				"keyword": 0.7
+			},
+			{
+				"label": "m053 deployment\tcache\t数据库\treport\tthe\trollout\tdep",
+				"tier": "working",
+				"score": 0.3058,
+				"keyword": 0.7
+			},
+			{
+				"label": "m038 backup current current deployment budget st",
+				"tier": "working",
+				"score": 0.2946,
+				"keyword": 0.7
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.2766,
+				"keyword": 0.7
+			},
+			{
+				"label": "m063 reports\trollout\townership\tprevious\tdeployme",
+				"tier": "working",
+				"score": 0.3115,
+				"keyword": 0.8
+			},
+			{
+				"label": "m049 data_store stories stories latency caching ",
+				"tier": "working",
+				"score": 0.3473,
+				"keyword": 0.9
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m073 current\tcached\townership\tbudget\tprevious\tpr",
+				"tier": "working",
+				"score": 0.3028,
+				"keyword": 0.8
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.3621,
+				"keyword": 0.8
+			},
+			{
+				"label": "m044 legacy cached backups data_store legacy tic",
+				"tier": "working",
+				"score": 0.3019,
+				"keyword": 0.8
+			},
+			{
+				"label": "m064 rollout 数据库备份 ticket ticket deployment stor",
+				"tier": "working",
+				"score": 0.2807,
+				"keyword": 0.7
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recall",
+		"preview": 500,
+		"query": "数据库 备份",
+		"rows": [
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m041 数据库备份\tdeploys\twith\tstories\t😀\tcurrent\tdeplo",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m069 previous\tbudget\towner\tcache\tceph\towner\tceph",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m040 data_store 😀 ceph and 🚀status deploys rep",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m054 ticket 😀 and owner vendors legacy data_sto",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m068 report\treport\t😀\tticket\twith\t数据库备份\t数据库\tdepl",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m053 deployment\tcache\t数据库\treport\tthe\trollout\tdep",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m010 数据库备份 the cache owner current budget deploy",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m066 story latency 数据库 ticket ticket ceph latenc",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m009 备份 with 数据库备份 deployments owner and cache d",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m065 deploys previous 数据库 deployments legacy sto",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3899,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recallEnhanced",
+		"preview": 500,
+		"query": "数据库 备份",
+		"rows": [
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m041 数据库备份\tdeploys\twith\tstories\t😀\tcurrent\tdeplo",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m069 previous\tbudget\towner\tcache\tceph\towner\tceph",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m040 data_store 😀 ceph and 🚀status deploys rep",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m004 report 备份 current latency deployments with ",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3899,
+				"keyword": 1
+			},
+			{
+				"label": "m062 stories previous deploys ceph 数据库 owner 数据库",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m054 ticket 😀 and owner vendors legacy data_sto",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m053 deployment\tcache\t数据库\treport\tthe\trollout\tdep",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m002 数据库备份 deploys 😀 story latency ticket 数据库 \ud83d",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			},
+			{
+				"label": "m065 deploys previous 数据库 deployments legacy sto",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m010 数据库备份 the cache owner current budget deploy",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m020 cache 备份 ticket deploy with caching latency",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m066 story latency 数据库 ticket ticket ceph latenc",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recall",
+		"preview": 500,
+		"query": "what is the current legacy deploy owner",
+		"rows": [
+			{
+				"label": "m015 report caching backup 备份 backup current cep",
+				"tier": "working",
+				"score": 0.3612,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.4121,
+				"keyword": 0.75
+			},
+			{
+				"label": "m010 数据库备份 the cache owner current budget deploy",
+				"tier": "working",
+				"score": 0.4004,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.4004,
+				"keyword": 0.5
+			},
+			{
+				"label": "m078 ceph ownership owner 数据库 vendor ceph replic",
+				"tier": "working",
+				"score": 0.3793,
+				"keyword": 1
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.3735,
+				"keyword": 1
+			},
+			{
+				"label": "m039 ceph with owner 😀 ticket legacy story lega",
+				"tier": "working",
+				"score": 0.3705,
+				"keyword": 0.875
+			},
+			{
+				"label": "m006 the backups 备份 owner rollout backup the the",
+				"tier": "working",
+				"score": 0.3694,
+				"keyword": 1
+			},
+			{
+				"label": "m076 ticket previous backups previous owner repo",
+				"tier": "working",
+				"score": 0.3694,
+				"keyword": 1
+			},
+			{
+				"label": "m061 cached current ticket legacy ownership depl",
+				"tier": "working",
+				"score": 0.3665,
+				"keyword": 1
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3665,
+				"keyword": 1
+			},
+			{
+				"label": "m032 stories 数据库备份 vendor legacy rollout latency",
+				"tier": "working",
+				"score": 0.3645,
+				"keyword": 1
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3645,
+				"keyword": 1
+			},
+			{
+				"label": "m031 🚀status with 数据库 deploy ownership and 备份 r",
+				"tier": "working",
+				"score": 0.363,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.363,
+				"keyword": 1
+			},
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3619,
+				"keyword": 1
+			},
+			{
+				"label": "m043 current vendors ownership replica deploymen",
+				"tier": "working",
+				"score": 0.3612,
+				"keyword": 1
+			},
+			{
+				"label": "m000 and reports 备份 vendor ownership caching 备份 ",
+				"tier": "working",
+				"score": 0.3606,
+				"keyword": 1
+			},
+			{
+				"label": "m056 legacy and reports 🚀status legacy reports ",
+				"tier": "working",
+				"score": 0.3606,
+				"keyword": 1
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3219,
+				"keyword": 0.75
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recallEnhanced",
+		"preview": 500,
+		"query": "what is the current legacy deploy owner",
+		"rows": [
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.4458,
+				"keyword": 0.75
+			},
+			{
+				"label": "m041 数据库备份\tdeploys\twith\tstories\t😀\tcurrent\tdeplo",
+				"tier": "working",
+				"score": 0.3944,
+				"keyword": 0.5
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.3944,
+				"keyword": 0.5
+			},
+			{
+				"label": "m083 budget ticket caching current 😀 备份 vendors",
+				"tier": "working",
+				"score": 0.3944,
+				"keyword": 0.5
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.375,
+				"keyword": 1
+			},
+			{
+				"label": "m078 ceph ownership owner 数据库 vendor ceph replic",
+				"tier": "working",
+				"score": 0.3809,
+				"keyword": 1
+			},
+			{
+				"label": "m074 replica\tstory\tcurrent\tcached\t数据库备份\tdeploy\tc",
+				"tier": "working",
+				"score": 0.3863,
+				"keyword": 0.75
+			},
+			{
+				"label": "m010 数据库备份 the cache owner current budget deploy",
+				"tier": "working",
+				"score": 0.4021,
+				"keyword": 1
+			},
+			{
+				"label": "m076 ticket previous backups previous owner repo",
+				"tier": "working",
+				"score": 0.3709,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.411,
+				"keyword": 0.75
+			},
+			{
+				"label": "m032 stories 数据库备份 vendor legacy rollout latency",
+				"tier": "working",
+				"score": 0.3659,
+				"keyword": 1
+			},
+			{
+				"label": "m061 cached current ticket legacy ownership depl",
+				"tier": "working",
+				"score": 0.368,
+				"keyword": 1
+			},
+			{
+				"label": "m048 budget story ownership vendors current owne",
+				"tier": "working",
+				"score": 0.2757,
+				"keyword": 0.5
+			},
+			{
+				"label": "m039 ceph with owner 😀 ticket legacy story lega",
+				"tier": "working",
+				"score": 0.3709,
+				"keyword": 0.875
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.321,
+				"keyword": 0.75
+			},
+			{
+				"label": "m056 legacy and reports 🚀status legacy reports ",
+				"tier": "working",
+				"score": 0.3621,
+				"keyword": 1
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.368,
+				"keyword": 1
+			},
+			{
+				"label": "m064 rollout 数据库备份 ticket ticket deployment stor",
+				"tier": "working",
+				"score": 0.2831,
+				"keyword": 0.5
+			},
+			{
+				"label": "m006 the backups 备份 owner rollout backup the the",
+				"tier": "working",
+				"score": 0.3709,
+				"keyword": 1
+			},
+			{
+				"label": "m021 cache\tcurrent\tlegacy\tand\treport\tand\tdeploym",
+				"tier": "working",
+				"score": 0.285,
+				"keyword": 0.75
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recall",
+		"preview": 500,
+		"query": "data_store latency budget vendor ownership",
+		"rows": [
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.3868,
+				"keyword": 0.8
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			},
+			{
+				"label": "m015 report caching backup 备份 backup current cep",
+				"tier": "working",
+				"score": 0.3716,
+				"keyword": 1
+			},
+			{
+				"label": "m000 and reports 备份 vendor ownership caching 备份 ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m042 deployment stories vendors vendors deploys ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.3598,
+				"keyword": 0.9
+			},
+			{
+				"label": "m051 data_store the ownership budget 😀 backup l",
+				"tier": "working",
+				"score": 0.3598,
+				"keyword": 0.9
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m034 story\trollout\treplica\t备份\treports\t备份\twith\tde",
+				"tier": "working",
+				"score": 0.3436,
+				"keyword": 0.9
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.3317,
+				"keyword": 0.8
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3227,
+				"keyword": 0.8
+			},
+			{
+				"label": "m054 ticket 😀 and owner vendors legacy data_sto",
+				"tier": "working",
+				"score": 0.3215,
+				"keyword": 0.7
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.3215,
+				"keyword": 0.7
+			},
+			{
+				"label": "m036 deployment story budget deploy previous bud",
+				"tier": "working",
+				"score": 0.3162,
+				"keyword": 0.8
+			},
+			{
+				"label": "m018 caching latency with cache replica 数据库备份 😀",
+				"tier": "working",
+				"score": 0.304,
+				"keyword": 0.8
+			},
+			{
+				"label": "m057 vendor ceph deployment with deployment owne",
+				"tier": "working",
+				"score": 0.3013,
+				"keyword": 0.8
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recallEnhanced",
+		"preview": 500,
+		"query": "data_store latency budget vendor ownership",
+		"rows": [
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m051 data_store the ownership budget 😀 backup l",
+				"tier": "working",
+				"score": 0.3598,
+				"keyword": 0.9
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.3598,
+				"keyword": 0.9
+			},
+			{
+				"label": "m070 owner ceph vendor with 😀 budget cache back",
+				"tier": "working",
+				"score": 0.3009,
+				"keyword": 0.8
+			},
+			{
+				"label": "m069 previous\tbudget\towner\tcache\tceph\towner\tceph",
+				"tier": "working",
+				"score": 0.3012,
+				"keyword": 0.6
+			},
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.3868,
+				"keyword": 0.8
+			},
+			{
+				"label": "m055 deployment replica previous rollout cache t",
+				"tier": "working",
+				"score": 0.3012,
+				"keyword": 0.6
+			},
+			{
+				"label": "m042 deployment stories vendors vendors deploys ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m083 budget ticket caching current 😀 备份 vendors",
+				"tier": "working",
+				"score": 0.3012,
+				"keyword": 0.6
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.3317,
+				"keyword": 0.8
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m036 deployment story budget deploy previous bud",
+				"tier": "working",
+				"score": 0.3162,
+				"keyword": 0.8
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.3215,
+				"keyword": 0.7
+			},
+			{
+				"label": "m019 data_store replica caching deploy latency o",
+				"tier": "working",
+				"score": 0.2715,
+				"keyword": 0.7
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			},
+			{
+				"label": "m054 ticket 😀 and owner vendors legacy data_sto",
+				"tier": "working",
+				"score": 0.3215,
+				"keyword": 0.7
+			},
+			{
+				"label": "m084 ownership\tdeployment\townership\tcaching\tback",
+				"tier": "working",
+				"score": 0.2671,
+				"keyword": 0.7
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recall",
+		"preview": 500,
+		"query": "😀 status reports vendors 🚀",
+		"rows": [
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m068 report\treport\t😀\tticket\twith\t数据库备份\t数据库\tdepl",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m081 数据库备份 the current ownership replica cached ",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m083 budget ticket caching current 😀 备份 vendors",
+				"tier": "working",
+				"score": 0.4015,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m009 备份 with 数据库备份 deployments owner and cache d",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3899,
+				"keyword": 1
+			},
+			{
+				"label": "m035 previous report cache cached ticket 🚀statu",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m006 the backups 备份 owner rollout backup the the",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m034 story\trollout\treplica\t备份\treports\t备份\twith\tde",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m048 budget story ownership vendors current owne",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m076 ticket previous backups previous owner repo",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recallEnhanced",
+		"preview": 500,
+		"query": "😀 status reports vendors 🚀",
+		"rows": [
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m048 budget story ownership vendors current owne",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m083 budget ticket caching current 😀 备份 vendors",
+				"tier": "working",
+				"score": 0.4015,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m081 数据库备份 the current ownership replica cached ",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m076 ticket previous backups previous owner repo",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m029 backup budget reports vendors rollout previ",
+				"tier": "working",
+				"score": 0.3716,
+				"keyword": 1
+			},
+			{
+				"label": "m080 ownership report deployments 🚀status previ",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m014 report stories backups 🚀status backups bac",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3899,
+				"keyword": 1
+			},
+			{
+				"label": "m068 report\treport\t😀\tticket\twith\t数据库备份\t数据库\tdepl",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m009 备份 with 数据库备份 deployments owner and cache d",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m057 vendor ceph deployment with deployment owne",
+				"tier": "working",
+				"score": 0.3716,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m038 backup current current deployment budget st",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3575,
+				"keyword": 0.8333
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recall",
+		"preview": 0,
+		"query": "deployment caching stories for the data store rollout",
+		"rows": [
+			{
+				"label": "m000 and reports 备份 vendor ownership caching 备份 ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.4388,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m040 data_store 😀 ceph and 🚀status deploys rep",
+				"tier": "working",
+				"score": 0.4108,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.3908,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m035 previous report cache cached ticket 🚀statu",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m049 data_store stories stories latency caching ",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.3764,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m017 rollout the stories the backups vendors bac",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recallEnhanced",
+		"preview": 0,
+		"query": "deployment caching stories for the data store rollout",
+		"rows": [
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.4388,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m040 data_store 😀 ceph and 🚀status deploys rep",
+				"tier": "working",
+				"score": 0.4108,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m088 stories\treport\tvendor\tvendors\townership\ttic",
+				"tier": "working",
+				"score": 0.3156,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m084 ownership\tdeployment\townership\tcaching\tback",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m020 cache 备份 ticket deploy with caching latency",
+				"tier": "working",
+				"score": 0.3496,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m044 legacy cached backups data_store legacy tic",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.3908,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.3764,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.3575,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m049 data_store stories stories latency caching ",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m009 备份 with 数据库备份 deployments owner and cache d",
+				"tier": "working",
+				"score": 0.3661,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m035 previous report cache cached ticket 🚀statu",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recall",
+		"preview": 0,
+		"query": "backup",
+		"rows": [
+			{
+				"label": "m000 and reports 备份 vendor ownership caching 备份 ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 0.9
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			},
+			{
+				"label": "m015 report caching backup 备份 backup current cep",
+				"tier": "working",
+				"score": 0.3716,
+				"keyword": 1
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.3699,
+				"keyword": 0.9
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.3621,
+				"keyword": 0.8
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3525,
+				"keyword": 0.9
+			},
+			{
+				"label": "m078 ceph ownership owner 数据库 vendor ceph replic",
+				"tier": "working",
+				"score": 0.3525,
+				"keyword": 0.9
+			},
+			{
+				"label": "m049 data_store stories stories latency caching ",
+				"tier": "working",
+				"score": 0.3473,
+				"keyword": 0.9
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.3377,
+				"keyword": 0.9
+			},
+			{
+				"label": "m057 vendor ceph deployment with deployment owne",
+				"tier": "working",
+				"score": 0.336,
+				"keyword": 0.9
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3227,
+				"keyword": 0.8
+			},
+			{
+				"label": "m068 report\treport\t😀\tticket\twith\t数据库备份\t数据库\tdepl",
+				"tier": "working",
+				"score": 0.3215,
+				"keyword": 0.7
+			},
+			{
+				"label": "m035 previous report cache cached ticket 🚀statu",
+				"tier": "working",
+				"score": 0.3115,
+				"keyword": 0.8
+			},
+			{
+				"label": "m063 reports\trollout\townership\tprevious\tdeployme",
+				"tier": "working",
+				"score": 0.3115,
+				"keyword": 0.8
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recallEnhanced",
+		"preview": 0,
+		"query": "backup",
+		"rows": [
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 0.9
+			},
+			{
+				"label": "m088 stories\treport\tvendor\tvendors\townership\ttic",
+				"tier": "working",
+				"score": 0.304,
+				"keyword": 0.8
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.3699,
+				"keyword": 0.9
+			},
+			{
+				"label": "m078 ceph ownership owner 数据库 vendor ceph replic",
+				"tier": "working",
+				"score": 0.3525,
+				"keyword": 0.9
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3525,
+				"keyword": 0.9
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.3377,
+				"keyword": 0.9
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m008 ceph ownership current budget story and own",
+				"tier": "working",
+				"score": 0.2807,
+				"keyword": 0.7
+			},
+			{
+				"label": "m051 data_store the ownership budget 😀 backup l",
+				"tier": "working",
+				"score": 0.2865,
+				"keyword": 0.7
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.3621,
+				"keyword": 0.8
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m064 rollout 数据库备份 ticket ticket deployment stor",
+				"tier": "working",
+				"score": 0.2807,
+				"keyword": 0.7
+			},
+			{
+				"label": "m053 deployment\tcache\t数据库\treport\tthe\trollout\tdep",
+				"tier": "working",
+				"score": 0.3058,
+				"keyword": 0.7
+			},
+			{
+				"label": "m057 vendor ceph deployment with deployment owne",
+				"tier": "working",
+				"score": 0.336,
+				"keyword": 0.9
+			},
+			{
+				"label": "m073 current\tcached\townership\tbudget\tprevious\tpr",
+				"tier": "working",
+				"score": 0.3028,
+				"keyword": 0.8
+			},
+			{
+				"label": "m049 data_store stories stories latency caching ",
+				"tier": "working",
+				"score": 0.3473,
+				"keyword": 0.9
+			},
+			{
+				"label": "m044 legacy cached backups data_store legacy tic",
+				"tier": "working",
+				"score": 0.3019,
+				"keyword": 0.8
+			},
+			{
+				"label": "m038 backup current current deployment budget st",
+				"tier": "working",
+				"score": 0.2946,
+				"keyword": 0.7
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.2766,
+				"keyword": 0.7
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recall",
+		"preview": 0,
+		"query": "数据库 备份",
+		"rows": [
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m041 数据库备份\tdeploys\twith\tstories\t😀\tcurrent\tdeplo",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m069 previous\tbudget\towner\tcache\tceph\towner\tceph",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m040 data_store 😀 ceph and 🚀status deploys rep",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m054 ticket 😀 and owner vendors legacy data_sto",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m068 report\treport\t😀\tticket\twith\t数据库备份\t数据库\tdepl",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m053 deployment\tcache\t数据库\treport\tthe\trollout\tdep",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m010 数据库备份 the cache owner current budget deploy",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m066 story latency 数据库 ticket ticket ceph latenc",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m009 备份 with 数据库备份 deployments owner and cache d",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m065 deploys previous 数据库 deployments legacy sto",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3899,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recallEnhanced",
+		"preview": 0,
+		"query": "数据库 备份",
+		"rows": [
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m041 数据库备份\tdeploys\twith\tstories\t😀\tcurrent\tdeplo",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m069 previous\tbudget\towner\tcache\tceph\towner\tceph",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m040 data_store 😀 ceph and 🚀status deploys rep",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m004 report 备份 current latency deployments with ",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3899,
+				"keyword": 1
+			},
+			{
+				"label": "m062 stories previous deploys ceph 数据库 owner 数据库",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m054 ticket 😀 and owner vendors legacy data_sto",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m053 deployment\tcache\t数据库\treport\tthe\trollout\tdep",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m002 数据库备份 deploys 😀 story latency ticket 数据库 \ud83d",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			},
+			{
+				"label": "m065 deploys previous 数据库 deployments legacy sto",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m010 数据库备份 the cache owner current budget deploy",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m020 cache 备份 ticket deploy with caching latency",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m066 story latency 数据库 ticket ticket ceph latenc",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recall",
+		"preview": 0,
+		"query": "what is the current legacy deploy owner",
+		"rows": [
+			{
+				"label": "m000 and reports 备份 vendor ownership caching 备份 ",
+				"tier": "working",
+				"score": 0.3606,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.4121,
+				"keyword": 0.75
+			},
+			{
+				"label": "m010 数据库备份 the cache owner current budget deploy",
+				"tier": "working",
+				"score": 0.4004,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.4004,
+				"keyword": 0.5
+			},
+			{
+				"label": "m078 ceph ownership owner 数据库 vendor ceph replic",
+				"tier": "working",
+				"score": 0.3793,
+				"keyword": 1
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.3735,
+				"keyword": 1
+			},
+			{
+				"label": "m039 ceph with owner 😀 ticket legacy story lega",
+				"tier": "working",
+				"score": 0.3705,
+				"keyword": 0.875
+			},
+			{
+				"label": "m006 the backups 备份 owner rollout backup the the",
+				"tier": "working",
+				"score": 0.3694,
+				"keyword": 1
+			},
+			{
+				"label": "m076 ticket previous backups previous owner repo",
+				"tier": "working",
+				"score": 0.3694,
+				"keyword": 1
+			},
+			{
+				"label": "m061 cached current ticket legacy ownership depl",
+				"tier": "working",
+				"score": 0.3665,
+				"keyword": 1
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3665,
+				"keyword": 1
+			},
+			{
+				"label": "m032 stories 数据库备份 vendor legacy rollout latency",
+				"tier": "working",
+				"score": 0.3645,
+				"keyword": 1
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3645,
+				"keyword": 1
+			},
+			{
+				"label": "m031 🚀status with 数据库 deploy ownership and 备份 r",
+				"tier": "working",
+				"score": 0.363,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.363,
+				"keyword": 1
+			},
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3619,
+				"keyword": 1
+			},
+			{
+				"label": "m015 report caching backup 备份 backup current cep",
+				"tier": "working",
+				"score": 0.3612,
+				"keyword": 1
+			},
+			{
+				"label": "m043 current vendors ownership replica deploymen",
+				"tier": "working",
+				"score": 0.3612,
+				"keyword": 1
+			},
+			{
+				"label": "m056 legacy and reports 🚀status legacy reports ",
+				"tier": "working",
+				"score": 0.3606,
+				"keyword": 1
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3219,
+				"keyword": 0.75
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recallEnhanced",
+		"preview": 0,
+		"query": "what is the current legacy deploy owner",
+		"rows": [
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.4458,
+				"keyword": 0.75
+			},
+			{
+				"label": "m041 数据库备份\tdeploys\twith\tstories\t😀\tcurrent\tdeplo",
+				"tier": "working",
+				"score": 0.3944,
+				"keyword": 0.5
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.3944,
+				"keyword": 0.5
+			},
+			{
+				"label": "m083 budget ticket caching current 😀 备份 vendors",
+				"tier": "working",
+				"score": 0.3944,
+				"keyword": 0.5
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.375,
+				"keyword": 1
+			},
+			{
+				"label": "m078 ceph ownership owner 数据库 vendor ceph replic",
+				"tier": "working",
+				"score": 0.3809,
+				"keyword": 1
+			},
+			{
+				"label": "m074 replica\tstory\tcurrent\tcached\t数据库备份\tdeploy\tc",
+				"tier": "working",
+				"score": 0.3863,
+				"keyword": 0.75
+			},
+			{
+				"label": "m010 数据库备份 the cache owner current budget deploy",
+				"tier": "working",
+				"score": 0.4021,
+				"keyword": 1
+			},
+			{
+				"label": "m076 ticket previous backups previous owner repo",
+				"tier": "working",
+				"score": 0.3709,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.411,
+				"keyword": 0.75
+			},
+			{
+				"label": "m032 stories 数据库备份 vendor legacy rollout latency",
+				"tier": "working",
+				"score": 0.3659,
+				"keyword": 1
+			},
+			{
+				"label": "m061 cached current ticket legacy ownership depl",
+				"tier": "working",
+				"score": 0.368,
+				"keyword": 1
+			},
+			{
+				"label": "m048 budget story ownership vendors current owne",
+				"tier": "working",
+				"score": 0.2757,
+				"keyword": 0.5
+			},
+			{
+				"label": "m039 ceph with owner 😀 ticket legacy story lega",
+				"tier": "working",
+				"score": 0.3709,
+				"keyword": 0.875
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.321,
+				"keyword": 0.75
+			},
+			{
+				"label": "m056 legacy and reports 🚀status legacy reports ",
+				"tier": "working",
+				"score": 0.3621,
+				"keyword": 1
+			},
+			{
+				"label": "m064 rollout 数据库备份 ticket ticket deployment stor",
+				"tier": "working",
+				"score": 0.2831,
+				"keyword": 0.5
+			},
+			{
+				"label": "m031 🚀status with 数据库 deploy ownership and 备份 r",
+				"tier": "working",
+				"score": 0.3645,
+				"keyword": 1
+			},
+			{
+				"label": "m006 the backups 备份 owner rollout backup the the",
+				"tier": "working",
+				"score": 0.3709,
+				"keyword": 1
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.321,
+				"keyword": 0.75
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recall",
+		"preview": 0,
+		"query": "data_store latency budget vendor ownership",
+		"rows": [
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.3868,
+				"keyword": 0.8
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m015 report caching backup 备份 backup current cep",
+				"tier": "working",
+				"score": 0.3716,
+				"keyword": 1
+			},
+			{
+				"label": "m000 and reports 备份 vendor ownership caching 备份 ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m042 deployment stories vendors vendors deploys ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.3598,
+				"keyword": 0.9
+			},
+			{
+				"label": "m051 data_store the ownership budget 😀 backup l",
+				"tier": "working",
+				"score": 0.3598,
+				"keyword": 0.9
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m034 story\trollout\treplica\t备份\treports\t备份\twith\tde",
+				"tier": "working",
+				"score": 0.3436,
+				"keyword": 0.9
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.3317,
+				"keyword": 0.8
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3227,
+				"keyword": 0.8
+			},
+			{
+				"label": "m054 ticket 😀 and owner vendors legacy data_sto",
+				"tier": "working",
+				"score": 0.3215,
+				"keyword": 0.7
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.3215,
+				"keyword": 0.7
+			},
+			{
+				"label": "m036 deployment story budget deploy previous bud",
+				"tier": "working",
+				"score": 0.3162,
+				"keyword": 0.8
+			},
+			{
+				"label": "m018 caching latency with cache replica 数据库备份 😀",
+				"tier": "working",
+				"score": 0.304,
+				"keyword": 0.8
+			},
+			{
+				"label": "m057 vendor ceph deployment with deployment owne",
+				"tier": "working",
+				"score": 0.3013,
+				"keyword": 0.8
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recallEnhanced",
+		"preview": 0,
+		"query": "data_store latency budget vendor ownership",
+		"rows": [
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m051 data_store the ownership budget 😀 backup l",
+				"tier": "working",
+				"score": 0.3598,
+				"keyword": 0.9
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.3598,
+				"keyword": 0.9
+			},
+			{
+				"label": "m070 owner ceph vendor with 😀 budget cache back",
+				"tier": "working",
+				"score": 0.3009,
+				"keyword": 0.8
+			},
+			{
+				"label": "m069 previous\tbudget\towner\tcache\tceph\towner\tceph",
+				"tier": "working",
+				"score": 0.3012,
+				"keyword": 0.6
+			},
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.3868,
+				"keyword": 0.8
+			},
+			{
+				"label": "m055 deployment replica previous rollout cache t",
+				"tier": "working",
+				"score": 0.3012,
+				"keyword": 0.6
+			},
+			{
+				"label": "m042 deployment stories vendors vendors deploys ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m083 budget ticket caching current 😀 备份 vendors",
+				"tier": "working",
+				"score": 0.3012,
+				"keyword": 0.6
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.3317,
+				"keyword": 0.8
+			},
+			{
+				"label": "m036 deployment story budget deploy previous bud",
+				"tier": "working",
+				"score": 0.3162,
+				"keyword": 0.8
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.3215,
+				"keyword": 0.7
+			},
+			{
+				"label": "m019 data_store replica caching deploy latency o",
+				"tier": "working",
+				"score": 0.2715,
+				"keyword": 0.7
+			},
+			{
+				"label": "m054 ticket 😀 and owner vendors legacy data_sto",
+				"tier": "working",
+				"score": 0.3215,
+				"keyword": 0.7
+			},
+			{
+				"label": "m028 reports deployment deploys 数据库 previous rep",
+				"tier": "working",
+				"score": 0.2671,
+				"keyword": 0.7
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3227,
+				"keyword": 0.8
+			},
+			{
+				"label": "m084 ownership\tdeployment\townership\tcaching\tback",
+				"tier": "working",
+				"score": 0.2671,
+				"keyword": 0.7
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m057 vendor ceph deployment with deployment owne",
+				"tier": "working",
+				"score": 0.3013,
+				"keyword": 0.8
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recall",
+		"preview": 0,
+		"query": "😀 status reports vendors 🚀",
+		"rows": [
+			{
+				"label": "m000 and reports 备份 vendor ownership caching 备份 ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m068 report\treport\t😀\tticket\twith\t数据库备份\t数据库\tdepl",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m081 数据库备份 the current ownership replica cached ",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m083 budget ticket caching current 😀 备份 vendors",
+				"tier": "working",
+				"score": 0.4015,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m009 备份 with 数据库备份 deployments owner and cache d",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3899,
+				"keyword": 1
+			},
+			{
+				"label": "m035 previous report cache cached ticket 🚀statu",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m006 the backups 备份 owner rollout backup the the",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m034 story\trollout\treplica\t备份\treports\t备份\twith\tde",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m048 budget story ownership vendors current owne",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m076 ticket previous backups previous owner repo",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recallEnhanced",
+		"preview": 0,
+		"query": "😀 status reports vendors 🚀",
+		"rows": [
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m048 budget story ownership vendors current owne",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m083 budget ticket caching current 😀 备份 vendors",
+				"tier": "working",
+				"score": 0.4015,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m081 数据库备份 the current ownership replica cached ",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m076 ticket previous backups previous owner repo",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m029 backup budget reports vendors rollout previ",
+				"tier": "working",
+				"score": 0.3716,
+				"keyword": 1
+			},
+			{
+				"label": "m080 ownership report deployments 🚀status previ",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m014 report stories backups 🚀status backups bac",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3899,
+				"keyword": 1
+			},
+			{
+				"label": "m068 report\treport\t😀\tticket\twith\t数据库备份\t数据库\tdepl",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m009 备份 with 数据库备份 deployments owner and cache d",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m057 vendor ceph deployment with deployment owne",
+				"tier": "working",
+				"score": 0.3716,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m038 backup current current deployment budget st",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3575,
+				"keyword": 0.8333
+			}
+		]
+	},
+	{
+		"mode": "linear",
+		"api": "recall_count",
+		"preview": 0,
+		"query": "",
+		"rows": [
+			{
+				"label": "golden-000",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-001",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-002",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-003",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-004",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-005",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-006",
+				"tier": "working",
+				"score": 6,
+				"keyword": null
+			},
+			{
+				"label": "golden-007",
+				"tier": "working",
+				"score": 10,
+				"keyword": null
+			},
+			{
+				"label": "golden-008",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-009",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-010",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-011",
+				"tier": "working",
+				"score": 17,
+				"keyword": null
+			},
+			{
+				"label": "golden-012",
+				"tier": "working",
+				"score": 14,
+				"keyword": null
+			},
+			{
+				"label": "golden-013",
+				"tier": "working",
+				"score": 12,
+				"keyword": null
+			},
+			{
+				"label": "golden-014",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-015",
+				"tier": "working",
+				"score": 7,
+				"keyword": null
+			},
+			{
+				"label": "golden-016",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-017",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-018",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-019",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-020",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-021",
+				"tier": "working",
+				"score": 1,
+				"keyword": null
+			},
+			{
+				"label": "golden-022",
+				"tier": "working",
+				"score": 12,
+				"keyword": null
+			},
+			{
+				"label": "golden-023",
+				"tier": "working",
+				"score": 10,
+				"keyword": null
+			},
+			{
+				"label": "golden-024",
+				"tier": "working",
+				"score": 14,
+				"keyword": null
+			},
+			{
+				"label": "golden-025",
+				"tier": "working",
+				"score": 12,
+				"keyword": null
+			},
+			{
+				"label": "golden-026",
+				"tier": "working",
+				"score": 16,
+				"keyword": null
+			},
+			{
+				"label": "golden-027",
+				"tier": "working",
+				"score": 12,
+				"keyword": null
+			},
+			{
+				"label": "golden-028",
+				"tier": "working",
+				"score": 1,
+				"keyword": null
+			},
+			{
+				"label": "golden-029",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-030",
+				"tier": "working",
+				"score": 9,
+				"keyword": null
+			},
+			{
+				"label": "golden-031",
+				"tier": "working",
+				"score": 3,
+				"keyword": null
+			},
+			{
+				"label": "golden-032",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-033",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-034",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-035",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-036",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-037",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-038",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-039",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-040",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-041",
+				"tier": "working",
+				"score": 6,
+				"keyword": null
+			},
+			{
+				"label": "golden-042",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-043",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-044",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-045",
+				"tier": "working",
+				"score": 12,
+				"keyword": null
+			},
+			{
+				"label": "golden-046",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-047",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-048",
+				"tier": "working",
+				"score": 6,
+				"keyword": null
+			},
+			{
+				"label": "golden-049",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-050",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-051",
+				"tier": "working",
+				"score": 6,
+				"keyword": null
+			},
+			{
+				"label": "golden-052",
+				"tier": "working",
+				"score": 10,
+				"keyword": null
+			},
+			{
+				"label": "golden-053",
+				"tier": "working",
+				"score": 6,
+				"keyword": null
+			},
+			{
+				"label": "golden-054",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-055",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-056",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-057",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-058",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-059",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-060",
+				"tier": "working",
+				"score": 12,
+				"keyword": null
+			},
+			{
+				"label": "golden-061",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-062",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-063",
+				"tier": "working",
+				"score": 3,
+				"keyword": null
+			},
+			{
+				"label": "golden-064",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-065",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-066",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-067",
+				"tier": "working",
+				"score": 15,
+				"keyword": null
+			},
+			{
+				"label": "golden-068",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-069",
+				"tier": "working",
+				"score": 6,
+				"keyword": null
+			},
+			{
+				"label": "golden-070",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-071",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-072",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-073",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-074",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-075",
+				"tier": "working",
+				"score": 14,
+				"keyword": null
+			},
+			{
+				"label": "golden-076",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-077",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-078",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-079",
+				"tier": "working",
+				"score": 15,
+				"keyword": null
+			},
+			{
+				"label": "golden-080",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-081",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-082",
+				"tier": "working",
+				"score": 14,
+				"keyword": null
+			},
+			{
+				"label": "golden-083",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-084",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-085",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-086",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-087",
+				"tier": "working",
+				"score": 9,
+				"keyword": null
+			},
+			{
+				"label": "golden-088",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-089",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recall",
+		"preview": 500,
+		"query": "deployment caching stories for the data store rollout",
+		"rows": [
+			{
+				"label": "m015 report caching backup 备份 backup current cep",
+				"tier": "working",
+				"score": 0.3716,
+				"keyword": 1
+			},
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.4388,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m040 data_store 😀 ceph and 🚀status deploys rep",
+				"tier": "working",
+				"score": 0.4108,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.3908,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m035 previous report cache cached ticket 🚀statu",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m049 data_store stories stories latency caching ",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.3764,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m017 rollout the stories the backups vendors bac",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recallEnhanced",
+		"preview": 500,
+		"query": "deployment caching stories for the data store rollout",
+		"rows": [
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.2,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.1968,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.1937,
+				"keyword": 1
+			},
+			{
+				"label": "m040 data_store 😀 ceph and 🚀status deploys rep",
+				"tier": "working",
+				"score": 0.1906,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.1877,
+				"keyword": 1
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.1848,
+				"keyword": 1
+			},
+			{
+				"label": "m088 stories\treport\tvendor\tvendors\townership\ttic",
+				"tier": "working",
+				"score": 0.1821,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.1794,
+				"keyword": 1
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.1768,
+				"keyword": 1
+			},
+			{
+				"label": "m084 ownership\tdeployment\townership\tcaching\tback",
+				"tier": "working",
+				"score": 0.1743,
+				"keyword": 1
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.1718,
+				"keyword": 1
+			},
+			{
+				"label": "m020 cache 备份 ticket deploy with caching latency",
+				"tier": "working",
+				"score": 0.1694,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m089 story current 🚀status 数据库 deployments tick",
+				"tier": "working",
+				"score": 0.1671,
+				"keyword": 0.75
+			},
+			{
+				"label": "m044 legacy cached backups data_store legacy tic",
+				"tier": "working",
+				"score": 0.1649,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.1627,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.1605,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.1584,
+				"keyword": 1
+			},
+			{
+				"label": "m070 owner ceph vendor with 😀 budget cache back",
+				"tier": "working",
+				"score": 0.1564,
+				"keyword": 0.75
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.1544,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m049 data_store stories stories latency caching ",
+				"tier": "working",
+				"score": 0.1525,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recall",
+		"preview": 500,
+		"query": "backup",
+		"rows": [
+			{
+				"label": "m015 report caching backup 备份 backup current cep",
+				"tier": "working",
+				"score": 0.3716,
+				"keyword": 1
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 0.9
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			},
+			{
+				"label": "m000 and reports 备份 vendor ownership caching 备份 ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.3699,
+				"keyword": 0.9
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.3621,
+				"keyword": 0.8
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3525,
+				"keyword": 0.9
+			},
+			{
+				"label": "m078 ceph ownership owner 数据库 vendor ceph replic",
+				"tier": "working",
+				"score": 0.3525,
+				"keyword": 0.9
+			},
+			{
+				"label": "m049 data_store stories stories latency caching ",
+				"tier": "working",
+				"score": 0.3473,
+				"keyword": 0.9
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.3377,
+				"keyword": 0.9
+			},
+			{
+				"label": "m057 vendor ceph deployment with deployment owne",
+				"tier": "working",
+				"score": 0.336,
+				"keyword": 0.9
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3227,
+				"keyword": 0.8
+			},
+			{
+				"label": "m068 report\treport\t😀\tticket\twith\t数据库备份\t数据库\tdepl",
+				"tier": "working",
+				"score": 0.3215,
+				"keyword": 0.7
+			},
+			{
+				"label": "m035 previous report cache cached ticket 🚀statu",
+				"tier": "working",
+				"score": 0.3115,
+				"keyword": 0.8
+			},
+			{
+				"label": "m063 reports\trollout\townership\tprevious\tdeployme",
+				"tier": "working",
+				"score": 0.3115,
+				"keyword": 0.8
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recallEnhanced",
+		"preview": 500,
+		"query": "backup",
+		"rows": [
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.2,
+				"keyword": 0.9
+			},
+			{
+				"label": "m088 stories\treport\tvendor\tvendors\townership\ttic",
+				"tier": "working",
+				"score": 0.1968,
+				"keyword": 0.8
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.1937,
+				"keyword": 0.9
+			},
+			{
+				"label": "m078 ceph ownership owner 数据库 vendor ceph replic",
+				"tier": "working",
+				"score": 0.1906,
+				"keyword": 0.9
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.1877,
+				"keyword": 0.9
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.1848,
+				"keyword": 0.9
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.1821,
+				"keyword": 1
+			},
+			{
+				"label": "m008 ceph ownership current budget story and own",
+				"tier": "working",
+				"score": 0.1794,
+				"keyword": 0.7
+			},
+			{
+				"label": "m051 data_store the ownership budget 😀 backup l",
+				"tier": "working",
+				"score": 0.1768,
+				"keyword": 0.7
+			},
+			{
+				"label": "m053 deployment\tcache\t数据库\treport\tthe\trollout\tdep",
+				"tier": "working",
+				"score": 0.1743,
+				"keyword": 0.7
+			},
+			{
+				"label": "m016 the backup and stories story reports with b",
+				"tier": "working",
+				"score": 0.1718,
+				"keyword": 0.7
+			},
+			{
+				"label": "m038 backup current current deployment budget st",
+				"tier": "working",
+				"score": 0.1694,
+				"keyword": 0.7
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.1671,
+				"keyword": 0.8
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.1649,
+				"keyword": 0.7
+			},
+			{
+				"label": "m063 reports\trollout\townership\tprevious\tdeployme",
+				"tier": "working",
+				"score": 0.1627,
+				"keyword": 0.8
+			},
+			{
+				"label": "m049 data_store stories stories latency caching ",
+				"tier": "working",
+				"score": 0.1605,
+				"keyword": 0.9
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.1584,
+				"keyword": 1
+			},
+			{
+				"label": "m073 current\tcached\townership\tbudget\tprevious\tpr",
+				"tier": "working",
+				"score": 0.1564,
+				"keyword": 0.8
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.1544,
+				"keyword": 0.8
+			},
+			{
+				"label": "m044 legacy cached backups data_store legacy tic",
+				"tier": "working",
+				"score": 0.1525,
+				"keyword": 0.8
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recall",
+		"preview": 500,
+		"query": "数据库 备份",
+		"rows": [
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m041 数据库备份\tdeploys\twith\tstories\t😀\tcurrent\tdeplo",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m069 previous\tbudget\towner\tcache\tceph\towner\tceph",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m040 data_store 😀 ceph and 🚀status deploys rep",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m054 ticket 😀 and owner vendors legacy data_sto",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m068 report\treport\t😀\tticket\twith\t数据库备份\t数据库\tdepl",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m053 deployment\tcache\t数据库\treport\tthe\trollout\tdep",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m010 数据库备份 the cache owner current budget deploy",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m066 story latency 数据库 ticket ticket ceph latenc",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m009 备份 with 数据库备份 deployments owner and cache d",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m065 deploys previous 数据库 deployments legacy sto",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3899,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recallEnhanced",
+		"preview": 500,
+		"query": "数据库 备份",
+		"rows": [
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.2,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.1968,
+				"keyword": 1
+			},
+			{
+				"label": "m041 数据库备份\tdeploys\twith\tstories\t😀\tcurrent\tdeplo",
+				"tier": "working",
+				"score": 0.1937,
+				"keyword": 1
+			},
+			{
+				"label": "m069 previous\tbudget\towner\tcache\tceph\towner\tceph",
+				"tier": "working",
+				"score": 0.1906,
+				"keyword": 1
+			},
+			{
+				"label": "m040 data_store 😀 ceph and 🚀status deploys rep",
+				"tier": "working",
+				"score": 0.1877,
+				"keyword": 1
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.1848,
+				"keyword": 1
+			},
+			{
+				"label": "m004 report 备份 current latency deployments with ",
+				"tier": "working",
+				"score": 0.1821,
+				"keyword": 1
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.1794,
+				"keyword": 1
+			},
+			{
+				"label": "m062 stories previous deploys ceph 数据库 owner 数据库",
+				"tier": "working",
+				"score": 0.1768,
+				"keyword": 1
+			},
+			{
+				"label": "m054 ticket 😀 and owner vendors legacy data_sto",
+				"tier": "working",
+				"score": 0.1743,
+				"keyword": 1
+			},
+			{
+				"label": "m053 deployment\tcache\t数据库\treport\tthe\trollout\tdep",
+				"tier": "working",
+				"score": 0.1718,
+				"keyword": 1
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.1694,
+				"keyword": 1
+			},
+			{
+				"label": "m002 数据库备份 deploys 😀 story latency ticket 数据库 \ud83d",
+				"tier": "working",
+				"score": 0.1671,
+				"keyword": 1
+			},
+			{
+				"label": "m065 deploys previous 数据库 deployments legacy sto",
+				"tier": "working",
+				"score": 0.1649,
+				"keyword": 1
+			},
+			{
+				"label": "m010 数据库备份 the cache owner current budget deploy",
+				"tier": "working",
+				"score": 0.1627,
+				"keyword": 1
+			},
+			{
+				"label": "m020 cache 备份 ticket deploy with caching latency",
+				"tier": "working",
+				"score": 0.1605,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.1584,
+				"keyword": 1
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.1564,
+				"keyword": 1
+			},
+			{
+				"label": "m066 story latency 数据库 ticket ticket ceph latenc",
+				"tier": "working",
+				"score": 0.1544,
+				"keyword": 1
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.1525,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recall",
+		"preview": 500,
+		"query": "what is the current legacy deploy owner",
+		"rows": [
+			{
+				"label": "m015 report caching backup 备份 backup current cep",
+				"tier": "working",
+				"score": 0.3612,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.4121,
+				"keyword": 0.75
+			},
+			{
+				"label": "m010 数据库备份 the cache owner current budget deploy",
+				"tier": "working",
+				"score": 0.4004,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.4004,
+				"keyword": 0.5
+			},
+			{
+				"label": "m078 ceph ownership owner 数据库 vendor ceph replic",
+				"tier": "working",
+				"score": 0.3793,
+				"keyword": 1
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.3735,
+				"keyword": 1
+			},
+			{
+				"label": "m039 ceph with owner 😀 ticket legacy story lega",
+				"tier": "working",
+				"score": 0.3705,
+				"keyword": 0.875
+			},
+			{
+				"label": "m006 the backups 备份 owner rollout backup the the",
+				"tier": "working",
+				"score": 0.3694,
+				"keyword": 1
+			},
+			{
+				"label": "m076 ticket previous backups previous owner repo",
+				"tier": "working",
+				"score": 0.3694,
+				"keyword": 1
+			},
+			{
+				"label": "m061 cached current ticket legacy ownership depl",
+				"tier": "working",
+				"score": 0.3665,
+				"keyword": 1
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3665,
+				"keyword": 1
+			},
+			{
+				"label": "m032 stories 数据库备份 vendor legacy rollout latency",
+				"tier": "working",
+				"score": 0.3645,
+				"keyword": 1
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3645,
+				"keyword": 1
+			},
+			{
+				"label": "m031 🚀status with 数据库 deploy ownership and 备份 r",
+				"tier": "working",
+				"score": 0.363,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.363,
+				"keyword": 1
+			},
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3619,
+				"keyword": 1
+			},
+			{
+				"label": "m043 current vendors ownership replica deploymen",
+				"tier": "working",
+				"score": 0.3612,
+				"keyword": 1
+			},
+			{
+				"label": "m000 and reports 备份 vendor ownership caching 备份 ",
+				"tier": "working",
+				"score": 0.3606,
+				"keyword": 1
+			},
+			{
+				"label": "m056 legacy and reports 🚀status legacy reports ",
+				"tier": "working",
+				"score": 0.3606,
+				"keyword": 1
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3219,
+				"keyword": 0.75
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recallEnhanced",
+		"preview": 500,
+		"query": "what is the current legacy deploy owner",
+		"rows": [
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.2,
+				"keyword": 0.75
+			},
+			{
+				"label": "m041 数据库备份\tdeploys\twith\tstories\t😀\tcurrent\tdeplo",
+				"tier": "working",
+				"score": 0.1968,
+				"keyword": 0.5
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.1937,
+				"keyword": 0.5
+			},
+			{
+				"label": "m083 budget ticket caching current 😀 备份 vendors",
+				"tier": "working",
+				"score": 0.1906,
+				"keyword": 0.5
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.1877,
+				"keyword": 1
+			},
+			{
+				"label": "m078 ceph ownership owner 数据库 vendor ceph replic",
+				"tier": "working",
+				"score": 0.1848,
+				"keyword": 1
+			},
+			{
+				"label": "m074 replica\tstory\tcurrent\tcached\t数据库备份\tdeploy\tc",
+				"tier": "working",
+				"score": 0.1821,
+				"keyword": 0.75
+			},
+			{
+				"label": "m010 数据库备份 the cache owner current budget deploy",
+				"tier": "working",
+				"score": 0.1794,
+				"keyword": 1
+			},
+			{
+				"label": "m076 ticket previous backups previous owner repo",
+				"tier": "working",
+				"score": 0.1768,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.1743,
+				"keyword": 0.75
+			},
+			{
+				"label": "m032 stories 数据库备份 vendor legacy rollout latency",
+				"tier": "working",
+				"score": 0.1718,
+				"keyword": 1
+			},
+			{
+				"label": "m061 cached current ticket legacy ownership depl",
+				"tier": "working",
+				"score": 0.1694,
+				"keyword": 1
+			},
+			{
+				"label": "m089 story current 🚀status 数据库 deployments tick",
+				"tier": "working",
+				"score": 0.1671,
+				"keyword": 0.5
+			},
+			{
+				"label": "m048 budget story ownership vendors current owne",
+				"tier": "working",
+				"score": 0.1649,
+				"keyword": 0.5
+			},
+			{
+				"label": "m039 ceph with owner 😀 ticket legacy story lega",
+				"tier": "working",
+				"score": 0.1627,
+				"keyword": 0.875
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.1605,
+				"keyword": 0.75
+			},
+			{
+				"label": "m056 legacy and reports 🚀status legacy reports ",
+				"tier": "working",
+				"score": 0.1584,
+				"keyword": 1
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.1564,
+				"keyword": 1
+			},
+			{
+				"label": "m064 rollout 数据库备份 ticket ticket deployment stor",
+				"tier": "working",
+				"score": 0.1544,
+				"keyword": 0.5
+			},
+			{
+				"label": "m006 the backups 备份 owner rollout backup the the",
+				"tier": "working",
+				"score": 0.1525,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recall",
+		"preview": 500,
+		"query": "data_store latency budget vendor ownership",
+		"rows": [
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.3868,
+				"keyword": 0.8
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			},
+			{
+				"label": "m015 report caching backup 备份 backup current cep",
+				"tier": "working",
+				"score": 0.3716,
+				"keyword": 1
+			},
+			{
+				"label": "m000 and reports 备份 vendor ownership caching 备份 ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m042 deployment stories vendors vendors deploys ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.3598,
+				"keyword": 0.9
+			},
+			{
+				"label": "m051 data_store the ownership budget 😀 backup l",
+				"tier": "working",
+				"score": 0.3598,
+				"keyword": 0.9
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m034 story\trollout\treplica\t备份\treports\t备份\twith\tde",
+				"tier": "working",
+				"score": 0.3436,
+				"keyword": 0.9
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.3317,
+				"keyword": 0.8
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3227,
+				"keyword": 0.8
+			},
+			{
+				"label": "m054 ticket 😀 and owner vendors legacy data_sto",
+				"tier": "working",
+				"score": 0.3215,
+				"keyword": 0.7
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.3215,
+				"keyword": 0.7
+			},
+			{
+				"label": "m036 deployment story budget deploy previous bud",
+				"tier": "working",
+				"score": 0.3162,
+				"keyword": 0.8
+			},
+			{
+				"label": "m018 caching latency with cache replica 数据库备份 😀",
+				"tier": "working",
+				"score": 0.304,
+				"keyword": 0.8
+			},
+			{
+				"label": "m057 vendor ceph deployment with deployment owne",
+				"tier": "working",
+				"score": 0.3013,
+				"keyword": 0.8
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recallEnhanced",
+		"preview": 500,
+		"query": "data_store latency budget vendor ownership",
+		"rows": [
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.2,
+				"keyword": 1
+			},
+			{
+				"label": "m051 data_store the ownership budget 😀 backup l",
+				"tier": "working",
+				"score": 0.1968,
+				"keyword": 0.9
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.1937,
+				"keyword": 0.9
+			},
+			{
+				"label": "m070 owner ceph vendor with 😀 budget cache back",
+				"tier": "working",
+				"score": 0.1906,
+				"keyword": 0.8
+			},
+			{
+				"label": "m069 previous\tbudget\towner\tcache\tceph\towner\tceph",
+				"tier": "working",
+				"score": 0.1877,
+				"keyword": 0.6
+			},
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.1848,
+				"keyword": 0.8
+			},
+			{
+				"label": "m055 deployment replica previous rollout cache t",
+				"tier": "working",
+				"score": 0.1821,
+				"keyword": 0.6
+			},
+			{
+				"label": "m042 deployment stories vendors vendors deploys ",
+				"tier": "working",
+				"score": 0.1794,
+				"keyword": 1
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.1768,
+				"keyword": 0.8
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.1743,
+				"keyword": 1
+			},
+			{
+				"label": "m088 stories\treport\tvendor\tvendors\townership\ttic",
+				"tier": "working",
+				"score": 0.1718,
+				"keyword": 0.6
+			},
+			{
+				"label": "m083 budget ticket caching current 😀 备份 vendors",
+				"tier": "working",
+				"score": 0.1694,
+				"keyword": 0.6
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.1671,
+				"keyword": 0.8
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.1649,
+				"keyword": 1
+			},
+			{
+				"label": "m036 deployment story budget deploy previous bud",
+				"tier": "working",
+				"score": 0.1627,
+				"keyword": 0.8
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.1605,
+				"keyword": 0.7
+			},
+			{
+				"label": "m019 data_store replica caching deploy latency o",
+				"tier": "working",
+				"score": 0.1584,
+				"keyword": 0.7
+			},
+			{
+				"label": "m005 and 😀 with backups budget 数据库 caching owne",
+				"tier": "working",
+				"score": 0.1564,
+				"keyword": 0.6
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.1544,
+				"keyword": 1
+			},
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.1525,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recall",
+		"preview": 500,
+		"query": "😀 status reports vendors 🚀",
+		"rows": [
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m068 report\treport\t😀\tticket\twith\t数据库备份\t数据库\tdepl",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m081 数据库备份 the current ownership replica cached ",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m083 budget ticket caching current 😀 备份 vendors",
+				"tier": "working",
+				"score": 0.4015,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m009 备份 with 数据库备份 deployments owner and cache d",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3899,
+				"keyword": 1
+			},
+			{
+				"label": "m035 previous report cache cached ticket 🚀statu",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m006 the backups 备份 owner rollout backup the the",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m034 story\trollout\treplica\t备份\treports\t备份\twith\tde",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m048 budget story ownership vendors current owne",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m076 ticket previous backups previous owner repo",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recallEnhanced",
+		"preview": 500,
+		"query": "😀 status reports vendors 🚀",
+		"rows": [
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.2,
+				"keyword": 1
+			},
+			{
+				"label": "m048 budget story ownership vendors current owne",
+				"tier": "working",
+				"score": 0.1968,
+				"keyword": 1
+			},
+			{
+				"label": "m083 budget ticket caching current 😀 备份 vendors",
+				"tier": "working",
+				"score": 0.1937,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.1906,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.1877,
+				"keyword": 1
+			},
+			{
+				"label": "m081 数据库备份 the current ownership replica cached ",
+				"tier": "working",
+				"score": 0.1848,
+				"keyword": 1
+			},
+			{
+				"label": "m076 ticket previous backups previous owner repo",
+				"tier": "working",
+				"score": 0.1821,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.1794,
+				"keyword": 1
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.1768,
+				"keyword": 1
+			},
+			{
+				"label": "m029 backup budget reports vendors rollout previ",
+				"tier": "working",
+				"score": 0.1743,
+				"keyword": 1
+			},
+			{
+				"label": "m080 ownership report deployments 🚀status previ",
+				"tier": "working",
+				"score": 0.1718,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m014 report stories backups 🚀status backups bac",
+				"tier": "working",
+				"score": 0.1694,
+				"keyword": 1
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.1671,
+				"keyword": 1
+			},
+			{
+				"label": "m068 report\treport\t😀\tticket\twith\t数据库备份\t数据库\tdepl",
+				"tier": "working",
+				"score": 0.1649,
+				"keyword": 1
+			},
+			{
+				"label": "m009 备份 with 数据库备份 deployments owner and cache d",
+				"tier": "working",
+				"score": 0.1627,
+				"keyword": 1
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.1605,
+				"keyword": 1
+			},
+			{
+				"label": "m057 vendor ceph deployment with deployment owne",
+				"tier": "working",
+				"score": 0.1584,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.1564,
+				"keyword": 1
+			},
+			{
+				"label": "m038 backup current current deployment budget st",
+				"tier": "working",
+				"score": 0.1544,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.1525,
+				"keyword": 0.8333
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recall",
+		"preview": 0,
+		"query": "deployment caching stories for the data store rollout",
+		"rows": [
+			{
+				"label": "m000 and reports 备份 vendor ownership caching 备份 ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.4388,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m040 data_store 😀 ceph and 🚀status deploys rep",
+				"tier": "working",
+				"score": 0.4108,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.3908,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m035 previous report cache cached ticket 🚀statu",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m049 data_store stories stories latency caching ",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.3764,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m017 rollout the stories the backups vendors bac",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recallEnhanced",
+		"preview": 0,
+		"query": "deployment caching stories for the data store rollout",
+		"rows": [
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.2,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.1968,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.1937,
+				"keyword": 1
+			},
+			{
+				"label": "m040 data_store 😀 ceph and 🚀status deploys rep",
+				"tier": "working",
+				"score": 0.1906,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.1877,
+				"keyword": 1
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.1848,
+				"keyword": 1
+			},
+			{
+				"label": "m088 stories\treport\tvendor\tvendors\townership\ttic",
+				"tier": "working",
+				"score": 0.1821,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.1794,
+				"keyword": 1
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.1768,
+				"keyword": 1
+			},
+			{
+				"label": "m084 ownership\tdeployment\townership\tcaching\tback",
+				"tier": "working",
+				"score": 0.1743,
+				"keyword": 1
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.1718,
+				"keyword": 1
+			},
+			{
+				"label": "m020 cache 备份 ticket deploy with caching latency",
+				"tier": "working",
+				"score": 0.1694,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m089 story current 🚀status 数据库 deployments tick",
+				"tier": "working",
+				"score": 0.1671,
+				"keyword": 0.75
+			},
+			{
+				"label": "m044 legacy cached backups data_store legacy tic",
+				"tier": "working",
+				"score": 0.1649,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.1627,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.1605,
+				"keyword": 0.9167
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.1584,
+				"keyword": 1
+			},
+			{
+				"label": "m070 owner ceph vendor with 😀 budget cache back",
+				"tier": "working",
+				"score": 0.1564,
+				"keyword": 0.75
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.1544,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m049 data_store stories stories latency caching ",
+				"tier": "working",
+				"score": 0.1525,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recall",
+		"preview": 0,
+		"query": "backup",
+		"rows": [
+			{
+				"label": "m000 and reports 备份 vendor ownership caching 备份 ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 0.9
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			},
+			{
+				"label": "m015 report caching backup 备份 backup current cep",
+				"tier": "working",
+				"score": 0.3716,
+				"keyword": 1
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.3699,
+				"keyword": 0.9
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.3621,
+				"keyword": 0.8
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3525,
+				"keyword": 0.9
+			},
+			{
+				"label": "m078 ceph ownership owner 数据库 vendor ceph replic",
+				"tier": "working",
+				"score": 0.3525,
+				"keyword": 0.9
+			},
+			{
+				"label": "m049 data_store stories stories latency caching ",
+				"tier": "working",
+				"score": 0.3473,
+				"keyword": 0.9
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.3377,
+				"keyword": 0.9
+			},
+			{
+				"label": "m057 vendor ceph deployment with deployment owne",
+				"tier": "working",
+				"score": 0.336,
+				"keyword": 0.9
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3227,
+				"keyword": 0.8
+			},
+			{
+				"label": "m068 report\treport\t😀\tticket\twith\t数据库备份\t数据库\tdepl",
+				"tier": "working",
+				"score": 0.3215,
+				"keyword": 0.7
+			},
+			{
+				"label": "m035 previous report cache cached ticket 🚀statu",
+				"tier": "working",
+				"score": 0.3115,
+				"keyword": 0.8
+			},
+			{
+				"label": "m063 reports\trollout\townership\tprevious\tdeployme",
+				"tier": "working",
+				"score": 0.3115,
+				"keyword": 0.8
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recallEnhanced",
+		"preview": 0,
+		"query": "backup",
+		"rows": [
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.2,
+				"keyword": 0.9
+			},
+			{
+				"label": "m088 stories\treport\tvendor\tvendors\townership\ttic",
+				"tier": "working",
+				"score": 0.1968,
+				"keyword": 0.8
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.1937,
+				"keyword": 0.9
+			},
+			{
+				"label": "m078 ceph ownership owner 数据库 vendor ceph replic",
+				"tier": "working",
+				"score": 0.1906,
+				"keyword": 0.9
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.1877,
+				"keyword": 0.9
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.1848,
+				"keyword": 0.9
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.1821,
+				"keyword": 0.8
+			},
+			{
+				"label": "m008 ceph ownership current budget story and own",
+				"tier": "working",
+				"score": 0.1794,
+				"keyword": 0.7
+			},
+			{
+				"label": "m051 data_store the ownership budget 😀 backup l",
+				"tier": "working",
+				"score": 0.1768,
+				"keyword": 0.7
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.1743,
+				"keyword": 0.8
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.1718,
+				"keyword": 0.8
+			},
+			{
+				"label": "m016 the backup and stories story reports with b",
+				"tier": "working",
+				"score": 0.1694,
+				"keyword": 0.7
+			},
+			{
+				"label": "m064 rollout 数据库备份 ticket ticket deployment stor",
+				"tier": "working",
+				"score": 0.1671,
+				"keyword": 0.7
+			},
+			{
+				"label": "m053 deployment\tcache\t数据库\treport\tthe\trollout\tdep",
+				"tier": "working",
+				"score": 0.1649,
+				"keyword": 0.7
+			},
+			{
+				"label": "m057 vendor ceph deployment with deployment owne",
+				"tier": "working",
+				"score": 0.1627,
+				"keyword": 0.9
+			},
+			{
+				"label": "m073 current\tcached\townership\tbudget\tprevious\tpr",
+				"tier": "working",
+				"score": 0.1605,
+				"keyword": 0.8
+			},
+			{
+				"label": "m049 data_store stories stories latency caching ",
+				"tier": "working",
+				"score": 0.1584,
+				"keyword": 0.9
+			},
+			{
+				"label": "m044 legacy cached backups data_store legacy tic",
+				"tier": "working",
+				"score": 0.1564,
+				"keyword": 0.8
+			},
+			{
+				"label": "m003 and stories report current ceph story rollo",
+				"tier": "working",
+				"score": 0.1544,
+				"keyword": 0.7
+			},
+			{
+				"label": "m038 backup current current deployment budget st",
+				"tier": "working",
+				"score": 0.1525,
+				"keyword": 0.7
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recall",
+		"preview": 0,
+		"query": "数据库 备份",
+		"rows": [
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m041 数据库备份\tdeploys\twith\tstories\t😀\tcurrent\tdeplo",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m069 previous\tbudget\towner\tcache\tceph\towner\tceph",
+				"tier": "working",
+				"score": 0.477,
+				"keyword": 1
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m040 data_store 😀 ceph and 🚀status deploys rep",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m054 ticket 😀 and owner vendors legacy data_sto",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m068 report\treport\t😀\tticket\twith\t数据库备份\t数据库\tdepl",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m053 deployment\tcache\t数据库\treport\tthe\trollout\tdep",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m010 数据库备份 the cache owner current budget deploy",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m066 story latency 数据库 ticket ticket ceph latenc",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m009 备份 with 数据库备份 deployments owner and cache d",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m065 deploys previous 数据库 deployments legacy sto",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3899,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recallEnhanced",
+		"preview": 0,
+		"query": "数据库 备份",
+		"rows": [
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.2,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.1968,
+				"keyword": 1
+			},
+			{
+				"label": "m041 数据库备份\tdeploys\twith\tstories\t😀\tcurrent\tdeplo",
+				"tier": "working",
+				"score": 0.1937,
+				"keyword": 1
+			},
+			{
+				"label": "m069 previous\tbudget\towner\tcache\tceph\towner\tceph",
+				"tier": "working",
+				"score": 0.1906,
+				"keyword": 1
+			},
+			{
+				"label": "m040 data_store 😀 ceph and 🚀status deploys rep",
+				"tier": "working",
+				"score": 0.1877,
+				"keyword": 1
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.1848,
+				"keyword": 1
+			},
+			{
+				"label": "m004 report 备份 current latency deployments with ",
+				"tier": "working",
+				"score": 0.1821,
+				"keyword": 1
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.1794,
+				"keyword": 1
+			},
+			{
+				"label": "m062 stories previous deploys ceph 数据库 owner 数据库",
+				"tier": "working",
+				"score": 0.1768,
+				"keyword": 1
+			},
+			{
+				"label": "m054 ticket 😀 and owner vendors legacy data_sto",
+				"tier": "working",
+				"score": 0.1743,
+				"keyword": 1
+			},
+			{
+				"label": "m053 deployment\tcache\t数据库\treport\tthe\trollout\tdep",
+				"tier": "working",
+				"score": 0.1718,
+				"keyword": 1
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.1694,
+				"keyword": 1
+			},
+			{
+				"label": "m002 数据库备份 deploys 😀 story latency ticket 数据库 \ud83d",
+				"tier": "working",
+				"score": 0.1671,
+				"keyword": 1
+			},
+			{
+				"label": "m065 deploys previous 数据库 deployments legacy sto",
+				"tier": "working",
+				"score": 0.1649,
+				"keyword": 1
+			},
+			{
+				"label": "m010 数据库备份 the cache owner current budget deploy",
+				"tier": "working",
+				"score": 0.1627,
+				"keyword": 1
+			},
+			{
+				"label": "m020 cache 备份 ticket deploy with caching latency",
+				"tier": "working",
+				"score": 0.1605,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.1584,
+				"keyword": 1
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.1564,
+				"keyword": 1
+			},
+			{
+				"label": "m066 story latency 数据库 ticket ticket ceph latenc",
+				"tier": "working",
+				"score": 0.1544,
+				"keyword": 1
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.1525,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recall",
+		"preview": 0,
+		"query": "what is the current legacy deploy owner",
+		"rows": [
+			{
+				"label": "m000 and reports 备份 vendor ownership caching 备份 ",
+				"tier": "working",
+				"score": 0.3606,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.4121,
+				"keyword": 0.75
+			},
+			{
+				"label": "m010 数据库备份 the cache owner current budget deploy",
+				"tier": "working",
+				"score": 0.4004,
+				"keyword": 1
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.4004,
+				"keyword": 0.5
+			},
+			{
+				"label": "m078 ceph ownership owner 数据库 vendor ceph replic",
+				"tier": "working",
+				"score": 0.3793,
+				"keyword": 1
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.3735,
+				"keyword": 1
+			},
+			{
+				"label": "m039 ceph with owner 😀 ticket legacy story lega",
+				"tier": "working",
+				"score": 0.3705,
+				"keyword": 0.875
+			},
+			{
+				"label": "m006 the backups 备份 owner rollout backup the the",
+				"tier": "working",
+				"score": 0.3694,
+				"keyword": 1
+			},
+			{
+				"label": "m076 ticket previous backups previous owner repo",
+				"tier": "working",
+				"score": 0.3694,
+				"keyword": 1
+			},
+			{
+				"label": "m061 cached current ticket legacy ownership depl",
+				"tier": "working",
+				"score": 0.3665,
+				"keyword": 1
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3665,
+				"keyword": 1
+			},
+			{
+				"label": "m032 stories 数据库备份 vendor legacy rollout latency",
+				"tier": "working",
+				"score": 0.3645,
+				"keyword": 1
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3645,
+				"keyword": 1
+			},
+			{
+				"label": "m031 🚀status with 数据库 deploy ownership and 备份 r",
+				"tier": "working",
+				"score": 0.363,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.363,
+				"keyword": 1
+			},
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3619,
+				"keyword": 1
+			},
+			{
+				"label": "m015 report caching backup 备份 backup current cep",
+				"tier": "working",
+				"score": 0.3612,
+				"keyword": 1
+			},
+			{
+				"label": "m043 current vendors ownership replica deploymen",
+				"tier": "working",
+				"score": 0.3612,
+				"keyword": 1
+			},
+			{
+				"label": "m056 legacy and reports 🚀status legacy reports ",
+				"tier": "working",
+				"score": 0.3606,
+				"keyword": 1
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3219,
+				"keyword": 0.75
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recallEnhanced",
+		"preview": 0,
+		"query": "what is the current legacy deploy owner",
+		"rows": [
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.2,
+				"keyword": 0.75
+			},
+			{
+				"label": "m041 数据库备份\tdeploys\twith\tstories\t😀\tcurrent\tdeplo",
+				"tier": "working",
+				"score": 0.1968,
+				"keyword": 0.5
+			},
+			{
+				"label": "m027 数据库 cached data_store 备份 current 数据库备份 with",
+				"tier": "working",
+				"score": 0.1937,
+				"keyword": 0.5
+			},
+			{
+				"label": "m083 budget ticket caching current 😀 备份 vendors",
+				"tier": "working",
+				"score": 0.1906,
+				"keyword": 0.5
+			},
+			{
+				"label": "m007 deployments 😀 caching the caching backup v",
+				"tier": "working",
+				"score": 0.1877,
+				"keyword": 1
+			},
+			{
+				"label": "m078 ceph ownership owner 数据库 vendor ceph replic",
+				"tier": "working",
+				"score": 0.1848,
+				"keyword": 1
+			},
+			{
+				"label": "m074 replica\tstory\tcurrent\tcached\t数据库备份\tdeploy\tc",
+				"tier": "working",
+				"score": 0.1821,
+				"keyword": 0.75
+			},
+			{
+				"label": "m010 数据库备份 the cache owner current budget deploy",
+				"tier": "working",
+				"score": 0.1794,
+				"keyword": 1
+			},
+			{
+				"label": "m076 ticket previous backups previous owner repo",
+				"tier": "working",
+				"score": 0.1768,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.1743,
+				"keyword": 0.75
+			},
+			{
+				"label": "m032 stories 数据库备份 vendor legacy rollout latency",
+				"tier": "working",
+				"score": 0.1718,
+				"keyword": 1
+			},
+			{
+				"label": "m061 cached current ticket legacy ownership depl",
+				"tier": "working",
+				"score": 0.1694,
+				"keyword": 1
+			},
+			{
+				"label": "m089 story current 🚀status 数据库 deployments tick",
+				"tier": "working",
+				"score": 0.1671,
+				"keyword": 0.5
+			},
+			{
+				"label": "m048 budget story ownership vendors current owne",
+				"tier": "working",
+				"score": 0.1649,
+				"keyword": 0.5
+			},
+			{
+				"label": "m039 ceph with owner 😀 ticket legacy story lega",
+				"tier": "working",
+				"score": 0.1627,
+				"keyword": 0.875
+			},
+			{
+				"label": "m025 story\tdata_store\towner\tcurrent\tprevious\twit",
+				"tier": "working",
+				"score": 0.1605,
+				"keyword": 0.75
+			},
+			{
+				"label": "m056 legacy and reports 🚀status legacy reports ",
+				"tier": "working",
+				"score": 0.1584,
+				"keyword": 1
+			},
+			{
+				"label": "m064 rollout 数据库备份 ticket ticket deployment stor",
+				"tier": "working",
+				"score": 0.1564,
+				"keyword": 0.5
+			},
+			{
+				"label": "m031 🚀status with 数据库 deploy ownership and 备份 r",
+				"tier": "working",
+				"score": 0.1544,
+				"keyword": 1
+			},
+			{
+				"label": "m006 the backups 备份 owner rollout backup the the",
+				"tier": "working",
+				"score": 0.1525,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recall",
+		"preview": 0,
+		"query": "data_store latency budget vendor ownership",
+		"rows": [
+			{
+				"label": "m030 current the deployments report 😀 deploy ti",
+				"tier": "working",
+				"score": 0.3723,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.3868,
+				"keyword": 0.8
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			},
+			{
+				"label": "m015 report caching backup 备份 backup current cep",
+				"tier": "working",
+				"score": 0.3716,
+				"keyword": 1
+			},
+			{
+				"label": "m000 and reports 备份 vendor ownership caching 备份 ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m042 deployment stories vendors vendors deploys ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.3598,
+				"keyword": 0.9
+			},
+			{
+				"label": "m051 data_store the ownership budget 😀 backup l",
+				"tier": "working",
+				"score": 0.3598,
+				"keyword": 0.9
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.3444,
+				"keyword": 0.8
+			},
+			{
+				"label": "m034 story\trollout\treplica\t备份\treports\t备份\twith\tde",
+				"tier": "working",
+				"score": 0.3436,
+				"keyword": 0.9
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.3317,
+				"keyword": 0.8
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3227,
+				"keyword": 0.8
+			},
+			{
+				"label": "m054 ticket 😀 and owner vendors legacy data_sto",
+				"tier": "working",
+				"score": 0.3215,
+				"keyword": 0.7
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.3215,
+				"keyword": 0.7
+			},
+			{
+				"label": "m036 deployment story budget deploy previous bud",
+				"tier": "working",
+				"score": 0.3162,
+				"keyword": 0.8
+			},
+			{
+				"label": "m018 caching latency with cache replica 数据库备份 😀",
+				"tier": "working",
+				"score": 0.304,
+				"keyword": 0.8
+			},
+			{
+				"label": "m057 vendor ceph deployment with deployment owne",
+				"tier": "working",
+				"score": 0.3013,
+				"keyword": 0.8
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recallEnhanced",
+		"preview": 0,
+		"query": "data_store latency budget vendor ownership",
+		"rows": [
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.2,
+				"keyword": 1
+			},
+			{
+				"label": "m051 data_store the ownership budget 😀 backup l",
+				"tier": "working",
+				"score": 0.1968,
+				"keyword": 0.9
+			},
+			{
+				"label": "m023 ceph caching 数据库 latency deploy backups tic",
+				"tier": "working",
+				"score": 0.1937,
+				"keyword": 0.9
+			},
+			{
+				"label": "m070 owner ceph vendor with 😀 budget cache back",
+				"tier": "working",
+				"score": 0.1906,
+				"keyword": 0.8
+			},
+			{
+				"label": "m069 previous\tbudget\towner\tcache\tceph\towner\tceph",
+				"tier": "working",
+				"score": 0.1877,
+				"keyword": 0.6
+			},
+			{
+				"label": "m013 ownership owner deploy owner the replica la",
+				"tier": "working",
+				"score": 0.1848,
+				"keyword": 0.8
+			},
+			{
+				"label": "m055 deployment replica previous rollout cache t",
+				"tier": "working",
+				"score": 0.1821,
+				"keyword": 0.6
+			},
+			{
+				"label": "m042 deployment stories vendors vendors deploys ",
+				"tier": "working",
+				"score": 0.1794,
+				"keyword": 1
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.1768,
+				"keyword": 0.8
+			},
+			{
+				"label": "m088 stories\treport\tvendor\tvendors\townership\ttic",
+				"tier": "working",
+				"score": 0.1743,
+				"keyword": 0.6
+			},
+			{
+				"label": "m083 budget ticket caching current 😀 备份 vendors",
+				"tier": "working",
+				"score": 0.1718,
+				"keyword": 0.6
+			},
+			{
+				"label": "m024 latency\tdeployments\tcaching\tstories\t🚀statu",
+				"tier": "working",
+				"score": 0.1694,
+				"keyword": 0.8
+			},
+			{
+				"label": "m005 and 😀 with backups budget 数据库 caching owne",
+				"tier": "working",
+				"score": 0.1671,
+				"keyword": 0.6
+			},
+			{
+				"label": "m036 deployment story budget deploy previous bud",
+				"tier": "working",
+				"score": 0.1649,
+				"keyword": 0.8
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.1627,
+				"keyword": 0.7
+			},
+			{
+				"label": "m019 data_store replica caching deploy latency o",
+				"tier": "working",
+				"score": 0.1605,
+				"keyword": 0.7
+			},
+			{
+				"label": "m054 ticket 😀 and owner vendors legacy data_sto",
+				"tier": "working",
+				"score": 0.1584,
+				"keyword": 0.7
+			},
+			{
+				"label": "m028 reports deployment deploys 数据库 previous rep",
+				"tier": "working",
+				"score": 0.1564,
+				"keyword": 0.7
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.1544,
+				"keyword": 0.8
+			},
+			{
+				"label": "m084 ownership\tdeployment\townership\tcaching\tback",
+				"tier": "working",
+				"score": 0.1525,
+				"keyword": 0.7
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recall",
+		"preview": 0,
+		"query": "😀 status reports vendors 🚀",
+		"rows": [
+			{
+				"label": "m000 and reports 备份 vendor ownership caching 备份 ",
+				"tier": "working",
+				"score": 0.371,
+				"keyword": 1
+			},
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m068 report\treport\t😀\tticket\twith\t数据库备份\t数据库\tdepl",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.4465,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m081 数据库备份 the current ownership replica cached ",
+				"tier": "working",
+				"score": 0.4247,
+				"keyword": 1
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.4091,
+				"keyword": 1
+			},
+			{
+				"label": "m083 budget ticket caching current 😀 备份 vendors",
+				"tier": "working",
+				"score": 0.4015,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m009 备份 with 数据库备份 deployments owner and cache d",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.3979,
+				"keyword": 1
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.3899,
+				"keyword": 1
+			},
+			{
+				"label": "m035 previous report cache cached ticket 🚀statu",
+				"tier": "working",
+				"score": 0.3841,
+				"keyword": 1
+			},
+			{
+				"label": "m006 the backups 备份 owner rollout backup the the",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m034 story\trollout\treplica\t备份\treports\t备份\twith\tde",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m048 budget story ownership vendors current owne",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m076 ticket previous backups previous owner repo",
+				"tier": "working",
+				"score": 0.38,
+				"keyword": 1
+			},
+			{
+				"label": "m075 vendor current deployment previous vendors ",
+				"tier": "working",
+				"score": 0.3771,
+				"keyword": 1
+			},
+			{
+				"label": "m060 rollout deploys 🚀status 数据库备份 reports cach",
+				"tier": "working",
+				"score": 0.3749,
+				"keyword": 1
+			},
+			{
+				"label": "m045 owner caching vendor report previous replic",
+				"tier": "working",
+				"score": 0.3734,
+				"keyword": 1
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recallEnhanced",
+		"preview": 0,
+		"query": "😀 status reports vendors 🚀",
+		"rows": [
+			{
+				"label": "m012 deployments ceph ownership and 😀 reports v",
+				"tier": "working",
+				"score": 0.2,
+				"keyword": 1
+			},
+			{
+				"label": "m048 budget story ownership vendors current owne",
+				"tier": "working",
+				"score": 0.1968,
+				"keyword": 1
+			},
+			{
+				"label": "m083 budget ticket caching current 😀 备份 vendors",
+				"tier": "working",
+				"score": 0.1937,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m052 deployments current reports 备份 rollout data",
+				"tier": "working",
+				"score": 0.1906,
+				"keyword": 1
+			},
+			{
+				"label": "m026 data_store owner the cached replica and wit",
+				"tier": "working",
+				"score": 0.1877,
+				"keyword": 1
+			},
+			{
+				"label": "m081 数据库备份 the current ownership replica cached ",
+				"tier": "working",
+				"score": 0.1848,
+				"keyword": 1
+			},
+			{
+				"label": "m076 ticket previous backups previous owner repo",
+				"tier": "working",
+				"score": 0.1821,
+				"keyword": 1
+			},
+			{
+				"label": "m067 数据库备份 the current 数据库备份 😀 caching data_sto",
+				"tier": "working",
+				"score": 0.1794,
+				"keyword": 1
+			},
+			{
+				"label": "m082 vendors 😀 deployment deployment ceph backu",
+				"tier": "working",
+				"score": 0.1768,
+				"keyword": 1
+			},
+			{
+				"label": "m029 backup budget reports vendors rollout previ",
+				"tier": "working",
+				"score": 0.1743,
+				"keyword": 1
+			},
+			{
+				"label": "m080 ownership report deployments 🚀status previ",
+				"tier": "working",
+				"score": 0.1718,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m014 report stories backups 🚀status backups bac",
+				"tier": "working",
+				"score": 0.1694,
+				"keyword": 1
+			},
+			{
+				"label": "m022 cached\tbackups\tcaching\t备份\tbackup\towner\tdepl",
+				"tier": "working",
+				"score": 0.1671,
+				"keyword": 1
+			},
+			{
+				"label": "m068 report\treport\t😀\tticket\twith\t数据库备份\t数据库\tdepl",
+				"tier": "working",
+				"score": 0.1649,
+				"keyword": 1
+			},
+			{
+				"label": "m009 备份 with 数据库备份 deployments owner and cache d",
+				"tier": "working",
+				"score": 0.1627,
+				"keyword": 1
+			},
+			{
+				"label": "m087 ticket vendor cache deploy backups 数据库 vend",
+				"tier": "working",
+				"score": 0.1605,
+				"keyword": 1
+			},
+			{
+				"label": "m057 vendor ceph deployment with deployment owne",
+				"tier": "working",
+				"score": 0.1584,
+				"keyword": 1
+			},
+			{
+				"label": "m079 deployments\t😀\t数据库\tcurrent\t🚀status\tdeploym",
+				"tier": "working",
+				"score": 0.1564,
+				"keyword": 1
+			},
+			{
+				"label": "m038 backup current current deployment budget st",
+				"tier": "working",
+				"score": 0.1544,
+				"keyword": 0.8333
+			},
+			{
+				"label": "m011 rollout\treport\tcaching\tcaching\treport\tbudge",
+				"tier": "working",
+				"score": 0.1525,
+				"keyword": 0.8333
+			}
+		]
+	},
+	{
+		"mode": "polyphonic",
+		"api": "recall_count",
+		"preview": 0,
+		"query": "",
+		"rows": [
+			{
+				"label": "golden-000",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-001",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-002",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-003",
+				"tier": "working",
+				"score": 1,
+				"keyword": null
+			},
+			{
+				"label": "golden-004",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-005",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-006",
+				"tier": "working",
+				"score": 6,
+				"keyword": null
+			},
+			{
+				"label": "golden-007",
+				"tier": "working",
+				"score": 9,
+				"keyword": null
+			},
+			{
+				"label": "golden-008",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-009",
+				"tier": "working",
+				"score": 6,
+				"keyword": null
+			},
+			{
+				"label": "golden-010",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-011",
+				"tier": "working",
+				"score": 16,
+				"keyword": null
+			},
+			{
+				"label": "golden-012",
+				"tier": "working",
+				"score": 14,
+				"keyword": null
+			},
+			{
+				"label": "golden-013",
+				"tier": "working",
+				"score": 12,
+				"keyword": null
+			},
+			{
+				"label": "golden-014",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-015",
+				"tier": "working",
+				"score": 7,
+				"keyword": null
+			},
+			{
+				"label": "golden-016",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-017",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-018",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-019",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-020",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-021",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-022",
+				"tier": "working",
+				"score": 12,
+				"keyword": null
+			},
+			{
+				"label": "golden-023",
+				"tier": "working",
+				"score": 10,
+				"keyword": null
+			},
+			{
+				"label": "golden-024",
+				"tier": "working",
+				"score": 14,
+				"keyword": null
+			},
+			{
+				"label": "golden-025",
+				"tier": "working",
+				"score": 12,
+				"keyword": null
+			},
+			{
+				"label": "golden-026",
+				"tier": "working",
+				"score": 16,
+				"keyword": null
+			},
+			{
+				"label": "golden-027",
+				"tier": "working",
+				"score": 12,
+				"keyword": null
+			},
+			{
+				"label": "golden-028",
+				"tier": "working",
+				"score": 1,
+				"keyword": null
+			},
+			{
+				"label": "golden-029",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-030",
+				"tier": "working",
+				"score": 9,
+				"keyword": null
+			},
+			{
+				"label": "golden-031",
+				"tier": "working",
+				"score": 3,
+				"keyword": null
+			},
+			{
+				"label": "golden-032",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-033",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-034",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-035",
+				"tier": "working",
+				"score": 6,
+				"keyword": null
+			},
+			{
+				"label": "golden-036",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-037",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-038",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-039",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-040",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-041",
+				"tier": "working",
+				"score": 6,
+				"keyword": null
+			},
+			{
+				"label": "golden-042",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-043",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-044",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-045",
+				"tier": "working",
+				"score": 12,
+				"keyword": null
+			},
+			{
+				"label": "golden-046",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-047",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-048",
+				"tier": "working",
+				"score": 6,
+				"keyword": null
+			},
+			{
+				"label": "golden-049",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-050",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-051",
+				"tier": "working",
+				"score": 6,
+				"keyword": null
+			},
+			{
+				"label": "golden-052",
+				"tier": "working",
+				"score": 10,
+				"keyword": null
+			},
+			{
+				"label": "golden-053",
+				"tier": "working",
+				"score": 6,
+				"keyword": null
+			},
+			{
+				"label": "golden-054",
+				"tier": "working",
+				"score": 7,
+				"keyword": null
+			},
+			{
+				"label": "golden-055",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-056",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-057",
+				"tier": "working",
+				"score": 7,
+				"keyword": null
+			},
+			{
+				"label": "golden-058",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-059",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-060",
+				"tier": "working",
+				"score": 12,
+				"keyword": null
+			},
+			{
+				"label": "golden-061",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-062",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-063",
+				"tier": "working",
+				"score": 3,
+				"keyword": null
+			},
+			{
+				"label": "golden-064",
+				"tier": "working",
+				"score": 3,
+				"keyword": null
+			},
+			{
+				"label": "golden-065",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-066",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-067",
+				"tier": "working",
+				"score": 15,
+				"keyword": null
+			},
+			{
+				"label": "golden-068",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-069",
+				"tier": "working",
+				"score": 6,
+				"keyword": null
+			},
+			{
+				"label": "golden-070",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-071",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-072",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-073",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-074",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-075",
+				"tier": "working",
+				"score": 12,
+				"keyword": null
+			},
+			{
+				"label": "golden-076",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-077",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-078",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-079",
+				"tier": "working",
+				"score": 15,
+				"keyword": null
+			},
+			{
+				"label": "golden-080",
+				"tier": "working",
+				"score": 2,
+				"keyword": null
+			},
+			{
+				"label": "golden-081",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			},
+			{
+				"label": "golden-082",
+				"tier": "working",
+				"score": 14,
+				"keyword": null
+			},
+			{
+				"label": "golden-083",
+				"tier": "working",
+				"score": 8,
+				"keyword": null
+			},
+			{
+				"label": "golden-084",
+				"tier": "working",
+				"score": 3,
+				"keyword": null
+			},
+			{
+				"label": "golden-085",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-086",
+				"tier": "working",
+				"score": 0,
+				"keyword": null
+			},
+			{
+				"label": "golden-087",
+				"tier": "working",
+				"score": 9,
+				"keyword": null
+			},
+			{
+				"label": "golden-088",
+				"tier": "working",
+				"score": 6,
+				"keyword": null
+			},
+			{
+				"label": "golden-089",
+				"tier": "working",
+				"score": 4,
+				"keyword": null
+			}
+		]
+	}
+]

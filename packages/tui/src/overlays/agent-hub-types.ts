@@ -47,6 +47,7 @@ export interface AgentRecordLike {
 	createdAt: number;
 	lastActivity: number;
 	activity?: string;
+	home?: string;
 	history?: {
 		agent?: string;
 		modelRole?: string;

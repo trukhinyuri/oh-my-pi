@@ -7,7 +7,7 @@ import { applyChangelogProposals } from "../../commit/changelog";
 import { detectChangelogBoundaries } from "../../commit/changelog/detect";
 import { parseUnreleasedSection } from "../../commit/changelog/parse";
 import { formatCommitMessage } from "../../commit/message";
-import { resolvePrimaryModel } from "../../commit/model-selection";
+import { bindCommitModelPreset, resolvePrimaryModel, scopeCommitModelRegistry } from "../../commit/model-selection";
 import type { CommitCommandArgs, ConventionalAnalysis, NumstatEntry } from "../../commit/types";
 import { ModelRegistry } from "../../config/model-registry";
 import { Settings } from "../../config/settings";
@@ -32,6 +32,9 @@ export async function runAgenticCommit(args: CommitCommandArgs): Promise<{ usedF
 	const cwd = getProjectDir();
 	const repo = vcs.requireGit(cwd);
 	const settings = await Settings.init({ cwd });
+	// The commit model is resolved before the agent session exists, so the preset the session
+	// will run under is bound first: its roles and its inventory pick the model.
+	bindCommitModelPreset(settings);
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	// Release the credential store once the command settles: the local store holds
 	// `agent.db` open and a broker-backed one runs a sync loop that pins the event loop.
@@ -63,7 +66,11 @@ async function runAgenticCommitWithAuth(
 		return stagedFiles;
 	})();
 
-	const primaryModelPromise = resolvePrimaryModel(args.model, settings, modelRegistry);
+	const primaryModelPromise = resolvePrimaryModel(
+		args.model,
+		settings,
+		scopeCommitModelRegistry(settings, modelRegistry),
+	);
 	const [primaryModelResult, stagedFiles] = await Promise.all([primaryModelPromise, stagedFilesPromise]);
 	const { model: primaryModel, thinkingLevel: primaryThinkingLevel } = primaryModelResult;
 	process.stdout.write(`  └─ ${primaryModel.name}\n`);

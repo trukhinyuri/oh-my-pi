@@ -15,7 +15,10 @@
  *
  * Kept apart from the thread service so importing it never evaluates the service list.
  */
+import { once } from "@oh-my-pi/pi-utils";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
+import * as os from "node:os";
+import { cfgRemoteEnabled } from "../remote/settings";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import {
@@ -30,8 +33,24 @@ import { type EventBus, emitSubagentFrame } from "../utils/event-bus";
 import { isMainThread, type ThreadId } from "./identity";
 import type { WorkerThreadLink } from "./protocol";
 import { RemoteAgentSession } from "./remote-agent-session";
-import { bridgeIntegrationOptions } from "./services/integrations";
+import { bridgeIntegrationOptions, isInMemoryPreparedExtension } from "./services/integrations";
 import { existingSubagentWorkerPool, type SubagentWorker, type SubagentWorkerPool } from "./subagent-worker";
+
+// The SSH remote-worker stack (repo sync, gateway tunnel, auth-gateway client) is only
+// needed once remote placement is enabled; importing it statically put ~460 KB of
+// modules and their schema compilation on every startup.
+const loadRemote = once(async () => {
+	const [hostPool, remoteWorker, repoSync] = await Promise.all([
+		import("../remote/host-pool"),
+		import("../remote/remote-worker"),
+		import("../remote/repo-sync"),
+	]);
+	return {
+		remoteHostPool: hostPool.remoteHostPool,
+		executeLeasedRemoteSubprocess: remoteWorker.executeLeasedRemoteSubprocess,
+		computeRepoKey: repoSync.computeRepoKey,
+	};
+});
 
 /** This worker's link to main, once the executor thread service installed it. */
 let mainLink: WorkerThreadLink | undefined;
@@ -51,6 +70,7 @@ interface LostRun {
 	readonly description?: string;
 	readonly modelOverride?: string | string[];
 	readonly modelRole?: string;
+	readonly modelRoute?: string;
 	readonly parentToolCallId?: string;
 	readonly detached?: boolean;
 	readonly eventBus?: EventBus;
@@ -100,6 +120,7 @@ function lostRunResult(run: LostRun, error: string, startTime: number): SingleRe
 		requests: 0,
 		modelOverride: run.modelOverride,
 		modelRole: run.modelRole,
+		resolvedModelRoute: run.modelRoute,
 		error,
 	};
 }
@@ -124,31 +145,97 @@ async function callOnWorker(
  * run counted either way. For a worker, the integration options are converted synchronously
  * at placement, so a parent telemetry config captures the caller's active span.
  */
+/**
+ * Consult the remote SSH host pool when `options.host` is set and `remote.enabled` is true.
+ * Returns `undefined` when the run should proceed locally (e.g. `host` unset, or `host: "auto"`
+ * kept local by `remote.localThreshold` / capacity policy). Throws when `host` is set without
+ * isolation (`worktree` / `isolationOpts`) or when an explicit host cannot be placed.
+ */
+export async function tryRunRemoteSubprocess(
+	options: ExecutorOptions,
+	isolationOpts?: { repoRoot: string; artifactsDir: string },
+): Promise<SingleResult | undefined> {
+	const host = options.host?.trim();
+	if (!host) return undefined;
+	if (options.preloadedPreparedExtensions?.some(isInMemoryPreparedExtension)) {
+		if (host === "auto") return undefined;
+		throw new Error(
+			"Remote subagent placement cannot transport in-memory extension factories; run locally or use file-backed extensions.",
+		);
+	}
+	if (!options.worktree && !isolationOpts) {
+		throw new Error("Remote subagent placement requires isolated: true.");
+	}
+	if (!options.settings || !cfgRemoteEnabled.get(options.settings)) {
+		if (host === "auto") return undefined;
+		throw new Error("Remote subagent placement requires remote.enabled: true.");
+	}
+	const { remoteHostPool, executeLeasedRemoteSubprocess, computeRepoKey } = await loadRemote();
+	const rPool = remoteHostPool(options.settings);
+	const repoRoot = isolationOpts?.repoRoot ?? options.worktree ?? options.cwd;
+	const repoKey = computeRepoKey(repoRoot);
+	const lease = await rPool.place({
+		host,
+		repoKey,
+		signal: options.signal,
+	});
+	if (!lease) {
+		if (host === "auto") return undefined;
+		throw new Error(`Remote host "${host}" is unavailable or has no free worker slots.`);
+	}
+	return executeLeasedRemoteSubprocess({
+		pool: rPool,
+		lease,
+		baseOptions: options,
+		repoRoot,
+		artifactsDir: isolationOpts?.artifactsDir ?? options.artifactsDir ?? os.tmpdir(),
+	});
+}
+
 export async function runSubprocessPlaced(
-	pool: SubagentWorkerPool,
+	pool: SubagentWorkerPool | undefined,
 	options: ExecutorOptions,
 	runHere: (options: ExecutorOptions) => Promise<SingleResult>,
 ): Promise<SingleResult> {
-	const placed = pool.place();
-	let request: SubagentRunRequest | undefined;
+	let endLocal: (() => void) | undefined;
 	try {
-		request = placed.worker ? subagentRunRequest(bridgeIntegrationOptions(options)) : undefined;
-	} catch (error) {
-		placed.release();
-		throw error;
-	}
-	const startTime = Date.now();
-	const placement = await pool.settle(placed);
-	try {
-		const worker = placement.worker;
-		if (!worker || !request) return await runHere(options);
-		return await callOnWorker(
-			worker,
-			() => worker.link.call("runSubprocess", request),
-			error => lostRunResult(options, error, startTime),
-		);
+		if (options.host !== undefined) {
+			const remoteResult = await tryRunRemoteSubprocess(options);
+			if (remoteResult !== undefined) return remoteResult;
+		}
+		endLocal =
+			options.settings && cfgRemoteEnabled.get(options.settings)
+				? (await loadRemote()).remoteHostPool(options.settings).beginLocalRun()
+				: undefined;
+		if (!pool) return await runHere(options);
+		// A function reference preserves its closure only on its owner. The ExtensionAPI also
+		// has synchronous reads, so an async RPC proxy is not an equivalent binding.
+		const placed = options.preloadedPreparedExtensions?.some(isInMemoryPreparedExtension)
+			? { worker: undefined, release: pool.beginMainRun() }
+			: pool.place();
+		let request: SubagentRunRequest | undefined;
+		try {
+			request = placed.worker ? subagentRunRequest(bridgeIntegrationOptions(options)) : undefined;
+		} catch (error) {
+			placed.release();
+			throw error;
+		}
+		const startTime = Date.now();
+		const placement = await pool.settle(placed);
+		try {
+			const worker = placement.worker;
+			if (!worker || !request) return await runHere(options);
+			return await callOnWorker(
+				worker,
+				() => worker.link.call("runSubprocess", request),
+				error => lostRunResult(options, error, startTime),
+			);
+		} finally {
+			placement.release();
+		}
 	} finally {
-		placement.release();
+		options.onRoutingPlacementEnd?.();
+		endLocal?.();
 	}
 }
 
@@ -208,7 +295,9 @@ export async function revivePersistedPlaced(
 	expected: AgentRef,
 	reviveHere: (spec: PersistedReviveSpec, expected: AgentRef) => Promise<AgentSessionHandle>,
 ): Promise<AgentSessionHandle> {
-	const placement = await pool.acquire();
+	const placement = spec.preparedExtensions?.some(isInMemoryPreparedExtension)
+		? { worker: undefined, release: pool.beginMainRun() }
+		: await pool.acquire();
 	try {
 		if (!placement.worker) return await reviveHere(spec, expected);
 		return await placement.worker.link.call("revivePersisted", spec, expected);

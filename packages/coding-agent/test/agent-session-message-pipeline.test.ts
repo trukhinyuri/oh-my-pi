@@ -2705,7 +2705,11 @@ describe("AgentSession message pipeline", () => {
 			});
 		};
 		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		// Keyless local Ollama: a hand-built model needs no catalog binding there. With a key the
+		// endpoint is an authenticated discovery provider, which refuses selectors it never published.
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), {
+			settings: Settings.isolated({ disabledProviders: [] }),
+		});
 		const { session } = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
@@ -2823,7 +2827,11 @@ describe("AgentSession message pipeline", () => {
 			});
 		};
 		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		// Keyless local Ollama: a hand-built model needs no catalog binding there. With a key the
+		// endpoint is an authenticated discovery provider, which refuses selectors it never published.
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), {
+			settings: Settings.isolated({ disabledProviders: [] }),
+		});
 		const { session } = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
@@ -2925,7 +2933,11 @@ describe("AgentSession message pipeline", () => {
 			});
 		};
 		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
-		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+		// Keyless local Ollama: a hand-built model needs no catalog binding there. With a key the
+		// endpoint is an authenticated discovery provider, which refuses selectors it never published.
+		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), {
+			settings: Settings.isolated({ disabledProviders: [] }),
+		});
 		const { session } = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),

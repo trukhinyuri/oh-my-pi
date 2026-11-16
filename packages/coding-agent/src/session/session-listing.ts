@@ -90,9 +90,12 @@ const SESSION_LIST_MAX_WORKERS = 16;
  * - `updateSessionTitle` rewrites the fixed-width title slot in place via
  *   `writeSync`, which leaves `size` unchanged but updates `mtimeMs`.
  * Negative results (unparseable files) are cached too, as `undefined` info.
- * Entries are small header objects, so a generous cap is cheap.
+ * Entries are small header objects, so a generous cap is cheap. Keep enough
+ * entries for both scan variants of a large bucket: a smaller cap makes a
+ * sequential repeat evict each entry just before it is needed again.
+ * Retention is bounded at 16,384 metadata entries per storage cache.
  */
-const SESSION_SCAN_CACHE_MAX = 4096;
+const SESSION_SCAN_CACHE_MAX = 16_384;
 
 interface SessionScanCacheEntry {
 	mtimeMs: number;

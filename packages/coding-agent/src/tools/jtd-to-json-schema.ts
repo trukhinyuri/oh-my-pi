@@ -370,6 +370,206 @@ export function jtdToJsonSchema(schema: unknown): unknown {
 	return normalizeJsonSchemaNode(schema);
 }
 
+const FINDING_SCHEMA: Record<string, unknown> = {
+	type: "object",
+	additionalProperties: false,
+	required: ["where", "claim", "evidence", "severity"],
+	properties: {
+		where: {
+			type: "string",
+			minLength: 1,
+			description: "file:line, object id or URL",
+		},
+		claim: {
+			type: "string",
+			minLength: 1,
+		},
+		evidence: {
+			type: "array",
+			minItems: 1,
+			items: {
+				type: "string",
+				minLength: 1,
+			},
+			description: "Locators: file:line, a command with its raw output, or a URL with date",
+		},
+		severity: {
+			type: "string",
+			enum: ["blocker", "major", "minor", "nit"],
+		},
+	},
+};
+
+const VERDICT_SCHEMA: Record<string, unknown> = {
+	type: "object",
+	additionalProperties: false,
+	required: ["claim_id", "verdict", "evidence", "detail", "flip_condition"],
+	properties: {
+		claim_id: {
+			type: "string",
+			minLength: 1,
+		},
+		verdict: {
+			type: "string",
+			enum: ["CONFIRM", "PARTIAL", "REFUTE", "INCONCLUSIVE", "NOT_CHECKED"],
+		},
+		evidence: {
+			type: "array",
+			minItems: 1,
+			items: {
+				type: "string",
+				minLength: 1,
+			},
+			description: "Locators: file:line, a command with its raw output, or a URL with date",
+		},
+		detail: {
+			type: "string",
+			minLength: 1,
+			description: "What holds, what does not, residual severity",
+		},
+		flip_condition: {
+			type: "string",
+			minLength: 1,
+		},
+	},
+};
+
+const CHANGE_REPORT_SCHEMA: Record<string, unknown> = {
+	type: "object",
+	additionalProperties: false,
+	required: ["files_changed", "commands", "tests", "open_risks"],
+	properties: {
+		files_changed: {
+			type: "array",
+			items: {
+				type: "string",
+				minLength: 1,
+			},
+		},
+		commands: {
+			type: "array",
+			minItems: 1,
+			items: {
+				type: "object",
+				additionalProperties: false,
+				required: ["cmd", "exit", "summary"],
+				properties: {
+					cmd: {
+						type: "string",
+						minLength: 1,
+					},
+					exit: {
+						type: "integer",
+					},
+					summary: {
+						type: "string",
+						minLength: 1,
+					},
+				},
+			},
+		},
+		tests: {
+			type: "array",
+			items: {
+				type: "object",
+				additionalProperties: false,
+				required: ["cmd", "exit", "passed", "failed"],
+				properties: {
+					cmd: {
+						type: "string",
+						minLength: 1,
+					},
+					exit: {
+						type: "integer",
+					},
+					passed: {
+						type: "integer",
+						minimum: 0,
+					},
+					failed: {
+						type: "integer",
+						minimum: 0,
+					},
+				},
+			},
+		},
+		open_risks: {
+			type: "array",
+			items: {
+				type: "string",
+				minLength: 1,
+			},
+		},
+	},
+};
+
+const RESEARCH_CLAIM_SCHEMA: Record<string, unknown> = {
+	type: "object",
+	additionalProperties: false,
+	required: ["claim", "source_url", "retrieved", "quote"],
+	properties: {
+		claim: {
+			type: "string",
+			minLength: 1,
+		},
+		source_url: {
+			type: "string",
+			minLength: 1,
+		},
+		retrieved: {
+			type: "string",
+			pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}",
+		},
+		quote: {
+			type: "string",
+			minLength: 1,
+			maxLength: 200,
+		},
+	},
+};
+
+export const NAMED_ULTRACODE_SCHEMAS: Readonly<Record<string, Record<string, unknown>>> = {
+	Finding: FINDING_SCHEMA,
+	Verdict: VERDICT_SCHEMA,
+	ChangeReport: CHANGE_REPORT_SCHEMA,
+	ResearchClaim: RESEARCH_CLAIM_SCHEMA,
+	FindingList: {
+		type: "object",
+		additionalProperties: false,
+		required: ["findings"],
+		properties: {
+			findings: {
+				type: "array",
+				items: FINDING_SCHEMA,
+			},
+		},
+	},
+	VerdictReport: {
+		type: "object",
+		additionalProperties: false,
+		required: ["verdicts"],
+		properties: {
+			verdicts: {
+				type: "array",
+				minItems: 1,
+				items: VERDICT_SCHEMA,
+			},
+		},
+	},
+	ResearchClaimList: {
+		type: "object",
+		additionalProperties: false,
+		required: ["claims"],
+		properties: {
+			claims: {
+				type: "array",
+				minItems: 1,
+				items: RESEARCH_CLAIM_SCHEMA,
+			},
+		},
+	},
+};
+
 /**
  * Normalize a schema input that may be a JSON string, object, or null/undefined.
  * Returns { normalized } on success, or { error } if JSON parsing fails.
@@ -377,6 +577,8 @@ export function jtdToJsonSchema(schema: unknown): unknown {
 export function normalizeSchema(schema: unknown): { normalized?: unknown; error?: string } {
 	if (schema === undefined || schema === null) return {};
 	if (typeof schema === "string") {
+		const named = NAMED_ULTRACODE_SCHEMAS[schema.trim()];
+		if (named) return { normalized: structuredClone(named) };
 		try {
 			return { normalized: JSON.parse(schema) };
 		} catch (err) {

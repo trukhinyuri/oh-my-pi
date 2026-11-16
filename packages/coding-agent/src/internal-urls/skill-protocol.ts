@@ -13,6 +13,7 @@ import type * as fsTypes from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils";
+import { getActiveRules } from "../capability/rule";
 import { resolveContainedPath } from "../discovery/contained-path";
 import {
 	findStaleSkillStandIn,
@@ -316,6 +317,20 @@ export class SkillProtocolHandler implements ProtocolHandler {
 			target = await locateSkillTarget(url, context, false);
 		} catch (error) {
 			if (!(error instanceof UnknownSkillError)) throw error;
+			if (!url.pathname || url.pathname === "/") {
+				const ruleName = url.rawHost || url.hostname;
+				const rule = (context?.rules ?? getActiveRules()).find(r => r.name === ruleName);
+				if (rule) {
+					return {
+						url: url.href,
+						content: rule.content,
+						contentType: "text/markdown",
+						size: Buffer.byteLength(rule.content, "utf-8"),
+						sourcePath: rule.path,
+						notes: [],
+					};
+				}
+			}
 			// Loaded skills always win; otherwise serve the resource an MCP server advertises under
 			// exactly this URI (Figma's `skill://figma/figma-use/SKILL.md`). Templates stay behind `mcp://`.
 			// A deferred MCP startup that fails cannot change the diagnosis: the skill is still unknown.
@@ -375,7 +390,17 @@ export class SkillProtocolHandler implements ProtocolHandler {
 				context?.containSkillPaths === true,
 			);
 		} catch (error) {
-			if (error instanceof UnknownSkillError && !options?.localOnly && MCPManager.available()) return null;
+			if (error instanceof UnknownSkillError) {
+				if (
+					!options?.create &&
+					!options?.directory &&
+					(!url.pathname || url.pathname === "/") &&
+					(context?.rules ?? getActiveRules()).some(r => r.name === (url.rawHost || url.hostname))
+				) {
+					return null;
+				}
+				if (!options?.localOnly && MCPManager.available()) return null;
+			}
 			throw error;
 		}
 		return options?.create || target.stats ? target.path : null;

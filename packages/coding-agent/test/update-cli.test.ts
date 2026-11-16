@@ -419,6 +419,42 @@ describe("update-cli install target detection", () => {
 	);
 
 	it.skipIf(process.platform === "win32")(
+		"refuses to overwrite a plain-file wrapper script that launches the real binary",
+		async () => {
+			// Regression: a site wrapper on PATH (`exec <real omp> "$@"` after
+			// environment setup) resolved to a binary update of the wrapper
+			// itself, so the release binary replaced it and the wrapper's setup
+			// silently disappeared.
+			const dir = await makeTempDir();
+			const wrapperPath = path.join(dir, "omp");
+			const wrapper = '#!/bin/sh\nunset SECRET_TOKEN\nexec /opt/omp/bin/omp --allow-home "$@"\n';
+			await Bun.write(wrapperPath, wrapper);
+			await fs.chmod(wrapperPath, 0o755);
+			const fetchImpl = vi.fn(async () => new Response());
+
+			const target = resolveUpdateTargetFromPath(wrapperPath, undefined, {
+				allowPackageManagers: true,
+			});
+			expect(target).toEqual({
+				method: "binary",
+				path: wrapperPath,
+				replacesSymlink: false,
+				validateExistingTarget: true,
+			});
+			if (target.method !== "binary") throw new Error("Expected binary update target");
+
+			await expect(
+				updateViaBinaryAt(target.path, buildAnswer("18.1.13", "new binary"), {
+					fetchImpl,
+					validateExistingTarget: target.validateExistingTarget,
+				}),
+			).rejects.toThrow(`Refusing to replace ${wrapperPath}: the update target is a shebang script`);
+			expect(fetchImpl).not.toHaveBeenCalled();
+			expect(await Bun.file(wrapperPath).text()).toBe(wrapper);
+		},
+	);
+
+	it.skipIf(process.platform === "win32")(
 		"refuses a foreign native target that does not report an OMP version",
 		async () => {
 			const dir = await makeTempDir();
@@ -562,9 +598,13 @@ describe("update-cli package manager commands", () => {
 	it.skipIf(!miseBinary)("overrides per-tool release age during actual mise upgrade resolution", async () => {
 		if (!miseBinary) throw new Error("mise binary unavailable");
 		const root = await makeTempDir();
+		// Mise excludes releases with no installable assets from its version list.
+		const assets = [
+			{ name: "omp-linux-arm64", url: "http://127.0.0.1:9/asset", browser_download_url: "http://127.0.0.1:9/asset" },
+		];
 		const releases = [
-			{ tag_name: "v2.0.0", draft: false, prerelease: false, created_at: "2026-09-09T00:00:00Z", assets: [] },
-			{ tag_name: "v1.0.0", draft: false, prerelease: false, created_at: "2020-01-01T00:00:00Z", assets: [] },
+			{ tag_name: "v2.0.0", draft: false, prerelease: false, created_at: "2026-09-09T00:00:00Z", assets },
+			{ tag_name: "v1.0.0", draft: false, prerelease: false, created_at: "2020-01-01T00:00:00Z", assets },
 		];
 		const server = Bun.serve({
 			hostname: "127.0.0.1",
@@ -588,6 +628,8 @@ describe("update-cli package manager commands", () => {
 				HOME: path.join(root, "home"),
 				MISE_CACHE_DIR: path.join(root, "cache"),
 				MISE_CONFIG_DIR: path.join(root, "config"),
+				MISE_SYSTEM_CONFIG_DIR: path.join(root, "system"),
+				MISE_TRUSTED_CONFIG_PATHS: root,
 				MISE_DATA_DIR: path.join(root, "data"),
 				MISE_STATE_DIR: path.join(root, "state"),
 				HTTP_PROXY: "http://127.0.0.1:9",
@@ -712,6 +754,10 @@ describe("update-cli package manager commands", () => {
 					HTTPS_PROXY: "http://127.0.0.1:9",
 					ALL_PROXY: "http://127.0.0.1:9",
 					NO_PROXY: "127.0.0.1,localhost",
+					// mise's npm launcher runs `mise reshim` after a global install, which
+					// behind the bogus proxies retries remote tool-version lookups for
+					// ~100 s; the subject is npm's resolution, not the shim manager.
+					MISE_SKIP_RESHIM: "1",
 				};
 				const run = async (extraEnv: Record<string, string | undefined>) => {
 					const proc = Bun.spawn(

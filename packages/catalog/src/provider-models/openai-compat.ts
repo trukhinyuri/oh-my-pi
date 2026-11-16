@@ -10,7 +10,7 @@ import {
 	isLikelyOpenAIResponsesId,
 	modelLimitsFor,
 } from "../compat/behavior";
-import { resolveAnthropicApiVersion } from "../compat/anthropic";
+import { isOfficialAnthropicApiUrl, resolveAnthropicApiVersion } from "../compat/anthropic";
 import { xaiResponsesReasoningEffortMap } from "../compat/openai";
 import { hasModelScopedEffortLadder, resolveModelPolicy } from "../compat/resolve";
 import { compareRevision, parseRevision, revisionAtLeast } from "../compat/revision";
@@ -40,6 +40,7 @@ import {
 	type ModelSpec,
 	type OpenAICompat,
 	type Provider,
+	type ResolvedOpenAICompat,
 	type ThinkingConfig,
 	type TokenCost,
 	runnerApiKind,
@@ -65,6 +66,7 @@ import {
 	normalizeSingularityApiBaseUrl,
 } from "../wire/singularityapi";
 import { isXiaomiTokenPlanKey } from "../wire/xiaomi-token-plan";
+import { unionAccountCatalogs } from "./account-access";
 import { createBundledReferenceMap, createReferenceResolver, toModelSpec } from "./bundled-references";
 import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
 import { getClinePassModelMetadata } from "./cline-pass";
@@ -83,7 +85,8 @@ const MODELS_DEV_URL = "https://catalog.stencil.so/models.json.zstd";
 /** Little-endian magic number opening every zstd frame (RFC 8878). */
 const ZSTD_MAGIC = 0xfd2fb528;
 
-const ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1";
+/** Base URL of first-party model rows: the bare host bundled rows carry, not the `/v1` discovery URL. */
+const ANTHROPIC_BASE_URL = "https://api.anthropic.com";
 const ANTHROPIC_OAUTH_BETA =
 	"claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,redact-thinking-2026-02-12,context-management-2025-06-27,prompt-caching-scope-2026-01-05,advanced-tool-use-2025-11-20,effort-2025-11-24,extended-cache-ttl-2025-04-11";
 
@@ -1494,7 +1497,15 @@ export interface NvidiaModelManagerConfig {
 export function nvidiaModelManagerOptions(
 	config?: NvidiaModelManagerConfig,
 ): ModelManagerOptions<"openai-completions"> {
-	return createSimpleOpenAICompletionsOptions("nvidia", "https://integrate.api.nvidia.com/v1", config);
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "nvidia",
+		defaultBaseUrl: "https://integrate.api.nvidia.com/v1",
+		config,
+		requireApiKey: true,
+		filterModel: (_entry, model) => !isExcludedModel("nvidia", model.id),
+		mapModel: mapWithBundledReference,
+	});
 }
 
 // ---------------------------------------------------------------------------
@@ -3251,69 +3262,142 @@ export interface MistralModelManagerConfig {
 	fetch?: FetchImpl;
 }
 
+// Authored first-party metadata outranks old bundled alias rows. In particular,
+// mistral-large-latest moved from Large 3 to Large 4; unknown output caps stay
+// unknown rather than inheriting a reseller's independent generation limit.
+const MISTRAL_SEED_REFERENCES = new Map(seedModels("mistral").map(model => [model.id, model]));
+
 /**
  * Mistral's `/v1/models` lists each alias as its own row, with the canonical
  * id in `name` and the other ids in `aliases`; `mistral-vibe-cli-latest`, the
- * Vibe CLI's default, is a row named `mistral-medium-latest`. An id with no
- * bundled row of its own reuses the bundled row of the model it aliases, so it
- * keeps that model's reasoning, image input, limits, and prices. Such an id is
- * listed only for keys whose `/v1/models` returns it.
+ * Vibe CLI's default, is a row named `mistral-medium-latest`. Resolve that
+ * canonical identity before an alias's own stale bundled row: aliases can be
+ * repointed (including magistral-medium-latest). Do not synthesize additional
+ * roster entries from `aliases`; only ids the key actually lists are offered.
  */
 function mistralAliasReference(
 	entry: OpenAICompatibleModelRecord,
-	references: Map<string, ModelSpec<"openai-completions">>,
-): ModelSpec<"openai-completions"> | undefined {
+	references: Map<string, ModelSpec>,
+): ModelSpec | undefined {
 	const aliases = Array.isArray(entry.aliases) ? entry.aliases : [];
 	for (const candidate of [entry.name, ...aliases]) {
 		if (typeof candidate !== "string") continue;
-		const reference = references.get(candidate);
+		const reference = MISTRAL_SEED_REFERENCES.get(candidate) ?? references.get(candidate);
 		if (reference) return reference;
 	}
 	return undefined;
 }
 
 /**
- * Mistral's `/v1/models` lists every SKU the key can call, including
- * embedding, OCR, moderation, transcription, and speech models, and flags chat
- * support per row in `capabilities.completion_chat`. Rows without it reject
- * `/chat/completions` with `invalid_model`, so they stay out of the chat
- * roster. A row with no `capabilities` object (a compatible gateway on a
- * custom `baseUrl`) is kept.
+ * Mistral's `/v1/models` lists every SKU the key can call. Embeddings and
+ * non-realtime transcription/speech rows use their typed native runners;
+ * unsupported specialists (OCR, moderation, FIM, realtime-only audio) stay
+ * out. Only `completion_chat: true` grants chat on a native row. A custom
+ * gateway row without `capabilities` keeps its OpenAI-compatible metadata.
  *
- * The context window comes from `max_context_length`. `capabilities.vision`
- * and `capabilities.reasoning` can add image input or reasoning to a bundled
- * reference, never remove them.
+ * Native capability booleans are authoritative, including false. A native
+ * `vision: true` also clears a lineage-wide image strip (classes/deepseek.kdl
+ * strips by id, and its carve-outs miss hyphenated Mistral ids), so the
+ * images the row accepts actually reach it. `audio` is independent of
+ * `vision`: Voxtral chat remains available for text, whereas
+ * audio_transcription/audio_speech alone never grant chat support. The chat
+ * ModelSpec supports text/image only; it does not claim an audio codec.
+ *
+ * `deprecation` is an announcement date, NOT a retirement timestamp, and
+ * `deprecation_replacement_model` is NOT an alias. Neither justifies dropping
+ * a chat row still returned by the service or borrowing its successor's limits.
+ * Native rows expose no output cap. The only cap a native row carries is its
+ * canonical model's authored seed value (a card-published figure); a bundled,
+ * snapshot or models.dev cap is never copied.
  */
 function mapMistralModel(
 	entry: OpenAICompatibleModelRecord,
-	defaults: ModelSpec<"openai-completions">,
-	reference: ModelSpec<"openai-completions"> | undefined,
-	references: Map<string, ModelSpec<"openai-completions">>,
-): ModelSpec<"openai-completions"> | null {
+	defaults: ModelSpec,
+	reference: ModelSpec | undefined,
+	references: Map<string, ModelSpec>,
+): ModelSpec | null {
 	const capabilities = isRecord(entry.capabilities) ? entry.capabilities : undefined;
+	const canonical = mistralAliasReference(entry, references) ?? MISTRAL_SEED_REFERENCES.get(defaults.id) ?? reference;
+	// Embeddings have no capability flag: only authored ids/canonical names
+	// identify them, never a broad `embed` substring heuristic.
+	let mediaApi: Api | undefined;
+	if (capabilities?.completion_chat !== true) {
+		if (capabilities?.audio_transcription === true) mediaApi = "mistral-transcriptions";
+		else if (capabilities?.audio_speech === true) mediaApi = "mistral-speech";
+		else if (canonical?.api === "mistral-embeddings") mediaApi = canonical.api;
+		else if (!capabilities && (canonical?.api === "mistral-transcriptions" || canonical?.api === "mistral-speech")) {
+			mediaApi = canonical.api;
+		}
+	}
+	if (mediaApi) {
+		return {
+			...defaults,
+			api: mediaApi,
+			kind: runnerApiKind(mediaApi),
+			reasoning: false,
+			supportsTools: false,
+			input: ["text"],
+			contextWindow: toPositiveNumber(entry.max_context_length, canonical?.contextWindow ?? null),
+			maxTokens: null,
+			pricingStatus: "unknown",
+		};
+	}
 	if (capabilities && capabilities.completion_chat !== true) return null;
-	const model = mapWithBundledReference(entry, defaults, reference ?? mistralAliasReference(entry, references));
-	const input: ModelSpec<"openai-completions">["input"] =
-		capabilities?.vision === true && !model.input.includes("image") ? [...model.input, "image"] : model.input;
-	return {
-		...model,
-		reasoning: model.reasoning || capabilities?.reasoning === true,
-		input,
-		contextWindow: toPositiveNumber(entry.max_context_length, model.contextWindow),
+	const base = mapWithBundledReference(entry, defaults, canonical);
+	const authoredMaxTokens = canonical ? (MISTRAL_SEED_REFERENCES.get(canonical.id)?.maxTokens ?? null) : null;
+	const model: ModelSpec = {
+		...base,
+		reasoning: typeof capabilities?.reasoning === "boolean" ? capabilities.reasoning : base.reasoning,
+		input:
+			typeof capabilities?.vision === "boolean" ? (capabilities.vision ? ["text", "image"] : ["text"]) : base.input,
+		...(typeof capabilities?.function_calling === "boolean" ? { supportsTools: capabilities.function_calling } : {}),
+		contextWindow: toPositiveNumber(entry.max_context_length, base.contextWindow),
+		maxTokens: capabilities ? authoredMaxTokens : base.maxTokens,
+		// `buildModel` applies spec compat after the cascade, so the row's own
+		// declaration outranks the id-keyed class strip (same as LiteLLM's
+		// `supports_vision`). A false or absent flag leaves the guard in place.
+		...(capabilities?.vision === true ? { compat: { ...base.compat, stripImageInput: false } } : {}),
 	};
+	// Re-derive the model-specific contract rather than trusting a stale bundle's
+	// broad ladder. Native aliases keep the canonical model's none/high or
+	// mandatory-reasoning semantics even if their public id is unclassified.
+	const policy = resolveModelPolicy({ ...model, id: canonical?.id ?? model.id, thinking: undefined });
+	model.thinking = policy.thinking;
+	if (canonical && canonical.id !== model.id && policy.compat && model.api === "openai-completions") {
+		// Mistral chat rows are openai-completions, so the canonical policy compat is that view.
+		const canonicalCompat = policy.compat as ResolvedOpenAICompat;
+		model.compat = {
+			...model.compat,
+			// The alias's canonical contract is endpoint-authored, not a
+			// provider-wide unknown-class guess. Preserve it through rebuilds.
+			trustExplicitThinkingOnly: true,
+			supportsReasoningEffort: canonicalCompat.supportsReasoningEffort,
+			reasoningDisableMode: canonicalCompat.reasoningDisableMode,
+			reasoningEffortMap: canonicalCompat.reasoningEffortMap,
+			// The canonical's card cap travels with its clamp: without it the
+			// generic 64000 fallback would halve a 131072 request.
+			...(authoredMaxTokens !== null && canonicalCompat.clampOutputToModelMax
+				? { clampOutputToModelMax: true }
+				: {}),
+		};
+	}
+	return model;
 }
 
-export function mistralModelManagerOptions(
-	config?: MistralModelManagerConfig,
-): ModelManagerOptions<"openai-completions"> {
-	return createOpenAICompatibleModelManagerOptions({
-		api: "openai-completions",
-		providerId: "mistral",
-		defaultBaseUrl: "https://api.mistral.ai/v1",
-		config,
-		requireApiKey: true,
-		mapModel: mapMistralModel,
-	});
+export function mistralModelManagerOptions(config?: MistralModelManagerConfig): ModelManagerOptions<Api> {
+	return {
+		...createOpenAICompatibleModelManagerOptions<Api>({
+			api: "openai-completions",
+			providerId: "mistral",
+			defaultBaseUrl: "https://api.mistral.ai/v1",
+			config,
+			requireApiKey: true,
+			mapModel: mapMistralModel,
+			dynamicModelsAuthoritative: true,
+		}),
+		dynamicInputAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -4110,6 +4194,27 @@ export function alibabaTokenPlanModelManagerOptions(
 									maxTokens: limits.maxTokens ?? defaults.maxTokens,
 								}
 							: defaults;
+
+						// Token Plan's supported-model table confirms reasoning and these
+						// vision inputs, but not their effort controls or deployment limits.
+						// Do not import a direct host's ladder or infer limits from peers.
+						// Qwen4 Max Preview is not listed here: its Chat Completions contract
+						// documents limits and effort levels, which the KDL rules carry (#18986).
+						const hasPublishedVision =
+							normalizedId === "deepseek-v4.1-flash" || normalizedId === "deepseek-v4.1-flash-1017";
+						if (
+							hasPublishedVision ||
+							normalizedId === "glm-5" ||
+							normalizedId === "glm-5.1" ||
+							normalizedId === "glm-5.3"
+						) {
+							return {
+								...enriched,
+								reasoning: true,
+								input: hasPublishedVision ? ["text", "image"] : ["text"],
+								compat: { ...enriched.compat, trustExplicitThinkingOnly: true },
+							};
+						}
 
 						if (isDeepseekV4Generation("alibaba-token-plan", normalizedId)) {
 							return {
@@ -7086,21 +7191,216 @@ export function githubCopilotModelManagerOptions(config?: GithubCopilotModelMana
 // 24. Anthropic
 // ---------------------------------------------------------------------------
 
+/** One Anthropic OAuth account whose `/v1/models` roster discovery reads. */
+export interface AnthropicAccount {
+	/** OAuth access token used for `Authorization: Bearer ...`. */
+	accessToken: string;
+	/**
+	 * Credential identity recorded in {@link ModelSpec.accountAccess} on the
+	 * models this account lists and another account does not (see
+	 * `oauthAccountKey` in `@oh-my-pi/pi-ai`). When any account lacks one, no
+	 * model records per-account access.
+	 */
+	accountKey?: string;
+}
+
 export interface AnthropicModelManagerConfig {
 	apiKey?: string;
 	baseUrl?: string;
 	fetch?: FetchImpl;
+	/**
+	 * Resolves every stored Anthropic OAuth account at discovery time, taking
+	 * the place of `apiKey`. The `/v1/models` roster follows the subscription
+	 * behind the token (Claude Mythos is listed for some accounts only), so each
+	 * account's roster is fetched and the results are unioned, recording on a
+	 * model that some account does not list the accounts that do. A single-key
+	 * roster records none of that, and a request is then free to land on an
+	 * account that answers 404 for the model.
+	 *
+	 * Returns `null` to abort discovery (e.g. an account's credential failed to
+	 * refresh), keeping the previous/bundled catalog: without that account's
+	 * roster, a model only it lists would lose its account list.
+	 */
+	resolveAccounts?: () => Promise<readonly AnthropicAccount[] | null>;
+}
+
+type AnthropicDiscoveryMapper = (
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"anthropic-messages">,
+) => ModelSpec<"anthropic-messages">;
+
+/**
+ * Builds the mapper that completes `/v1/models` rows, which carry no token
+ * limits or pricing, from bundled and stencil.so metadata. `baseUrl` is the
+ * provider base the rows keep, not the `/v1` discovery URL.
+ */
+async function createAnthropicDiscoveryMapper(
+	baseUrl: string,
+	fetchImpl: FetchImpl | undefined,
+): Promise<AnthropicDiscoveryMapper> {
+	const modelsDevModels = await fetchWellKnownModels(fetchImpl)
+		.then(payload => mapAnthropicModelsDev(payload, baseUrl))
+		.catch(() => []);
+	const references = buildAnthropicReferenceMap(modelsDevModels);
+	return (entry, defaults) => {
+		const discoveredName = typeof entry.display_name === "string" ? entry.display_name : defaults.name;
+		const reference = references.get(defaults.id);
+		if (!reference) {
+			return {
+				...defaults,
+				name: discoveredName,
+				baseUrl,
+			};
+		}
+		return {
+			...reference,
+			id: defaults.id,
+			name: discoveredName,
+			api: "anthropic-messages",
+			provider: "anthropic",
+			baseUrl,
+		};
+	};
+}
+
+/** `/v1/models` page size: the documented maximum, so one request reads any realistic roster. */
+const ANTHROPIC_MODELS_PAGE_SIZE = 1000;
+/** Bounds cursor pagination against an endpoint that never reports its last page. */
+const ANTHROPIC_MODELS_MAX_PAGES = 10;
+
+/** One account's whole `/v1/models` roster, or the denial that excludes the account. */
+interface AnthropicAccountRoster {
+	/** Never empty unless `rejectedStatus` is set. */
+	models: ModelSpec<"anthropic-messages">[];
+	/** The API refused this credential; sibling accounts can still supply their rosters. */
+	rejectedStatus?: 401 | 403;
+}
+
+/**
+ * Reads one account's whole `/v1/models` roster. Returns `null` when the roster
+ * could not be read (transport or protocol failure, rate limit, timeout, or an
+ * answer without a single model) and `rejectedStatus` on a 401/403, so the
+ * caller can tell an account to skip from a roster it must not take as complete.
+ *
+ * The endpoint returns 20 models per page unless asked for more. A roster cut
+ * at the first page would record the account as not serving any model past
+ * it, so every page is read and handed to the generic reader as one list. An
+ * empty answer is not taken as a roster for the same reason: it would record
+ * the account as serving nothing.
+ */
+async function fetchAnthropicAccountRoster(
+	accessToken: string,
+	discoveryBaseUrl: string,
+	mapModel: AnthropicDiscoveryMapper,
+	fetchOverride: FetchImpl | undefined,
+): Promise<AnthropicAccountRoster | null> {
+	const fetchImpl = discoveryFetch(fetchOverride);
+	let rejectedStatus: 401 | 403 | undefined;
+	const models = await fetchOpenAICompatibleModels({
+		api: "anthropic-messages",
+		provider: "anthropic",
+		baseUrl: discoveryBaseUrl,
+		headers: buildAnthropicDiscoveryHeaders(accessToken, discoveryBaseUrl),
+		mapModel,
+		// The reader treats a throw or a non-2xx response as a failed fetch.
+		fetch: async (input, init) => {
+			const data: unknown[] = [];
+			let afterId: string | undefined;
+			for (let page = 0; page < ANTHROPIC_MODELS_MAX_PAGES; page++) {
+				const url = new URL(input instanceof Request ? input.url : input);
+				url.searchParams.set("limit", String(ANTHROPIC_MODELS_PAGE_SIZE));
+				if (afterId !== undefined) url.searchParams.set("after_id", afterId);
+				const response = await fetchImpl(url.toString(), init);
+				if (response.status === 401 || response.status === 403) rejectedStatus = response.status;
+				if (!response.ok) return response;
+				const payload: unknown = await response.json();
+				if (!isRecord(payload) || !Array.isArray(payload.data)) {
+					throw new Error("Anthropic model list page carries no data array");
+				}
+				data.push(...payload.data);
+				if (payload.has_more !== true) return Response.json({ data });
+				if (typeof payload.last_id !== "string" || payload.last_id === afterId) {
+					throw new Error("Anthropic model list page carries no next cursor");
+				}
+				afterId = payload.last_id;
+			}
+			throw new Error("Anthropic model list did not end");
+		},
+	});
+	if (models === null) return rejectedStatus === undefined ? null : { models: [], rejectedStatus };
+	return models.length > 0 ? { models } : null;
+}
+
+/**
+ * Merge per-account Anthropic rosters into one catalog via
+ * {@link unionAccountCatalogs}. A model that some roster lacks records the
+ * accounts whose roster lists it; a model every roster lists records none.
+ *
+ * An Anthropic account list is exclusive: a request for the model goes to a
+ * listed account only (`oauthAccountListExclusive` in `@oh-my-pi/pi-ai`), as
+ * any other answers `404 not_found_error`. A list is therefore recorded only
+ * on a roster's evidence that an account lacks the model. Listing every
+ * account on a model they all serve would restrict nothing among them and
+ * would shut out the account skipped below from every model it still serves.
+ *
+ * Returns `null` when any account's roster could not be read, so a partial
+ * union cannot replace the previous or bundled catalog. A credential the API
+ * rejects (401/403) contributes nothing and is skipped instead: it would
+ * otherwise veto every sibling account's roster until it is repaired. If no
+ * account produced a roster, discovery aborts.
+ */
+function unionAnthropicAccountRosters(
+	rosters: readonly { accountKey: string | undefined; result: AnthropicAccountRoster | null }[],
+): ModelSpec<"anthropic-messages">[] | null {
+	const catalogs: { accountKey: string | undefined; models: ModelSpec<"anthropic-messages">[] }[] = [];
+	for (const { accountKey, result } of rosters) {
+		if (!result) return null;
+		if (result.rejectedStatus !== undefined) {
+			logger.warn("Anthropic model discovery skipped an account whose credential was rejected", {
+				accountKey,
+				status: result.rejectedStatus,
+			});
+			continue;
+		}
+		catalogs.push({ accountKey, models: result.models });
+	}
+	if (catalogs.length === 0) return null;
+	// A roster that cannot be attributed would leave its account off each
+	// list, so no list is recorded unless every roster has an owner.
+	const attributed = catalogs.every(catalog => catalog.accountKey !== undefined);
+	const accountKeys = new Set<string>();
+	const listedCatalogs = catalogs.map(({ accountKey, models }) => {
+		if (!attributed || accountKey === undefined) return models;
+		accountKeys.add(accountKey);
+		return models.map(model => ({ ...model, accountAccess: { [accountKey]: {} } }));
+	});
+	return unionAccountCatalogs(listedCatalogs).map(model =>
+		model.accountAccess !== undefined && Object.keys(model.accountAccess).length < accountKeys.size
+			? model
+			: // Set, not omitted: laid over a cached row, an absent field would keep
+				// the list that row recorded before every account served the model.
+				{ ...model, accountAccess: undefined },
+	);
 }
 
 export function anthropicModelManagerOptions(
 	config?: AnthropicModelManagerConfig,
 ): ModelManagerOptions<"anthropic-messages"> {
 	const apiKey = config?.apiKey;
-	// The registry derives `config.baseUrl` from an existing bundled model, and
-	// bundled Anthropic rows use both `https://api.anthropic.com` and `.../v1`.
+	const resolveAccounts = config?.resolveAccounts;
+	// The registry derives `config.baseUrl` from an existing model, which may be
+	// a bundled row (`https://api.anthropic.com`) or an earlier discovered row
+	// (`.../v1`), and passes nothing before the full catalog has loaded.
 	// Discovery must always hit `/v1/models`, so the `/v1` suffix is enforced on
-	// the discovery URL while model rows keep the provider base (#6563).
-	const baseUrl = normalizeAnthropicBaseUrl(config?.baseUrl, ANTHROPIC_BASE_URL);
+	// the discovery URL (#6563), while rows for the official API always keep the
+	// bare host. A row whose base differs from the bundled one republishes the
+	// model under another endpoint, which refuses every request of a session
+	// that captured the bundled row.
+	const configuredBaseUrl = normalizeAnthropicBaseUrl(config?.baseUrl, ANTHROPIC_BASE_URL);
+	const baseUrl =
+		isOfficialAnthropicApiUrl(configuredBaseUrl) && configuredBaseUrl.endsWith("/v1")
+			? configuredBaseUrl.slice(0, -3)
+			: configuredBaseUrl;
 	const discoveryBaseUrl = toAnthropicDiscoveryBaseUrl(baseUrl);
 	return {
 		providerId: "anthropic",
@@ -7108,46 +7408,42 @@ export function anthropicModelManagerOptions(
 			fetch: () => fetchRevalidatedWellKnownModelsWithTimeout(config?.fetch),
 			map: payload => mapAnthropicModelsDev(payload, baseUrl),
 		},
-		...(apiKey && {
-			fetchDynamicModels: async () => {
-				const modelsDevModels = await fetchWellKnownModels(config?.fetch)
-					.then(payload => mapAnthropicModelsDev(payload, baseUrl))
-					.catch(() => []);
-				const references = buildAnthropicReferenceMap(modelsDevModels);
-				return (
-					fetchOpenAICompatibleModels({
-						api: "anthropic-messages",
-						provider: "anthropic",
-						baseUrl: discoveryBaseUrl,
-						headers: buildAnthropicDiscoveryHeaders(apiKey, discoveryBaseUrl),
-						mapModel: (
-							entry: OpenAICompatibleModelRecord,
-							defaults: ModelSpec<"anthropic-messages">,
-							_context: OpenAICompatibleModelMapperContext<"anthropic-messages">,
-						): ModelSpec<"anthropic-messages"> => {
-							const discoveredName = typeof entry.display_name === "string" ? entry.display_name : defaults.name;
-							const reference = references.get(defaults.id);
-							if (!reference) {
-								return {
-									...defaults,
-									name: discoveredName,
-									baseUrl,
-								};
-							}
-							return {
-								...reference,
-								id: defaults.id,
-								name: discoveredName,
+		...(resolveAccounts
+			? {
+					fetchDynamicModels: async () => {
+						const accounts = await resolveAccounts();
+						if (!accounts || accounts.length === 0) return null;
+						const mapModel = await createAnthropicDiscoveryMapper(baseUrl, config?.fetch);
+						return unionAnthropicAccountRosters(
+							await Promise.all(
+								accounts.map(async account => ({
+									accountKey: account.accountKey,
+									result: await fetchAnthropicAccountRoster(
+										account.accessToken,
+										discoveryBaseUrl,
+										mapModel,
+										config?.fetch,
+									),
+								})),
+							),
+						);
+					},
+				}
+			: apiKey && {
+					fetchDynamicModels: async () => {
+						const mapModel = await createAnthropicDiscoveryMapper(baseUrl, config?.fetch);
+						return (
+							fetchOpenAICompatibleModels({
 								api: "anthropic-messages",
 								provider: "anthropic",
-								baseUrl,
-							};
-						},
-						fetch: config?.fetch,
-					}) ?? null
-				);
-			},
-		}),
+								baseUrl: discoveryBaseUrl,
+								headers: buildAnthropicDiscoveryHeaders(apiKey, discoveryBaseUrl),
+								mapModel,
+								fetch: config?.fetch,
+							}) ?? null
+						);
+					},
+				}),
 	};
 }
 
@@ -7831,7 +8127,12 @@ const MODELS_DEV_PROVIDER_DESCRIPTORS_SPECIALIZED: readonly ModelsDevProviderDes
 		},
 	),
 	// --- Mistral ---
-	openAiCompletionsDescriptor("mistral", "mistral", "https://api.mistral.ai/v1"),
+	openAiCompletionsDescriptor("mistral", "mistral", "https://api.mistral.ai/v1", {
+		// models.dev's output limits are not Mistral's own published integer
+		// caps. Keep them unknown, as native discovery does; KDL owns the
+		// documented first-party fallback metadata and exact context snapshot.
+		transformModel: model => ({ ...model, maxTokens: null }),
+	}),
 	// --- OpenCode Zen / Go ---
 	...OPENCODE_MODELS_DEV_DESCRIPTORS,
 	// --- GitHub Copilot ---

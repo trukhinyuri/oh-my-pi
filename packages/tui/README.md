@@ -74,6 +74,28 @@ trigger a repaint.
 If native TSP negotiation fails, the row renderer resumes these SIXEL refreshes.
 Expecting native support alone does not disable repainting after the failure.
 
+## Transcript replay scheduling
+
+`TranscriptContainer.peekReplayBatch()` prepares text-only committed history in
+bounded 8 ms slices between blocks. It returns no batch while `isReplayPending` is true;
+callers must schedule another frame, not treat that as an empty ledger or allow
+normal retirement to overtake it. Width changes, invalidation, cancellation, and
+a new replay request discard incomplete preparation. Committed components that
+can change after finalization expose `getTranscriptBlockVersion()`. A version
+change finishes the replay with one synchronous full pass rather than allowing
+repeated updates (such as shell playback) to restart preparation indefinitely.
+
+The composer returns a `TerminalFramePlan` with `deferred: true` during this
+preparation. TUI preserves the existing physical frame and pending reset until
+the complete replay is ready, then writes and acknowledges it once. Preparation
+does not advance paint-pacing timestamps or costs, so typing cannot throttle
+every slice to the input-frame cadence. Input and timers run between slices,
+but visible input echo waits for the complete replay. On observing a budgeted image the replay uses the
+existing synchronous full-pass path: image demotion and graphics transmission
+require complete display order. This preserves image behavior but leaves
+image-bearing replays, individual expensive blocks, and the final terminal
+write synchronous.
+
 ## Core API
 
 ### TUI

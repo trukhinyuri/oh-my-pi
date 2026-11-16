@@ -298,4 +298,40 @@ describe("headless MCP readiness", () => {
 		expect(joined).toContain("Error: MCP servers not ready: broken");
 		expect(capture.prompted()).toBeUndefined();
 	}, 4_000);
+
+	it("offers every startup server to the first print prompt when discovery is deferred past session creation", async () => {
+		// Regression: with `deferMCPDiscovery` the manager is still loading its configs when
+		// print mode takes its readiness barrier. A barrier taken before the servers register
+		// passes vacuously, and the first prompt went out with no MCP tools instead of the three
+		// blocking startup discovery gave it (slowstart included, via the readiness timeout).
+		const manager = new MCPManager(import.meta.dir, null, async () => {
+			// Stands in for the config files' real read latency; print mode offers no hook
+			// between its start and the barrier, and the fixture servers run on real time anyway.
+			await Bun.sleep(30);
+			return {
+				configs: {
+					instant: server("instant"),
+					slowcall: server("slowcall", 0, 320),
+					slowstart: server("slowstart", SLOW_START_MS),
+				},
+				sources: {},
+				exaApiKeys: [],
+			};
+		});
+		managers.push(manager);
+		Bun.env.OMP_MCP_TIMEOUT_MS = "2500";
+		delete Bun.env.OMP_MCP_REQUIRE_READY;
+		// Started after session creation, before the first prompt, as `sdk.ts` does.
+		const discovery = manager.discoverAndConnect({ startupTimeoutMs: 50 });
+		const capture = printSession(manager);
+		const code = await runPrintMode(capture.session, {
+			mode: "text",
+			initialMessage: "use tools",
+			mcpManager: manager,
+		});
+		await discovery;
+		expect(code).toBe(0);
+		expect(capture.prompted()).toEqual(expectedTools);
+		expect(capture.disposed()).toBe(true);
+	}, 5_000);
 });

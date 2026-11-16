@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, StreamFn } from "@oh-my-pi/pi-agent-core";
+import * as ai from "@oh-my-pi/pi-ai";
 import type { Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -89,7 +90,9 @@ describe("createAgentSession defaultInactive tool activation", () => {
 	beforeAll(async () => {
 		registryAuthDir = path.join(os.tmpdir(), `pi-sdk-tool-activation-auth-${Snowflake.next()}`);
 		fs.mkdirSync(registryAuthDir, { recursive: true });
-		modelRegistry = new ModelRegistry(await discoverAuthStorage(registryAuthDir));
+		modelRegistry = new ModelRegistry(await discoverAuthStorage(registryAuthDir), undefined, {
+			settings: Settings.isolated({ disabledProviders: [] }),
+		});
 	});
 
 	// Shared options for every session. `rules: []` and `workspaceTree` short-circuit
@@ -236,7 +239,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const settings = Settings.isolated();
 		const { session } = await createAgentSession({
 			...baseOptions(tempDir),
-			model: requireBundledModel("openai", "gpt-5"),
+			model: requireBundledModel("openai", "gpt-5.6"),
 			settings,
 		});
 
@@ -268,7 +271,10 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const settings = Settings.isolated({ externalThinking: true });
 		const unsupported = requireBundledModel("xai", "grok-4");
 		const fable = requireBundledModel("anthropic", "claude-fable-5");
-		const responses = requireBundledModel("openai", "gpt-5");
+		// GPT-5.6 takes the wire `none` tier; GPT-5's lowest tier is `minimal`, so
+		// `none` would not replace its native reasoning with the scratchpad.
+		const responses = requireBundledModel("openai", "gpt-5.6");
+		const lowestEffortResponses = requireBundledModel("openai", "gpt-5");
 		const gemini = requireBundledModel("google", "gemini-2.5-flash");
 		const mandatoryGemini = requireBundledModel("google", "gemini-2.5-pro");
 		const { session } = await createAgentSession({
@@ -292,6 +298,8 @@ describe("createAgentSession defaultInactive tool activation", () => {
 
 			await session.setModel(responses);
 			expect(session.getActiveToolNames()).toContain("think");
+			await session.setModel(lowestEffortResponses);
+			expect(session.getActiveToolNames()).not.toContain("think");
 			await session.setModel(gemini);
 			expect(session.getActiveToolNames()).toContain("think");
 			await session.setModel(mandatoryGemini);
@@ -381,19 +389,39 @@ describe("createAgentSession defaultInactive tool activation", () => {
 				]);
 			},
 		});
-		const model = requireBundledModel("openai", "gpt-5");
+		const bundled = requireBundledModel("openai", "gpt-5.6");
 		// The prompt preflight validates the key through the registry (not the
 		// per-request `getApiKey` override), so seed it for keyless CI runners.
 		modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
-		const { session } = await createAgentSession({
-			...baseOptions(tempDir),
-			settings,
-			model: { ...model, baseUrl: `${server.url}v1` },
-			getApiKey: () => "test-key",
+		// A catalog row retargeted to another endpoint carries no request authority
+		// for it. Publish the local endpoint the way an extension does, so the
+		// registry binds the session's model to the URL its requests go to.
+		const baseUrl = `${server.url}v1`;
+		modelRegistry.registerProvider("openai", {
+			api: bundled.api,
+			apiKey: "test-key",
+			baseUrl,
+			models: [
+				{
+					...bundled,
+					baseUrl,
+					contextWindow: bundled.contextWindow ?? 128_000,
+					maxTokens: bundled.maxTokens ?? 16_000,
+				},
+			],
 		});
-		expect(session.getActiveToolNames()).toContain("think");
-
+		let session: AgentSession | undefined;
 		try {
+			const model = modelRegistry.find("openai", bundled.id);
+			if (model?.baseUrl !== baseUrl) throw new Error("Expected the registered local gpt-5.6 endpoint.");
+			({ session } = await createAgentSession({
+				...baseOptions(tempDir),
+				settings,
+				model,
+				getApiKey: () => "test-key",
+			}));
+			expect(session.getActiveToolNames()).toContain("think");
+
 			await session.prompt("Use the scratchpad before answering.");
 			const firstRequest = requestTexts.at(0);
 			if (!firstRequest) throw new Error("Expected the initial provider request.");
@@ -406,8 +434,67 @@ describe("createAgentSession defaultInactive tool activation", () => {
 				}),
 			);
 		} finally {
-			await session.dispose();
+			await session?.dispose();
+			modelRegistry.unregisterProvider("openai");
 			server.stop(true);
+		}
+	});
+
+	it("keeps native reasoning when external thinking would violate the active AA effort policy", async () => {
+		const tempDir = makeTempDir();
+		const model = requireBundledModel("openai", "gpt-5.6");
+		const selector = `${model.provider}/${model.id}`;
+		const settings = Settings.isolated({
+			externalThinking: true,
+			modelRoles: { default: `${selector}:high` },
+			modelAAEligibility: {
+				version: 1,
+				minimumExclusive: 50,
+				snapshot: {
+					id: "external-thinking-fixture",
+					fetchedAt: 1,
+					sourceUrl: "https://artificialanalysis.ai/models",
+					rawSha256: "c".repeat(64),
+					rawArtifact: "fixture/external-thinking.json",
+					methodology: "fixture",
+					referenceLabel: "fixture reference profile",
+				},
+				models: {
+					[selector]: {
+						high: {
+							aaModelId: "fixture-high",
+							aaSlug: "fixture-high",
+							aaEffort: "high",
+							wireEffort: "high",
+							intelligenceIndex: 55,
+						},
+					},
+				},
+			},
+		});
+		const sent: Array<ai.SimpleStreamOptions | undefined> = [];
+		const mock = createMockModel({ responses: [{ content: ["OK"] }] });
+		const stream = vi.spyOn(ai, "streamSimple").mockImplementation((candidate, context, options) => {
+			sent.push(options);
+			return mock.stream(candidate, context, options);
+		});
+		modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
+		const { session } = await createAgentSession({
+			...baseOptions(tempDir),
+			settings,
+			model,
+			autoTitle: false,
+			cacheWarming: false,
+		});
+		try {
+			expect(session.getActiveToolNames()).toContain("think");
+			await session.prompt("Reply OK.");
+			expect(sent).toHaveLength(1);
+			expect(sent[0]?.reasoning).toBe(ai.Effort.High);
+			expect(sent[0]?.forceReasoningOff).not.toBe(true);
+		} finally {
+			await session.dispose();
+			stream.mockRestore();
 		}
 	});
 

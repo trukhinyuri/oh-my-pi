@@ -10,6 +10,7 @@ import {
 	requestRpcInput,
 	requestRpcSelect,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import { CHILD_RUNTIME_ENV } from "./helpers/child-runtime";
 
 function requireRequest(frame: object | undefined): { id: string } {
 	if (!frame || !("id" in frame)) {
@@ -138,6 +139,7 @@ await runRpcMode(session, {
 				XDG_CACHE_HOME: temp.join("cache"),
 				CI: "true",
 				PI_NO_TITLE: "1",
+				...CHILD_RUNTIME_ENV,
 			},
 			stdin: "pipe",
 			stdout: "pipe",
@@ -217,6 +219,7 @@ await runRpcMode(session);
 				XDG_CACHE_HOME: temp.join("cache"),
 				CI: "true",
 				PI_NO_TITLE: "1",
+				...CHILD_RUNTIME_ENV,
 			},
 			stdin: "pipe",
 			stdout: "pipe",
@@ -486,6 +489,7 @@ export default function(pi) {
 					XDG_CACHE_HOME: temp.join("cache"),
 					CI: "true",
 					PI_NO_TITLE: "1",
+					...CHILD_RUNTIME_ENV,
 				},
 				stdin: "pipe",
 				stdout: "pipe",
@@ -761,6 +765,7 @@ describe("RPC ask dialog", () => {
 					XDG_CACHE_HOME: temp.join("cache"),
 					CI: "true",
 					PI_NO_TITLE: "1",
+					...CHILD_RUNTIME_ENV,
 				},
 				stdin: "pipe",
 				stdout: "pipe",

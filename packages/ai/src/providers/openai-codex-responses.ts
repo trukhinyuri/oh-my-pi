@@ -1916,6 +1916,7 @@ async function openCodexSseTransport(
 				options?.codexSseMaxAttempts,
 				event => options?.onSseEvent?.(event, model),
 				wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+				options?.hasSiblingCredential,
 			),
 		);
 	};
@@ -3054,7 +3055,8 @@ class CodexStreamProcessor {
 
 	async #tryRetryProviderError(error: unknown): Promise<boolean> {
 		const retryable =
-			error instanceof CodexProviderStreamError ? error.retryable : AIError.isProviderRetryableError(error);
+			!AIError.hasSafetyRefusalEvidence(error) &&
+			(error instanceof CodexProviderStreamError ? error.retryable : AIError.isProviderRetryableError(error));
 		// A leading `response.output_item.added` opens an empty block and emits only
 		// a `*_start` before any delta; that is replay-safe. But once any text or
 		// thinking delta has streamed — including a whitespace-only
@@ -3075,6 +3077,15 @@ class CodexStreamProcessor {
 			!this.runtime.canSafelyReplayWebsocketOverSse ||
 			this.runtime.providerRetryAttempt >= CODEX_MAX_RETRIES ||
 			this.options?.signal?.aborted
+		) {
+			return false;
+		}
+		const errorStatus = AIError.status(error);
+		const errorMessage = error instanceof Error ? error.message : String(error);
+		if (
+			!AIError.isConcurrencyCapExclusion(errorStatus, errorMessage) &&
+			(AIError.isUsageLimit(error) || AIError.isRateLimitOr429Outcome(errorStatus, errorMessage)) &&
+			(await this.options?.hasSiblingCredential?.(this.options?.signal)) === true
 		) {
 			return false;
 		}
@@ -4068,6 +4079,7 @@ async function openCodexSseEventStream(
 	codexSseMaxAttempts: number | undefined,
 	onSseEvent?: OpenAICodexResponsesOptions["onSseEvent"],
 	fetchOverride?: FetchImpl,
+	hasSiblingCredential?: (signal?: AbortSignal) => boolean | Promise<boolean>,
 ): Promise<AsyncGenerator<Record<string, unknown>>> {
 	const headers = createCodexHeaders(
 		requestHeaders,
@@ -4134,6 +4146,17 @@ async function openCodexSseEventStream(
 			maxAttempts: resolveCodexSseMaxAttempts(codexSseMaxAttempts),
 			defaultDelayMs: attempt => CODEX_RETRY_DELAY_MS * (attempt + 1),
 			maxDelayMs: CODEX_RATE_LIMIT_BUDGET_MS,
+			shouldRetryResponse: async (res, retryBody) => {
+				if (AIError.hasSafetyRefusalEvidence(retryBody)) return false;
+				if (
+					!AIError.isConcurrencyCapExclusion(res.status, retryBody) &&
+					AIError.isRateLimitOr429Outcome(res.status, retryBody) &&
+					(await hasSiblingCredential?.(signal)) === true
+				) {
+					return false;
+				}
+				return true;
+			},
 			fetch: fetchAttempt,
 			timeout: false,
 		});
@@ -4648,10 +4671,13 @@ export function isRetryableCodexFailureEvent(rawEvent: Record<string, unknown>):
 	}
 	const error = event.error ?? event.response?.error;
 	const code = error?.code ?? error?.type ?? event.code;
+	const message = error?.message ?? event.message ?? event.response?.message;
+	if (AIError.hasSafetyRefusalEvidence(code) || AIError.hasSafetyRefusalEvidence(message)) {
+		return false;
+	}
 	if (code && CODEX_RETRYABLE_EVENT_CODES.has(code.toLowerCase())) {
 		return true;
 	}
-	const message = error?.message ?? event.message ?? event.response?.message;
 	return (
 		!!message &&
 		(CODEX_RETRYABLE_EVENT_MESSAGE.test(message) ||

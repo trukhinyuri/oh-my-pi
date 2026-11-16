@@ -653,6 +653,8 @@ export class Theme {
 		return {
 			model: this.#symbols["icon.model"],
 			plan: this.#symbols["icon.plan"],
+			multitask: this.#symbols["icon.multitask"],
+			psi: this.#symbols["icon.psi"],
 			prewalk: this.#symbols["icon.prewalk"],
 			goal: this.#symbols["icon.goal"],
 			pause: this.#symbols["icon.pause"],
@@ -757,6 +759,8 @@ export class Theme {
 			cart: this.#symbols["cmd.cart"],
 			model: this.#symbols["icon.model"],
 			plan: this.#symbols["icon.plan"],
+			multitask: this.#symbols["icon.multitask"],
+			psi: this.#symbols["icon.psi"],
 			prewalk: this.#symbols["icon.prewalk"],
 			goal: this.#symbols["icon.goal"],
 			pause: this.#symbols["icon.pause"],
@@ -781,6 +785,7 @@ export class Theme {
 			skill: this.#symbols["icon.extensionSkill"],
 			mcp: this.#symbols["icon.extensionMcp"],
 			pin: this.#symbols["icon.pin"],
+			bolt: this.#symbols["icon.fast"],
 		};
 	}
 

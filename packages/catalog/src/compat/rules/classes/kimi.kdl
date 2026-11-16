@@ -120,6 +120,11 @@ class "kimi" {
 		on-api "anthropic-messages" {
 			family "k3" {
 				supports-forced-tool-choice #true
+				// K3.1 Pro rejects a named choice while thinking is enabled:
+				// `tool_choice 'specified' is incompatible with thinking enabled`.
+				revision "=3.1" {
+					supports-forced-tool-choice #false
+				}
 			}
 		}
 	}

@@ -6,7 +6,7 @@ import {
 	modelsDevCatalogFallback,
 	moonshotModelManagerOptions,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+import type { FetchImpl, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 
 // Live `/models` rows: neither roster carries pricing or an output cap.
 const KIMI_CODE_K31_PRO = {
@@ -108,5 +108,30 @@ describe("Kimi K3.1 Pro catalog contract", () => {
 		expect(carriesReasoning({ provider: "moonshot", api: "openai-completions", model: "kimi-k3" }, kimiCodeK31)).toBe(
 			false,
 		);
+	});
+
+	it("withholds forced tool choice from K3.1 Pro on the Anthropic surface while K3 keeps it", () => {
+		// Kimi Code rejects a named `tool_choice` for K3.1 Pro while thinking is enabled
+		// (400: tool_choice 'specified' is incompatible with thinking enabled). The K3 family
+		// rule grants forced choice; the `=3.1` revision scope must take it away again.
+		const spec: Omit<ModelSpec<"anthropic-messages">, "id"> = {
+			provider: "kimi-code",
+			api: "anthropic-messages",
+			name: "k3",
+			baseUrl: "https://api.kimi.com/coding/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 262_144,
+			maxTokens: 131_072,
+		};
+		for (const [id, forced] of [
+			["k3", true],
+			["k3-256k", true],
+			["k3.1-pro", false],
+			["k3.1-pro-highspeed", false],
+		] as const) {
+			expect(buildModel({ ...spec, id }).compat.supportsForcedToolChoice, id).toBe(forced);
+		}
 	});
 });

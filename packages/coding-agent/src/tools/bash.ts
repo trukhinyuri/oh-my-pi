@@ -17,9 +17,10 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { PipeStreams, shellBuiltins } from "@oh-my-pi/pi-natives";
-import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
+import { directoryIsMissing, isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
 import { isPosixShell } from "@oh-my-pi/pi-utils/procmgr";
 import { raceJobSettlement, resolveAutoBackgroundWaitMs } from "../async";
+import { inspectToolBlocker } from "./blocker";
 import { applyDirenvPreflight, type BashResult, executeBash } from "../exec/bash-executor";
 import { InternalUrlRouter } from "../internal-urls";
 import { sessionResolveContext } from "../internal-urls/context";
@@ -31,7 +32,13 @@ import type {
 	ClientBridgeTerminalHandle,
 	ClientBridgeTerminalOutput,
 } from "../session/client-bridge";
-import { DEFAULT_MAX_BYTES, enforceInlineByteCap } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { saveAllocatedArtifact } from "../session/artifacts";
+import {
+	capArtifactText,
+	DEFAULT_MAX_BYTES,
+	enforceInlineByteCap,
+	type OutputSummary,
+} from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import type { ToolSession } from ".";
@@ -47,7 +54,7 @@ import { serviceLogs, startService, type ServiceReady } from "../launch/services
 import { isFindEnabled } from "./jfind";
 import { formatArtifactErrorNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { outputMeta, resolveInlineByteCapBudget } from "./output-meta";
+import { outputMeta, resolveInlineByteCapBudget, resolveOutputSinkArtifactMaxBytes } from "./output-meta";
 import { resolveShellDirectory, resolveToCwd } from "./path-utils";
 import {
 	extractAndChainSegments,
@@ -82,10 +89,12 @@ import {
 	cfgBashDirenv,
 	cfgBashDirenvLoadTimeoutMs,
 	cfgBashGitGuard,
+	cfgBashDiskGuard,
 	cfgBashInterceptorEnabled,
 	cfgBashInterceptorPatterns,
 	cfgBashPatterns,
 } from "../exec/settings";
+import { matchDiskOrSnapshotCommand } from "../operator-guard/disk-guard";
 import { cfgDisplayShellVisualization } from "../modes/settings";
 import { cfgSkillful } from "../session/settings";
 import { cfgWorktreeClone, ovnfsCommand } from "../task/settings";
@@ -427,18 +436,22 @@ function resolveBashPatternDecision(
 	return { kind: "unmatched" };
 }
 
-async function saveBashOriginalArtifact(session: ToolSession, originalText: string): Promise<string | undefined> {
+async function saveBashOriginalArtifact(
+	session: ToolSession,
+	originalText: string,
+	onElision?: (bytes: number) => void,
+): Promise<string | undefined> {
 	try {
-		const alloc = await session.allocateOutputArtifact?.("bash-original");
-		if (!alloc?.path || !alloc.id) return undefined;
-		await Bun.write(alloc.path, originalText);
-		return alloc.id;
+		// Held to tools.artifactMaxBytes, with the sample accounted explicitly.
+		const captured = capArtifactText(originalText, resolveOutputSinkArtifactMaxBytes(session.settings), onElision);
+		return await saveAllocatedArtifact(session.allocateOutputArtifact, "bash-original", captured);
 	} catch {
 		return undefined;
 	}
 }
 
 const BASH_TIMEOUT_DESCRIPTION = `timeout in seconds; 0 disables the command deadline; nonzero values are clamped to ${TOOL_TIMEOUTS.bash.min}-${TOOL_TIMEOUTS.bash.max}`;
+const READY_LOG_DESCRIPTION = "JavaScript RegExp (u flag); a leading (?i), (?m) or (?s) sets that flag";
 
 const bashSchemaBase = type({
 	command: type("string"),
@@ -462,7 +475,7 @@ const bashSchemaWithService = type({
 	"pty?": "boolean",
 	"name?": "string <= 48",
 	"ready?": type({
-		"log?": "string",
+		"log?": type("string").describe(READY_LOG_DESCRIPTION),
 		"port?": "number",
 		"host?": "string",
 		"timeout?": "number",
@@ -477,7 +490,7 @@ const bashSchemaWithAsyncAndService = type({
 	"async?": "boolean",
 	"name?": "string <= 48",
 	"ready?": type({
-		"log?": "string",
+		"log?": type("string").describe(READY_LOG_DESCRIPTION),
 		"port?": "number",
 		"host?": "string",
 		"timeout?": "number",
@@ -622,6 +635,20 @@ function resolveCommandCwd(cwd: string | undefined, sessionCwd: string, hoistedS
 }
 
 /**
+ * Error text for a host working directory that does not exist. When the session's own directory is gone
+ * (removed or moved while the session runs), every call without an absolute `cwd` fails the same way, so
+ * name that directory and how to continue. Bash does not move the command elsewhere: it was written for
+ * this directory, and running something like `rm -rf *` in another one is worse than failing.
+ */
+async function describeMissingCwd(commandCwd: string, sessionCwd: string): Promise<string> {
+	const missing = `Working directory does not exist: ${commandCwd}`;
+	const advice = "pass an absolute `cwd` that exists, or recreate it.";
+	if (commandCwd === sessionCwd) return `${missing}. It is the session's working directory; ${advice}`;
+	if (!(await directoryIsMissing(sessionCwd))) return missing;
+	return `${missing}. The session's working directory ${sessionCwd} does not exist either; ${advice}`;
+}
+
+/**
  * Bash tool implementation.
  *
  * Executes bash commands with optional timeout and working directory.
@@ -692,11 +719,35 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				reason: `Prompt required by bash pattern: ${prompted.rule.match}`,
 			};
 		}
+		const diskGuardMatch =
+			command !== "" && cfgBashDiskGuard.get(this.session.settings)
+				? matchDiskOrSnapshotCommand(command)
+				: { matched: false as const };
+		if (!compoundSegments && diskGuardMatch.matched) {
+			return {
+				tier: "exec",
+				override: true,
+				policy: "prompt",
+				reason: diskGuardMatch.reason,
+			};
+		}
 		const criticalCommand = command !== "" && CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(command));
+		// A matching `prompt` rule already returned its explicit policy above: yolo ignores the bare
+		// critical override, so reaching here with one would run the command without asking.
 		if (!compoundSegments && criticalCommand) {
 			return { tier: "exec", override: true, reason: "Critical pattern detected" };
 		}
 		if (compoundSegments) {
+			// Disk/snapshot guard (fork: operator-guard): a compound chain that touches disks or snapshots
+			// asks first, as a plain command does above, before the critical-pattern override.
+			if (diskGuardMatch.matched) {
+				return {
+					tier: "exec",
+					override: true,
+					policy: "prompt",
+					reason: diskGuardMatch.reason,
+				};
+			}
 			for (const segment of compoundSegments) {
 				const literalCommand = segment.argv.join(" ");
 				if (criticalCommand || CRITICAL_BASH_PATTERNS.some(pattern => pattern.test(literalCommand))) {
@@ -1003,6 +1054,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// Native history is bounded; retain it whole so persisted calls remain replayable.
 		const trace = "trace" in result ? result.trace : undefined;
 		if (trace) details.trace = trace;
+		const blocker = inspectToolBlocker({
+			toolName: "bash",
+			isError: failedExit || isTimeout,
+			text: result.output,
+			details: result,
+		});
+		if (blocker) details.blocker = blocker;
 
 		// Final-defense inline cap config, shared by the timeout and normal
 		// completion paths. The sink already bounds inline bodies to the spill
@@ -1011,11 +1069,20 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// sink spilled, its artifact already holds the full raw stream — reuse
 		// that id instead of saving a second (already-truncated) copy, so the
 		// `[raw output: artifact://N]` footer and the truncation notice agree.
+		let inlineSummary: OutputSummary | undefined;
+		let inlineArtifactElidedBytes = result.artifactElidedBytes;
 		const inlineCap = {
 			maxBytes: resolveInlineByteCapBudget(this.session.settings),
 			saveArtifact: result.artifactError
 				? undefined
-				: (full: string) => result.artifactId ?? saveBashOriginalArtifact(this.session, full),
+				: (full: string) =>
+						result.artifactId ??
+						saveBashOriginalArtifact(this.session, full, bytes => {
+							inlineArtifactElidedBytes = bytes;
+						}),
+			onTruncation: (summary: OutputSummary) => {
+				inlineSummary = { ...summary, artifactElidedBytes: inlineArtifactElidedBytes };
+			},
 		};
 
 		if (isTimeout) {
@@ -1029,11 +1096,13 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				outputLines.push("", `[${message}]`);
 			}
 			const timeoutOutputText = await enforceInlineByteCap(outputLines.join("\n"), inlineCap);
+			const summary =
+				inlineSummary && !result.truncated && !result.artifactError ? { ...result, ...inlineSummary } : result;
 			const timeoutBuilder = toolResult(details).content([
 				{ type: "text", text: timeoutOutputText },
 				...(result.images ?? []),
 			]);
-			if (!shaped?.whole) timeoutBuilder.truncationFromSummary(result, { direction: "tail" });
+			if (!shaped?.whole) timeoutBuilder.truncationFromSummary(summary, { direction: "tail" });
 			return timeoutBuilder.error().done();
 		}
 
@@ -1043,12 +1112,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		// No-op for already-bounded output; see `inlineCap` above.
 		const cappedOutputText = await enforceInlineByteCap(outputText, inlineCap);
+		const summary =
+			inlineSummary && !result.truncated && !result.artifactError ? { ...result, ...inlineSummary } : result;
 
 		const resultBuilder = toolResult(details)
 			.content([{ type: "text", text: cappedOutputText }, ...(result.images ?? [])])
 			.minimized("minimized" in result ? result.minimized : undefined);
 		// Output shaped from the whole spilled artifact no longer matches the sink's line ranges.
-		if (!shaped?.whole) resultBuilder.truncationFromSummary(result, { direction: "tail" });
+		if (!shaped?.whole) resultBuilder.truncationFromSummary(summary, { direction: "tail" });
 		if (failedExit) resultBuilder.error();
 		return resultBuilder.done();
 	}
@@ -1230,6 +1301,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				const wallTimeStart = performance.now();
 				try {
 					const result = await executeBash(options.command, {
+						settings: this.session.settings,
 						cwd: options.commandCwd,
 						env: options.sessionEnv,
 						minimize: !nativeShapingOff(this.session),
@@ -1493,7 +1565,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				cwdStat = await fs.promises.stat(commandCwd);
 			} catch (err) {
 				if (isEnoent(err)) {
-					throw new ToolError(`Working directory does not exist: ${commandCwd}`);
+					throw new ToolError(await describeMissingCwd(commandCwd, this.session.cwd));
 				}
 				throw err;
 			}
@@ -1799,7 +1871,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						outputLines: 0,
 						outputBytes: 0,
 					};
-					return this.#buildCompletedResult(timedOutResult, timeoutSec, {
+					return await this.#buildCompletedResult(timedOutResult, timeoutSec, {
 						command,
 						cwd: commandCwd,
 						requestedTimeoutSec,
@@ -1886,7 +1958,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							outputBytes: decoded.text.length,
 							...(decoded.images.length > 0 ? { images: decoded.images } : {}),
 						};
-						return this.#buildCompletedResult(timedOutResult, timeoutSec, {
+						return await this.#buildCompletedResult(timedOutResult, timeoutSec, {
 							command,
 							cwd: commandCwd,
 							requestedTimeoutSec,
@@ -1959,7 +2031,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (finalOutput.truncated) bridgeNotices.push("(output truncated)");
 				for (const notice of pendingNotices) bridgeNotices.push(notice);
 
-				return this.#buildCompletedResult(bridgeResult, timeoutSec, {
+				// Own a rejected result before the async terminal release in finally.
+				return await this.#buildCompletedResult(bridgeResult, timeoutSec, {
 					command,
 					cwd: commandCwd,
 					requestedTimeoutSec,
@@ -2022,6 +2095,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			: // executeBash runs its OWN direnv preflight internally — pass the RAW
 				// command here so the unset prefix is not applied twice.
 				await executeBash(command, {
+					settings: this.session.settings,
 					cwd: commandCwd,
 					env: sessionEnv,
 					sessionKey: sessionId,

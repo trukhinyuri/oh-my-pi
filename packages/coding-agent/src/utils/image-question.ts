@@ -2,6 +2,7 @@ import { instrumentedCompleteSimple, resolveTelemetry } from "@oh-my-pi/pi-agent
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { type Api, type AssistantMessage, completeSimple, type Model, type Usage } from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
+import { createAuxiliaryRequestPolicy } from "../auto-thinking/completion";
 import { extractTextContent } from "../commit/utils";
 import {
 	expandRoleAlias,
@@ -137,28 +138,34 @@ export async function askImageQuestion(
 	session.costGate?.admit();
 	let response: AssistantMessage;
 	try {
-		response = await instrumentedCompleteSimple(
-			model,
-			{
-				systemPrompt: [prompt.render(imageQuestionSystemPromptTemplate)],
-				messages: [
-					{
-						role: "user",
-						content: [
-							{ type: "image", data: image.data, mimeType: image.mimeType },
-							{ type: "text", text: question },
-						],
-						timestamp: Date.now(),
-					},
-				],
-			},
-			{
-				apiKey: modelRegistry.resolver(model, session.getSessionId?.() ?? undefined),
-				signal: effectiveSignal,
-				reasoning,
-			},
-			{ telemetry, oneshotKind: "image_question", completeImpl },
-		);
+		const context = {
+			systemPrompt: [prompt.render(imageQuestionSystemPromptTemplate)],
+			messages: [
+				{
+					role: "user" as const,
+					content: [
+						{ type: "image" as const, data: image.data, mimeType: image.mimeType },
+						{ type: "text" as const, text: question },
+					],
+					timestamp: Date.now(),
+				},
+			],
+		};
+		const requestOptions = await createAuxiliaryRequestPolicy({
+			registry: modelRegistry,
+			settings: session.settings,
+			role: "vision",
+			effort: "clamp",
+		})(model, context, {
+			apiKey: modelRegistry.resolver(model, session.getSessionId?.() ?? undefined),
+			signal: effectiveSignal,
+			reasoning,
+		});
+		response = await instrumentedCompleteSimple(model, context, requestOptions, {
+			telemetry,
+			oneshotKind: "image_question",
+			completeImpl,
+		});
 		session.costGate?.record(response.usage.cost.total);
 	} catch (error) {
 		if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) {

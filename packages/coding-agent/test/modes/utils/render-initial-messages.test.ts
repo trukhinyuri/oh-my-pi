@@ -52,7 +52,7 @@ function makeEmptyContext(): SessionContext {
 		serviceTier: undefined,
 		models: {},
 		injectedTtsrRules: [],
-		mode: "none",
+		modes: { base: { id: "none" }, overlays: {} },
 	};
 }
 
@@ -78,6 +78,7 @@ function makeCtx(): RenderInitialMessagesTestContext {
 		pendingBashComponents: [],
 		pendingPythonComponents: [],
 		transcriptMessageComponents: new WeakMap<AgentMessage, Component>(),
+		advisorReviewStates: new WeakMap(),
 		pendingTools: new Map(),
 		hideToolActivity: false,
 		initialChatRendered: true,
@@ -165,6 +166,7 @@ function makeRenderCtx(
 		pendingBashComponents: [],
 		pendingPythonComponents: [],
 		transcriptMessageComponents: new WeakMap<AgentMessage, Component>(),
+		advisorReviewStates: new WeakMap(),
 		pendingTools: new Map(),
 		statusLine: { invalidate: vi.fn() },
 		updateEditorBorderColor: vi.fn(),
@@ -172,6 +174,7 @@ function makeRenderCtx(
 		ui: { requestRender: vi.fn(), requestComponentRender: vi.fn(), imageBudget: undefined },
 		resetTranscript: () => {
 			ctx.transcriptMessageComponents = new WeakMap<AgentMessage, Component>();
+			ctx.advisorReviewStates = new WeakMap();
 			ctx.chatContainer.disposeChildren();
 		},
 		present: (content: Component | readonly Component[]) => {

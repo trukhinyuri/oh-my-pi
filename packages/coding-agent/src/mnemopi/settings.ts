@@ -291,6 +291,12 @@ export const cfgMnemopiRecallMaxQueryChars = register({
 	default: 4000,
 });
 
+export const cfgMnemopiRecallPreviewChars = register({
+	id: "mnemopi.recallPreviewChars",
+	type: "number",
+	default: 500,
+});
+
 export const cfgMnemopiInjectionTokenLimit = register({
 	id: "mnemopi.injectionTokenLimit",
 	type: "number",

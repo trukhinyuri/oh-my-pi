@@ -54,6 +54,8 @@ const STARTUP_TIMEOUT_MS = 10_000;
 const INTERRUPT_ESCALATION_MS = 5_000;
 /** Bounds interrupt escalation plus the three shutdown grace windows before ACP abandons a session. */
 export const PYTHON_KERNEL_CANCEL_BUDGET_MS = INTERRUPT_ESCALATION_MS + 3 * SHUTDOWN_GRACE_MS;
+// Prelude code compiles under this filename, not `<cell>`, so runner.py can keep its frames out of cell tracebacks.
+const PRELUDE_FILENAME = "<omp-prelude>";
 
 const PYTHON_RESERVED_PRELUDE_EXPORTS: Record<string, true> = {
 	__omp_tools__: true,
@@ -299,7 +301,7 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 			);
 		}
 		for (const prelude of changed) source.push(prelude.source);
-		await this.executeWithBudget(source.join("\n"), signal, timeoutMs, "Python eval prelude sync");
+		await this.executeWithBudget(source.join("\n"), signal, timeoutMs, "Python eval prelude sync", PRELUDE_FILENAME);
 
 		this.#installedPreludes.clear();
 		for (const [name, prelude] of desired) {
@@ -363,7 +365,13 @@ export class PythonKernel extends BaseKernel<PythonKernelExecuteOptions> {
 		try {
 			const initScript = buildInitScript(options.cwd, options.env);
 			await kernel.executeWithBudget(initScript, startup.signal, startupBudget, "Python kernel init");
-			await kernel.executeWithBudget(PYTHON_PRELUDE, startup.signal, startupBudget, "Python kernel prelude");
+			await kernel.executeWithBudget(
+				PYTHON_PRELUDE,
+				startup.signal,
+				startupBudget,
+				"Python kernel prelude",
+				PRELUDE_FILENAME,
+			);
 			return kernel;
 		} catch (err) {
 			await kernel.shutdown({ timeoutMs: SHUTDOWN_GRACE_MS }).catch(() => {});

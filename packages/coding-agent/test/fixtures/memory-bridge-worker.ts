@@ -122,7 +122,7 @@ function buildProbe(): MemoryProbe {
 			const alias = session.getMnemopiSessionState();
 			if (!alias) throw new Error("mnemopi alias was not installed");
 			// The retain tool's write path.
-			const storedId = alias.rememberScoped(fact, { source: "worker-test", scope: "bank", extract: false });
+			const storedId = await alias.rememberScoped(fact, { source: "worker-test", scope: "bank", extract: false });
 			const recalled = await alias.recallResultsScoped(fact);
 			const status = await mnemopiBackend.status?.({ agentDir: "/tmp", cwd: "/tmp", session });
 			return {
@@ -136,7 +136,7 @@ function buildProbe(): MemoryProbe {
 		mnemopiForget: async id => {
 			const alias = mnemopiChild?.getMnemopiSessionState();
 			if (!alias) throw new Error("no mnemopi child");
-			return alias.editScopedMemory("forget", id).status;
+			return (await alias.editScopedMemory("forget", id)).status;
 		},
 	};
 }

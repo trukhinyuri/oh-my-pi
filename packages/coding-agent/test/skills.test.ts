@@ -7,10 +7,12 @@ import { type Skill as CapabilitySkill, skillCapability } from "@oh-my-pi/pi-cod
 import { getCapability } from "@oh-my-pi/pi-coding-agent/discovery";
 import { getWslWindowsHomeCandidate, runHostProbe } from "@oh-my-pi/pi-coding-agent/discovery/agents";
 import {
+	allowsSkillTokens,
 	type LoadSkillsResult,
 	loadSkills,
 	loadSkillsFromDir,
-	parseSkillInvocation,
+	parseSkillInvocations,
+	type SkillInvocationResolver,
 } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { parseInternalUrl } from "@oh-my-pi/pi-coding-agent/internal-urls/parse";
 import { SkillProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/skill-protocol";
@@ -18,6 +20,7 @@ import { buildSystemPrompt } from "@oh-my-pi/pi-coding-agent/system-prompt";
 import { CombinedAutocompleteProvider } from "@oh-my-pi/pi-tui/autocomplete";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
+import { skillActivationMatcher } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 const fixturesDir = path.resolve(import.meta.dirname, "fixtures/skills");
 const collisionFixturesDir = path.resolve(import.meta.dirname, "fixtures/skills-collision");
 
@@ -432,6 +435,129 @@ enabled: false
 				expect(skill!.hide).toBe(true);
 			} finally {
 				await removeWithRetries(tempDir);
+			}
+		});
+
+		it("validates frontmatter triggers and wraps into activation patterns", async () => {
+			const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-activation-skill-"));
+			const skillDir = path.join(tempDir, "activation-skill");
+			await fs.mkdir(skillDir, { recursive: true });
+			await fs.writeFile(
+				path.join(skillDir, "SKILL.md"),
+				[
+					"---",
+					"name: activation-skill",
+					"description: Declares triggers and wraps.",
+					"triggers:",
+					"  - '^\\s*(исследуй|investigate)\\b'",
+					"  - 'доведи до конца'",
+					"wraps:",
+					"  bash: ['(^|[;&|]\\s*)bwp\\s']",
+					"  eval: '\\bbrowser\\.open\\('",
+					"  my-tool: 'deploy'",
+					"---",
+					"",
+					"# Activation",
+					"",
+				].join("\n"),
+			);
+			const matches = (source: string | undefined, input: string, ignoreCase: boolean) =>
+				skillActivationMatcher(source ?? "", ignoreCase).matchLines(input).rules.length > 0;
+
+			try {
+				const { skills, warnings } = await loadSkills({
+					...DISABLE_ALL_BUILTIN_SKILLS,
+					customDirectories: [tempDir],
+				});
+				const skill = skills.find(s => s.name === "activation-skill");
+				expect(warnings.filter(w => w.skillPath.startsWith(tempDir))).toEqual([]);
+				expect(skill?.triggers).toEqual(["^\\s*(исследуй|investigate)\\b", "доведи до конца"]);
+				// Unicode-aware `\b` and case folding: the trigger matches a capitalized Cyrillic verb.
+				expect(matches(skill?.triggers?.[0], "  Исследуй рынок", true)).toBe(true);
+				expect(matches(skill?.triggers?.[0], "не исследуй", true)).toBe(false);
+				expect(matches(skill?.triggers?.[1], "ДОВЕДИ ДО КОНЦА задачу", true)).toBe(true);
+				// Tool names keep their exact frontmatter spelling (no kebab-to-camel normalization).
+				expect([...(skill?.wraps?.keys() ?? [])]).toEqual(["bash", "eval", "my-tool"]);
+				expect(matches(skill?.wraps?.get("bash")?.[0], "cd /tmp && bwp list items --search x", false)).toBe(true);
+				expect(matches(skill?.wraps?.get("bash")?.[0], "echo bwpx", false)).toBe(false);
+				expect(matches(skill?.wraps?.get("eval")?.[0], "await browser.open({ url })", false)).toBe(true);
+				expect(skill?.wraps?.get("my-tool")).toEqual(["deploy"]);
+			} finally {
+				await removeWithRetries(tempDir);
+			}
+		});
+
+		it("loads a skill with malformed activation frontmatter, warning and keeping the valid patterns", async () => {
+			const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-activation-invalid-"));
+			const skillDir = path.join(tempDir, "broken-activation");
+			const skillFile = path.join(skillDir, "SKILL.md");
+			await fs.mkdir(skillDir, { recursive: true });
+			const tooMany = Array.from({ length: 17 }, (_, index) => `'p${index}'`).join(", ");
+			await fs.writeFile(
+				skillFile,
+				[
+					"---",
+					"name: broken-activation",
+					"description: Declares unusable triggers and wraps.",
+					`triggers: ['(unclosed', 'fine', 42, 'a(?=b)', '${"x".repeat(257)}']`,
+					`wraps: { bash: [${tooMany}], eval: 7 }`,
+					"---",
+					"",
+					"# Broken",
+					"",
+				].join("\n"),
+			);
+
+			try {
+				for (const { skills, warnings } of [
+					await loadSkills({ ...DISABLE_ALL_BUILTIN_SKILLS, customDirectories: [tempDir] }),
+					await loadSkillsFromDir({ dir: tempDir, source: "custom:user" }),
+				]) {
+					const skill = skills.find(s => s.name === "broken-activation");
+					expect(skill).toBeDefined();
+					expect(skill?.triggers).toEqual(["fine"]);
+					expect(skill?.wraps?.get("bash")).toHaveLength(16);
+					expect(skill?.wraps?.has("eval")).toBe(false);
+					const messages = warnings.filter(w => w.skillPath === skillFile).map(w => w.message);
+					expect(messages).toHaveLength(6);
+					expect(messages[0]).toStartWith('"triggers" skips invalid pattern "(unclosed"');
+					expect(messages[1]).toBe('"triggers" skips a pattern that is not a non-empty string');
+					// Look-around has no linear-time implementation and is refused.
+					expect(messages[2]).toStartWith('"triggers" skips invalid pattern "a(?=b)"');
+					expect(messages[3]).toBe('"triggers" skips a pattern longer than 256 characters');
+					expect(messages[4]).toBe('"wraps.bash" keeps the first 16 of 17 patterns');
+					expect(messages[5]).toBe('"wraps.eval" must be a pattern string or a list of pattern strings');
+				}
+			} finally {
+				await removeWithRetries(tempDir);
+			}
+		});
+
+		it("rejects a non-map wraps value", async () => {
+			const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-activation-wraps-"));
+			const skillFile = path.join(tempDir, "scalar-wraps", "SKILL.md");
+			await fs.mkdir(path.dirname(skillFile), { recursive: true });
+			await fs.writeFile(
+				skillFile,
+				"---\nname: scalar-wraps\ndescription: Bad wraps.\nwraps: 'bash'\n---\n\n# Bad\n",
+			);
+			try {
+				const { skills, warnings } = await loadSkillsFromDir({ dir: tempDir, source: "custom:user" });
+				expect(skills.find(s => s.name === "scalar-wraps")?.wraps).toBeUndefined();
+				expect(warnings.filter(w => w.skillPath === skillFile).map(w => w.message)).toEqual([
+					'"wraps" must map tool names to patterns',
+				]);
+			} finally {
+				await removeWithRetries(tempDir);
+			}
+		});
+
+		it("adds no activation fields to skills that declare neither key", async () => {
+			const { skills } = await loadSkills({ ...DISABLE_ALL_BUILTIN_SKILLS, customDirectories: [fixturesDir] });
+			expect(skills.length).toBeGreaterThan(0);
+			for (const skill of skills) {
+				expect("triggers" in skill).toBe(false);
+				expect("wraps" in skill).toBe(false);
 			}
 		});
 
@@ -851,7 +977,7 @@ describe("collision handling", () => {
 			const handler = new SkillProtocolHandler();
 			const resolved = await handler.resolve(parseInternalUrl(`skill://${alias!.name}`)!, { skills });
 			expect(resolved.content).toContain("Calendar (Second)");
-			expect(parseSkillInvocation(`/skill:${alias!.name}`)?.name).toBe(alias!.name);
+			expect(parseSkillInvocations(`/skill:${alias!.name}`, { isSkill: () => true })?.names).toEqual([alias!.name]);
 		} finally {
 			await removeWithRetries(spaced);
 		}
@@ -1019,117 +1145,109 @@ describe("collision handling", () => {
 	});
 });
 
-describe("parseSkillInvocation", () => {
+describe("parseSkillInvocations", () => {
+	const everySkill: SkillInvocationResolver = { isSkill: () => true };
+	const parse = (text: string) => parseSkillInvocations(text, everySkill);
+	const invocation = (names: string[], args: string, prompt: string, extra?: { unknown?: string[] }) => ({
+		names,
+		args,
+		prompt,
+		unknown: extra?.unknown ?? [],
+	});
+
 	describe("leading `/skill:<name>` form", () => {
 		it("parses a bare leading command", () => {
-			expect(parseSkillInvocation("/skill:foo")).toEqual({ name: "foo", args: "", prompt: "/skill:foo" });
+			expect(parse("/skill:foo")).toEqual(invocation(["foo"], "", "/skill:foo"));
 		});
 
 		it("captures everything after the first space as args", () => {
-			expect(parseSkillInvocation("/skill:foo focus on auth")).toEqual({
-				name: "foo",
-				args: "focus on auth",
-				prompt: "/skill:foo focus on auth",
-			});
+			expect(parse("/skill:foo focus on auth")).toEqual(
+				invocation(["foo"], "focus on auth", "/skill:foo focus on auth"),
+			);
 		});
 
 		it("terminates the name at a newline so a multi-line draft still invokes the skill", () => {
-			expect(parseSkillInvocation("/skill:foo\nfocus on auth")).toEqual({
-				name: "foo",
-				args: "focus on auth",
-				prompt: "/skill:foo\nfocus on auth",
-			});
+			expect(parse("/skill:foo\nfocus on auth")).toEqual(
+				invocation(["foo"], "focus on auth", "/skill:foo\nfocus on auth"),
+			);
 		});
 
 		it("allows leading whitespace before the `/skill:<name>` command", () => {
-			expect(parseSkillInvocation("  /skill:foo focus on auth")).toEqual({
-				name: "foo",
-				args: "focus on auth",
-				prompt: "/skill:foo focus on auth",
-			});
+			expect(parse("  /skill:foo focus on auth")).toEqual(
+				invocation(["foo"], "focus on auth", "/skill:foo focus on auth"),
+			);
 		});
 
 		it("returns undefined for the bare `/skill:` prefix", () => {
-			expect(parseSkillInvocation("/skill:")).toBeUndefined();
+			expect(parse("/skill:")).toBeUndefined();
 		});
 	});
 
 	describe("mid-prompt `/skill:<name>` form (issue #3913)", () => {
 		it("threads surrounding prose through as args when the skill token appears after typed text", () => {
-			expect(parseSkillInvocation("fix the auth bug /skill:security-scan ")).toEqual({
-				name: "security-scan",
-				args: "fix the auth bug",
-				prompt: "fix the auth bug /skill:security-scan",
-			});
+			expect(parse("fix the auth bug /skill:security-scan ")).toEqual(
+				invocation(["security-scan"], "fix the auth bug", "fix the auth bug /skill:security-scan"),
+			);
 		});
 
 		it("collapses prose on both sides of the skill token into a single args string", () => {
-			expect(parseSkillInvocation("leading /skill:foo trailing")).toEqual({
-				name: "foo",
-				args: "leading trailing",
-				prompt: "leading /skill:foo trailing",
-			});
+			expect(parse("leading /skill:foo trailing")).toEqual(
+				invocation(["foo"], "leading trailing", "leading /skill:foo trailing"),
+			);
 		});
 
 		it("preserves embedded newlines in args when the skill token spans a line break", () => {
-			expect(parseSkillInvocation("explain this\nthen use /skill:security-scan ")).toEqual({
-				name: "security-scan",
-				args: "explain this\nthen use",
-				prompt: "explain this\nthen use /skill:security-scan",
-			});
+			expect(parse("explain this\nthen use /skill:security-scan ")).toEqual(
+				invocation(["security-scan"], "explain this\nthen use", "explain this\nthen use /skill:security-scan"),
+			);
 		});
 
 		it("does not hijack another slash command whose args mention a skill", () => {
-			expect(parseSkillInvocation("/compact /skill:security-scan")).toBeUndefined();
-			expect(parseSkillInvocation("/goal set /skill:foo focus on auth")).toBeUndefined();
+			expect(parse("/compact /skill:security-scan")).toBeUndefined();
+			expect(parse("/goal set /skill:foo focus on auth")).toBeUndefined();
 		});
 
 		it("does not hijack the bash tool (`!cmd`) when the body mentions a skill", () => {
-			expect(parseSkillInvocation("!echo /skill:reviewer")).toBeUndefined();
-			expect(parseSkillInvocation("!!echo /skill:reviewer")).toBeUndefined();
-			expect(parseSkillInvocation("   !echo /skill:reviewer")).toBeUndefined();
+			expect(parse("!echo /skill:reviewer")).toBeUndefined();
+			expect(parse("!!echo /skill:reviewer")).toBeUndefined();
+			expect(parse("   !echo /skill:reviewer")).toBeUndefined();
 		});
 
 		it("does not hijack the python tool (`$ code`) when the body mentions a skill", () => {
-			expect(parseSkillInvocation("$ run.py /skill:foo")).toBeUndefined();
-			expect(parseSkillInvocation("$$ run.py /skill:foo")).toBeUndefined();
-			expect(parseSkillInvocation("$\trun /skill:foo")).toBeUndefined();
+			expect(parse("$ run.py /skill:foo")).toBeUndefined();
+			expect(parse("$$ run.py /skill:foo")).toBeUndefined();
+			expect(parse("$\trun /skill:foo")).toBeUndefined();
 		});
 
 		it("still matches when `$` is followed by prose, not a python whitespace sigil", () => {
 			// `$echo`, `${HOME}`, and `$200` are not python commands — `pythonCommandPrefixLength`
 			// returns 0 for them — so the mid-prompt parser must still see the embedded skill.
-			expect(parseSkillInvocation("$echo /skill:reviewer")).toEqual({
-				name: "reviewer",
-				args: "$echo",
-				prompt: "$echo /skill:reviewer",
-			});
+			expect(parse("$echo /skill:reviewer")).toEqual(invocation(["reviewer"], "$echo", "$echo /skill:reviewer"));
 			// oxlint-disable-next-line no-template-curly-in-string -- testing literal string containing shell variable
-			expect(parseSkillInvocation("${HOME}/bin /skill:foo")).toEqual({
-				name: "foo",
+			expect(parse("${HOME}/bin /skill:foo")).toEqual(
 				// oxlint-disable-next-line no-template-curly-in-string -- testing literal string containing shell variable
-				args: "${HOME}/bin",
-				// oxlint-disable-next-line no-template-curly-in-string -- testing literal string containing shell variable
-				prompt: "${HOME}/bin /skill:foo",
-			});
+				invocation(["foo"], "${HOME}/bin", "${HOME}/bin /skill:foo"),
+			);
 		});
 
 		it("returns undefined when no `/skill:<name>` token is present", () => {
-			expect(parseSkillInvocation("no skill token here")).toBeUndefined();
+			expect(parse("no skill token here")).toBeUndefined();
 		});
 
 		it("does not match when the slash is glued to a preceding non-whitespace character", () => {
-			expect(parseSkillInvocation("https://example.com/skill:foo")).toBeUndefined();
+			expect(parse("https://example.com/skill:foo")).toBeUndefined();
 		});
 
 		it("parses a collision-namespaced skill mid-prompt", () => {
 			// `<namespace>/<name>` is the address a differing same-name skill gets,
 			// and mid-prompt completion inserts it, so the token must invoke it.
-			expect(parseSkillInvocation("fix the bug /skill:superpowers/tdd focus on auth")).toEqual({
-				name: "superpowers/tdd",
-				args: "fix the bug focus on auth",
-				prompt: "fix the bug /skill:superpowers/tdd focus on auth",
-			});
+			expect(parse("fix the bug /skill:superpowers/tdd focus on auth")).toEqual(
+				invocation(
+					["superpowers/tdd"],
+					"fix the bug focus on auth",
+					"fix the bug /skill:superpowers/tdd focus on auth",
+				),
+			);
 		});
 
 		it("invokes every skill that mid-prompt completion suggests, namespaced ones included", async () => {
@@ -1148,14 +1266,222 @@ describe("parseSkillInvocation", () => {
 
 			for (const item of suggestions?.items ?? []) {
 				const accepted = provider.applyCompletion(lines, 0, before.length, item, suggestions?.prefix ?? "");
-				expect(parseSkillInvocation(accepted.lines[0])?.name).toBe(item.value.slice("skill:".length));
+				expect(parse(accepted.lines[0])?.names).toEqual([item.value.slice("skill:".length)]);
 			}
 		});
 
 		it("rejects mid-prompt skill tokens with more than one namespace segment", () => {
 			// Only one `/` is a namespaced name; deeper tokens read as paths.
-			expect(parseSkillInvocation("see /skill:foo/bar/baz")).toBeUndefined();
-			expect(parseSkillInvocation("see /skill:foo/")).toBeUndefined();
+			expect(parse("see /skill:foo/bar/baz")).toBeUndefined();
+			expect(parse("see /skill:foo/")).toBeUndefined();
+		});
+	});
+
+	describe("leading run of `/skill:<name>` tokens", () => {
+		const registered = new Set(["a", "b", "c", "d", "e", "f", "g", "alpha", "beta", "think", "ns/tdd"]);
+		const known: SkillInvocationResolver = { isSkill: name => registered.has(name) };
+		const withAliases: SkillInvocationResolver = { isSkill: name => registered.has(name), isCommand: () => false };
+
+		it("expands every stacked leading token and keeps only the prose as args", () => {
+			expect(parseSkillInvocations("/skill:a /skill:b /skill:c fix the parser", known)).toEqual(
+				invocation(["a", "b", "c"], "fix the parser", "/skill:a /skill:b /skill:c fix the parser"),
+			);
+			expect(parseSkillInvocations("/skill:a\n/skill:ns/tdd\n\ndo it", known)).toEqual(
+				invocation(["a", "ns/tdd"], "do it", "/skill:a\n/skill:ns/tdd\n\ndo it"),
+			);
+		});
+
+		it("expands only the first token of a mid-prompt draft, as before", () => {
+			expect(parseSkillInvocations("first /skill:a then\n/skill:ns/tdd and done", known)).toEqual(
+				invocation(["a"], "first then\n/skill:ns/tdd and done", "first /skill:a then\n/skill:ns/tdd and done"),
+			);
+		});
+
+		it("ends the run at an unknown skill, which stays in the args and is reported", () => {
+			expect(parseSkillInvocations("/skill:a /skill:b /skill:nope go", known)).toEqual(
+				invocation(["a", "b"], "/skill:nope go", "/skill:a /skill:b /skill:nope go", { unknown: ["nope"] }),
+			);
+			expect(parseSkillInvocations("/skill:a /skill:nope /skill:b go", known)).toEqual(
+				invocation(["a"], "/skill:nope /skill:b go", "/skill:a /skill:nope /skill:b go", { unknown: ["nope"] }),
+			);
+		});
+
+		it("returns undefined when the leading token is unknown", () => {
+			expect(parseSkillInvocations("/skill:nope /skill:a go", known)).toBeUndefined();
+		});
+
+		it("loads a repeated leading skill once", () => {
+			expect(parseSkillInvocations("/skill:a /skill:a /skill:b go", known)).toEqual(
+				invocation(["a", "b"], "go", "/skill:a /skill:a /skill:b go"),
+			);
+		});
+
+		it("loads every distinct skill of a long leading run, with no cap", () => {
+			const text = "/skill:a /skill:b /skill:c /skill:d /skill:e /skill:f /think /skill:g go";
+			expect(parseSkillInvocations(text, withAliases)).toEqual(
+				invocation(
+					["a", "b", "c", "d", "e", "f", "think", "g"],
+					"go",
+					"/skill:a /skill:b /skill:c /skill:d /skill:e /skill:f /skill:think /skill:g go",
+				),
+			);
+		});
+
+		it("keeps skill tokens after the run byte for byte: code fences, quotes and inline code", () => {
+			const fenced = "/skill:alpha explain\n```\n/skill:beta\n```";
+			expect(parseSkillInvocations(fenced, known)).toEqual(
+				invocation(["alpha"], "explain\n```\n/skill:beta\n```", fenced),
+			);
+			const quoted = '/skill:alpha explain " /skill:beta "';
+			expect(parseSkillInvocations(quoted, known)).toEqual(invocation(["alpha"], 'explain " /skill:beta "', quoted));
+			const inline = "/skill:alpha explain ` /think `";
+			expect(parseSkillInvocations(inline, withAliases)).toEqual(
+				invocation(["alpha"], "explain ` /think `", inline),
+			);
+		});
+
+		it("parses every draft without a leading stack exactly as the single-token parser did", () => {
+			// Reference: the single-token parser this one replaced, verbatim.
+			const baseParse = (text: string): { name: string; args: string; prompt: string } | undefined => {
+				const trimmedStart = text.trimStart();
+				const prompt = trimmedStart.trimEnd();
+				if (trimmedStart.startsWith("/skill:")) {
+					const spaceIndex = trimmedStart.search(/\s/);
+					const name =
+						spaceIndex === -1
+							? trimmedStart.slice("/skill:".length)
+							: trimmedStart.slice("/skill:".length, spaceIndex);
+					if (!name) return undefined;
+					const args = spaceIndex === -1 ? "" : trimmedStart.slice(spaceIndex + 1).trim();
+					return { name, args, prompt };
+				}
+				if (!allowsSkillTokens(trimmedStart)) return undefined;
+				const re = /(^|\s)\/skill:([^\s/]+(?:\/[^\s/]+)?)(?=\s|$)/g;
+				const match = re.exec(text);
+				if (!match) return undefined;
+				const before = text.slice(0, match.index + match[1].length).trimEnd();
+				const after = text.slice(match.index + match[0].length).trimStart();
+				return {
+					name: match[2],
+					args: [before, after]
+						.filter(part => part.length > 0)
+						.join(" ")
+						.trim(),
+					prompt,
+				};
+			};
+			const pieces = [
+				"fix",
+				"the bug",
+				"/skill:a",
+				"/skill:b",
+				"/skill:nope",
+				"/skill:ns/tdd",
+				"/skill:",
+				"/skill:a/b/c",
+				"/a",
+				"/think",
+				"/tmp/a",
+				"```",
+				"`",
+				'"',
+				"'",
+				"!",
+				"!!",
+				"$",
+				"$ ",
+				"/compact",
+				"https://x/skill:a",
+				// oxlint-disable-next-line no-template-curly-in-string -- literal shell variable as prose
+				"${HOME}",
+			];
+			const separators = [" ", "  ", "\n", "\t", "", " \n "];
+			let seed = 0x5eed;
+			const random = (n: number): number => {
+				seed = (Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x6d2b79f5) | 0;
+				return ((seed >>> 0) % 1_000_003) % n;
+			};
+			let compared = 0;
+			for (let i = 0; i < 6000; i++) {
+				let text = random(3) === 0 ? " " : "";
+				const count = 1 + random(7);
+				for (let k = 0; k < count; k++) {
+					text += pieces[random(pieces.length)]!;
+					if (k < count - 1) text += separators[random(separators.length)]!;
+				}
+				const tokens = text.trim().split(/\s+/);
+				const leadingSkill = (token: string | undefined) =>
+					token !== undefined &&
+					((token.startsWith("/skill:") && registered.has(token.slice(7))) || registered.has(token.slice(1)));
+				// A leading stack (or a leading bare alias) is the new behavior; everything else must not change.
+				if (leadingSkill(tokens[0]) && (leadingSkill(tokens[1]) || !tokens[0]!.startsWith("/skill:"))) continue;
+				const base = baseParse(text);
+				const expected =
+					base && registered.has(base.name)
+						? { names: [base.name], args: base.args, prompt: base.prompt }
+						: undefined;
+				for (const resolver of [known, withAliases]) {
+					const parsed = parseSkillInvocations(text, resolver);
+					const actual = parsed && { names: parsed.names, args: parsed.args, prompt: parsed.prompt };
+					expect({ text, actual }).toEqual({ text, actual: expected });
+				}
+				compared++;
+			}
+			expect(compared).toBeGreaterThan(3000);
+		});
+	});
+
+	describe("bare `/<name>` alias", () => {
+		const registered = new Set(["think", "model", "review", "ext-cmd"]);
+		const commands = new Set(["model", "ext-cmd", "compact", "goal"]);
+		const aliases: SkillInvocationResolver = {
+			isSkill: name => registered.has(name),
+			isCommand: name => commands.has(name),
+		};
+
+		it("expands a leading alias and writes it as `/skill:<name>` in the transcript prompt", () => {
+			expect(parseSkillInvocations("/think focus on auth", aliases)).toEqual(
+				invocation(["think"], "focus on auth", "/skill:think focus on auth"),
+			);
+		});
+
+		it("reads aliases only in the leading run, never mid-prompt", () => {
+			expect(parseSkillInvocations("fix the bug /review please", aliases)).toBeUndefined();
+			expect(parseSkillInvocations("/think explain /review", aliases)).toEqual(
+				invocation(["think"], "explain /review", "/skill:think explain /review"),
+			);
+		});
+
+		it("stacks aliases with `/skill:` tokens", () => {
+			expect(parseSkillInvocations("/think /skill:review go", aliases)).toEqual(
+				invocation(["think", "review"], "go", "/skill:think /skill:review go"),
+			);
+		});
+
+		it("keeps a builtin command even when a skill shares its name", () => {
+			expect(parseSkillInvocations("/model x", aliases)).toBeUndefined();
+			expect(parseSkillInvocations("use /model now", aliases)).toBeUndefined();
+		});
+
+		it("keeps an extension command named like a skill", () => {
+			expect(parseSkillInvocations("/ext-cmd arg", aliases)).toBeUndefined();
+		});
+
+		it("does not read paths as aliases", () => {
+			expect(parseSkillInvocations("/tmp/think", aliases)).toBeUndefined();
+			expect(parseSkillInvocations("look in /tmp/think and /think/x", aliases)).toBeUndefined();
+		});
+
+		it("leaves unregistered names and other leading commands alone", () => {
+			expect(parseSkillInvocations("/unknown /think", aliases)).toBeUndefined();
+			expect(parseSkillInvocations("/goal set /think", aliases)).toBeUndefined();
+			expect(parseSkillInvocations("cd /etc", aliases)).toBeUndefined();
+		});
+
+		it("stays literal when aliases are disabled", () => {
+			const noAliases: SkillInvocationResolver = { isSkill: name => registered.has(name) };
+			expect(parseSkillInvocations("/think focus", noAliases)).toBeUndefined();
+			expect(parseSkillInvocations("fix /think now", noAliases)).toBeUndefined();
 		});
 	});
 });

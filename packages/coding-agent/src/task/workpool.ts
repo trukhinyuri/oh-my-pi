@@ -5,7 +5,9 @@ import workpoolTurnResultTemplate from "../prompts/tools/workpool-turn-result.md
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import type { CustomMessage } from "../session/messages";
+import { writeArtifact } from "../session/artifacts";
 import type { ToolSession } from "../tools";
+import { type BlockerRecord, inspectToolBlocker } from "../tools/blocker";
 import { isIrcEnabled } from "../irc/messaging";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { isCompletionProbeEnabled } from "./completion-probe";
@@ -14,8 +16,9 @@ import {
 	type EffectiveSubagentPolicy,
 	reserveStructuredSubagentId,
 	runStructuredSubagent,
+	StructuredSubagentError,
 } from "./structured-subagent";
-import { type AgentProgress, oneLineLabel, type SingleResult, type TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
+import { type AgentProgress, oneLineLabel, type TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
 import { buildWorkPoolOutputSchema, type WorkPoolYieldItem } from "./workpool-yield";
 
 import { cfgEvalWorkpoolFreshAgents } from "../eval/settings";
@@ -52,6 +55,7 @@ export interface WorkPoolBatch {
 	startedAt: number;
 	status: "running" | "completed" | "failed" | "cancelled";
 	output?: string;
+	blocker?: BlockerRecord;
 }
 
 /** Aggregate pool activity returned by `WorkPool.status()`. */
@@ -82,8 +86,10 @@ export interface WorkPoolPeekResult {
 		items: string[];
 		status: WorkPoolBatch["status"];
 		output?: string;
+		details?: { blocker: BlockerRecord };
 	}>;
 	pending: number;
+	details?: { blocker: BlockerRecord };
 }
 
 /** Resolved policy and optional shared context used to create a pool. */
@@ -94,6 +100,8 @@ export interface WorkPoolCreateOptions {
 	policy: EffectiveSubagentPolicy;
 	context?: string;
 	customTools?: CustomTool[];
+	isolated?: boolean;
+	host?: string;
 }
 
 interface TurnOutcome {
@@ -103,9 +111,11 @@ interface TurnOutcome {
 	aborted?: boolean;
 	extractedToolData?: Record<string, unknown[]>;
 	abortReason?: string;
+	stderr?: string;
+	blocker?: unknown;
 }
 
-const DELIVERY_OUTPUT_LIMIT = 6_000;
+const DELIVERY_OUTPUT_LIMIT = Number.parseInt(process.env.PI_WORKPOOL_DELIVERY_OUTPUT_LIMIT ?? "", 10) || 100_000;
 
 /** Dispatches queued items across keep-alive subagents under one aggregate job. */
 export class WorkPool {
@@ -115,6 +125,8 @@ export class WorkPool {
 	readonly policy: EffectiveSubagentPolicy;
 	readonly #model?: string;
 	readonly context?: string;
+	readonly #isolated?: boolean;
+	readonly #host?: string;
 	readonly customTools: CustomTool[];
 	readonly freshAgents: boolean;
 	readonly agents: WorkPoolAgent[] = [];
@@ -138,6 +150,8 @@ export class WorkPool {
 		this.policy = options.policy;
 		this.#model = options.model;
 		this.context = options.context;
+		this.#isolated = options.isolated;
+		this.#host = options.host;
 		this.customTools = options.customTools ?? [];
 		this.freshAgents = cfgEvalWorkpoolFreshAgents.get(session.settings);
 		if (!session.asyncJobManager) {
@@ -179,7 +193,7 @@ export class WorkPool {
 		const id = manager.register(
 			"task",
 			this.name,
-			async ({ signal }) => {
+			async ({ signal, reportProgress }) => {
 				const onAbort = (): void => {
 					this.close();
 					for (const batch of this.batches) manager.cancel(batch.jobId, { ownerId: this.ownerId });
@@ -200,7 +214,11 @@ export class WorkPool {
 					this.closed = true;
 					const summary = `Pool \`${this.name}\` drained: ${this.items.length} item(s), ${this.batches.length} batch(es).`;
 					this.#card(signal.aborted ? "cancelled" : "completed", this.ownerId, summary);
-					return this.#renderAggregateResult();
+					const output = this.#renderAggregateResult();
+					const blocker = this.batches.find(batch => batch.blocker)?.blocker;
+					if (blocker)
+						await reportProgress(output, { blocker, evalResult: { text: output, details: { blocker } } });
+					return output;
 				} finally {
 					signal.removeEventListener("abort", onAbort);
 				}
@@ -380,7 +398,7 @@ export class WorkPool {
 					};
 					void reportProgress(`Running agent ${agent.id}...`, { ...details });
 				};
-				let result: SingleResult;
+				let result: TurnOutcome;
 				try {
 					if (agent.turns === 0) {
 						const execution = await runStructuredSubagent({
@@ -390,6 +408,8 @@ export class WorkPool {
 							...(this.context ? { context: this.context } : {}),
 							agent: this.policy.agentName,
 							...(this.#model !== undefined ? { perCallModel: this.#model } : {}),
+							...(this.#isolated !== undefined ? { isolation: { requested: this.#isolated } } : {}),
+							...(this.#host !== undefined ? { host: this.#host } : {}),
 							identity: { id: agent.id },
 							customTools: this.customTools,
 							outputSchema,
@@ -423,7 +443,30 @@ export class WorkPool {
 					}
 				} catch (error) {
 					const output = error instanceof Error ? error.message : String(error);
-					return this.#settleTurn(agent, batch, { exitCode: 1, output, error: output });
+					result = {
+						exitCode: 1,
+						output,
+						error: output,
+						blocker: inspectToolBlocker({
+							toolName: "task",
+							isError: true,
+							error,
+							details: error instanceof StructuredSubagentError ? error.result : undefined,
+						}),
+					};
+				}
+				const blocker = inspectToolBlocker({
+					toolName: "task",
+					isError: result.exitCode !== 0 || !!result.error,
+					text: result.error || result.stderr || result.output,
+					details: result,
+				});
+				batch.blocker = blocker;
+				if (blocker) {
+					await reportProgress(result.output, {
+						blocker,
+						evalResult: { text: result.output, details: { blocker } },
+					});
 				}
 				return this.#settleTurn(agent, batch, result);
 			},
@@ -436,7 +479,7 @@ export class WorkPool {
 
 	async #settleTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, result: TurnOutcome): Promise<string> {
 		await this.#finishTurn(agent, batch, result);
-		const delivery = this.#renderTurnResult(agent, batch, result);
+		const delivery = await this.#renderTurnResult(agent, batch, result);
 		if (batch.status !== "completed") throw new Error(delivery);
 		return delivery;
 	}
@@ -534,13 +577,21 @@ export class WorkPool {
 		return lines.join("\n");
 	}
 
-	#renderTurnResult(agent: WorkPoolAgent, batch: WorkPoolBatch, result: TurnOutcome): string {
+	async #renderTurnResult(agent: WorkPoolAgent, batch: WorkPoolBatch, result: TurnOutcome): Promise<string> {
 		const remaining = this.items.filter(item => item.status === "queued" || item.status === "running").length;
-		const output = result.output.trim() || result.error || result.abortReason || "(no output)";
-		const renderedOutput =
-			output.length <= DELIVERY_OUTPUT_LIMIT
-				? output
-				: `${output.slice(0, DELIVERY_OUTPUT_LIMIT)}\n[output truncated to ${DELIVERY_OUTPUT_LIMIT} characters]`;
+		const output = result.output.trim() ? result.output : result.error || result.abortReason || "(no output)";
+		let renderedOutput = output;
+		if (output.length > DELIVERY_OUTPUT_LIMIT && this.session.sessionManager?.allocateArtifactPath) {
+			try {
+				const { path, id } = await this.session.sessionManager.allocateArtifactPath("workpool");
+				if (path && id) {
+					await writeArtifact(path, output);
+					renderedOutput = `${output.slice(0, DELIVERY_OUTPUT_LIMIT)}\n[output truncated to ${DELIVERY_OUTPUT_LIMIT} characters; read artifact://${id} for the full turn output before relying on it]`;
+				}
+			} catch (error) {
+				logger.warn("workpool: failed to persist turn output; delivering inline", { error: String(error) });
+			}
+		}
 		return prompt.render(workpoolTurnResultTemplate, {
 			pool: this.name,
 			agent: agent.id,
@@ -580,6 +631,7 @@ export class WorkPool {
 
 	/** Return batch results without consuming the aggregate job delivery. */
 	peek(): WorkPoolPeekResult {
+		const blocker = this.batches.find(batch => batch.blocker)?.blocker;
 		return {
 			batches: this.batches.map(batch => ({
 				id: batch.id,
@@ -587,8 +639,10 @@ export class WorkPool {
 				items: batch.items.map(item => item.id),
 				status: batch.status,
 				...(batch.output !== undefined ? { output: batch.output } : {}),
+				...(batch.blocker ? { details: { blocker: batch.blocker } } : {}),
 			})),
 			pending: this.items.filter(item => item.status === "queued" || item.status === "running").length,
+			...(blocker ? { details: { blocker } } : {}),
 		};
 	}
 

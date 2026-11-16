@@ -551,6 +551,22 @@ describe("parseAuthGatewayClients", () => {
 			"list",
 		],
 		[
+			"an exclusion entry, which would widen a client to every stored account",
+			{ ci: { tokenSha256: digest, accounts: { mock: ["!account:acc-b"] } } },
+			"allow-list",
+		],
+		["a bare exclusion marker", { ci: { tokenSha256: digest, accounts: { mock: ["!"] } } }, "allow-list"],
+		[
+			"a wildcard entry, which would bind a client to every stored account",
+			{ ci: { tokenSha256: digest, accounts: { mock: ["*"] } } },
+			"allow-list",
+		],
+		[
+			"an identity key with surrounding whitespace",
+			{ ci: { tokenSha256: digest, accounts: { mock: [" account:acc-b"] } } },
+			"expected identity keys",
+		],
+		[
 			"a model grant for a provider its accounts do not bind",
 			{ ci: { tokenSha256: digest, models: ["mock/granted", "alpha/*"], accounts: { mock: ["account:acc-b"] } } },
 			'grants provider "alpha"',

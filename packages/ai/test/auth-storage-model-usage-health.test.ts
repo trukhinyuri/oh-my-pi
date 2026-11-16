@@ -465,6 +465,42 @@ describe("AuthStorage model usage health", () => {
 		await expect(health).rejects.toThrow("usage fetch aborted");
 		pending.resolve(report("key-1", [limit("short", 0.2)]));
 	});
+
+	it("reports the binding window, its reset and the reserve each account was judged against", async () => {
+		const now = Date.now();
+		// Both accounts have 10% left on the weekly window; only account-1 carries its own 15% reserve.
+		const policed = report("account-1", [limit("5-hour", 0.2), limit("7-day", 0.9)]);
+		policed.limits[0].window = { id: "5-hour", label: "5-hour", resetsAt: now + 60_000 };
+		policed.limits[1].window = { id: "7-day", label: "7-day", resetsAt: now + 3_600_000 };
+		const unpoliced = report("account-2", [limit("5-hour", 0.2), limit("7-day", 0.9)]);
+		unpoliced.limits[1].window = { id: "7-day", label: "7-day" };
+		const storage = new AuthStorage(makeStore([oauthRow(1), oauthRow(2)]), {
+			usageProviderResolver: provider =>
+				provider === "anthropic" ? makeUsageProvider({ "account-1": policed, "account-2": unpoliced }) : undefined,
+			rankingStrategyResolver: provider => (provider === "anthropic" ? strategy : undefined),
+			configValueResolver: async value => value,
+			accountPolicies: [{ provider: "anthropic", account: { accountId: "account-1" }, reservePct: 15 }],
+		});
+		await storage.credentials.reload();
+		storages.push(storage);
+
+		const health = await storage.health.model("anthropic", {
+			modelId: "claude",
+			reserveFraction: 0.05,
+		});
+
+		const [first, second] = health.accounts;
+		expect(first).toMatchObject({
+			state: "reserve",
+			effectiveReservePct: 15,
+			bindingWindowId: "7-day",
+			resetsAt: now + 3_600_000,
+		});
+		expect(first?.remainingFraction).toBeCloseTo(0.1);
+		// The caller's 5% threshold applies; a binding window without a reset reports none.
+		expect(second).toMatchObject({ state: "healthy", effectiveReservePct: 5, bindingWindowId: "7-day" });
+		expect(second?.resetsAt).toBeUndefined();
+	});
 });
 
 function sqliteCorruptError(): Error & { code: string } {

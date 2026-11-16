@@ -6,14 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as url from "node:url";
 
-import {
-	type Api,
-	type AssistantMessage,
-	completeSimple,
-	type Message,
-	type Model,
-	retryTransientCompletion,
-} from "@oh-my-pi/pi-ai";
+import { type Api, type AssistantMessage, type Message, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { writeTerminalSequence } from "@oh-my-pi/pi-tui";
 import { isNativeRendering, onNativeRenderingChange } from "@oh-my-pi/pi-tui/native/state";
@@ -22,10 +15,16 @@ import { SPINNER_FRAMES } from "@oh-my-pi/pi-tui/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
+import { createPolicyCompletion } from "../auto-thinking/completion";
+import { modelPresetRequestTier } from "../config/model-preset-execution";
 
 import { roleCandidatePool } from "../config/model-roles";
 import { formatModelStringWithRouting } from "../config/model-resolver";
-import { collectOnlineTinyCandidates, expandOnlineTinyModelFallbacks } from "../tiny/online-candidates";
+import {
+	collectOnlineTinyCandidates,
+	expandOnlineTinyModelFallbacks,
+	type OnlineTinyCandidate,
+} from "../tiny/online-candidates";
 import type { Settings } from "../config/settings";
 import titleMarkerInstruction from "../prompts/system/title-marker-instruction.md" with { type: "text" };
 import titleSystemPrompt from "../prompts/system/title-system.md" with { type: "text" };
@@ -154,43 +153,44 @@ const LEADING_THINKING_FENCE_RE = /^\s*```(?:thinking|reasoning)\b[\s\S]*?```\s*
 const LEADING_PROSE_THINKING_PREAMBLE_RE =
 	/^[ \t]*(?:(?:here(?:['’]s| is)[ \t]+(?:a|the|my)[ \t]+)|my[ \t]+)?(?:thinking|thought|reasoning)[ \t]+process[ \t]*:?[ \t]*(?:\r?\n|$)/i;
 
-function getTitleModels(registry: ModelRegistry, settings: Settings, currentModel?: Model<Api>): Model<Api>[] {
+/** Each candidate runs under the role it came from; the session's own model runs under `default`. */
+function getTitleModels(registry: ModelRegistry, settings: Settings, currentModel?: Model<Api>): OnlineTinyCandidate[] {
 	const offline = cfgOffline.get(settings);
 	if (offline && !currentModel?.provider) return [];
 	const availableModels = roleCandidatePool("tiny", settings, registry);
 	if (availableModels.length === 0) return [];
 
-	const models = collectOnlineTinyCandidates(["tiny", "commit", "smol"], settings, availableModels).map(
-		candidate => candidate.model,
-	);
+	const candidates = collectOnlineTinyCandidates(["tiny", "commit", "smol"], settings, availableModels);
 	if (offline) {
-		const seen = new Set(models.map(formatModelStringWithRouting));
+		const seen = new Set(candidates.map(({ model }) => formatModelStringWithRouting(model)));
 		const sameProviderModels = availableModels.filter(model => model.provider === currentModel?.provider);
-		for (const { model } of collectOnlineTinyCandidates(["tiny", "commit", "smol"], settings, sameProviderModels)) {
-			const key = formatModelStringWithRouting(model);
+		for (const candidate of collectOnlineTinyCandidates(["tiny", "commit", "smol"], settings, sameProviderModels)) {
+			const key = formatModelStringWithRouting(candidate.model);
 			if (seen.has(key)) continue;
 			seen.add(key);
-			models.push(model);
+			candidates.push(candidate);
 		}
 	}
 	if (
 		currentModel &&
-		(models.length === 0 ||
-			(offline && !models.some(model => model.provider === currentModel.provider)) ||
+		(candidates.length === 0 ||
+			(offline && !candidates.some(({ model }) => model.provider === currentModel.provider)) ||
 			cfgRetryModelFallback.get(settings) !== false) &&
-		!models.some(model => formatModelStringWithRouting(model) === formatModelStringWithRouting(currentModel))
+		!candidates.some(
+			({ model }) => formatModelStringWithRouting(model) === formatModelStringWithRouting(currentModel),
+		)
 	) {
 		// Append currentModel and expand its own chain separately — never merge it
 		// into the tiny/commit/smol role collection (that would apply role defaults).
-		const seen = new Set(models.map(formatModelStringWithRouting));
+		const seen = new Set(candidates.map(({ model }) => formatModelStringWithRouting(model)));
 		for (const model of expandOnlineTinyModelFallbacks(currentModel, settings, availableModels)) {
 			const key = formatModelStringWithRouting(model);
 			if (seen.has(key)) continue;
 			seen.add(key);
-			models.push(model);
+			candidates.push({ role: "default", model });
 		}
 	}
-	return offline ? models.filter(model => model.provider === currentModel?.provider) : models;
+	return offline ? candidates.filter(({ model }) => model.provider === currentModel?.provider) : candidates;
 }
 
 /**
@@ -240,18 +240,20 @@ export async function generateSessionTitle(
 	}
 
 	const models = getTitleModels(registry, settings, currentModel);
-	const firstModel = models[0];
+	const firstModel = models[0]?.model;
 	if (!firstModel) {
 		logger.warn("title-generator: no title model found", { titleSessionId: sessionId, reason: "no-title-model" });
 		return null;
 	}
 
+	modelPresetRequestTier(registry, firstModel);
 	const titleSystemPrompt = customSystemPrompt?.trim() || undefined;
 	if (firstModel.api !== "local-inference") {
 		return generateTitleOnlineWithModels(
 			firstMessage,
 			models,
 			registry,
+			settings,
 			sessionId,
 			metadataResolver,
 			signal,
@@ -319,6 +321,7 @@ export async function generateTitleOnline(
 		firstMessage,
 		models,
 		registry,
+		settings,
 		sessionId,
 		metadataResolver,
 		signal,
@@ -330,8 +333,9 @@ export async function generateTitleOnline(
 
 async function generateTitleOnlineWithModels(
 	firstMessage: string,
-	models: Model<Api>[],
+	candidates: OnlineTinyCandidate[],
 	registry: ModelRegistry,
+	settings: Settings,
 	sessionId?: string,
 	metadataResolver?: (provider: string) => Record<string, unknown> | undefined,
 	signal?: AbortSignal,
@@ -348,7 +352,7 @@ async function generateTitleOnlineWithModels(
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
 
-	for (const model of models) {
+	for (const { model, role } of candidates) {
 		const modelName = `${model.provider}/${model.id}`;
 		const modelContext = {
 			titleSessionId: sessionId,
@@ -400,9 +404,10 @@ async function generateTitleOnlineWithModels(
 			const messages: Message[] = [{ role: "user", content: userMessage, timestamp: Date.now() }];
 			if (model.supportsAssistantPrefill) messages.push(titlePrefill(model));
 
+			const complete = createPolicyCompletion({ registry, settings, role });
 			const response = await retryTransientCompletion(
 				async () => {
-					const message = await completeSimple(
+					const message = await complete(
 						model,
 						{
 							systemPrompt,
@@ -1006,6 +1011,16 @@ function stopTerminalTitleSpinner(): void {
 	terminalTitleRuntime.timer = undefined;
 }
 
+/**
+ * Floor for the OSC title spinner period. Each title write is an OSC 0 the
+ * terminal — and every multiplexer in between — answers by repainting its tab
+ * bar, so the title does not need the in-screen 80 ms animation: at 12.5
+ * writes/s a handful of working sessions pin a multiplexer's UI thread.
+ * `tui.spinnerInterval` still drives the TUI spinners at full rate; the title
+ * ticks at most once a second (`0` stays static, see `SPINNER_INTERVAL_STATIC`).
+ */
+export const TITLE_SPINNER_MIN_INTERVAL_MS = 1000;
+
 function startTerminalTitleSpinner(): void {
 	if (
 		isNativeRendering() ||
@@ -1018,12 +1033,15 @@ function startTerminalTitleSpinner(): void {
 	)
 		return;
 
-	terminalTitleRuntime.timer = setInterval(() => {
-		terminalTitleRuntime.frame =
-			(terminalTitleRuntime.frame + 1) % TERMINAL_TITLE_SPINNER_STYLES[terminalTitleRuntime.style].length;
-		// An extension override is frame-independent; the sink would dedupe it anyway.
-		if (terminalTitleRuntime.extensionOverride === undefined) emitTerminalTitle();
-	}, terminalTitleRuntime.intervalMs);
+	terminalTitleRuntime.timer = setInterval(
+		() => {
+			terminalTitleRuntime.frame =
+				(terminalTitleRuntime.frame + 1) % TERMINAL_TITLE_SPINNER_STYLES[terminalTitleRuntime.style].length;
+			// An extension override is frame-independent; the sink would dedupe it anyway.
+			if (terminalTitleRuntime.extensionOverride === undefined) emitTerminalTitle();
+		},
+		Math.max(terminalTitleRuntime.intervalMs, TITLE_SPINNER_MIN_INTERVAL_MS),
+	);
 	// Never keep the event loop alive for a cosmetic animation.
 	terminalTitleRuntime.timer.unref?.();
 }
@@ -1070,7 +1088,8 @@ export function setTerminalTitleSpinnerStyle(style: string | undefined): void {
 /**
  * Set the working-state spinner period (driven by `tui.spinnerInterval` /
  * `--spinner-interval`, already validated by the setting layer). `0` pins
- * the working separator to a static `:` and schedules no interval. Re-arms a
+ * the working separator to a static `:` and schedules no interval; any other
+ * value is floored to `TITLE_SPINNER_MIN_INTERVAL_MS` for the title. Re-arms a
  * live spinner so the new cadence applies immediately.
  */
 export function setTerminalTitleSpinnerInterval(intervalMs: number): void {

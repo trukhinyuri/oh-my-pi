@@ -90,11 +90,24 @@ export const __anthropicApiErrorForTesting = {
 export class AnthropicApiError extends ProviderHttpError {
 	declare readonly headers: Headers;
 	readonly requestId: string | null;
+	/**
+	 * Whether the response body was read to a clean EOF within the byte cap and
+	 * read deadline. False when it was truncated, still open at the deadline,
+	 * errored mid-read, or already locked by another consumer: the message then
+	 * holds only a prefix and cannot prove the absence of refusal evidence.
+	 */
+	readonly bodyComplete: boolean;
 
-	constructor(status: number, message: string, headers: Headers, options?: { code?: string; cause?: unknown }) {
+	constructor(
+		status: number,
+		message: string,
+		headers: Headers,
+		options?: { code?: string; cause?: unknown; bodyComplete?: boolean },
+	) {
 		super(message, status, { headers, code: options?.code, cause: options?.cause });
 		this.name = "AnthropicApiError";
 		this.requestId = headers.get("request-id");
+		this.bodyComplete = options?.bodyComplete ?? true;
 	}
 
 	static async fromResponse(response: Response, signal?: AbortSignal): Promise<AnthropicApiError> {
@@ -104,7 +117,9 @@ export class AnthropicApiError extends ProviderHttpError {
 		if (!reader) {
 			if (signal?.aborted) throw new AbortError("Request was aborted.");
 			const detail = "status code (no body)";
-			return new AnthropicApiError(response.status, `${response.status} ${detail}`, response.headers);
+			return new AnthropicApiError(response.status, `${response.status} ${detail}`, response.headers, {
+				bodyComplete: !response.body,
+			});
 		}
 
 		let aborted = false;
@@ -132,9 +147,9 @@ export class AnthropicApiError extends ProviderHttpError {
 		let capturedBytes = 0;
 		let truncated = false;
 		const bodyChunks: string[] = [];
+		let cleanEof = false;
 		try {
 			const decoder = new TextDecoder();
-			let cleanEof = false;
 			while (!aborted && !timedOut) {
 				if (performance.now() >= deadline) {
 					timedOut = true;
@@ -197,7 +212,10 @@ export class AnthropicApiError extends ProviderHttpError {
 				}
 			}
 		} catch {}
-		return new AnthropicApiError(response.status, `${response.status} ${detail}`, response.headers, { code });
+		return new AnthropicApiError(response.status, `${response.status} ${detail}`, response.headers, {
+			code,
+			bodyComplete: cleanEof,
+		});
 	}
 }
 

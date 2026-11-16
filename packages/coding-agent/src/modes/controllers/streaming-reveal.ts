@@ -134,13 +134,28 @@ function sliceGraphemes(text: string, units: number): string {
 	return text;
 }
 
+function lastActiveBlockIndex(content: AssistantMessage["content"]): number {
+	for (let i = content.length - 1; i >= 0; i--) {
+		const block = content[i];
+		if (
+			(block?.type === "text" && block.text.length > 0) ||
+			(block?.type === "thinking" && block.thinking.length > 0)
+		) {
+			return i;
+		}
+	}
+	return -1;
+}
+
 export function visibleUnits(message: AssistantMessage, hideThinking: boolean, proseOnly = true): number {
 	let total = 0;
-	for (const block of message.content) {
+	const lastActive = lastActiveBlockIndex(message.content);
+	for (let i = 0; i < message.content.length; i++) {
+		const block = message.content[i]!;
 		if (block.type === "text") {
 			total += countGraphemes(block.text);
 		} else if (block.type === "thinking" && !hideThinking) {
-			const formatted = formatThinkingForDisplay(block.thinking, proseOnly);
+			const formatted = formatThinkingForDisplay(block.thinking, proseOnly, i === lastActive);
 			if (hasDisplayableThinking(block.thinking, formatted)) {
 				total += countGraphemes(formatted);
 			}
@@ -182,6 +197,7 @@ export function buildDisplayMessage(
 	sliceOf: GraphemeSlicer = (_index, text, units) => sliceGraphemes(text, units),
 ): AssistantMessage {
 	let remaining = Math.max(0, Math.floor(revealed));
+	const lastActive = lastActiveBlockIndex(target.content);
 	const content: AssistantContentBlock[] = [];
 	for (let i = 0; i < target.content.length; i++) {
 		const block = target.content[i]!;
@@ -190,7 +206,7 @@ export function buildDisplayMessage(
 			content.push(revealTextBlock(block, remaining, units, i, sliceOf));
 			remaining = Math.max(0, remaining - units);
 		} else if (block.type === "thinking" && !hideThinking) {
-			const formatted = formatThinkingForDisplay(block.thinking, proseOnly);
+			const formatted = formatThinkingForDisplay(block.thinking, proseOnly, i === lastActive);
 			if (hasDisplayableThinking(block.thinking, formatted)) {
 				const units = countOf(i, formatted);
 				const displayBlock: DisplayThinkingContentBlock = {
@@ -436,12 +452,13 @@ export class StreamingRevealController {
 	/** Total reveal units of `message`, memoized per block across ticks. */
 	#visibleUnits(message: AssistantMessage): number {
 		let total = 0;
+		const lastActive = lastActiveBlockIndex(message.content);
 		for (let i = 0; i < message.content.length; i++) {
 			const block = message.content[i]!;
 			if (block.type === "text") {
 				total += this.#unitCounter.count(i, block.text);
 			} else if (block.type === "thinking" && !this.#hideThinkingBlock) {
-				const formatted = formatThinkingForDisplay(block.thinking, this.#proseOnlyThinking);
+				const formatted = formatThinkingForDisplay(block.thinking, this.#proseOnlyThinking, i === lastActive);
 				if (hasDisplayableThinking(block.thinking, formatted)) {
 					total += this.#unitCounter.count(i, formatted);
 				}

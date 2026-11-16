@@ -1,8 +1,10 @@
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { createRequire, isBuiltin } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import * as vm from "node:vm";
+import { resolveExecutablePath } from "../../../subprocess/executable-path";
 import { collectModuleSourceSpecifiers, stripTypeScriptSyntax } from "./rewrite-imports";
 
 interface LocalModuleEntry {
@@ -28,6 +30,7 @@ export class LocalModuleLoader {
 	#moduleBuilds = new Map<string, Promise<LocalModuleEntry>>();
 	#externalModules = new Map<string, Promise<vm.Module>>();
 	#requireCache = new Map<string, NodeJS.Require>();
+	#recoveredResolutions = new Map<string, string>();
 	#modulePaths = new WeakMap<vm.Module, string>();
 	#packageRoot: string | undefined;
 	#linkChain: Promise<void> = Promise.resolve();
@@ -60,7 +63,7 @@ export class LocalModuleLoader {
 		const basePath = this.filenameForUrl(moduleUrlOrPath) ?? path.join(cwd, "[eval]");
 		let cached = this.#requireCache.get(basePath);
 		if (!cached) {
-			cached = buildRequire(basePath, this.#packageRoot);
+			cached = buildRequire(basePath, this.#packageRoot, this.#recoveredResolutions);
 			this.#requireCache.set(basePath, cached);
 		}
 		return cached;
@@ -78,7 +81,7 @@ export class LocalModuleLoader {
 	}
 
 	async #resolveFromBase(baseDir: string, source: string): Promise<LocalImportResolution> {
-		const resolved = resolveImportSpecifier(baseDir, source, this.#packageRoot);
+		const resolved = resolveImportSpecifier(baseDir, source, this.#packageRoot, this.#recoveredResolutions);
 		if (isLocalPathSpecifier(source) && isManagedLocalModulePath(resolved)) {
 			const module = await this.#loadLocalModule(resolved);
 			return { mode: "local", value: module.namespace };
@@ -112,7 +115,7 @@ export class LocalModuleLoader {
 		const moduleDir = path.dirname(modulePath);
 		const localDeps = new Set<string>();
 		for (const specifier of await collectModuleSourceSpecifiers(stripped)) {
-			const resolved = resolveImportSpecifier(moduleDir, specifier, this.#packageRoot);
+			const resolved = resolveImportSpecifier(moduleDir, specifier, this.#packageRoot, this.#recoveredResolutions);
 			if (isLocalPathSpecifier(specifier) && isManagedLocalModulePath(resolved)) {
 				localDeps.add(resolved);
 			}
@@ -199,7 +202,12 @@ export class LocalModuleLoader {
 		if (referrerPath === undefined) {
 			throw new Error(`local module loader: unknown referrer while linking "${specifier}"`);
 		}
-		const resolved = resolveImportSpecifier(path.dirname(referrerPath), specifier, this.#packageRoot);
+		const resolved = resolveImportSpecifier(
+			path.dirname(referrerPath),
+			specifier,
+			this.#packageRoot,
+			this.#recoveredResolutions,
+		);
 		if (isLocalPathSpecifier(specifier) && isManagedLocalModulePath(resolved)) {
 			return (await this.#ensureLocalModule(resolved)).module;
 		}
@@ -209,7 +217,12 @@ export class LocalModuleLoader {
 	// Resolver for runtime `import()` inside evaluated module code: the result must be a
 	// fully linked+evaluated module, so local targets are loaded as graph roots.
 	async #resolveDynamicImport(referrerPath: string, specifier: string): Promise<vm.Module> {
-		const resolved = resolveImportSpecifier(path.dirname(referrerPath), specifier, this.#packageRoot);
+		const resolved = resolveImportSpecifier(
+			path.dirname(referrerPath),
+			specifier,
+			this.#packageRoot,
+			this.#recoveredResolutions,
+		);
 		if (isLocalPathSpecifier(specifier) && isManagedLocalModulePath(resolved)) {
 			return await this.#loadLocalModule(resolved);
 		}
@@ -313,39 +326,31 @@ export class LocalModuleLoader {
 	}
 }
 
-function buildRequire(fromPath: string, packageRoot: string | undefined): NodeJS.Require {
+function buildRequire(
+	fromPath: string,
+	packageRoot: string | undefined,
+	recovered: Map<string, string>,
+): NodeJS.Require {
 	const basePath = path.extname(fromPath) ? fromPath : path.join(fromPath, "[eval]");
 	const primary = createRequire(pathToFileURL(basePath).href);
-	if (!packageRoot) return primary;
-	const fallback = createRequire(pathToFileURL(path.join(packageRoot, "package.json")).href);
-	const requireWithFallback = ((id: string) => {
-		if (!isBareSpecifier(id)) return primary(id);
-		let primaryResolutionError: unknown;
-		try {
-			primary.resolve(id);
-		} catch (error) {
-			primaryResolutionError = error;
-		}
-		if (!primaryResolutionError) return primary(id);
-		try {
-			fallback.resolve(id);
-		} catch (fallbackError) {
-			throw packageFallbackError(primaryResolutionError, fallbackError, packageRoot);
-		}
-		return fallback(id);
-	}) as NodeJS.Require;
+	const fallbackPath = packageRoot ? path.join(packageRoot, "package.json") : undefined;
+	const fallback = fallbackPath ? createRequire(pathToFileURL(fallbackPath).href) : undefined;
 	const resolve = ((id: string, options?: { paths?: string[] }) => {
+		if (!isBareSpecifier(id)) return primary.resolve(id, options);
 		try {
-			return primary.resolve(id, options);
+			return resolveFreshPackage(id, path.dirname(basePath), recovered, primary, basePath, options);
 		} catch (primaryError) {
-			if (!isBareSpecifier(id)) throw primaryError;
+			if (!fallback || !fallbackPath || !packageRoot) throw primaryError;
 			try {
-				return fallback.resolve(id, options);
+				return resolveFreshPackage(id, packageRoot, recovered, fallback, fallbackPath, options);
 			} catch (fallbackError) {
 				throw packageFallbackError(primaryError, fallbackError, packageRoot);
 			}
 		}
 	}) as NodeJS.Require["resolve"] & { paths(request: string): string[] | null };
+	// Evaluate outside the resolution catch: a package's own exception must never
+	// select the managed fallback or be replaced by a missing-package diagnostic.
+	const requireWithFallback = ((id: string) => primary(isBareSpecifier(id) ? resolve(id) : id)) as NodeJS.Require;
 	resolve.paths = request => primary.resolve.paths(request);
 	Object.defineProperties(requireWithFallback, {
 		resolve: { value: resolve },
@@ -366,18 +371,23 @@ function buildModuleSource(source: string, modulePath: string): string {
 	].join("\n");
 }
 
-function resolveImportSpecifier(baseDir: string, source: string, packageRoot: string | undefined): string {
+function resolveImportSpecifier(
+	baseDir: string,
+	source: string,
+	packageRoot: string | undefined,
+	recovered: Map<string, string>,
+): string {
 	if (/^[a-z][a-z0-9+.-]*:/i.test(source) || isBuiltin(source)) return source;
 	if (!isBareSpecifier(source)) return Bun.resolveSync(source, baseDir);
 	let projectError: unknown;
 	try {
-		return resolveBareSpecifierWithinProject(source, baseDir);
+		return resolveBareSpecifierWithinProject(source, baseDir, recovered);
 	} catch (error) {
 		projectError = error;
 	}
 	if (packageRoot) {
 		try {
-			return resolveBareSpecifierWithinProject(source, packageRoot);
+			return resolveBareSpecifierWithinProject(source, packageRoot, recovered);
 		} catch (fallbackError) {
 			throw packageFallbackError(projectError, fallbackError, packageRoot);
 		}
@@ -385,8 +395,8 @@ function resolveImportSpecifier(baseDir: string, source: string, packageRoot: st
 	throw projectError;
 }
 
-function resolveBareSpecifierWithinProject(source: string, baseDir: string): string {
-	const resolved = Bun.resolveSync(source, baseDir);
+function resolveBareSpecifierWithinProject(source: string, baseDir: string, recovered: Map<string, string>): string {
+	const resolved = resolveFreshPackage(source, baseDir, recovered);
 	if (!path.isAbsolute(resolved)) {
 		throw new Error(
 			`Refusing non-file resolution ${JSON.stringify(resolved)} for bare package ${JSON.stringify(source)} from ${baseDir}`,
@@ -408,6 +418,113 @@ function resolveBareSpecifierWithinProject(source: string, baseDir: string): str
 	throw new Error(
 		`Refusing package ${JSON.stringify(source)} resolved outside the importing project's ancestry: ${resolved}`,
 	);
+}
+
+// Bun caches missing directory listings process-wide, including across Workers.
+// After an install, a fresh resolver can observe the package without resetting
+// the retained realm or clearing any successfully imported module instances.
+const FRESH_PACKAGE_RESOLVER = `
+const { source, baseDir, requireFrom, options } = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+try {
+	const target = requireFrom
+		? require("node:module").createRequire(requireFrom).resolve(source, options)
+		: Bun.resolveSync(source, baseDir);
+	process.stdout.write(JSON.stringify(target));
+} catch (error) {
+	process.stdout.write(JSON.stringify({ name: error?.name, message: error?.message ?? String(error), code: error?.code }));
+}
+`;
+
+function resolveFreshPackage(
+	source: string,
+	baseDir: string,
+	recovered: Map<string, string>,
+	nativeRequire?: NodeJS.Require,
+	requireFrom?: string,
+	options?: { paths?: string[] },
+): string {
+	try {
+		return nativeRequire ? nativeRequire.resolve(source, options) : Bun.resolveSync(source, baseDir);
+	} catch (originalError) {
+		const segments = source.split("/");
+		const packageName = source.startsWith("@") ? segments.slice(0, 2) : segments.slice(0, 1);
+		// Missing packages stay missing: no subprocess or implicit installation.
+		// Only retry when this request's native search roots contain the package.
+		const roots = options?.paths ?? [baseDir];
+		const installed = roots.some(root => {
+			let dir = path.resolve(root);
+			for (;;) {
+				if (fs.existsSync(path.join(dir, "node_modules", ...packageName))) return true;
+				const parent = path.dirname(dir);
+				if (parent === dir) return false;
+				dir = parent;
+			}
+		});
+		if (!installed) throw originalError;
+		const key = JSON.stringify([source, baseDir, requireFrom, options]);
+		const previous = recovered.get(key);
+		if (previous && fs.existsSync(previous)) return previous;
+		const resolutionArgs: string[] = [];
+		for (let index = 0; index < process.execArgv.length; index++) {
+			const arg = process.execArgv[index]!;
+			if (arg === "--eval" || arg === "-e" || arg.startsWith("--eval=")) break;
+			if (/^--(?:conditions|main-fields|extension-order)=/.test(arg) || arg === "--preserve-symlinks") {
+				resolutionArgs.push(arg);
+			} else if (/^--(?:conditions|main-fields|extension-order)$/.test(arg) && process.execArgv[index + 1]) {
+				resolutionArgs.push(arg, process.execArgv[++index]!);
+			}
+		}
+		const child = spawnSync(
+			resolveExecutablePath(),
+			[
+				"--no-install",
+				"--no-env-file",
+				"--no-macros",
+				`--config=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
+				...resolutionArgs,
+				"--eval",
+				FRESH_PACKAGE_RESOLVER,
+			],
+			{
+				// Neither project/global preloads nor inherited runtime options may
+				// execute code in this resolution-only child.
+				env: {
+					PATH: process.env.PATH,
+					SystemRoot: process.env.SystemRoot,
+					NODE_ENV: process.env.NODE_ENV,
+					NODE_PRESERVE_SYMLINKS: process.env.NODE_PRESERVE_SYMLINKS,
+					BUN_BE_BUN: "1",
+				},
+				input: JSON.stringify({ source, baseDir, requireFrom, options }),
+				encoding: "utf8",
+				timeout: 5_000,
+				maxBuffer: 64 * 1024,
+				windowsHide: true,
+			},
+		);
+		if (child.error || child.status !== 0) {
+			throw new Error(`Fresh JS package resolution failed: ${child.error?.message ?? child.stderr.trim()}`, {
+				cause: originalError,
+			});
+		}
+		let target: unknown;
+		try {
+			target = JSON.parse(child.stdout);
+		} catch {
+			throw new Error("Fresh JS package resolution returned malformed output", { cause: originalError });
+		}
+		if (target && typeof target === "object" && typeof Reflect.get(target, "message") === "string") {
+			const error = new Error(Reflect.get(target, "message"), { cause: originalError });
+			if (typeof Reflect.get(target, "name") === "string") error.name = Reflect.get(target, "name");
+			if (typeof Reflect.get(target, "code") === "string") Reflect.set(error, "code", Reflect.get(target, "code"));
+			throw error;
+		}
+		if (typeof target !== "string" || !path.isAbsolute(target)) {
+			throw new Error("Fresh JS package resolution returned a non-file target", { cause: originalError });
+		}
+		recovered.set(key, target);
+		return target;
+	}
 }
 
 function pathIsWithin(root: string, candidate: string): boolean {

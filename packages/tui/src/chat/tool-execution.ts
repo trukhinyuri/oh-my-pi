@@ -21,6 +21,8 @@ import { getImageDimensions, ImageProtocol, imageFallback, TERMINAL } from "../t
 import { type Component, Container, type TUI } from "../tui";
 import { truncateToWidth } from "../utils";
 import { getProjectDir, isRecord, logger, sanitizeText, sanitizeTextDeep } from "@oh-my-pi/pi-utils";
+import { fieldQuestions } from "../html-form/data";
+import { parseHtmlForm } from "../html-form/parse";
 import type { Theme } from "../theme/theme";
 import { ensureThemeSync, getThemeEpoch, theme } from "../theme/theme";
 import {
@@ -395,6 +397,13 @@ let toolExecutionInstanceSeq = 0;
 /**
  * Component that renders a tool call with its result (updateable)
  */
+/** The question of an ask form's first named field: what its card's click target jumps to. */
+function firstFormQuestion(html: string): string | undefined {
+	const form = parseHtmlForm(html);
+	const first = form.fields.find(field => field.name);
+	return first ? fieldQuestions(form).get(first) : undefined;
+}
+
 export class ToolExecutionComponent extends Container {
 	#shellPreferences: ShellVizPreferences = defaultShellVizPreferences();
 	#shellPendingTrace: RunTrace | undefined;
@@ -1130,6 +1139,34 @@ export class ToolExecutionComponent extends Container {
 	 * Callers intersect with the live registry, which decides focusability.
 	 */
 	getClickFocusAgentIds(): string[] {
+		if (this.#toolName === "ask") {
+			const argsObj = isRecord(this.#args) ? this.#args : undefined;
+			const qFromArgs =
+				typeof argsObj?.question === "string"
+					? argsObj.question
+					: Array.isArray(argsObj?.questions) &&
+						  isRecord(argsObj.questions[0]) &&
+						  typeof argsObj.questions[0].question === "string"
+						? argsObj.questions[0].question
+						: typeof argsObj?.html === "string"
+							? firstFormQuestion(argsObj.html)
+							: undefined;
+			const detailsObj = isRecord(this.#result?.details) ? this.#result?.details : undefined;
+			// HTML-form asks answer in `answers` (first named field first); older sessions in `results`.
+			const firstAnswered = Array.isArray(detailsObj?.answers)
+				? detailsObj.answers[0]
+				: Array.isArray(detailsObj?.results)
+					? detailsObj.results[0]
+					: undefined;
+			const qFromDetails =
+				typeof detailsObj?.question === "string"
+					? detailsObj.question
+					: isRecord(firstAnswered) && typeof firstAnswered.question === "string"
+						? firstAnswered.question
+						: undefined;
+			const q = (qFromDetails || qFromArgs || "").replace(/\s+/g, " ").trim();
+			return q ? [`@omp:ask-question:${q}`, "@omp:ask-question-cycle"] : ["@omp:ask-question-cycle"];
+		}
 		if (this.#toolName !== "task") return [];
 		return taskCardAgentIds(this.#result?.details);
 	}

@@ -39,8 +39,11 @@ const HEADER_RESTORE_VERSION = 1;
  * hash catches every KDL policy edit even when the package version is unchanged;
  * computed lazily on first cache access and memoized, so processes that never
  * touch the model cache skip the stringify entirely.
+ *
+ * v2 ignores first-party Anthropic rows materialized under the `/v1` discovery
+ * URL instead of the bundled bare-host base.
  */
-const MODEL_MATERIALIZATION_VERSION = 1;
+const MODEL_MATERIALIZATION_VERSION = 2;
 let cachedMaterializationPolicy: string | undefined;
 function materializationPolicy(): string {
 	if (cachedMaterializationPolicy === undefined) {

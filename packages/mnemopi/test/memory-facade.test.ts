@@ -65,7 +65,7 @@ describe("Mnemopi facade", () => {
 			channelId: "team-a",
 		});
 		try {
-			const id = memory.remember("Dark mode preference", {
+			const id = await memory.remember("Dark mode preference", {
 				importance: 0.9,
 				metadata: { topic: "ui" },
 			});
@@ -83,25 +83,28 @@ describe("Mnemopi facade", () => {
 				mode: "beam",
 				database: dbPath,
 			});
-			expect(memory.update(id, "Dark mode preference updated", 0.95)).toBe(true);
+			expect(await memory.update(id, "Dark mode preference updated", 0.95)).toBe(true);
 			expect(memory.get(id)).toMatchObject({
 				content: "Dark mode preference updated",
 				importance: 0.95,
 			});
-			expect(memory.forget(id)).toBe(true);
+			expect(await memory.forget(id)).toBe(true);
 			expect(memory.get(id)).toBeNull();
 		} finally {
 			memory.close();
 		}
 	});
 
-	it("accepts an already-open Database handle for memory, annotations, and episodic graph writes", () => {
+	it("accepts an already-open Database handle for memory, annotations, and episodic graph writes", async () => {
 		const previousProactiveLinking = process.env.MNEMOPI_PROACTIVE_LINKING;
 		process.env.MNEMOPI_PROACTIVE_LINKING = "1";
 		const db = openDatabase(":memory:");
 		const memory = new Mnemopi({ db, sessionId: "external-db" });
 		try {
-			const id = memory.remember("Alice is a doctor at Acme", { source: "integration", extractEntities: true });
+			const id = await memory.remember("Alice is a doctor at Acme", {
+				source: "integration",
+				extractEntities: true,
+			});
 			expect(memory.conn).toBe(db);
 			expect(memory.get(id)).toMatchObject({ content: "Alice is a doctor at Acme" });
 			const annotations = db.query("SELECT kind FROM annotations WHERE memory_id = ? ORDER BY kind").all(id) as {
@@ -143,21 +146,21 @@ describe("Mnemopi facade", () => {
 			session_id: "aliases",
 		});
 		try {
-			const id = memory.addMemory("Alias memory", { source: "test" });
-			expect(memory.saveMemory("Saved alias")).toHaveLength(16);
-			expect(memory.storeMemory("Stored alias")).toHaveLength(16);
+			const id = await memory.addMemory("Alias memory", { source: "test" });
+			expect(await memory.saveMemory("Saved alias")).toHaveLength(16);
+			expect(await memory.storeMemory("Stored alias")).toHaveLength(16);
 			expect((await memory.search("alias")).some(row => row.id === id)).toBe(true);
 			expect((await memory.query("alias")).some(row => row.id === id)).toBe(true);
 			expect(memory.getContext(2).length).toBeGreaterThanOrEqual(1);
 			expect(memory.getStats().beam).toBeDefined();
 			expect(Array.isArray(await memory.recallEnhanced("alias"))).toBe(true);
-			const scratchId = memory.scratchpadWrite("scratch alias");
+			const scratchId = await memory.scratchpadWrite("scratch alias");
 			expect(scratchId).toHaveLength(16);
 			expect(memory.scratchpadRead().map(row => (row as { content: string }).content)).toEqual(["scratch alias"]);
-			memory.scratchpadClear();
+			await memory.scratchpadClear();
 			expect(memory.scratchpadRead()).toEqual([]);
-			expect(memory.sleep(true).dry_run).toBe(true);
-			expect(memory.sleepAllSessions(true).dry_run).toBe(true);
+			expect((await memory.sleep(true)).dry_run).toBe(true);
+			expect((await memory.sleepAllSessions(true)).dry_run).toBe(true);
 		} finally {
 			memory.close();
 		}
@@ -165,22 +168,22 @@ describe("Mnemopi facade", () => {
 
 	it("exposes module-level singleton functions and resets cleanly for tests", async () => {
 		useTempDataDir();
-		const id = remember("Module-level memory", { importance: 0.8 });
+		const id = await remember("Module-level memory", { importance: 0.8 });
 
 		expect((await recall("module", 5)).some(row => row.id === id)).toBe(true);
 		expect(get(id)).toMatchObject({ content: "Module-level memory" });
 		expect(getContext(1)[0]).toMatchObject({ id });
 		expect(getStats()).toMatchObject({ total_memories: 1 });
-		expect(update(id, "Module-level memory updated", 0.9)).toBe(true);
+		expect(await update(id, "Module-level memory updated", 0.9)).toBe(true);
 		expect(Array.isArray(await recallEnhanced("updated", 5))).toBe(true);
-		const padId = scratchpadWrite("module scratch");
+		const padId = await scratchpadWrite("module scratch");
 		expect(padId).toHaveLength(16);
 		expect(scratchpadRead().map(row => (row as { content: string }).content)).toEqual(["module scratch"]);
-		scratchpadClear();
+		await scratchpadClear();
 		expect(scratchpadRead()).toEqual([]);
-		expect(sleep(true).dry_run).toBe(true);
-		expect(sleepAllSessions(true).dry_run).toBe(true);
-		expect(forget(id)).toBe(true);
+		expect((await sleep(true)).dry_run).toBe(true);
+		expect((await sleepAllSessions(true)).dry_run).toBe(true);
+		expect(await forget(id)).toBe(true);
 		resetDefaultInstanceForTests();
 		expect(getBank()).toBe("default");
 	});
@@ -189,8 +192,8 @@ describe("Mnemopi facade", () => {
 		useTempDataDir();
 		setBank("work");
 		expect(getBank()).toBe("work");
-		const workId = remember("Work bank memory");
-		const personalId = remember("Personal bank memory", { bank: "personal" });
+		const workId = await remember("Work bank memory");
+		const personalId = await remember("Personal bank memory", { bank: "personal" });
 
 		expect(getBank()).toBe("personal");
 		expect((await recall("personal", 5)).map(row => row.id)).toContain(personalId);

@@ -1,0 +1,16 @@
+{
+	"schemaVersion": 1,
+	"id": "omp.council",
+	"name": "omp council",
+	"version": "1.0.0",
+	"author": "omp-ng",
+	"description": "Council capture indicator: screen and microphone capture, the speaking persona; click opens the council",
+	"kinds": ["bar-widget"],
+	"entryPoints": { "barWidget": "CouncilIndicator.qml" },
+	"barWidget": {
+		"displayName": "omp council",
+		"description": "Screen/microphone capture by council personas and who is speaking",
+		"category": "System",
+		"allowMultiple": false
+	}
+}

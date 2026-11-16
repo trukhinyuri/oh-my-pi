@@ -205,6 +205,48 @@ describe("interactive native input ingress", () => {
 		expect(h.editor.pendingImageLinks).toEqual(["local://new.jpeg"]);
 	});
 
+	it("Enter surfaces a failed input-hook stage and restores the submission", async () => {
+		const h = await createHarness(pi => {
+			pi.on("input", () => undefined);
+		});
+		// Handler throws are absorbed by the runner; the stage itself can still reject,
+		// e.g. a startup-deferred extension that fails to load on first submit.
+		Object.assign(h.session, {
+			hasPendingDeferredExtensions: true,
+			loadDeferredExtensions: vi.fn(async () => {
+				throw new Error("extension startup failed");
+			}),
+		});
+		h.draftWithImage();
+		// Enter's submit runs fire-and-forget: a rejection here kills the interactive process.
+		await expect(h.pressSubmit(ENTER)).resolves.toBeUndefined();
+		expect(h.ctx.showError).toHaveBeenCalledWith("extension startup failed");
+		expect(h.editor.getExpandedText()).toBe("original [Image #1]");
+		expect(h.editor.pendingImages).toEqual([originalImage]);
+		expect(h.editor.pendingImageLinks).toEqual(["local://original.png"]);
+		expect(h.prompt).not.toHaveBeenCalled();
+	});
+
+	it("Enter restores a failed hook stage with markers renumbered for its surviving images", async () => {
+		const h = await createHarness(pi => {
+			pi.on("input", () => undefined);
+		});
+		Object.assign(h.session, {
+			hasPendingDeferredExtensions: true,
+			loadDeferredExtensions: vi.fn(async () => {
+				throw new Error("extension startup failed");
+			}),
+		});
+		// The first chip was deleted from the draft; only image #2 is still referenced.
+		h.editor.pendingImages = [originalImage, newerImage];
+		h.editor.pendingImageLinks = ["local://original.png", "local://newer.jpeg"];
+		h.editor.imageLinks = h.editor.pendingImageLinks;
+		h.editor.setText("keep [Image #2]");
+		await expect(h.pressSubmit(ENTER)).resolves.toBeUndefined();
+		expect(h.editor.getExpandedText()).toBe("keep [Image #1]");
+		expect(h.editor.pendingImages).toEqual([newerImage]);
+	});
+
 	for (const decision of ["handles", "empties"] as const) {
 		it(`Ctrl+Enter preserves a newer draft when its delayed hook ${decision} input`, async () => {
 			const entered = Promise.withResolvers<void>();

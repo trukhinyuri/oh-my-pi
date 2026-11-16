@@ -429,7 +429,7 @@ export async function readTextFromClipboard(): Promise<string> {
 			return await readTextFromX11Clipboard();
 		}
 	} catch (error) {
-		logger.warn("clipboard: failed to read clipboard text", { error: String(error) });
+		logger.debug("clipboard: failed to read clipboard text", { error: String(error) });
 	}
 	return "";
 }

@@ -216,6 +216,33 @@ describe("SessionManager on a session file another omp process writes", () => {
 		expect(await resumeAndAppend(original, tempDir.path())).toEqual({ savedTo: original, notices: [] });
 	}, 30_000);
 
+	it("reports another live writer without writing or moving the session, until that writer dies", async () => {
+		using tempDir = TempDir.createSync("@omp-shared-session-file-");
+		const original = await createSession(tempDir);
+
+		const { other } = await OtherProcess.resume(tempDir, original);
+		const ours = await SessionManager.open(original, tempDir.path(), new FileSessionStorage(), {
+			suppressBreadcrumb: true,
+		});
+		try {
+			try {
+				await other.run("append other 1");
+				const before = fs.readFileSync(original, "utf8");
+				// `omp --restore` asks this before it writes anything, so asking must change nothing.
+				expect(ours.isWrittenByAnotherProcess()).toBe(true);
+				expect(ours.getSessionFile()).toBe(original);
+				expect(sessionFilesIn(tempDir.path())).toEqual([original]);
+				expect(fs.readFileSync(original, "utf8")).toBe(before);
+			} finally {
+				await other.kill();
+			}
+			// The kernel dropped the dead writer's lease.
+			expect(ours.isWrittenByAnotherProcess()).toBe(false);
+		} finally {
+			await ours.close();
+		}
+	}, 30_000);
+
 	for (const [kind, link] of [
 		["symlink", fs.symlinkSync],
 		["hard link", fs.linkSync],

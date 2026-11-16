@@ -77,6 +77,8 @@ export interface AgentRef {
 	createdAt: number;
 	lastActivity: number;
 	/** Short gist of what the agent is currently doing (latest intent or tool), for the work-aware roster. Display-only. */
+	/** Execution home (`"remote:<host>"` when running on a remote SSH worker). */
+	home?: string;
 	activity?: string;
 	/** Persisted identity and telemetry restored after the live observer is gone. */
 	history?: AgentHistorySummary;
@@ -121,6 +123,8 @@ export interface RegisterInput {
 	sessionFile?: string | null;
 	status?: AgentStatus;
 	/** Last persisted task summary, when restoring a historical agent. */
+	/** Execution home (`"remote:<host>"` when running on a remote SSH worker). */
+	home?: string;
 	activity?: string;
 	/** Original registration timestamp, when known from persisted history. */
 	createdAt?: number;
@@ -227,6 +231,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			sessionFile: input.sessionFile ?? null,
 			createdAt: input.createdAt ?? now,
 			lastActivity: input.lastActivity ?? now,
+			...(input.home !== undefined ? { home: input.home } : {}),
 			activity: input.activity,
 			history: input.history,
 			lifecycle: input.lifecycle,
@@ -268,6 +273,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			sessionFile: current.sessionFile,
 			status: "parked",
 			createdAt: current.createdAt,
+			...(current.home !== undefined ? { home: current.home } : {}),
 			history: current.history,
 		});
 	}
@@ -460,6 +466,7 @@ export class AgentRegistry implements AgentRegistryApi {
 	/** Whether a ref's claimed running state is corroborated by its attached live session. */
 	isRunning(ref: AgentRef): boolean {
 		if (ref.status !== "running") return false;
+		if (ref.home?.startsWith("remote:")) return true;
 		return ref.session?.isStreaming === true;
 	}
 

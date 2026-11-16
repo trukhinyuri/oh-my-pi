@@ -1,7 +1,8 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { classifyGatewayError } from "../../error/gateway";
+import { ValidationError } from "../../error/validation";
 import * as transcriptions from "../../providers/transcriptions-server";
-import { transcribeAudio } from "../../transcription";
+import { isTranscriptionApi, transcribeAudio } from "../../transcription";
 import { deterministicUuid } from "../../utils/deterministic-id";
 import {
 	type AuthGatewayRouteOptions,
@@ -40,7 +41,7 @@ export async function handleTranscriptions(
 	if (!model) {
 		return codedErrorResponse(404, "invalid_request_error", `Unknown model: ${parsed.modelId}`);
 	}
-	if (model.api !== "openai-transcriptions") {
+	if (!isTranscriptionApi(model.api)) {
 		const detail =
 			model.api === "local-inference"
 				? `Model ${parsed.modelId} runs on-device only and cannot be served by the auth gateway`
@@ -89,6 +90,11 @@ export async function handleTranscriptions(
 		);
 	} catch (error) {
 		if (controller.signal.aborted) return aborted();
+		// Adapter validation is a client error: the wire schema admits values the
+		// adapter cannot serve (Mistral has no `prompt`).
+		if (error instanceof ValidationError) {
+			return codedErrorResponse(400, "invalid_request_error", error.message);
+		}
 		const classified = classifyGatewayError(error);
 		logger.warn("auth-gateway transcription failed", {
 			format: "transcriptions",

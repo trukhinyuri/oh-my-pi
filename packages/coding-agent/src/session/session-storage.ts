@@ -1363,28 +1363,45 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/**
+	 * Deletion must exclude live writers just like gc and session relocation.
+	 * Do not use claimSession: it deliberately shares this process's lease.
+	 */
+	#claimDeletionLease(sessionPath: string): FileLockHandle | null | undefined {
+		const sessionId = readSessionHeaderIdSync(sessionPath);
+		if (sessionId === undefined) return undefined;
+		if (sessionLeases.has(sessionId)) return null;
+		return tryAcquireSessionLease(sessionId);
+	}
+
+	/**
 	 * Conditionally delete under the same cross-process lock used by the first
 	 * durable append to a draft-only session.
 	 */
 	deleteSessionWithArtifactsIf(sessionPath: string, shouldDelete: (content: string) => boolean): Promise<boolean> {
-		const deleted = this.withSessionFileLockSync(sessionPath, () => {
-			const content = fs.readFileSync(sessionPath, "utf-8");
-			if (!shouldDelete(content)) return false;
+		const lease = this.#claimDeletionLease(sessionPath);
+		if (lease === null) return Promise.resolve(false);
+		try {
+			const deleted = this.withSessionFileLockSync(sessionPath, () => {
+				const content = fs.readFileSync(sessionPath, "utf-8");
+				if (!shouldDelete(content)) return false;
 
-			fs.unlinkSync(sessionPath);
-			const artifactsDir = sessionPath.slice(0, -6);
-			try {
-				fs.rmSync(artifactsDir, { recursive: true, force: true });
-			} catch (err) {
-				const error = toError(err);
-				throw new Error(
-					`Session file deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`,
-					{ cause: error },
-				);
-			}
-			return true;
-		});
-		return Promise.resolve(deleted);
+				fs.unlinkSync(sessionPath);
+				const artifactsDir = sessionPath.slice(0, -6);
+				try {
+					fs.rmSync(artifactsDir, { recursive: true, force: true });
+				} catch (err) {
+					const error = toError(err);
+					throw new Error(
+						`Session file deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`,
+						{ cause: error },
+					);
+				}
+				return true;
+			});
+			return Promise.resolve(deleted);
+		} finally {
+			lease?.release();
+		}
 	}
 
 	/**
@@ -1395,56 +1412,63 @@ export class FileSessionStorage implements SessionStorage {
 		sessionPath: string,
 		options?: { historyDbPath?: string; statsDbPath?: string },
 	): Promise<void> {
-		// Read the id while the transcript is still here. Rows are purged only
-		// once that transcript is gone, so a failed unlink does not drop
-		// history/stats for a session that is still on disk. A transcript that
-		// is already absent still purges (callers treat ENOENT as success) and
-		// then rethrows, so artifact cleanup does not run for a file this call
-		// did not remove.
-		const sessionId = readSessionHeaderIdSync(sessionPath);
-		let alreadyGone: unknown;
+		const lease = this.#claimDeletionLease(sessionPath);
+		if (lease === null) throw new Error(`Session is in use; close its active writer before deleting: ${sessionPath}`);
 		try {
-			await this.unlink(sessionPath);
-		} catch (err) {
-			if (!isEnoent(err)) throw err;
-			alreadyGone = err;
-		}
-		// Best-effort: a busy dashboard store never fails the delete itself.
-		purgeDeletedSessionRows(sessionPath, { ...options, sessionId });
-		if (alreadyGone) throw alreadyGone;
-
-		// Compute artifacts directory: /path/to/session.jsonl -> /path/to/session
-		const artifactsDir = sessionPath.slice(0, -6);
-
-		// Delete artifacts directory if it exists. Missing directories are fine, but
-		// surface real cleanup failures because the session file is already gone.
-		try {
-			await fsp.rm(artifactsDir, { recursive: true, force: true });
-		} catch (err) {
-			const error = toError(err);
-			throw new Error(
-				`Session file deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`,
-				{
-					cause: error,
-				},
-			);
-		}
-
-		// Remove EPERM-rewrite leftovers (`<name>.jsonl.<snowflake>.bak`): the
-		// picker scan would otherwise resurrect the deleted session from the
-		// newest stale backup (#11499). Best-effort — a locked file warns
-		// instead of failing the delete the user asked for.
-		const base = path.basename(sessionPath);
-		for (const bak of this.listFilesSync(path.dirname(sessionPath), "*.bak")) {
-			if (!path.basename(bak).startsWith(`${base}.`)) continue;
+			// Hold ownership through artifact cleanup, not only the transcript unlink.
+			// Read the id while the transcript is still here. Rows are purged only
+			// once that transcript is gone, so a failed unlink does not drop
+			// history/stats for a session that is still on disk. A transcript that
+			// is already absent still purges (callers treat ENOENT as success) and
+			// then rethrows, so artifact cleanup does not run for a file this call
+			// did not remove.
+			const sessionId = readSessionHeaderIdSync(sessionPath);
+			let alreadyGone: unknown;
 			try {
-				await fsp.unlink(bak);
+				await this.unlink(sessionPath);
 			} catch (err) {
-				logger.warn("Failed to remove stale session backup during delete", {
-					path: bak,
-					error: toError(err).message,
-				});
+				if (!isEnoent(err)) throw err;
+				alreadyGone = err;
 			}
+			// Best-effort: a busy dashboard store never fails the delete itself.
+			purgeDeletedSessionRows(sessionPath, { ...options, sessionId });
+			if (alreadyGone) throw alreadyGone;
+
+			// Compute artifacts directory: /path/to/session.jsonl -> /path/to/session
+			const artifactsDir = sessionPath.slice(0, -6);
+
+			// Delete artifacts directory if it exists. Missing directories are fine, but
+			// surface real cleanup failures because the session file is already gone.
+			try {
+				await fsp.rm(artifactsDir, { recursive: true, force: true });
+			} catch (err) {
+				const error = toError(err);
+				throw new Error(
+					`Session file deleted but failed to remove artifacts directory ${artifactsDir}: ${error.message}`,
+					{
+						cause: error,
+					},
+				);
+			}
+
+			// Remove EPERM-rewrite leftovers (`<name>.jsonl.<snowflake>.bak`): the
+			// picker scan would otherwise resurrect the deleted session from the
+			// newest stale backup (#11499). Best-effort — a locked file warns
+			// instead of failing the delete the user asked for.
+			const base = path.basename(sessionPath);
+			for (const bak of this.listFilesSync(path.dirname(sessionPath), "*.bak")) {
+				if (!path.basename(bak).startsWith(`${base}.`)) continue;
+				try {
+					await fsp.unlink(bak);
+				} catch (err) {
+					logger.warn("Failed to remove stale session backup during delete", {
+						path: bak,
+						error: toError(err).message,
+					});
+				}
+			}
+		} finally {
+			lease?.release();
 		}
 	}
 }

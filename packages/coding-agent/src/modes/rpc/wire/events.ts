@@ -152,6 +152,19 @@ export const eventDefs = {
 	ConfigWarningsChangedEvent: { type: "'config_warnings_changed'" },
 	AdvisorCostChangedEvent: { type: "'advisor_cost_changed'" },
 	AdvisorYieldedEvent: { type: "'advisor_yielded'" },
+	AdvisorReviewEvent: doc(
+		{
+			type: "'advisor_review'",
+			phase: "'start' | 'end'",
+			"outcome?": doc(
+				"'clean' | 'continuing' | 'notes' | 'unchecked' | 'revised_unchecked'",
+				"Present on end. revised_unchecked has no start when the continuation's re-review limit is exhausted.",
+			),
+			"reason?": doc("string", "Present for unchecked: why the review wait released without completion."),
+			"revision?": doc("boolean", "True when this wait reviews an advisor-triggered revision."),
+		},
+		"Terminal-boundary advisor review status, separate from the streamed answer.",
+	),
 	TtsrTriggeredEvent: doc(
 		{ type: "'ttsr_triggered'", rules: `${JSON_OBJECT}[]` },
 		"Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`.",
@@ -221,6 +234,7 @@ export const eventDefs = {
 			"ConfigWarningsChangedEvent",
 			"AdvisorCostChangedEvent",
 			"AdvisorYieldedEvent",
+			"AdvisorReviewEvent",
 			"TtsrTriggeredEvent",
 			"TodoReminderEvent",
 			"TodoAutoClearEvent",

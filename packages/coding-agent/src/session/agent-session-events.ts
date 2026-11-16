@@ -85,6 +85,14 @@ export type AgentSessionEvent =
 	| { type: "config_warnings_changed" }
 	| { type: "advisor_cost_changed" }
 	| { type: "advisor_yielded" }
+	| { type: "advisor_review"; phase: "start"; revision?: boolean }
+	| {
+			type: "advisor_review";
+			phase: "end";
+			outcome: "clean" | "continuing" | "notes" | "revised_unchecked";
+			revision?: boolean;
+	  }
+	| { type: "advisor_review"; phase: "end"; outcome: "unchecked"; reason: string; revision?: boolean }
 	| { type: "ttsr_triggered"; rules: Rule[] }
 	| { type: "todo_reminder"; todos: TodoItem[]; attempt: number; maxAttempts: number }
 	| { type: "todo_auto_clear" }

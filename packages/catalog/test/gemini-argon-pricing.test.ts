@@ -52,41 +52,46 @@ function billedAt(model: Model<Api>, timestamp: number): TokenCost {
 	return { input, output, cacheRead, cacheWrite };
 }
 
-describe("Gemini 4 Argon list-price schedule", () => {
+describe("Gemini 4 Argon and Carbon list-price schedule", () => {
 	it("pins Google's introductory and list cards on Google-billed hosts, whatever upstream reports", () => {
-		const hosts: ModelSpec<Api>[] = [
-			// stencil.so's introductory price, or a list price it already caught up to.
-			argon("google", "google-generative-ai", INTRO),
-			argon("google-vertex", "google-vertex", LIST),
-			// Antigravity discovery reports no price.
-			argon("google-antigravity", "google-gemini-cli", UNPRICED),
-			// Cursor bills Other Models at the model's API price.
-			argon("cursor", "cursor-agent", UNPRICED),
-		];
-		for (const spec of hosts) {
-			expect(costAt(SWITCH - 1, spec), `${spec.provider} before`).toEqual(INTRO);
-			expect(costAt(SWITCH, spec), `${spec.provider} after`).toEqual(LIST);
+		for (const id of ["gemini-4-argon", "gemini-4-carbon"] as const) {
+			const hosts: ModelSpec<Api>[] = [
+				// stencil.so's introductory price, or a list price it already caught up to.
+				argon("google", "google-generative-ai", INTRO, id),
+				argon("google-vertex", "google-vertex", LIST, id),
+				// Antigravity discovery reports no price.
+				argon("google-antigravity", "google-gemini-cli", UNPRICED, id),
+				...(id === "gemini-4-argon" ? [argon("cursor", "cursor-agent", UNPRICED, id)] : []),
+			];
+			for (const spec of hosts) {
+				expect(costAt(SWITCH - 1, spec), `${spec.provider}/${id} before`).toEqual(INTRO);
+				expect(costAt(SWITCH, spec), `${spec.provider}/${id} after`).toEqual(LIST);
+			}
 		}
 	});
 
 	it("bills and shows each request at the card in force when it was made, whenever the row was built", () => {
-		// A row built before the switch (bundled, cached, or held by a long session) bills later requests at list,
-		// and price displays show list once it is due.
-		const early = buildAt(SWITCH - 1, argon("google", "google-generative-ai", INTRO));
-		expect(billedAt(early, SWITCH - 1)).toEqual(INTRO);
-		expect(billedAt(early, SWITCH)).toEqual(LIST);
-		const { input, output, cacheRead, cacheWrite } = getEffectiveTokenCost(early.cost, SWITCH);
-		expect({ input, output, cacheRead, cacheWrite }).toEqual(LIST);
-		// A row built after the switch, from an upstream already at list, still bills earlier requests at the intro price.
-		const late = buildAt(SWITCH, argon("google", "google-generative-ai", LIST));
-		expect(billedAt(late, SWITCH - 1)).toEqual(INTRO);
-		expect(billedAt(late, SWITCH)).toEqual(LIST);
-		// A dated change is not a peak/off-peak tariff.
-		expect(getTimeBasedPricingPeriod(early.cost, SWITCH)).toBeUndefined();
+		for (const id of ["gemini-4-argon", "gemini-4-carbon"] as const) {
+			// A row built before the switch (bundled, cached, or held by a long session) bills later requests at list,
+			// and price displays show list once it is due.
+			const early = buildAt(SWITCH - 1, argon("google", "google-generative-ai", INTRO, id));
+			expect(billedAt(early, SWITCH - 1)).toEqual(INTRO);
+			expect(billedAt(early, SWITCH)).toEqual(LIST);
+			const { input, output, cacheRead, cacheWrite } = getEffectiveTokenCost(early.cost, SWITCH);
+			expect({ input, output, cacheRead, cacheWrite }).toEqual(LIST);
+			// A row built after the switch, from an upstream already at list, still bills earlier requests at the intro price.
+			const late = buildAt(SWITCH, argon("google", "google-generative-ai", LIST, id));
+			expect(billedAt(late, SWITCH - 1)).toEqual(INTRO);
+			expect(billedAt(late, SWITCH)).toEqual(LIST);
+			// A dated change is not a peak/off-peak tariff.
+			expect(getTimeBasedPricingPeriod(early.cost, SWITCH)).toBeUndefined();
+		}
 	});
 
-	it("leaves resellers that publish their own Argon price untouched", () => {
-		const openrouter = argon("openrouter", "openrouter", INTRO, "google/gemini-4-argon");
-		expect(costAt(SWITCH, openrouter)).toEqual(INTRO);
+	it("leaves resellers that publish their own Argon or Carbon price untouched", () => {
+		for (const id of ["google/gemini-4-argon", "google/gemini-4-carbon"] as const) {
+			const openrouter = argon("openrouter", "openrouter", INTRO, id);
+			expect(costAt(SWITCH, openrouter)).toEqual(INTRO);
+		}
 	});
 });

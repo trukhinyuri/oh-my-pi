@@ -515,6 +515,13 @@ describe("tool-owned dynamic approval declarations", () => {
 			"rm -rf -v /",
 			"rm -rf -i /",
 			"rm -v -rf /",
+		]) {
+			expect(bashApproval(command)).toEqual({ tier: "exec", override: true, reason: "Critical pattern detected" });
+		}
+	});
+
+	it("asks before dd writes to a device even in yolo mode, and keeps the critical pattern without the disk guard", () => {
+		for (const command of [
 			"dd if=/dev/zero of=/dev/sda bs=1M",
 			"dd if=image.iso of=/dev/disk2 bs=4m",
 			"dd if=/dev/urandom of=/dev/nvme0n1",
@@ -522,7 +529,18 @@ describe("tool-owned dynamic approval declarations", () => {
 			"dd if=image.img of=/dev/nullb0",
 			"dd if=big.mov of=/dev/null; dd if=image.iso of=/dev/sdb",
 		]) {
-			expect(bashApproval(command)).toEqual({ tier: "exec", override: true, reason: "Critical pattern detected" });
+			// The disk guard (bash.diskGuard, on by default) turns the bare critical override into an
+			// explicit per-call prompt, which yolo mode cannot wave through.
+			const guarded = bashApproval(command);
+			expect(guarded).toMatchObject({ tier: "exec", override: true, policy: "prompt" });
+			const bash = createBashTool();
+			expect(resolveApproval(bash, { command }, "yolo")).toMatchObject({ policy: "prompt", tier: "exec" });
+			// With the guard off the command still hits the upstream critical pattern.
+			expect(bashApproval(command, { "bash.diskGuard": false })).toEqual({
+				tier: "exec",
+				override: true,
+				reason: "Critical pattern detected",
+			});
 		}
 	});
 
@@ -623,6 +641,25 @@ describe("tool-owned dynamic approval declarations", () => {
 			override: true,
 			policy: "deny",
 			reason: "Blocked by bash pattern: rm -rf *",
+		});
+	});
+
+	// The critical check used to replace a matching prompt rule with the bare override, which yolo ignores,
+	// so the rule held `rm -rf dir` but let `rm -rf /abs/dir` run without asking.
+	it("keeps a matching prompt pattern on a critical bash command, in yolo too", () => {
+		const settingsOverrides = {
+			"bash.patterns": [{ match: "rm -rf *", approval: "prompt" }],
+		};
+
+		expect(bashApproval("rm -rf /tmp/x", settingsOverrides)).toEqual({
+			tier: "exec",
+			override: true,
+			policy: "prompt",
+			reason: "Prompt required by bash pattern: rm -rf *",
+		});
+		expect(resolveApproval(createBashTool(settingsOverrides), { command: "rm -rf /tmp/x" }, "yolo")).toMatchObject({
+			policy: "prompt",
+			source: "tool",
 		});
 	});
 

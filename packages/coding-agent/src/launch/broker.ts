@@ -42,6 +42,7 @@ import {
 } from "./protocol";
 import { resolveDaemonSpawnOptions } from "./spawn-options";
 import { renderTerminalOutput } from "./terminal-output";
+import { compileRegexWithInlineFlags } from "../utils/regex-inline-flags";
 import { quotePosixArgv } from "../utils/shell-quote";
 
 const DEFAULT_IDLE_GRACE_MS = 3_000;
@@ -724,7 +725,7 @@ class DaemonBroker {
 			await existing?.log?.close();
 			if (spec.ready?.log) {
 				try {
-					new RegExp(spec.ready.log, "u");
+					compileRegexWithInlineFlags(spec.ready.log, "u");
 				} catch (error) {
 					throw new Error(`Invalid readiness regex: ${error instanceof Error ? error.message : String(error)}`);
 				}
@@ -755,7 +756,7 @@ class DaemonBroker {
 				portReady: spec.ready?.port === undefined,
 				readinessBuffer: "",
 				outputOffset: 0,
-				readyPattern: spec.ready?.log ? new RegExp(spec.ready.log, "u") : undefined,
+				readyPattern: spec.ready?.log ? compileRegexWithInlineFlags(spec.ready.log, "u") : undefined,
 				consecutiveFailures: 0,
 				persistQueue: Promise.resolve(),
 				completionCapable: owner !== undefined && this.#completionSubscriptions.has(owner),
@@ -1472,7 +1473,7 @@ class DaemonBroker {
 					portReady: detached && (spec.ready?.port === undefined || snapshot.state === "ready"),
 					readinessBuffer: "",
 					outputOffset: detached ? snapshot.outputBytes : 0,
-					readyPattern: spec.ready?.log ? new RegExp(spec.ready.log, "u") : undefined,
+					readyPattern: spec.ready?.log ? compileRegexWithInlineFlags(spec.ready.log, "u") : undefined,
 					consecutiveFailures: 0,
 					persistQueue: Promise.resolve(),
 					// Legacy files are rewritten once into the split layout.

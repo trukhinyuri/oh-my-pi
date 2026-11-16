@@ -6,6 +6,7 @@ import { ensureBankExists } from "../hindsight/bank";
 import reflectDescription from "../prompts/tools/reflect.md" with { type: "text" };
 import { sessionMemoryToolRefs } from "../memory-backend/tool-names";
 import type { ToolSession } from ".";
+import { getOrInitializeMnemopiSessionState } from "./mnemopi-state";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
 
@@ -43,7 +44,7 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 		return untilAborted(signal, async () => {
 			const backend = cfgMemoryBackend.get(this.session.settings);
 			if (backend === "mnemopi") {
-				const state = this.session.getMnemopiSessionState?.();
+				const state = await getOrInitializeMnemopiSessionState(this.session);
 				if (!state) {
 					throw new Error("Mnemopi backend is not initialised for this session.");
 				}
@@ -52,7 +53,7 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 					const query = params.context?.trim()
 						? `${params.query.trim()}\n\nAdditional context:\n${params.context.trim()}`
 						: params.query;
-					const results = await state.recallResultsScoped(query);
+					const results = await state.recallResultsScoped(query, signal);
 					if (results.length === 0) {
 						return {
 							content: [{ type: "text", text: "No relevant information found to reflect on." }],

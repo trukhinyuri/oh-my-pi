@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { BunPlugin } from "bun";
 import { resolveBundledChangelogPath } from "../../src/utils/changelog";
+import { compiledExecutableEnv } from "../helpers/bun-runtime-env";
 
 interface HeapProbeResult {
 	retainedChangelogStrings: number;
@@ -19,9 +20,10 @@ const heapProbePath = path.resolve(import.meta.dir, "..", "fixtures", "changelog
 const bundleProbePath = path.resolve(import.meta.dir, "..", "fixtures", "changelog-bundle-fallback-probe.ts");
 const utilsStubPath = path.resolve(import.meta.dir, "..", "fixtures", "changelog-utils-stub.ts");
 
-async function runProbe(command: string[], cwd?: string): Promise<BundleProbeResult> {
+async function runProbe(command: string[], cwd?: string, env?: Record<string, string>): Promise<BundleProbeResult> {
 	const proc = Bun.spawn(command, {
 		cwd,
+		env,
 		stderr: "pipe",
 		stdout: "pipe",
 	});
@@ -148,7 +150,11 @@ describe("changelog static import resources", () => {
 			});
 			expect(buildOutput.success, buildOutput.logs.map(log => log.message).join("\n")).toBe(true);
 
-			const result = await runProbe([binaryPath, missingPackageChangelogPath], unrelatedCwd);
+			const result = await runProbe(
+				[binaryPath, missingPackageChangelogPath],
+				unrelatedCwd,
+				compiledExecutableEnv(),
+			);
 			expect(result.entries).toBe(sourceResult.entries);
 			expect(result.version).toBe(sourceResult.version);
 		} finally {

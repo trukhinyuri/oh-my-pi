@@ -12,21 +12,68 @@ import type { NativeToolView, RenderResultOptions, ToolRenderer, ToolRenderResul
 /** Lifecycle state of a tracked goal. */
 export type GoalStatus = "active" | "paused" | "budget-limited" | "complete" | "dropped";
 
+export interface GoalAcceptance {
+	checks: string[];
+	source: "objective" | "user" | "agent";
+	scriptHashes: Record<string, string>;
+	frozenAt: number;
+}
+
+export interface GoalCheckResult {
+	command: string;
+	exitCode: number | null;
+	timedOut: boolean;
+	durationMs: number;
+	outputTail: string;
+}
+
+export type GoalGateStage = "evidence" | "no-checks" | "tampered" | "checks" | "verifier" | "acceptance" | "changed";
+
+export interface GoalCompletionSettings {
+	requireChecks: boolean;
+	verifier: "required" | "off";
+	userAcceptance: "interactive" | "always" | "off";
+}
+
+export interface GoalCompletionAttempt {
+	at: number;
+	acceptanceDigest: string;
+	goalRevision: number;
+	settings?: GoalCompletionSettings;
+	outcome: "complete" | "refused";
+	refusedAt?: GoalGateStage;
+	reason?: string;
+	checks: GoalCheckResult[];
+	unfrozenScripts?: string[];
+	verifier?: {
+		verdict: "pass" | "fail" | "error" | "off";
+		model?: string;
+		summary?: string;
+		unmet?: string[];
+		inadequateChecks?: string[];
+	};
+	acceptance?: "accepted" | "rejected" | "off" | "no-ui";
+}
+
 /** Serializable goal progress and resource budget. */
 export interface Goal {
 	id: string;
 	objective: string;
 	status: GoalStatus;
+	/** Missing on legacy records; interpreted as zero. */
+	revision?: number;
 	tokenBudget?: number;
 	tokensUsed: number;
 	timeUsedSeconds: number;
 	createdAt: number;
 	updatedAt: number;
+	acceptance?: GoalAcceptance;
+	lastCompletionAttempt?: GoalCompletionAttempt;
 }
 
 /** Goal operation outcome displayed in the transcript. */
 export interface GoalToolDetails {
-	op: "create" | "get" | "complete" | "resume" | "drop";
+	op: "create" | "get" | "complete" | "resume" | "drop" | "set_checks";
 	goal?: Goal | null;
 	remainingTokens?: number | null;
 	completionBudgetReport?: string | null;

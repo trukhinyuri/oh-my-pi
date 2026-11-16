@@ -7,6 +7,7 @@
 
 import {
 	type AnthropicCompactionFiles,
+	type AnthropicRetainedControls,
 	type Api,
 	type ApiKey,
 	type AssistantMessage,
@@ -26,6 +27,11 @@ import {
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import {
+	ANTHROPIC_COMPACTION_CONTROLS,
+	type AnthropicCompactionContext,
+	prepareAnthropicCompactionContext,
+} from "@oh-my-pi/pi-ai/providers/anthropic-controls";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
@@ -690,6 +696,15 @@ function shouldRetryHandoffWithAutoToolChoice(response: AssistantMessage): boole
 }
 
 /**
+ * One live-provider transformation, partitioned at the compaction boundary.
+ * `messages` is the prefix sent for summarization; `retainedMessages` is not
+ * sent, but fixes control indices and replay offsets in the same message space.
+ */
+export interface CompactionProviderContext extends Context {
+	retainedMessages: Message[];
+}
+
+/**
  * Generate a summary of the conversation using the LLM.
  * If previousSummary is provided, uses the update prompt to merge.
  */
@@ -705,17 +720,17 @@ export interface SummaryOptions {
 	metadata?: Record<string, unknown>;
 	convertToLlm?: ConvertToLlm;
 	/**
-	 * The provider context a live turn sends for `summarized` + `retained`, cut to
-	 * `summarized`, as read by the summarizer `model`. Anthropic on-demand
-	 * compaction sends it so retained signed thinking keeps its prefix; without
-	 * it the request uses `remoteSystemPrompt`, `tools` and `convertToLlm`.
+	 * Transform `summarized` + `retained` together as a live turn would, then
+	 * return both partitions from that single transformation. Native compaction
+	 * sends only `messages`; the transformed retained tail is required for its
+	 * control plan. Without a host, use `remoteSystemPrompt`, `tools` and `convertToLlm`.
 	 */
 	buildProviderContext?: (
 		summarized: AgentMessage[],
 		retained: AgentMessage[],
 		signal: AbortSignal | undefined,
 		model: Model,
-	) => Promise<Context>;
+	) => Promise<CompactionProviderContext>;
 	/**
 	 * Whether a message is a turn the user wrote. Remote Compaction V2 keeps these
 	 * next to the compaction item. Defaults to `role === "user"`; hosts whose
@@ -2180,6 +2195,7 @@ export async function compact(
 	let nativeUsedTokens: number | undefined;
 	let nativeRetainedFiles: AnthropicCompactionFiles[] | undefined;
 	let nativeToolChanges: Record<string, unknown>[] | undefined;
+	let nativeRetainedControls: AnthropicRetainedControls | undefined;
 	if (!usedRemoteCompaction && settings.remoteEnabled !== false && shouldUseAnthropicNativeCompaction(model)) {
 		const previousNative = getPreservedAnthropicCompactionData(previousPreserveData);
 		// Lead with the previous summary as the live context renders it:
@@ -2189,7 +2205,7 @@ export async function compact(
 		// predates its rewrite marker before all replayed messages, so
 		// retained thinking stays bound to the original prefix.
 		const firstReplayed = messagesToSummarize[0] ?? turnPrefixMessages[0] ?? recentMessages[0];
-		const previousSummaryMessage = previousSummaryForCompaction
+		let previousSummaryMessage = previousSummaryForCompaction
 			? createCompactionSummaryMessage(
 					previousSummaryForCompaction,
 					tokensBefore,
@@ -2210,6 +2226,9 @@ export async function compact(
 										...(previousNative.retainedFiles ? { retainedFiles: previousNative.retainedFiles } : {}),
 										...(previousNative.toolChanges ? { toolChanges: previousNative.toolChanges } : {}),
 										...(previousNative.exactTail ? { exactTail: true as const } : {}),
+										...(previousNative.retainedControls
+											? { retainedControls: previousNative.retainedControls }
+											: {}),
 									}
 								: undefined,
 					},
@@ -2220,99 +2239,200 @@ export async function compact(
 		const nativeCut = findAnthropicCompactionCut(allMessages, originalCut);
 		// Hand-built preparations lacking entry IDs cannot move their persisted
 		// boundary into the tail. Summarizing all is still safe.
-		const safeCut =
+		const finalCut =
 			nativeCut > originalCut && nativeCut < allMessages.length && !recentEntryIds?.[nativeCut - originalCut]
 				? allMessages.length
 				: nativeCut;
 		nativeFirstKeptEntryId =
-			safeCut === allMessages.length
+			finalCut === allMessages.length
 				? ""
-				: safeCut === originalCut
+				: finalCut === originalCut
 					? firstKeptEntryId
-					: (recentEntryIds?.[safeCut - originalCut] ?? "");
-		for (let i = originalCut; i < safeCut; i++) extractFileOpsFromMessage(allMessages[i], fileOps);
-		const summarizedMessages = [
-			...(previousSummaryMessage ? [previousSummaryMessage] : []),
-			...allMessages.slice(0, safeCut),
-		];
-		// Earlier file metadata replays before the first message created after
-		// its summary. Metadata due inside the new retained tail stays out of the
-		// request, and the new summary keeps replaying it. So does metadata due
-		// right at the cut when the first kept message is a user-side turn: live
-		// requests sent it merged into that turn, and ending the request with it
-		// would merge the summarized range into the kept turn instead, which
-		// invalidates the kept thinking.
-		const firstRetained = allMessages[safeCut];
-		const filesDueBefore =
-			firstRetained === undefined
-				? undefined
-				: firstRetained.role === "assistant"
-					? firstRetained.timestamp
-					: (allMessages.slice(0, safeCut).findLast(message => message.role !== "toolResult")?.timestamp ??
-						Number.NEGATIVE_INFINITY);
-		const previousPayload = previousSummaryMessage?.providerPayload;
-		if (
-			filesDueBefore !== undefined &&
-			previousSummaryMessage !== undefined &&
-			previousPayload?.type === "anthropicCompaction" &&
-			previousPayload.exactTail
-		) {
-			const carried = [
-				...(previousPayload.retainedFiles ?? []),
-				...(previousPayload.filesText
-					? [{ text: previousPayload.filesText, after: previousSummaryMessage.timestamp }]
-					: []),
-			].filter(files => files.after >= filesDueBefore);
-			if (carried.length > 0) nativeRetainedFiles = carried;
-		}
+					: (recentEntryIds?.[finalCut - originalCut] ?? "");
+		// Fold oversized history through signed native summaries, committing only
+		// after the original prefix is fully covered. A partial-prefix commit can
+		// leave the live context overflowing and trip the session's progress guard.
+		// Memory recall feeds the instructions; it loads only on paths that use it.
 		await ensureExtraContext();
+		const instructions = buildAnthropicCompactionInstructions(
+			summaryOptions.promptOverride ?? SUMMARIZATION_PROMPT,
+			customInstructions,
+			formatAdditionalContext(summaryOptions.extraContext).trim() || undefined,
+		);
+		const tokenizer = new Tokenizer(model);
+		const contextWindow = model.contextWindow ?? 0;
+		const inputBudget = promptBudgetTokens(contextWindow, settings);
 		try {
-			// The live turn's own system prompt, wire tools and transformed
-			// history when the host can build them: kept thinking remains valid
-			// only when the summarized prefix matches what was sent byte for byte.
-			const context = summaryOptions.buildProviderContext
-				? await summaryOptions.buildProviderContext(summarizedMessages, allMessages.slice(safeCut), signal, model)
+			signal?.throwIfAborted();
+			const summarizedMessages = [
+				...(previousSummaryMessage ? [previousSummaryMessage] : []),
+				...allMessages.slice(0, finalCut),
+			];
+			// Transform the whole snapshot once. Historical controls still have
+			// their original indices here; subsequent folds must not re-plan them.
+			const retainedMessages = allMessages.slice(finalCut);
+			const baseContext: CompactionProviderContext = summaryOptions.buildProviderContext
+				? await summaryOptions.buildProviderContext(summarizedMessages, retainedMessages, signal, model)
 				: {
 						systemPrompt: summaryOptions.remoteSystemPrompt ?? [],
 						messages: (summaryOptions.convertToLlm ?? defaultConvertToLlm)(summarizedMessages),
+						retainedMessages: (summaryOptions.convertToLlm ?? defaultConvertToLlm)(retainedMessages),
 						tools: summaryOptions.tools,
 					};
-			const remote = await requestAnthropicNativeCompaction(
-				model,
-				apiKey,
-				{
-					context,
-					filesDueBefore,
-					instructions: buildAnthropicCompactionInstructions(
-						summaryOptions.promptOverride ?? SUMMARIZATION_PROMPT,
-						customInstructions,
-						formatAdditionalContext(summaryOptions.extraContext).trim() || undefined,
-					),
-					maxTokens: Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS),
-					reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
-				},
-				signal,
-				{
-					initiatorOverride: summaryOptions.initiatorOverride,
-					metadata: summaryOptions.metadata,
-					fetch: summaryOptions.fetch,
-					sessionId: summaryOptions.sessionId,
-					promptCacheKey: summaryOptions.promptCacheKey,
-					providerSessionState: summaryOptions.providerSessionState,
-					completeImpl: summaryOptions.completeImpl,
-					telemetry: summaryOptions.telemetry,
-					retry: summaryOneshotRetry(summaryOptions),
-				},
-			);
-			nativeSummary = remote.content;
-			nativeSignature = remote.signature;
-			nativeToolChanges = remote.toolChanges;
-			nativeUsedTokens = calculatePromptTokens(remote.usage);
-			usedRemoteCompaction = true;
+			signal?.throwIfAborted();
+			let preparedContext: Context = baseContext;
+			if (model.api === "anthropic-messages") {
+				const anthropicModel = model as Model<"anthropic-messages">;
+				// The retained tail is never sent, but a control its first live
+				// request placed at the cut ends the summarized prefix.
+				preparedContext = prepareAnthropicCompactionContext(
+					anthropicModel,
+					baseContext,
+					resolveCompactionEffort(anthropicModel, summaryOptions.thinkingLevel),
+					baseContext.retainedMessages,
+				);
+				// Controls live requests sent inside the retained tail replay with the summary.
+				nativeRetainedControls = (preparedContext as AnthropicCompactionContext)[ANTHROPIC_COMPACTION_CONTROLS]
+					?.retained;
+			}
+			const nativeMessages = preparedContext.messages;
+			let start = 0;
+			let safeCut = nativeMessages.length;
+			let chunkSize = safeCut;
+			const smallerCut = (): number | undefined => {
+				for (let size = Math.floor((safeCut - start) / 2); size > 0; size = Math.floor(size / 2)) {
+					const cut = findAnthropicCompactionCut(nativeMessages, start + size);
+					if (cut < safeCut) return cut;
+				}
+				return undefined;
+			};
+			while (true) {
+				signal?.throwIfAborted();
+				const context: Context =
+					start === 0 && safeCut === nativeMessages.length
+						? preparedContext
+						: {
+								...preparedContext,
+								messages: [
+									...(start > 0 && previousSummaryMessage
+										? defaultConvertToLlm([previousSummaryMessage])
+										: []),
+									...nativeMessages.slice(start, safeCut),
+								],
+							};
+				// A cut never begins at an inserted system control. File metadata
+				// due in the untouched tail stays there rather than changing its prefix.
+				const firstRetained = nativeMessages[safeCut] ?? allMessages[finalCut];
+				const filesDueBefore =
+					firstRetained === undefined
+						? undefined
+						: firstRetained.role === "assistant"
+							? firstRetained.timestamp
+							: (nativeMessages.slice(0, safeCut).findLast(message => message.role !== "toolResult")
+									?.timestamp ?? Number.NEGATIVE_INFINITY);
+				try {
+					const estimatedInput =
+						tokenizer.countMessages(context.messages) +
+						tokenizer.countTokens([
+							...(context.systemPrompt ?? []),
+							JSON.stringify(context.tools ?? []),
+							JSON.stringify(context.inactiveTools ?? []),
+							instructions,
+						]);
+					// This is a local estimate, not a provider token-count guarantee.
+					// A real overflow below this budget takes the same shrinking path.
+					if (contextWindow > 0 && estimatedInput > inputBudget) {
+						throw new Error(
+							`Anthropic compaction prompt is too long: estimated ${estimatedInput} tokens > ${inputBudget} input budget`,
+						);
+					}
+					signal?.throwIfAborted();
+					const remote = await requestAnthropicNativeCompaction(
+						model,
+						apiKey,
+						{
+							context,
+							filesDueBefore,
+							instructions,
+							maxTokens: Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS),
+							reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
+						},
+						signal,
+						{
+							initiatorOverride: summaryOptions.initiatorOverride,
+							metadata: summaryOptions.metadata,
+							fetch: summaryOptions.fetch,
+							sessionId: summaryOptions.sessionId,
+							promptCacheKey: summaryOptions.promptCacheKey,
+							providerSessionState: summaryOptions.providerSessionState,
+							completeImpl: summaryOptions.completeImpl,
+							telemetry: summaryOptions.telemetry,
+							retry: summaryOneshotRetry(summaryOptions),
+						},
+					);
+					signal?.throwIfAborted();
+					const previousPayload = previousSummaryMessage?.providerPayload;
+					nativeRetainedFiles = undefined;
+					if (
+						filesDueBefore !== undefined &&
+						previousSummaryMessage !== undefined &&
+						previousPayload?.type === "anthropicCompaction" &&
+						previousPayload.exactTail
+					) {
+						const carried = [
+							...(previousPayload.retainedFiles ?? []),
+							...(previousPayload.filesText
+								? [{ text: previousPayload.filesText, after: previousSummaryMessage.timestamp }]
+								: []),
+						].filter(files => files.after >= filesDueBefore);
+						if (carried.length > 0) nativeRetainedFiles = carried;
+					}
+					nativeUsedTokens = (nativeUsedTokens ?? 0) + calculatePromptTokens(remote.usage);
+					if (safeCut < nativeMessages.length) {
+						previousSummaryMessage = createCompactionSummaryMessage(
+							remote.content,
+							nativeUsedTokens,
+							new Date(nativeMessages[safeCut - 1].timestamp).toISOString(),
+							{
+								historyRewriteAt: nativeMessages[safeCut].timestamp - 1,
+								providerPayload: {
+									type: "anthropicCompaction",
+									provider: model.provider,
+									content: remote.content,
+									signature: remote.signature,
+									...(remote.toolChanges ? { toolChanges: remote.toolChanges } : {}),
+									...(nativeRetainedFiles ? { retainedFiles: nativeRetainedFiles } : {}),
+									exactTail: true,
+								},
+							},
+						);
+						start = safeCut;
+						safeCut = findAnthropicCompactionCut(
+							nativeMessages,
+							Math.min(nativeMessages.length, start + chunkSize),
+						);
+						continue;
+					}
+					for (let i = originalCut; i < finalCut; i++) extractFileOpsFromMessage(allMessages[i], fileOps);
+					nativeSummary = remote.content;
+					nativeSignature = remote.signature;
+					nativeToolChanges = remote.toolChanges;
+					usedRemoteCompaction = true;
+					break;
+				} catch (err) {
+					if (signal?.aborted) throw err;
+					if (AIError.is(AIError.classify(err), AIError.Flag.ContextOverflow)) {
+						const nextCut = smallerCut();
+						if (nextCut !== undefined) {
+							safeCut = nextCut;
+							chunkSize = safeCut - start;
+							continue;
+						}
+					}
+					throw err;
+				}
+			}
 		} catch (err) {
-			// A user/session abort is a cancellation, not a remote failure —
-			// swallowing it here would downgrade Esc into "fall back to local
-			// summarization" and keep compaction running on an aborted signal.
 			if (signal?.aborted) throw err;
 			nativeCompactionError = selectNativeCompactionError(nativeCompactionError, err);
 			logger.warn("Anthropic server-side compaction failed", {
@@ -2406,6 +2526,7 @@ export async function compact(
 			...(filesText ? { filesText } : {}),
 			...(nativeRetainedFiles ? { retainedFiles: nativeRetainedFiles } : {}),
 			exactTail: true,
+			...(nativeRetainedControls ? { retainedControls: nativeRetainedControls } : {}),
 			model: model.id,
 			usedTokens: nativeUsedTokens,
 		});
@@ -2423,6 +2544,7 @@ export async function compact(
 		? snapcompact.stripPreservedArchive(preserveData)
 		: preserveData;
 
+	signal?.throwIfAborted();
 	return {
 		summary,
 		...(shortSummary !== undefined ? { shortSummary } : {}),

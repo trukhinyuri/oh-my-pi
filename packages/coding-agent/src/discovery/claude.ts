@@ -5,7 +5,7 @@
  * Priority: 80 (tool-specific, below builtin but above shared standards)
  */
 import * as path from "node:path";
-import { hasFsCode, tryParseJson } from "@oh-my-pi/pi-utils";
+import { hasFsCode, normalizePathForComparison, tryParseJson } from "@oh-my-pi/pi-utils";
 import { registerProvider } from "../capability";
 import { isUserSourceEnabled } from "../capability";
 import type { ContextFile } from "../capability/context-file";
@@ -28,6 +28,7 @@ import {
 	discoverExtensionModulePaths,
 	expandEnvVarsDeep,
 	getExtensionNameFromPath,
+	getProjectPath,
 	loadFilesFromDir,
 	scanSkillsFromDir,
 } from "./helpers";
@@ -71,8 +72,8 @@ function getUserClaude(ctx: LoadContext, capabilityToggle = false): string | nul
 /**
  * Get project-level .claude path (cwd only).
  */
-function getProjectClaude(ctx: LoadContext): string {
-	return path.join(ctx.cwd, CONFIG_DIR);
+function getProjectClaude(ctx: LoadContext): string | null {
+	return getProjectPath(ctx, "claude", "");
 }
 
 function isMissingDirectoryError(error: unknown): boolean {
@@ -91,18 +92,18 @@ async function loadMCPServers(ctx: LoadContext): Promise<LoadResult<MCPServer>> 
 	const userClaudeJson = userBase ? resolveClaudePaths(ctx.home).configFile : null;
 	const userMcpJson = userBase ? path.join(userBase, "mcp.json") : null;
 
-	const projectBase = path.join(ctx.cwd, CONFIG_DIR);
-	const projectMcpJson = path.join(projectBase, ".mcp.json");
-	const projectMcpJsonAlt = path.join(projectBase, "mcp.json");
+	const projectBase = getProjectClaude(ctx);
 
 	const userPaths = [
 		...(userClaudeJson ? [{ path: userClaudeJson, level: "user" as const }] : []),
 		...(userMcpJson ? [{ path: userMcpJson, level: "user" as const }] : []),
 	];
-	const projectPaths = [
-		{ path: projectMcpJson, level: "project" as const },
-		{ path: projectMcpJsonAlt, level: "project" as const },
-	];
+	const projectPaths = projectBase
+		? [
+				{ path: path.join(projectBase, ".mcp.json"), level: "project" as const },
+				{ path: path.join(projectBase, "mcp.json"), level: "project" as const },
+			]
+		: [];
 
 	const allPaths = [...userPaths, ...projectPaths];
 	const contents = await Promise.all(allPaths.map(({ path }) => readFile(path)));
@@ -174,6 +175,8 @@ async function loadContextFiles(ctx: LoadContext): Promise<LoadResult<ContextFil
 	}
 
 	const projectBase = getProjectClaude(ctx);
+	if (!projectBase) return { items, warnings };
+
 	const projectClaudeMd = path.join(projectBase, "CLAUDE.md");
 	const projectContent = await readFile(projectClaudeMd);
 	if (projectContent !== null) {
@@ -201,19 +204,27 @@ async function loadSkills(ctx: LoadContext): Promise<LoadResult<Skill>> {
 	// Walk up from cwd finding .claude/skills/ in ancestors. Skip $HOME:
 	// that path is already scanned as the Claude user source below, and scanning
 	// it again as project would bypass enableClaudeUser when project skills stay enabled.
+	const normalizedHome = normalizePathForComparison(ctx.home);
+	const normalizedUserBase = normalizePathForComparison(resolveClaudePaths(ctx.home).configDir);
+	const normalizedBoundary = normalizePathForComparison(ctx.repoRoot ?? ctx.home);
 	const projectScans: Promise<LoadResult<Skill>>[] = [];
-	let current = ctx.cwd;
+	let current = path.resolve(ctx.cwd);
 	while (true) {
-		if (current !== ctx.home) {
+		const normalizedCurrent = normalizePathForComparison(current);
+		const candidateClaudeDir = path.join(current, CONFIG_DIR);
+		if (
+			normalizedCurrent !== normalizedHome &&
+			normalizePathForComparison(candidateClaudeDir) !== normalizedUserBase
+		) {
 			projectScans.push(
 				scanSkillsFromDir(ctx, {
-					dir: path.join(current, CONFIG_DIR, "skills"),
+					dir: path.join(candidateClaudeDir, "skills"),
 					providerId: PROVIDER_ID,
 					level: "project",
 				}),
 			);
 		}
-		if (current === (ctx.repoRoot ?? ctx.home)) break;
+		if (normalizedCurrent === normalizedBoundary) break;
 		const parent = path.dirname(current);
 		if (parent === current) break; // filesystem root
 		current = parent;
@@ -256,11 +267,11 @@ async function loadExtensionModules(ctx: LoadContext): Promise<LoadResult<Extens
 	const warnings: string[] = [];
 
 	const userBase = getUserClaude(ctx);
-	const projectExtensionsDir = path.join(ctx.cwd, CONFIG_DIR, "extensions");
+	const projectBase = getProjectClaude(ctx);
 
 	const dirsToDiscover: { dir: string; level: "user" | "project" }[] = [
 		...(userBase ? [{ dir: path.join(userBase, "extensions"), level: "user" as const }] : []),
-		{ dir: projectExtensionsDir, level: "project" as const },
+		...(projectBase ? [{ dir: path.join(projectBase, "extensions"), level: "project" as const }] : []),
 	];
 
 	const pathsByLevel = await Promise.all(
@@ -348,8 +359,9 @@ async function loadSlashCommands(ctx: LoadContext): Promise<LoadResult<SlashComm
 		if (userResult.warnings) warnings.push(...userResult.warnings);
 	}
 
-	if (enableProject) {
-		const projectCommandsDir = path.join(ctx.cwd, CONFIG_DIR, "commands");
+	const projectBase = enableProject ? getProjectClaude(ctx) : null;
+	if (projectBase) {
+		const projectCommandsDir = path.join(projectBase, "commands");
 
 		const projectResult = await loadFilesFromDir<SlashCommand>(ctx, projectCommandsDir, PROVIDER_ID, "project", {
 			extensions: ["md"],
@@ -380,7 +392,6 @@ async function loadHooks(ctx: LoadContext): Promise<LoadResult<Hook>> {
 
 	const userBase = getUserClaude(ctx);
 	const projectBase = getProjectClaude(ctx);
-	const projectHooksDir = path.join(projectBase, "hooks");
 
 	const hookTypes = ["pre", "post"] as const;
 
@@ -391,8 +402,11 @@ async function loadHooks(ctx: LoadContext): Promise<LoadResult<Hook>> {
 			loadTasks.push({ dir: path.join(userHooksDir, hookType), hookType, level: "user" });
 		}
 	}
-	for (const hookType of hookTypes) {
-		loadTasks.push({ dir: path.join(projectHooksDir, hookType), hookType, level: "project" });
+	if (projectBase) {
+		const projectHooksDir = path.join(projectBase, "hooks");
+		for (const hookType of hookTypes) {
+			loadTasks.push({ dir: path.join(projectHooksDir, hookType), hookType, level: "project" });
+		}
 	}
 
 	const results = await Promise.all(
@@ -452,24 +466,26 @@ async function loadTools(ctx: LoadContext): Promise<LoadResult<CustomTool>> {
 	}
 
 	const projectBase = getProjectClaude(ctx);
-	const projectToolsDir = path.join(projectBase, "tools");
+	if (projectBase) {
+		const projectToolsDir = path.join(projectBase, "tools");
 
-	const projectResult = await loadFilesFromDir<CustomTool>(ctx, projectToolsDir, PROVIDER_ID, "project", {
-		extensions: ["ts", "js"],
-		transform: (name, _content, path, source) => {
-			const toolName = name.replace(/\.(ts|js)$/, "");
-			return {
-				name: toolName,
-				path,
-				description: `${toolName} custom tool`,
-				level: "project",
-				_source: source,
-			};
-		},
-	});
+		const projectResult = await loadFilesFromDir<CustomTool>(ctx, projectToolsDir, PROVIDER_ID, "project", {
+			extensions: ["ts", "js"],
+			transform: (name, _content, path, source) => {
+				const toolName = name.replace(/\.(ts|js)$/, "");
+				return {
+					name: toolName,
+					path,
+					description: `${toolName} custom tool`,
+					level: "project",
+					_source: source,
+				};
+			},
+		});
 
-	items.push(...projectResult.items);
-	if (projectResult.warnings) warnings.push(...projectResult.warnings);
+		items.push(...projectResult.items);
+		if (projectResult.warnings) warnings.push(...projectResult.warnings);
+	}
 
 	return { items, warnings };
 }
@@ -483,20 +499,22 @@ async function loadSystemPrompts(ctx: LoadContext): Promise<LoadResult<SystemPro
 	const warnings: string[] = [];
 
 	const projectBase = getProjectClaude(ctx);
-	for (const [file, kind] of [
-		["SYSTEM_TEMPLATE.md", "template"],
-		["SYSTEM.md", "text"],
-	] as const) {
-		const projectPath = path.join(projectBase, file);
-		const content = await readFile(projectPath);
-		if (content) {
-			items.push({
-				path: projectPath,
-				content,
-				kind,
-				level: "project",
-				_source: createSourceMeta(PROVIDER_ID, projectPath, "project"),
-			});
+	if (projectBase) {
+		for (const [file, kind] of [
+			["SYSTEM_TEMPLATE.md", "template"],
+			["SYSTEM.md", "text"],
+		] as const) {
+			const projectPath = path.join(projectBase, file);
+			const content = await readFile(projectPath);
+			if (content) {
+				items.push({
+					path: projectPath,
+					content,
+					kind,
+					level: "project",
+					_source: createSourceMeta(PROVIDER_ID, projectPath, "project"),
+				});
+			}
 		}
 	}
 
@@ -552,19 +570,21 @@ async function loadSettings(ctx: LoadContext): Promise<LoadResult<Settings>> {
 	}
 
 	const projectBase = getProjectClaude(ctx);
-	const projectSettingsJson = path.join(projectBase, "settings.json");
-	const projectContent = await readFile(projectSettingsJson);
-	if (projectContent) {
-		const data = tryParseJson<Record<string, unknown>>(projectContent);
-		if (data) {
-			items.push({
-				path: projectSettingsJson,
-				data,
-				level: "project",
-				_source: createSourceMeta(PROVIDER_ID, projectSettingsJson, "project"),
-			});
-		} else {
-			warnings.push(`Failed to parse JSON in ${projectSettingsJson}`);
+	if (projectBase) {
+		const projectSettingsJson = path.join(projectBase, "settings.json");
+		const projectContent = await readFile(projectSettingsJson);
+		if (projectContent) {
+			const data = tryParseJson<Record<string, unknown>>(projectContent);
+			if (data) {
+				items.push({
+					path: projectSettingsJson,
+					data,
+					level: "project",
+					_source: createSourceMeta(PROVIDER_ID, projectSettingsJson, "project"),
+				});
+			} else {
+				warnings.push(`Failed to parse JSON in ${projectSettingsJson}`);
+			}
 		}
 	}
 

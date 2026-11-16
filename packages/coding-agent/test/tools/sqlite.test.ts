@@ -542,6 +542,32 @@ describe("SQLite tool support", () => {
 		).rejects.toThrow(/not found/i);
 	});
 
+	it("renders full SQLite text when output columns are unlimited", async () => {
+		const tool = new ReadTool(
+			createSession(tmpDir, { settings: Settings.isolated({ "tools.outputMaxColumns": 0 }) }),
+		);
+		const full = "x".repeat(320);
+		for (const suffix of [":wide_rows", ":wide_rows:1", ":wide_rows?limit=1", "?q=SELECT+payload+FROM+wide_rows"]) {
+			expect(getText(await tool.execute("full", { path: `${sqlitePath}${suffix}` }))).toContain(full);
+		}
+		expect(getText(await readTool.execute("limited", { path: `${sqlitePath}:wide_rows?limit=1` }))).not.toContain(
+			full,
+		);
+	});
+
+	it("pages table listings beyond 500", async () => {
+		const db = new Database(":memory:");
+		for (let i = 0; i < 501; i++) db.run(`CREATE TABLE t${String(i).padStart(3, "0")} (id INTEGER)`);
+		const dbPath = path.join(tmpDir, "many.sqlite");
+		await Bun.write(dbPath, db.serialize());
+		db.close();
+		const first = getText(await readTool.execute("first", { path: dbPath }));
+		expect(first).toContain("?offset=500");
+		const second = getText(await readTool.execute("second", { path: `${dbPath}?offset=500` }));
+		expect(second).toContain("t500");
+		expect(second).not.toContain("?offset=1000");
+	});
+
 	it("truncates wide rows to the configured table width", () => {
 		const rendered = renderTable(["id", "payload"], [{ id: 1, payload: "x".repeat(320) }], {
 			totalCount: 1,

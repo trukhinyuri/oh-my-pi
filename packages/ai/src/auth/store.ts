@@ -91,6 +91,13 @@ export interface CredentialCacheStore {
 	setCache(key: string, value: string, expiresAtSec: number): void;
 	/** Drop all cache rows whose keys start with the supplied prefix. */
 	deleteCachePrefix?(prefix: string): void;
+	/**
+	 * Rows whose keys start with `prefix` and whose `expires_at` is at least
+	 * `minExpiresAtSec` (rows written with a fixed TTL after their last use
+	 * select "used recently" this way). Optional: callers without it see only
+	 * their own process.
+	 */
+	listCachePrefix?(prefix: string, minExpiresAtSec: number): Array<{ key: string; value: string }>;
 	cleanExpiredCache(): void;
 }
 

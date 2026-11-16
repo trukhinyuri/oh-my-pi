@@ -20,6 +20,7 @@ afterAll(async () => {
 describe("StreamRedactor", () => {
 	it("redacts a vendor token while it is still being typed", () => {
 		expect(redactor.redactRow("token sk-ant-api03-x pending")).toBe("token •••••• pending");
+		expect(redactor.redactRow("token nvapi-Ab3 pending")).toBe("token •••••• pending");
 	});
 
 	it("redacts an incomplete six-character prefix of a dotenv-derived value", async () => {

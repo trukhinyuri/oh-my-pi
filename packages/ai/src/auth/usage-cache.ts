@@ -1,3 +1,4 @@
+import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
 import type { AuthCredentialStore } from "./store";
 import type { AuthCredential, OAuthCredential } from "./types";
 import type { CredentialPool } from "./pool";
@@ -18,6 +19,60 @@ const USAGE_LAST_GOOD_RETENTION_MS = 24 * 60 * 60_000;
  * cooldown expires. Report invalidation does not bypass this cooldown.
  */
 export const USAGE_FAILURE_BACKOFF_MS = 10_000;
+/**
+ * Per-credential cool-down after a terminal auth or subscription usage failure
+ * (HTTP 401/403, inactive or missing subscription, exhausted credits, or
+ * unconfigured billing). Prevents permanently failing credentials from
+ * re-polling upstream on the 10s transient backoff across every refresh herd.
+ */
+export const USAGE_TERMINAL_FAILURE_BACKOFF_MS = 6 * 60 * 60 * 1000;
+
+const TERMINAL_USAGE_AUTH_MESSAGE_PATTERN =
+	/subscription\s+(?:is\s+)?required|subscription\s+(?:is\s+)?inactive|not\s+licensed\s+to\s+use|out\s+of\s+credits|insufficient_credits|billing_not_configured/i;
+
+const TERMINAL_USAGE_AUTH_STATUS_MESSAGE_PATTERN =
+	/\b(?:http(?:\s+status)?|status(?:\s+code)?|error|returned)\s*[:=#(]?\s*(?:401|403)\b|\b(?:401\s+unauthorized|403\s+forbidden)\b|^(?:error:\s*)?(?:401|403)\b/i;
+
+/**
+ * Whether a usage probe failure reflects a terminal auth, entitlement, or
+ * billing state (HTTP 401/403, inactive/missing subscription, exhausted
+ * credits, unconfigured billing) that should back off for hours rather than
+ * the 10-second transient cooldown.
+ */
+export function isTerminalUsageAuthError(error: unknown): boolean {
+	if (error === null || error === undefined) return false;
+	const status = extractHttpStatusFromError(error);
+	if (status === 401 || status === 403) return true;
+
+	let current: unknown = error;
+	for (let depth = 0; depth <= 2 && current !== null && current !== undefined; depth++) {
+		if (typeof current === "string") {
+			return (
+				TERMINAL_USAGE_AUTH_MESSAGE_PATTERN.test(current) ||
+				TERMINAL_USAGE_AUTH_STATUS_MESSAGE_PATTERN.test(current)
+			);
+		}
+		if (typeof current !== "object") break;
+		const record = current as Record<string, unknown>;
+		const rawStatus = record.status ?? record.statusCode ?? record.errorStatus;
+		if (rawStatus === 401 || rawStatus === 403 || rawStatus === "401" || rawStatus === "403") {
+			return true;
+		}
+		if (typeof record.code === "string" && TERMINAL_USAGE_AUTH_MESSAGE_PATTERN.test(record.code)) {
+			return true;
+		}
+		if (typeof record.message === "string") {
+			if (
+				TERMINAL_USAGE_AUTH_MESSAGE_PATTERN.test(record.message) ||
+				TERMINAL_USAGE_AUTH_STATUS_MESSAGE_PATTERN.test(record.message)
+			) {
+				return true;
+			}
+		}
+		current = record.cause;
+	}
+	return false;
+}
 /**
  * A manual invalidation persists across the next CLI process and serializes
  * same-provider probes, avoiding a cold-account burst against IP-limited

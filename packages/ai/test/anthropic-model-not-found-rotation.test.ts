@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { deriveClaudeDeviceId } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, FetchImpl } from "@oh-my-pi/pi-ai/types";
@@ -161,6 +162,12 @@ describe("Anthropic OAuth model-not-found credential rotation", () => {
 		expect(result.errorStatus).toBe(404);
 		expect(result.errorMessage).toBe(`404 ${body}`);
 		expect(result.errorId).toBe(404);
+		// Rotation decisions must not relabel the provider's terminal message as an
+		// account-policy denial: agent recovery would retry or rotate it again.
+		expect(AIError.is(result.errorId, AIError.Flag.AccountPolicy)).toBe(false);
+		expect(AIError.retriable(result.errorId)).toBe(false);
+		// The provider's own message reaches persistence unchanged.
+		expect(JSON.parse(JSON.stringify(result)).errorId).toBe(result.errorId);
 		expect(await storage.credentials.listDisabled("anthropic")).toEqual([]);
 	});
 

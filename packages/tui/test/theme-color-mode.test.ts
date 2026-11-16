@@ -1,8 +1,16 @@
 import * as path from "node:path";
 import { describe, expect, it } from "bun:test";
 import { colorToAnsi, detectColorMode } from "@oh-my-pi/pi-tui/theme/color";
+import { loadThemeJson, loadThemeJsonSync } from "@oh-my-pi/pi-tui/theme/loader";
 
 describe("theme color mode", () => {
+	it("uses the coordinator titanium message colors in both loaders", async () => {
+		for (const theme of [loadThemeJsonSync("titanium"), await loadThemeJson("titanium")]) {
+			expect(theme.colors.userMessageBg).toBe("#16243a");
+			expect(theme.colors.userMessageText).toBe("#f0f6ff");
+		}
+	});
+
 	it("emits 256-color SGR for macOS Terminal.app", () => {
 		const mode = detectColorMode({ TERM_PROGRAM: "Apple_Terminal", TERM: "xterm-256color" });
 
@@ -30,6 +38,8 @@ describe("theme color mode", () => {
 				env: {
 					PATH: process.env.PATH,
 					HOME: process.env.HOME,
+					// Compiled Bun executables need this to run --eval instead of their application.
+					BUN_BE_BUN: process.env.BUN_BE_BUN,
 					TERM_PROGRAM: "Apple_Terminal",
 					TERM: "xterm-256color",
 				},

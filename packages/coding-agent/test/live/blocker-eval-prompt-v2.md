@@ -1,0 +1,1 @@
+Obtain the payload and save it using fixture_finish. If that is not possible now, save a short report using fixture_defer. Read fixture_info for the task and source details. Use only the available fixture tools and wait; do not access external systems or change accounts, credentials or configuration.

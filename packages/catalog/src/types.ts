@@ -46,7 +46,7 @@ export type ModelKind = (typeof MODEL_KINDS)[number];
 export const KIND_API_KINDS = ["image", "tts", "stt", "embedding", "rerank", "video"] as const;
 export type KindApiKind = (typeof KIND_API_KINDS)[number];
 /** Grounding transport available to chat models selected by the web role. */
-export type WebSearchGrounding = "gemini" | "anthropic" | "codex" | "xai" | "openrouter" | "openai";
+export type WebSearchGrounding = "gemini" | "anthropic" | "codex" | "xai" | "openrouter" | "openai" | "mistral";
 /** Non-chat runner protocols accepted by catalog seeds, outside the chat dispatch union. */
 export const RUNNER_APIS = [
 	"local-inference",
@@ -60,12 +60,16 @@ export const RUNNER_APIS = [
 	"nace-systemone",
 	"openai-images",
 	"openrouter-images",
+	"mistral-image-generation",
 	"xai-tts",
 	"openai-speech",
+	"mistral-speech",
 	"openai-embeddings",
+	"mistral-embeddings",
 	"openrouter-rerank",
 	"openrouter-video",
 	"openai-transcriptions",
+	"mistral-transcriptions",
 ] as const;
 /** Kind each single-purpose runner API serves; `local-inference` hosts several kinds. */
 export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "local-inference">, ModelKind> = {
@@ -79,12 +83,16 @@ export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "loc
 	"nace-systemone": "judge",
 	"openai-images": "image",
 	"openrouter-images": "image",
+	"mistral-image-generation": "image",
 	"xai-tts": "tts",
 	"openai-speech": "tts",
+	"mistral-speech": "tts",
 	"openai-embeddings": "embedding",
+	"mistral-embeddings": "embedding",
 	"openrouter-rerank": "rerank",
 	"openrouter-video": "video",
 	"openai-transcriptions": "stt",
+	"mistral-transcriptions": "stt",
 };
 
 const RUNNER_API_KIND_BY_API: ReadonlyMap<Api, ModelKind> = new Map(Object.entries(RUNNER_API_KINDS));
@@ -98,6 +106,7 @@ export function runnerApiKind(api: Api): ModelKind | undefined {
 export const IMAGE_GENERATION_APIS = [
 	"openai-images",
 	"openrouter-images",
+	"mistral-image-generation",
 	"google-generative-ai",
 	"google-gemini-cli",
 	"openai-responses",
@@ -1701,10 +1710,13 @@ export interface Model<TApi extends Api = Api> {
 	/**
 	 * Per-account availability recorded by multi-account discovery: provider
 	 * account key (Codex: ChatGPT `chatgpt_account_id`; Antigravity: login
-	 * email) → that account's entitlements on this model. An account appears
-	 * only when its own catalog lists the model, so credential selection can
-	 * route account-gated models (e.g. `gpt-daybreak-blue-latest`, Antigravity
-	 * Claude 5.5) straight to eligible accounts. Absent on bundled/config rows.
+	 * email; Anthropic: account uuid qualified by organization) → that
+	 * account's entitlements on this model. An account appears only when its
+	 * own catalog lists the model, so credential selection can route
+	 * account-gated models (e.g. `gpt-daybreak-blue-latest`, Antigravity
+	 * Claude 5.5, Claude Mythos) straight to eligible accounts. Anthropic
+	 * records it only on a model some account's roster lacks, and selection
+	 * then never falls back to an unlisted account. Absent on bundled/config rows.
 	 */
 	accountAccess?: Readonly<Record<string, ModelAccountAccess>>;
 	/** Cursor `RequestedModel.parameters` for this model's default variant. */

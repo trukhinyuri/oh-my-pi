@@ -7,6 +7,7 @@ import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 import type { BunPlugin } from "bun";
 import { getTemplate } from "../src/export/html/index";
 import viewerAsset from "../src/export/html/viewer.generated.json" with { type: "json" };
+import { compiledExecutableEnv } from "./helpers/bun-runtime-env";
 
 const bundleDistUrl = new URL("../scripts/bundle-dist.ts", import.meta.url).href;
 const probePath = path.resolve(import.meta.dir, "fixtures", "html-export-template-probe.ts");
@@ -39,8 +40,8 @@ const focusedBundlePlugin: BunPlugin = {
 	},
 };
 
-async function runProbe(command: string[]): Promise<string> {
-	const proc = Bun.spawn(command, { cwd: unrelatedCwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+async function runProbe(command: string[], env?: Record<string, string>): Promise<string> {
+	const proc = Bun.spawn(command, { cwd: unrelatedCwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
 	const [stdout, stderr, exitCode] = await Promise.all([
 		new Response(proc.stdout).text(),
 		new Response(proc.stderr).text(),
@@ -151,7 +152,7 @@ describe("HTML export template", () => {
 
 	test("npm-style bundle and compiled binary export identical hosted HTML from an unrelated directory", async () => {
 		const expected = await runProbe([process.execPath, bundlePath]);
-		expect(await runProbe([compiledPath])).toBe(expected);
+		expect(await runProbe([compiledPath], compiledExecutableEnv())).toBe(expected);
 		expect(await fs.readdir(bundleDir)).toEqual([path.basename(bundlePath)]);
 	});
 

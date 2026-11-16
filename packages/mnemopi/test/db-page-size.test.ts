@@ -74,4 +74,35 @@ describe("db page size", () => {
 			closeQuietly(db);
 		}
 	});
+
+	it("enables memory temp_store, 64 MiB cache, and on file stores 256 MiB mmap and NORMAL sync", () => {
+		const readPragmas = (db: Database) => ({
+			tempStore: db.query<{ temp_store: number }, []>("PRAGMA temp_store").get()!.temp_store,
+			cacheSize: db.query<{ cache_size: number }, []>("PRAGMA cache_size").get()!.cache_size,
+			mmapSize: db.query<{ mmap_size: number }, []>("PRAGMA mmap_size").get()?.mmap_size ?? null,
+			synchronous: db.query<{ synchronous: number }, []>("PRAGMA synchronous").get()!.synchronous,
+		});
+
+		const fileDb = openDatabase(tempDb());
+		try {
+			expect(readPragmas(fileDb)).toEqual({
+				tempStore: 2,
+				cacheSize: -65536,
+				mmapSize: 268435456,
+				synchronous: 1,
+			});
+		} finally {
+			closeQuietly(fileDb);
+		}
+
+		const memDb = openDatabase(":memory:");
+		try {
+			const p = readPragmas(memDb);
+			expect(p.tempStore).toBe(2);
+			expect(p.cacheSize).toBe(-65536);
+			expect(p.mmapSize).toBeNull();
+		} finally {
+			closeQuietly(memDb);
+		}
+	});
 });

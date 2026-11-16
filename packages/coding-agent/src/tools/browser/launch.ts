@@ -114,6 +114,37 @@ export const DISABLE_AUTOMATION_CONTROLLED_ARG = "--disable-blink-features=Autom
 export const RENDERER_PRIORITY_ARGS: readonly string[] =
 	process.platform === "darwin" ? ["--disable-features=MacAllowBackgroundingRenderProcesses"] : [];
 
+const CHROMIUM_SINGLETON_SOCKET_SUFFIX_BYTES = "/org.chromium.Chromium.XXXXXX/SingletonSocket".length;
+
+/**
+ * Reserve Chromium's longer unbranded temporary-directory prefix; Google's
+ * Chrome prefix is shorter (`base/files/file_util_posix.cc`).
+ * `ProcessSingleton` appends `/SingletonSocket`, which must fit with its NUL
+ * inside `sockaddr_un::sun_path` (108 bytes on Linux; 104 on macOS/BSD).
+ * Exceeding that bound aborts startup with "Socket path too long".
+ */
+export function maxPosixChromiumTmpdirBytes(platform: NodeJS.Platform = process.platform): number {
+	return (platform === "linux" ? 107 : 103) - CHROMIUM_SINGLETON_SOCKET_SUFFIX_BYTES;
+}
+
+export function chromiumSpawnEnvOverride(
+	baseEnv: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
+	if (platform === "win32") return {};
+	const tmpdir = baseEnv.TMPDIR?.replace(/\/+$/, "");
+	if (!tmpdir || Buffer.byteLength(tmpdir) <= maxPosixChromiumTmpdirBytes(platform)) {
+		return {};
+	}
+	return { TMPDIR: "/tmp" };
+}
+
+export function chromiumSpawnEnv(
+	baseEnv: NodeJS.ProcessEnv = process.env,
+	platform: NodeJS.Platform = process.platform,
+): Record<string, string | undefined> {
+	return { ...baseEnv, ...chromiumSpawnEnvOverride(baseEnv, platform) };
+}
 const STEALTH_ACCEPT_LANGUAGE = "en-US,en";
 
 const USER_AGENT_TARGET_TIMEOUT_MS = 5_000;
@@ -736,6 +767,7 @@ export async function launchHeadlessBrowser(opts: LaunchHeadlessOptions): Promis
 			headless: opts.headless,
 			defaultViewport: opts.headless ? initialViewport : null,
 			executablePath,
+			env: chromiumSpawnEnv(),
 			args: launchArgs,
 			ignoreDefaultArgs: [
 				...new Set([...stealthIgnoreDefaultArgs(executablePath), ...(opts.ignoreDefaultArgs ?? [])]),
@@ -923,6 +955,9 @@ export async function applyViewport(
 	page: Page,
 	viewport?: { width: number; height: number; deviceScaleFactor?: number },
 ): Promise<void> {
+	// Expose Playwright-style setViewportSize alias on Puppeteer Page for tab.run scripts.
+	const pageWithAlias: { setViewportSize?: typeof page.setViewport } = page as never;
+	pageWithAlias.setViewportSize ??= vp => page.setViewport(vp);
 	if (!viewport) {
 		await page.setViewport(DEFAULT_VIEWPORT);
 		return;

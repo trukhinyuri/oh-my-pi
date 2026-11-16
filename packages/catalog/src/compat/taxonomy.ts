@@ -443,8 +443,10 @@ function classifyMemoKey(provider: string, modelId: string, lenient: boolean): s
 
 export function classifyModel(provider: string, modelId: string, opts?: ClassifyOptions): ModelIdentity {
 	if (opts?.observedAtMs === undefined) {
-		const key = classifyMemoKey(provider, modelId, opts?.lenient === true);
-		const cached = classifyMemo.get(key);
+		const lenient = opts?.lenient === true;
+		const key = classifyMemoKey(provider, modelId, lenient);
+		const cached =
+			classifyMemo.get(key) ?? (lenient ? classifyMemo.get(classifyMemoKey(provider, modelId, false)) : undefined);
 		if (cached !== undefined) return { ...cached };
 		const identity = classifyModelUncached(provider, modelId, opts);
 		classifyMemo.set(key, Object.freeze(identity));

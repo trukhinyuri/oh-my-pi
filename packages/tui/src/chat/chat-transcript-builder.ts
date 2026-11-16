@@ -35,6 +35,7 @@ import {
 } from "./transcript-entry";
 import { theme } from "../theme";
 import {
+	advanceCoverageContinuation,
 	assistantHasVisibleContent,
 	assistantUsageIsBilled,
 	buildAsyncResultComponent,
@@ -42,6 +43,7 @@ import {
 	buildIrcMessageCard,
 	buildParentIrcMessageCard,
 	buildLaunchCompletionBlock,
+	createCoverageContinuationState,
 	normalizeToolArgs,
 	resolveAssistantErrorPresentation,
 	splitAssistantMessageToolTimeline,
@@ -107,6 +109,8 @@ export class ChatTranscriptBuilder {
 	readonly #turnUsage = new TurnUsageTally();
 	#lastAssistantUsage: Usage | undefined;
 	#servedModelTracker = new ServedModelTracker();
+	#lastRenderedAssistantComponent: AssistantMessageComponent | undefined;
+	#coverageContinuation = createCoverageContinuationState();
 	#waitingPoll: ToolExecutionComponent | null = null;
 	#todoSnapshot: ToolExecutionComponent | null = null;
 	#expandables: Array<{ setExpanded(expanded: boolean): void }> = [];
@@ -181,6 +185,8 @@ export class ChatTranscriptBuilder {
 		this.#turnUsage.reset();
 		this.#lastAssistantUsage = undefined;
 		this.#servedModelTracker = new ServedModelTracker();
+		this.#lastRenderedAssistantComponent = undefined;
+		this.#coverageContinuation = createCoverageContinuationState();
 		this.#waitingPoll = null;
 		this.#todoSnapshot = null;
 		this.#expandables = [];
@@ -312,13 +318,12 @@ export class ChatTranscriptBuilder {
 			case "developer": {
 				// Only genuinely user-attributed prompts anchor the delta; a mid-run
 				// agent-attributed `user` message (advisor tool-loop redirect) must not.
+				advanceCoverageContinuation(this.#coverageContinuation, message);
 				if (message.role === "user" && message.attribution !== "agent") {
 					this.#turnStartedAt = message.timestamp;
 					this.#turnUsage.reset();
 				} else if (message.role === "developer" && message.synthetic) {
 					this.#turnUsage.reset();
-					// A synthetic developer message initiates a fresh run (auto-
-					// continue, /goal, approved plan): replay must not inherit the
 					// preceding user prompt's timestamp, mirroring the live
 					// agent_start clear. Same-turn continuation reminders (todo, plan)
 					// are persisted developer messages WITHOUT the synthetic marker,
@@ -389,6 +394,7 @@ export class ChatTranscriptBuilder {
 				// A directly-invoked `/skill:` custom prompt is the run's initiator
 				// (user attribution), so it seeds the prompt→yield delta like a user
 				// message does.
+				advanceCoverageContinuation(this.#coverageContinuation, message);
 				if (message.role === "custom" && isUserTurnInitiator(message as CustomMessage)) {
 					this.#turnStartedAt = message.timestamp;
 					this.#turnUsage.reset();
@@ -425,6 +431,16 @@ export class ChatTranscriptBuilder {
 	}
 
 	#appendAssistantMessage(message: Extract<AgentMessage, { role: "assistant" }>): void {
+		const { suppressDisplay } = advanceCoverageContinuation(this.#coverageContinuation, message);
+		if (suppressDisplay) {
+			if (message.usage.cacheRead + message.usage.cacheWrite + message.usage.input > 0) {
+				this.#lastAssistantUsage = message.usage;
+			}
+			this.#servedModelTracker.check(message);
+			const turnUsage = this.#turnUsage.add(message, this.#turnStartedAt);
+			if (turnUsage) this.#lastRenderedAssistantComponent?.setTurnUsage(turnUsage);
+			return;
+		}
 		const hideThinkingBlock = this.#deps.hideThinkingBlock?.() ?? false;
 		const proseOnlyThinking = this.#deps.proseOnlyThinking ? this.#deps.proseOnlyThinking() : true;
 		const expandThinkingBlocks = this.#deps.expandThinkingBlocks?.() ?? false;
@@ -563,6 +579,7 @@ export class ChatTranscriptBuilder {
 		}
 		const turnUsage = this.#turnUsage.add(message, this.#turnStartedAt);
 		if (turnUsage) lastAssistantComponent.setTurnUsage(turnUsage);
+		this.#lastRenderedAssistantComponent = lastAssistantComponent;
 
 		this.#pendingUsage =
 			displayPreferences.showTokenUsage && assistantUsageIsBilled(message.usage) ? message.usage : undefined;

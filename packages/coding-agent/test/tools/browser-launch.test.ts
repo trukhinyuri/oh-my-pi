@@ -6,8 +6,10 @@ import * as path from "node:path";
 import { findFreeCdpPort, gracefulKillTreeOnce } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import {
 	chromiumExecutableProbeForTest,
+	chromiumSpawnEnv,
 	closeLaunchedBrowser,
 	launchHeadlessBrowser,
+	type LaunchHeadlessResult,
 	loadPuppeteer,
 	removeUserDataDir,
 	resolveSharedBrowserLaunchSpec,
@@ -96,6 +98,31 @@ describe("shared browser launch", () => {
 	});
 });
 
+describe("Chromium temporary socket paths", () => {
+	it("reserves room for the longer unbranded Chromium suffix", () => {
+		for (const [platform, capacity] of [
+			["linux", 108],
+			["darwin", 104],
+		] as const) {
+			const suffix = "/org.chromium.Chromium.XXXXXX/SingletonSocket";
+			const safe = "/".padEnd(capacity - 1 - Buffer.byteLength(suffix), "x");
+			const original = { TMPDIR: safe, HOME: "/private-home" };
+			expect(chromiumSpawnEnv(original, platform).TMPDIR).toBe(safe);
+			const tooLong = { ...original, TMPDIR: `${safe}x` };
+			const effective = chromiumSpawnEnv(tooLong, platform);
+			expect(Buffer.byteLength(`${effective.TMPDIR}${suffix}`)).toBeLessThan(capacity);
+			expect(effective.HOME).toBe(original.HOME);
+			expect(tooLong.TMPDIR).toBe(`${safe}x`);
+		}
+	});
+
+	it("measures UTF-8 bytes and leaves Windows paths untouched", () => {
+		const unicode = { TMPDIR: `/tmp/${"é".repeat(32)}` };
+		expect(chromiumSpawnEnv(unicode, "linux").TMPDIR).toBe("/tmp");
+		expect(chromiumSpawnEnv(unicode, "win32").TMPDIR).toBe(unicode.TMPDIR);
+	});
+});
+
 describe.skipIf(!CHROMIUM_AVAILABLE)("process-local headless launch", () => {
 	// SIGKILL and process groups are POSIX semantics; Windows never detached Chromium.
 	it.skipIf(process.platform === "win32")(
@@ -152,6 +179,37 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("process-local headless launch", () => {
 			if (userDataDir) await removeUserDataDir(userDataDir);
 		}
 	}, 30_000);
+
+	it.skipIf(process.platform !== "linux")(
+		"answers CDP when the parent TMPDIR exceeds the socket limit",
+		async () => {
+			const temp = TempDir.createSync("@browser-long-tmp-");
+			const previous = process.env.TMPDIR;
+			const oversized = path.join(temp.path(), "x".repeat(120));
+			fs.mkdirSync(oversized);
+			let launched: LaunchHeadlessResult | undefined;
+			try {
+				process.env.TMPDIR = oversized;
+				launched = await launchHeadlessBrowser({ headless: true });
+				const page = await launched.browser.newPage();
+				await page.goto("data:text/html,<title>long-tmp-alive</title>");
+				expect(await page.title()).toBe("long-tmp-alive");
+				expect(process.env.TMPDIR).toBe(oversized);
+				if (!launched.userDataDir) throw new Error("Expected an owned browser profile");
+				const socket = fs.readlinkSync(path.join(launched.userDataDir, "SingletonSocket"));
+				expect(Buffer.byteLength(socket)).toBeLessThan(108);
+			} finally {
+				if (previous === undefined) delete process.env.TMPDIR;
+				else process.env.TMPDIR = previous;
+				try {
+					if (launched) await closeLaunchedBrowser(launched.browser);
+				} finally {
+					await temp.remove();
+				}
+			}
+		},
+		30_000,
+	);
 });
 
 const UNGOOGLED_CHROMIUM_FLATPAK_ID = "io.github.ungoogled_software.ungoogled_chromium";
@@ -347,7 +405,7 @@ describe("browser executable selection", () => {
 	);
 
 	// Same Windows limit as above: XDG_CACHE_HOME cannot pin the child's Chrome for Testing cache there.
-	it.skipIf(process.platform === "win32")(
+	it.skipIf(process.platform === "win32" || detectBrowserPlatform() === BrowserPlatform.LINUX_ARM)(
 		"replaces Microsoft Edge with Chrome for Testing for sign-in windows (#16141)",
 		async () => {
 			const tempDir = TempDir.createSync("@browser-signin-edge-");

@@ -84,6 +84,7 @@ describe("startup model cache header restoration (#5780)", () => {
 			cacheDbPath,
 			fetch: () => Promise.reject(new Error("offline")),
 		});
+		await restartedRegistry.hydrateCredentialScopedModelCaches();
 		expect(restartedRegistry.find("probe", "probe-model")).toBeDefined();
 	});
 
@@ -117,6 +118,7 @@ describe("startup model cache header restoration (#5780)", () => {
 		const restartedRegistry = new ModelRegistry(authStorage, modelsPath, {
 			fetch: () => Promise.reject(new Error("offline")),
 		});
+		await restartedRegistry.hydrateCredentialScopedModelCaches();
 		const cached = restartedRegistry.find("probe", "probe-model");
 		expect(cached).toBeDefined();
 		expect(cached && (await restartedRegistry.resolveModelHeaders(cached))?.Authorization).toBe("Bearer test-key");
@@ -127,6 +129,7 @@ describe("startup model cache header restoration (#5780)", () => {
 		const upgradedRegistry = new ModelRegistry(authStorage, modelsPath, {
 			fetch: () => Promise.reject(new Error("offline")),
 		});
+		await upgradedRegistry.hydrateCredentialScopedModelCaches();
 		const upgraded = upgradedRegistry.find("probe", "probe-model");
 		expect(upgraded && (await upgradedRegistry.resolveModelHeaders(upgraded))?.Authorization).toBe("Bearer test-key");
 		upgradedRegistry.refreshInBackground();
@@ -139,6 +142,7 @@ describe("startup model cache header restoration (#5780)", () => {
 		const nextRestartRegistry = new ModelRegistry(authStorage, modelsPath, {
 			fetch: () => Promise.reject(new Error("offline")),
 		});
+		await nextRestartRegistry.hydrateCredentialScopedModelCaches();
 		const nextRestart = nextRestartRegistry.find("probe", "probe-model");
 		expect(nextRestart && (await nextRestartRegistry.resolveModelHeaders(nextRestart))?.Authorization).toBe(
 			"Bearer test-key",
@@ -173,6 +177,7 @@ describe("startup model cache header restoration (#5780)", () => {
 		const restartedRegistry = new ModelRegistry(authStorage, modelsPath, {
 			fetch: () => Promise.reject(new Error("offline")),
 		});
+		await restartedRegistry.hydrateCredentialScopedModelCaches();
 		expect(
 			restartedRegistry
 				.getAvailable("all")

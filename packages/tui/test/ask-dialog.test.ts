@@ -4,9 +4,17 @@ import { stripVTControlCharacters } from "node:util";
 import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import type { ExtensionAskDialogQuestion } from "@oh-my-pi/pi-tui/overlays/ask-dialog";
 import { AskDialogComponent } from "@oh-my-pi/pi-tui/overlays/ask-dialog";
-import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
-import { setKeybindings, type TerminalFrameProvider } from "@oh-my-pi/pi-tui";
+import { HookEditorComponent } from "@oh-my-pi/pi-tui/overlays/hook-editor";
+import { getThemeByName, setThemeInstance, theme } from "@oh-my-pi/pi-tui/theme";
+import {
+	type AutocompleteProvider,
+	CURSOR_MARKER,
+	setKeybindings,
+	type TerminalFrameProvider,
+	type TUI,
+} from "@oh-my-pi/pi-tui";
 import type { NativeSurfaceProvider, NativeUiEvent } from "../src/native/node";
+import { getSlashCommandTypeIcon } from "../src/theme/tui-adapters";
 import { TspHarness } from "./native/tsp-harness";
 
 const DOWN = "\x1b[B";
@@ -1276,6 +1284,19 @@ describe("AskDialogComponent", () => {
 		expect(out).toContain("PREVIEW-BRAVO");
 	});
 
+	it("renders inline preview text in the primary text colour", () => {
+		const component = new AskDialogComponent(
+			[{ id: "q1", question: "Pick one?", options: [{ label: "Alpha", preview: "PREVIEW-BODY" }] }],
+			{ onSubmit: vi.fn(), onCancel: vi.fn(), onPrompt: vi.fn() },
+		);
+		const previewLine = component.render(80).find(line => line.includes("PREVIEW-BODY")) ?? "";
+		// The colour opens right before the text and stays open across the row's padding.
+		const opening = (color: "text" | "muted") => `${theme.fg(color, "X").split("X")[0]}PREVIEW-BODY`;
+		expect(opening("text")).not.toBe(opening("muted"));
+		expect(previewLine).toContain(opening("text"));
+		expect(previewLine).not.toContain(opening("muted"));
+	});
+
 	it("refreshes cached preview styling after theme invalidation", async () => {
 		const createComponent = (): AskDialogComponent =>
 			new AskDialogComponent(
@@ -1714,6 +1735,63 @@ describe("AskDialogComponent", () => {
 		expect(component.render(80).length).toBe(questionTab.length);
 	});
 
+	describe("in a short split pane", () => {
+		const longQuestion = "This is a very long question ".repeat(30);
+		const options = Array.from({ length: 12 }, (_, index) => ({
+			label: `Option ${index}`,
+			description: "Detail ".repeat(30),
+		}));
+		const single: ExtensionAskDialogQuestion[] = [{ id: "q1", question: longQuestion, options }];
+		const tabbed: ExtensionAskDialogQuestion[] = [
+			{ id: "q1", question: longQuestion, options },
+			{ id: "q2", question: "Second?", options, multi: true },
+		];
+		function paneDialog(questions: ExtensionAskDialogQuestion[], paneRows: number): AskDialogComponent {
+			// The pane's own row count, which `process.stdout.rows` (unset here) does not report.
+			const tui = { terminal: { rows: paneRows, columns: 80 }, requestRender: vi.fn() } as unknown as TUI;
+			return new AskDialogComponent(
+				questions,
+				{ onSubmit: vi.fn(), onCancel: vi.fn(), onPrompt: vi.fn() },
+				{ tui, undoCountdownMs: 10_000 },
+			);
+		}
+
+		// Chrome (5) + one title row + one body row is the smallest panel; a tab bar adds a row.
+		it.each([
+			["a single question", single, [7, 8, 10, 12, 13, 16]],
+			["several questions", tabbed, [8, 10, 12, 13, 16]],
+		])("never renders %s taller than the pane, collapsed or expanded", (_label, questions, paneSizes) => {
+			for (const paneRows of paneSizes) {
+				const component = paneDialog(questions, paneRows);
+				expect(component.render(80).length).toBeLessThanOrEqual(paneRows);
+				component.handleInput("\x0f");
+				expect(component.render(80).length).toBeLessThanOrEqual(paneRows);
+			}
+		});
+
+		it("caps the collapsed title below MAX_HEADER_ROWS so the option list keeps its rows", () => {
+			// 13 rows: the panel is 12 tall, 5 of chrome and 5 of body leave 2 for a title that wraps to more.
+			const rows = paneDialog(single, 13)
+				.render(80)
+				.map(line => stripVTControlCharacters(line));
+			expect(rows).toHaveLength(12);
+			expect(rows.filter(row => row.includes("This is a very long question"))).toHaveLength(2);
+			expect(rows.filter(row => row.includes("Option "))).not.toHaveLength(0);
+		});
+
+		it("keeps the two-row undo banner inside the pane", () => {
+			vi.useFakeTimers();
+			// Chrome with the wrapped banner is 6 rows, so 8 is the smallest pane that holds it.
+			for (const paneRows of [8, 10, 13]) {
+				const component = paneDialog(single, paneRows);
+				component.handleInput(ENTER);
+				const rows = component.render(80).map(line => stripVTControlCharacters(line));
+				expect(rows.filter(row => row.includes("ОТМЕНИТЬ"))).toHaveLength(2);
+				expect(rows.length).toBeLessThanOrEqual(paneRows);
+			}
+		});
+	});
+
 	it("clears the custom answer when the Other prompt is submitted empty", async () => {
 		const onPrompt = vi.fn();
 		const onSubmit = vi.fn();
@@ -1811,7 +1889,10 @@ describe("AskDialogComponent", () => {
 		await openOther();
 
 		expect(onPrompt.mock.calls.map(call => call[1])).toEqual([undefined, "first", "first, then more", "first"]);
+		// The answered Other row keeps its inline editor, which takes Tab before
+		// Enter moves on to the review tab; Enter there submits.
 		component.handleInput(TAB);
+		component.handleInput(ENTER);
 		component.handleInput(ENTER);
 		expect(onSubmit.mock.calls[0][0].results[0].customInput).toBe("first");
 	});
@@ -2006,5 +2087,806 @@ describe("AskDialogComponent", () => {
 		const rows = rendered.split("\n").filter(line => line.includes("Retry now (Recommended)"));
 		expect(rows).toHaveLength(2);
 		expect(rows[1]).toContain("Retry now (Recommended) (2)");
+	});
+
+	it("renders preattentive selectedBg highlight on selected row, distinct (Recommended) badge, Risk warning, and muted unselected options", () => {
+		const component = new AskDialogComponent(
+			[
+				{
+					id: "q1",
+					question: "Choose deployment strategy?",
+					options: [
+						{
+							label: "Исход А: Canary rollout",
+							description: "Gradual traffic shift. Риск: minimal latency spike",
+						},
+						{
+							label: "Исход Б: Direct cutover",
+							description: "Immediate switch. Risk: brief downtime",
+						},
+					],
+					recommended: 0,
+				},
+			],
+			{ onSubmit: vi.fn(), onCancel: vi.fn(), onPrompt: vi.fn() },
+		);
+
+		const rawLines = component.render(80);
+		const selectedLine =
+			rawLines.find(line => stripVTControlCharacters(line).includes("Исход А: Canary rollout")) ?? "";
+		const unselectedLine =
+			rawLines.find(line => stripVTControlCharacters(line).includes("Исход Б: Direct cutover")) ?? "";
+		const descLine = rawLines.find(line => stripVTControlCharacters(line).includes("Риск:")) ?? "";
+
+		expect(stripVTControlCharacters(selectedLine)).toContain("Исход А: Canary rollout (Recommended)");
+		// Selected line has selectedBg background and distinct muted (Recommended) badge
+		const bgSample = theme.bg("selectedBg", "X").split("X")[0] ?? "";
+		expect(bgSample.length).toBeGreaterThan(0);
+		expect(selectedLine).toContain(bgSample);
+		expect(selectedLine).toContain(theme.fg("muted", " (Recommended)"));
+		// Description highlights Риск: in warning color
+		expect(descLine).toContain(theme.fg("warning", "Риск:"));
+		// Unselected option is rendered in muted foreground
+		expect(unselectedLine).toContain(theme.fg("muted", "Исход Б: Direct cutover"));
+		expect(unselectedLine).not.toContain(bgSample);
+	});
+
+	it("autoInlineOther: allows modeless typing on Other, navigating UP to Option 1 while preserving customInput, and DOWN + Enter to submit", () => {
+		const onSubmit = vi.fn();
+		const onPrompt = vi.fn();
+		const component = new AskDialogComponent(
+			[
+				{
+					id: "q1",
+					question: "Choose action?",
+					options: [{ label: "Option 1" }, { label: "Option 2" }],
+				},
+			],
+			{ onSubmit, onCancel: vi.fn(), onPrompt },
+		);
+
+		// Move down to Other (index 2) — renders inline Editor without duplicate text
+		component.handleInput(DOWN);
+		component.handleInput(DOWN);
+		const initialRender = render(component);
+		expect(initialRender).toContain("✎ Other (type your own) [Editor]");
+		expect(initialRender).toContain("> ");
+
+		// Type characters inline without opening modal prompt
+		for (const ch of "custom-inline-replyX") {
+			component.handleInput(ch);
+		}
+		component.handleInput("\x7f"); // Backspace removes trailing 'X'
+		expect(onPrompt).not.toHaveBeenCalled();
+		const typedLinesRaw = component.render(80);
+		const typedPlain = stripVTControlCharacters(typedLinesRaw.join("\n"));
+		expect(typedPlain).toContain("✎ Other (type your own) [Editor · 19 chars]");
+		// Typed text MUST appear ONCE (inside the inline Editor), never duplicated on the selectedBg header!
+		expect(typedPlain.split("custom-inline-reply").length - 1).toBe(1);
+		const otherHeaderRaw =
+			typedLinesRaw.find(line => stripVTControlCharacters(line).includes("Other (type your own)")) ?? "";
+		expect(otherHeaderRaw).not.toContain("custom-inline-reply");
+		expect(otherHeaderRaw).not.toContain(theme.fg("accent", "custom-inline-reply"));
+
+		// Navigate UP to Option 1 (customInput remains preserved and visible once below Other)
+		component.handleInput(UP);
+		component.handleInput(UP);
+		const whileOnOption1 = render(component);
+		expect(whileOnOption1).toContain("❯ ○ Option 1");
+		expect(whileOnOption1).toContain("Other (type your own) [19 chars]");
+		expect(whileOnOption1.split("custom-inline-reply").length - 1).toBe(1);
+		// Navigate DOWN back to Other and press Enter to submit inline customInput
+		component.handleInput(DOWN);
+		component.handleInput(DOWN);
+		component.handleInput(ENTER);
+
+		expect(onPrompt).not.toHaveBeenCalled();
+		expect(onSubmit).toHaveBeenCalledTimes(1);
+		expect(onSubmit.mock.calls[0][0].results[0]).toMatchObject({
+			selectedOptions: [],
+			customInput: "custom-inline-reply",
+		});
+	});
+
+	it("tripleEnterConfirm: requires 3 Enter taps (○ ○ ○ -> ● ○ ○ -> ● ● ○ -> ● ● ●) and decays on timeout", () => {
+		vi.useFakeTimers();
+		const onSubmit = vi.fn();
+		const component = new AskDialogComponent(
+			[
+				{
+					id: "q1",
+					question: "Confirm outward reply?",
+					options: [{ label: "Option A" }, { label: "Option B" }],
+				},
+			],
+			{ onSubmit, onCancel: vi.fn(), onPrompt: vi.fn() },
+			{ tripleEnterConfirm: true, confirmDecayMs: 1200 },
+		);
+
+		expect(render(component)).toContain("[○ ○ ○]");
+
+		// Enter #1 -> ● ○ ○
+		component.handleInput(ENTER);
+		expect(onSubmit).not.toHaveBeenCalled();
+		expect(render(component)).toContain("Подтверждение: ● ○ ○ (нажми Enter ещё 2 раз)");
+
+		// Enter #2 -> ● ● ○
+		component.handleInput(ENTER);
+		expect(onSubmit).not.toHaveBeenCalled();
+		expect(render(component)).toContain("Подтверждение: ● ● ○ (нажми Enter ещё 1 раз)");
+
+		// Let 1200ms elapse -> decays by 1 back to ● ○ ○
+		vi.advanceTimersByTime(1200);
+		expect(render(component)).toContain("Подтверждение: ● ○ ○ (нажми Enter ещё 2 раз)");
+
+		// Tap Enter #2 and Enter #3 -> ● ● ● and submits
+		component.handleInput(ENTER);
+		expect(onSubmit).not.toHaveBeenCalled();
+		component.handleInput(ENTER);
+		expect(onSubmit).toHaveBeenCalledTimes(1);
+		expect(onSubmit.mock.calls[0][0].results[0].selectedOptions).toEqual(["Option A"]);
+	});
+
+	it("undoCountdownMs: starts 10s Undo countdown on submit, Esc cancels and restores cursor, Enter flushes immediately", () => {
+		vi.useFakeTimers();
+		const onSubmit = vi.fn();
+		const onCancel = vi.fn();
+		const component = new AskDialogComponent(
+			[
+				{
+					id: "q1",
+					question: "Send Slack reply?",
+					options: [{ label: "Option A" }, { label: "Option B" }],
+				},
+			],
+			{ onSubmit, onCancel, onPrompt: vi.fn() },
+			{ undoCountdownMs: 10_000 },
+		);
+
+		// Select Option B (index 1) and press Enter
+		component.handleInput(DOWN);
+		component.handleInput(ENTER);
+
+		// Undo countdown is active; onSubmit has NOT been called yet
+		expect(onSubmit).not.toHaveBeenCalled();
+		const undoScreen = render(component);
+		expect(undoScreen).toContain("⏱ ОТПРАВКА ЧЕРЕЗ 10с [██████████]");
+		expect(undoScreen).toContain("Esc / Backspace — ОТМЕНИТЬ и вернуться к выбору");
+
+		// Press Esc during the 10s Undo countdown -> cancels submission and restores exact cursor position
+		component.handleInput("\x1b");
+		vi.advanceTimersByTime(15_000);
+		expect(onSubmit).not.toHaveBeenCalled();
+		expect(onCancel).not.toHaveBeenCalled();
+		expect(render(component)).toContain("❯ ◉ Option B");
+
+		// Press Enter again to start Undo countdown, then press Enter to flush immediately
+		component.handleInput(ENTER);
+		expect(onSubmit).not.toHaveBeenCalled();
+		component.handleInput(ENTER);
+		expect(onSubmit).toHaveBeenCalledTimes(1);
+		expect(onSubmit.mock.calls[0][0].results[0].selectedOptions).toEqual(["Option B"]);
+	});
+
+	it("recognizes /translate and /tr inline on Other (type your own) with RU -> EN, EN -> RU, and -> <lang> direction badges", () => {
+		const onSubmit = vi.fn();
+		const component = new AskDialogComponent(
+			[
+				{
+					id: "q1",
+					question: "Custom reply?",
+					options: [{ label: "Option 1" }],
+				},
+			],
+			{ onSubmit, onCancel: vi.fn(), onPrompt: vi.fn() },
+		);
+
+		// Move down to Other (index 1)
+		component.handleInput(DOWN);
+		for (const ch of "/translate nl Привет") {
+			component.handleInput(ch);
+		}
+		const rendered = render(component);
+		expect(rendered).toContain("🌐 Translate [→ nl (RU → NL)]: Привет");
+
+		component.handleInput(ENTER);
+		expect(onSubmit).toHaveBeenCalledTimes(1);
+		expect(onSubmit.mock.calls[0][0].results[0].customInput).toBe("[🌐 Translate → nl (RU → NL)] Привет");
+
+		// Verify multi-line Other inline input via Shift+Enter (\x1b[13;2u) wraps across multiple lines
+		const onSubmitMulti = vi.fn();
+		const multiComp = new AskDialogComponent(
+			[{ id: "q-ml", question: "Multi-line custom?", options: [{ label: "Opt 1" }] }],
+			{ onSubmit: onSubmitMulti, onCancel: vi.fn(), onPrompt: vi.fn() },
+		);
+		multiComp.handleInput(DOWN);
+		multiComp.handleInput("First line");
+		multiComp.handleInput("\x1b[13;2u");
+		multiComp.handleInput("Second line");
+		const mlRendered = render(multiComp);
+		expect(mlRendered).toContain("First line");
+		expect(mlRendered).toContain("Second line");
+		multiComp.handleInput(ENTER);
+		expect(onSubmitMulti).toHaveBeenCalledTimes(1);
+		expect(onSubmitMulti.mock.calls[0][0].results[0].customInput).toBe("First line\nSecond line");
+	});
+
+	it("submits the chosen option unchanged: no fabricated forecast or verification text; Shift+Up/Down and SGR mouse still work", () => {
+		const onSubmit = vi.fn();
+		const component = new AskDialogComponent(
+			[
+				{
+					id: "coord-q1",
+					question: "Approve outbound status reply?",
+					options: [{ label: "Option A: Direct status update" }, { label: "Option B: Stage-1 Fast-Ack" }],
+				},
+			],
+			{ onSubmit, onCancel: vi.fn(), onPrompt: vi.fn() },
+		);
+
+		// 'c' and 'f' no longer show invented outcome probabilities.
+		component.handleInput("c");
+		component.handleInput("f");
+		const afterKeys = render(component);
+		expect(afterKeys).not.toContain("P(Успех)");
+		expect(afterKeys).not.toContain("Forecast (");
+
+		component.handleInput("\x1b[1;2B");
+		component.handleInput("\x1b[1;2A");
+		component.handleInput("\x1b[<65;10;5M");
+		expect(render(component)).toContain("❯ ○ Option B: Stage-1 Fast-Ack");
+		component.handleInput("\x1b[<64;10;5M");
+		expect(render(component)).toContain("❯ ○ Option A: Direct status update");
+		component.handleInput("\x1b[<0;10;4M");
+		expect(render(component)).toContain("❯ ◉ Option A: Direct status update");
+
+		// Tab must not rewrite the answer or append a verification claim.
+		component.handleInput(TAB);
+		component.handleInput(ENTER);
+		expect(onSubmit).toHaveBeenCalledTimes(1);
+		const result = onSubmit.mock.calls[0][0].results[0];
+		expect(result.selectedOptions).toEqual(["Option A: Direct status update"]);
+		expect(result.customInput ?? "").not.toMatch(/verified|сверено/);
+	});
+
+	it("HookEditorComponent supports onReturnToOptions on Shift+Up / Up on line 0 and Tab ghost suggestion acceptance", () => {
+		const onSubmit = vi.fn();
+		const onCancel = vi.fn();
+		const onReturnToOptions = vi.fn();
+		const tuiStub = {
+			requestRender: vi.fn(),
+			terminal: { rows: 40, columns: 100 },
+		} as unknown as TUI;
+
+		const hookEditor = new HookEditorComponent(tuiStub, "Custom answer", "initial draft", onSubmit, onCancel, {
+			promptStyle: true,
+			onReturnToOptions,
+			ghostSuggestionProvider: currentText => ({
+				probabilityLine: `🎯 Исходы для "${currentText}": P(Успех)=92%`,
+				grayGhostLine: `💡 Совет (+12% к успеху → 95% · Tab вставить): ${currentText} - verified live (<60m).`,
+				suggestedText: `${currentText} - verified live (<60m).`,
+			}),
+		});
+
+		const rendered = stripVTControlCharacters(hookEditor.render(100).join("\n"));
+		expect(rendered).toContain("🎯 Исходы");
+		expect(rendered).toContain("💡 Совет (+12% к успеху → 95% · Tab вставить)");
+
+		// Press Tab -> accepts suggestedText into the editor
+		hookEditor.handleInput(TAB);
+		const afterTab = stripVTControlCharacters(hookEditor.render(100).join("\n"));
+		expect(afterTab).toContain("initial draft - verified live (<60m).");
+
+		// Press Up on line 0 -> invokes onReturnToOptions with current draft and cancels back to options
+		hookEditor.handleInput(UP);
+		expect(onReturnToOptions).toHaveBeenCalledWith("initial draft - verified live (<60m).");
+		expect(onCancel).toHaveBeenCalledTimes(1);
+		expect(onSubmit).not.toHaveBeenCalled();
+	});
+
+	it("getSlashCommandTypeIcon safely returns undefined for unknown icon keys instead of throwing", () => {
+		expect(getSlashCommandTypeIcon("compass")).toBeDefined();
+		expect(getSlashCommandTypeIcon("unknown_icon_key" as never)).toBeUndefined();
+	});
+
+	it("multi-question Alt+D defers tab 0 with ⏸ chip, jumps to tab 1, and cycles back to tab 0 preserving drafts before Submit", () => {
+		const onSubmit = vi.fn();
+		const questions: ExtensionAskDialogQuestion[] = [
+			{
+				id: "q1",
+				header: "Storage",
+				question: "Database engine?",
+				options: [{ label: "Postgres" }, { label: "SQLite" }],
+			},
+			{ id: "q2", header: "Cache", question: "Cache layer?", options: [{ label: "Redis" }, { label: "Memcached" }] },
+		];
+		const component = new AskDialogComponent(questions, {
+			onSubmit,
+			onCancel: vi.fn(),
+			onPrompt: vi.fn(),
+		});
+
+		// Move down to Other (index 2) on tab 0 and type an inline draft
+		component.handleInput(DOWN);
+		component.handleInput(DOWN);
+		for (const ch of "CockroachDB") component.handleInput(ch);
+
+		// Ctrl+D while actively typing inline on Other must NOT hijack input as Defer
+		component.handleInput("\x04");
+		expect(render(component)).toContain("Database engine?");
+
+		// Alt+D defers tab 0 -> marks tab 0 with ⏸ and jumps immediately to tab 1
+		component.handleInput("\x1bd");
+		const onTab1 = render(component);
+		expect(onTab1).toContain("⏸ Storage");
+		expect(onTab1).toContain("Cache layer?");
+
+		// Answer tab 1 (Redis) -> cycles back to deferred tab 0 instead of skipping to Submit
+		component.handleInput(ENTER);
+		const backOnTab0 = render(component);
+		expect(backOnTab0).toContain("Database engine?");
+		expect(backOnTab0).toContain("CockroachDB");
+
+		// Confirm the preserved draft on tab 0 -> clears ⏸ and lands on Submit review tab
+		component.handleInput(ENTER);
+		const reviewScreen = render(component);
+		expect(reviewScreen).not.toContain("⏸ Storage");
+		expect(reviewScreen).toContain("Review answers");
+		expect(reviewScreen).toContain("CockroachDB");
+		expect(reviewScreen).toContain("Redis");
+
+		// Final Enter on Submit sends both answers
+		component.handleInput(ENTER);
+		expect(onSubmit).toHaveBeenCalledTimes(1);
+		expect(onSubmit.mock.calls[0]?.[0].results).toMatchObject([
+			{ id: "q1", selectedOptions: [], customInput: "CockroachDB" },
+			{ id: "q2", selectedOptions: ["Redis"] },
+		]);
+		component.dispose();
+	});
+
+	it("Alt+Left / Ctrl+B navigates visitHistory in multi-question dialogs and emits back/defer with preserved draft at root", async () => {
+		const onNavigateMulti = vi.fn();
+		const threeQuestions: ExtensionAskDialogQuestion[] = [
+			{ id: "q1", question: "First?", options: [{ label: "A1" }, { label: "A2" }] },
+			{ id: "q2", question: "Second?", options: [{ label: "B1" }, { label: "B2" }] },
+			{ id: "q3", question: "Third?", options: [{ label: "C1" }, { label: "C2" }] },
+		];
+		const multi = new AskDialogComponent(
+			threeQuestions,
+			{
+				onSubmit: vi.fn(),
+				onNavigate: onNavigateMulti,
+				onCancel: vi.fn(),
+				onPrompt: vi.fn(),
+			},
+			{ canGoBack: true, now: () => 5_000 },
+		);
+
+		// Tab 0 -> Tab 1 -> Tab 2
+		multi.handleInput(TAB);
+		multi.handleInput(TAB);
+		expect(render(multi)).toContain("Third?");
+
+		// Alt+Left (\x1b[1;3D) steps back to Tab 1; Ctrl+B (\x02) steps back to root Tab 0
+		multi.handleInput("\x1b[1;3D");
+		expect(render(multi)).toContain("Second?");
+		multi.handleInput("\x02");
+		expect(render(multi)).toContain("First?");
+		expect(onNavigateMulti).not.toHaveBeenCalled();
+
+		// At root Tab 0 with canGoBack: true, Alt+Left emits { kind: "back" }
+		multi.handleInput("\x1b[1;3D");
+		expect(onNavigateMulti).toHaveBeenCalledTimes(1);
+		expect(onNavigateMulti.mock.calls[0]?.[0]).toMatchObject({ kind: "back", draft: undefined });
+
+		// Single-question dialog with note draft before Enter: Alt+Left preserves note in draft
+		let clock = 1_000;
+		const onNavigateSingle = vi.fn();
+		const onPrompt = vi.fn().mockResolvedValue("verify migration order");
+		const single = new AskDialogComponent(
+			[{ id: "step2", question: "Rollout mode?", options: [{ label: "Canary" }, { label: "Blue/Green" }] }],
+			{
+				onSubmit: vi.fn(),
+				onNavigate: onNavigateSingle,
+				onCancel: vi.fn(),
+				onPrompt,
+			},
+			{
+				canGoBack: true,
+				previousStepLabel: "Database",
+				allowDefer: true,
+				now: () => clock,
+			},
+		);
+
+		// Check responsive footer hints across widths >= 96, 72..95, 48..71, and < 48
+		const wide96 = stripVTControlCharacters(single.render(100).join("\n"));
+		expect(wide96).toContain("Alt+← Назад (Database)");
+		expect(wide96).toContain("Alt+D Отложить");
+		const std80 = stripVTControlCharacters(single.render(80).join("\n"));
+		expect(std80).toContain("Alt+← Назад · Alt+D Отложить");
+		const compact56Lines = single.render(56).map(line => stripVTControlCharacters(line));
+		expect(compact56Lines.join("\n")).toContain("Alt+← назад · Alt+D отл.");
+		for (const line of compact56Lines) expect(line.length).toBeLessThanOrEqual(56);
+		const tiny42Lines = single.render(42).map(line => stripVTControlCharacters(line));
+		expect(tiny42Lines.join("\n")).not.toContain("Отложить");
+		for (const line of tiny42Lines) expect(line.length).toBeLessThanOrEqual(42);
+
+		// Attach a note to Option 0 without pressing Enter, advance clock, then hit Alt+Left
+		single.handleInput("n");
+		await Promise.resolve();
+		await Promise.resolve();
+		clock = 3_400;
+		single.handleInput("\x1b[1;3D");
+		expect(onNavigateSingle).toHaveBeenCalledTimes(1);
+		expect(onNavigateSingle.mock.calls[0]?.[0]).toMatchObject({
+			kind: "back",
+			operatorElapsedMs: 2_400,
+			draft: {
+				id: "step2",
+				question: "Rollout mode?",
+				selectedOptions: [],
+				note: "verify migration order",
+				noteOption: "Canary",
+			},
+		});
+
+		// Single-question Alt+D emits { kind: "defer", questionId, draft }
+		const onDeferSingle = vi.fn();
+		const deferrable = new AskDialogComponent(
+			[{ id: "defer-q", question: "Pick region?", options: [{ label: "eu-west-1" }] }],
+			{
+				onSubmit: vi.fn(),
+				onNavigate: onDeferSingle,
+				onCancel: vi.fn(),
+				onPrompt: vi.fn(),
+			},
+			{ allowDefer: true, now: () => clock },
+		);
+		deferrable.handleInput(DOWN);
+		for (const ch of "us-east-1") deferrable.handleInput(ch);
+		clock = 4_900;
+		deferrable.handleInput("\x1bd");
+		expect(onDeferSingle).toHaveBeenCalledTimes(1);
+		expect(onDeferSingle.mock.calls[0]?.[0]).toMatchObject({
+			kind: "defer",
+			questionId: "defer-q",
+			operatorElapsedMs: 1_500,
+			draft: {
+				id: "defer-q",
+				customInput: "us-east-1",
+			},
+		});
+	});
+
+	it("renders dual live elapsed timer (⏱ твоё MM:SS · этап MM:SS), collapses on 44..63 and < 44 cols, and cleans up interval on dispose()", () => {
+		vi.useFakeTimers();
+		let clock = 100_000;
+		const requestRender = vi.fn();
+		const tuiStub = {
+			requestRender,
+			terminal: { rows: 40, columns: 80 },
+		} as unknown as TUI;
+
+		const component = new AskDialogComponent(
+			[{ id: "q1", question: "Confirm deployment?", options: [{ label: "Proceed" }, { label: "Hold" }] }],
+			{ onSubmit: vi.fn(), onCancel: vi.fn(), onPrompt: vi.fn() },
+			{
+				tui: tuiStub,
+				priorOperatorElapsedMs: 10_000,
+				stageStartedAtMs: clock - 46_000,
+				deferredCount: 2,
+				now: () => clock,
+			},
+		);
+
+		clock += 2_000;
+		expect(component.getOperatorElapsedMs()).toBe(12_000);
+
+		// >= 64 cols: full timer + deferred chip in top-right border chrome
+		const topWide = stripVTControlCharacters(component.render(80)[0] ?? "");
+		expect(topWide).toContain("Ask");
+		expect(topWide).toContain("отложено: 2");
+		expect(topWide).toContain("⏱ твоё 00:12 · этап 00:48");
+
+		// 44..63 cols: compact timer `⏱ 00:12/00:48`
+		const topMid = stripVTControlCharacters(component.render(52)[0] ?? "");
+		expect(topMid).toContain("Ask");
+		expect(topMid).toContain("⏱ 00:12/00:48");
+		expect(topMid).not.toContain("твоё");
+
+		// < 44 cols (e.g. 40 cols): timer hidden so narrow panes never clip the title
+		const topNarrow = stripVTControlCharacters(component.render(40)[0] ?? "");
+		expect(topNarrow).toContain("Ask");
+		expect(topNarrow).not.toContain("⏱");
+
+		// >= 3600s formats as H:MM:SS
+		clock += 3_660_000;
+		const topHour = stripVTControlCharacters(component.render(80)[0] ?? "");
+		expect(topHour).toContain("⏱ твоё 1:01:12 · этап 1:01:48");
+
+		// 1000ms interval ticks once per second while mounted and stops cleanly on dispose()
+		requestRender.mockClear();
+		vi.advanceTimersByTime(3_000);
+		expect(requestRender).toHaveBeenCalledTimes(3);
+
+		component.dispose();
+		requestRender.mockClear();
+		vi.advanceTimersByTime(5_000);
+		expect(requestRender).not.toHaveBeenCalled();
+	});
+
+	it("routes 'y', '1', and Space at +50ms on an empty draft, swallows Enter at +50ms without submitting or forwarding, ignores mouse motion under a blocked guard, and arms immediately on Down arrow", () => {
+		const now = vi.spyOn(performance, "now").mockReturnValue(1_000);
+		try {
+			const questions: ExtensionAskDialogQuestion[] = [
+				{
+					id: "q1",
+					question: "Approve action?",
+					options: [{ label: "Yes" }, { label: "No" }],
+					multi: true,
+				},
+			];
+
+			for (const key of ["y", "1", SPACE]) {
+				now.mockReturnValue(1_000);
+				const routed: string[] = [];
+				const onSubmit = vi.fn();
+				const component = new AskDialogComponent(
+					questions,
+					{ onSubmit, onCancel: vi.fn(), onPrompt: vi.fn() },
+					{
+						inputGuard: {
+							isBlocked: () => false,
+							handleInput: data => routed.push(data),
+							hint: "typing edits your prompt",
+						},
+					},
+				);
+
+				now.mockReturnValue(1_050);
+				component.handleInput(key);
+				expect(routed).toEqual([key]);
+				expect(onSubmit).not.toHaveBeenCalled();
+				component.dispose();
+			}
+
+			// Enter during the 400ms post-mount arming window is swallowed: neither answers the card nor forwards to draft submit.
+			now.mockReturnValue(1_000);
+			const routedEnter: string[] = [];
+			const onSubmitEnter = vi.fn();
+			const enterComponent = new AskDialogComponent(
+				questions,
+				{ onSubmit: onSubmitEnter, onCancel: vi.fn(), onPrompt: vi.fn() },
+				{
+					inputGuard: {
+						isBlocked: () => true,
+						handleInput: data => routedEnter.push(data),
+						hint: "typing edits your prompt",
+					},
+				},
+			);
+			now.mockReturnValue(1_050);
+			enterComponent.handleInput(ENTER);
+			expect(routedEnter).toEqual([]);
+			expect(onSubmitEnter).not.toHaveBeenCalled();
+			// SGR mouse motion report (\x1b[<35;40;12M) must NOT release a blocked draft guard.
+			now.mockReturnValue(1_600);
+			enterComponent.handleInput("\x1b[<35;40;12M");
+			enterComponent.handleInput("x");
+			expect(routedEnter).toEqual(["x"]);
+			expect(onSubmitEnter).not.toHaveBeenCalled();
+			enterComponent.dispose();
+
+			// Pressing Down arrow within the 400ms arming window immediately arms the dialog and moves selection.
+			now.mockReturnValue(1_000);
+			const routedAfterNav: string[] = [];
+			const onSubmitArmed = vi.fn();
+			const singleQuestion: ExtensionAskDialogQuestion[] = [
+				{
+					id: "q1",
+					question: "Approve action?",
+					options: [{ label: "Yes" }, { label: "No" }],
+				},
+			];
+			const armedComponent = new AskDialogComponent(
+				singleQuestion,
+				{ onSubmit: onSubmitArmed, onCancel: vi.fn(), onPrompt: vi.fn() },
+				{
+					inputGuard: {
+						isBlocked: () => false,
+						handleInput: data => routedAfterNav.push(data),
+						hint: "typing edits your prompt",
+					},
+				},
+			);
+
+			now.mockReturnValue(1_050);
+			armedComponent.handleInput(DOWN);
+			armedComponent.handleInput(ENTER);
+			expect(routedAfterNav).toEqual([]);
+			expect(onSubmitArmed).toHaveBeenCalledTimes(1);
+			expect(onSubmitArmed.mock.calls[0]?.[0].results[0]?.selectedOptions).toEqual(["No"]);
+			armedComponent.dispose();
+		} finally {
+			now.mockRestore();
+		}
+	});
+
+	it("edits at cursor in Other with Left/Right/Home/End/Alt+Left and Up/Down across multi-line Shift+Enter without switching tabs", () => {
+		const onSubmit = vi.fn();
+		const component = new AskDialogComponent(
+			[
+				{ id: "q1", question: "First question?", options: [{ label: "Opt A" }] },
+				{ id: "q2", question: "Second question?", options: [{ label: "Opt B" }] },
+			],
+			{ onSubmit, onCancel: vi.fn(), onPrompt: vi.fn() },
+			{ autoInlineOther: true },
+		);
+
+		// Move down to Other on Q1
+		component.handleInput(DOWN);
+		expect(component.render(80).join("\n")).toContain(CURSOR_MARKER);
+
+		for (const ch of "alpha gamma") component.handleInput(ch);
+		// Alt+Left jumps before "gamma", insert "beta "
+		component.handleInput("\x1b[1;3D");
+		for (const ch of "beta ") component.handleInput(ch);
+		// Still on First question (Alt+Left & Left/Right did NOT switch tabs!)
+		expect(render(component)).toContain("First question?");
+
+		// Home -> insert "[" ; End -> insert "]"
+		component.handleInput("\x1b[H");
+		component.handleInput("[");
+		component.handleInput("\x1b[F");
+		component.handleInput("]");
+
+		// Shift+Enter creates line 2
+		component.handleInput("\x1b[13;2u");
+		for (const ch of "line2") component.handleInput(ch);
+
+		// Up moves from line 1 -> line 0 inside Editor (stays on Other!)
+		component.handleInput(UP);
+		component.handleInput("\x1b[F"); // End of line 0
+		component.handleInput("!");
+		// Down moves back to line 1 inside Editor, Left + insert
+		component.handleInput(DOWN);
+		component.handleInput("\x1b[D");
+		component.handleInput("-");
+
+		// Up twice: line 1 -> line 0 -> Opt A (draft preserved!), then Down back to Other
+		component.handleInput(UP);
+		component.handleInput(UP);
+		expect(render(component)).toContain("❯ ○ Opt A");
+		component.handleInput(DOWN);
+
+		// Enter on Q1 Other advances to Q2; pick Opt B on Q2; Enter on Submit
+		component.handleInput(ENTER);
+		expect(render(component)).toContain("Second question?");
+		component.handleInput(ENTER);
+		component.handleInput(ENTER);
+
+		expect(onSubmit).toHaveBeenCalledTimes(1);
+		expect(onSubmit.mock.calls[0][0].results[0].customInput).toBe("[alpha beta gamma]!\nline-2");
+	});
+
+	it("attaches clipboard images via PasteTarget (attachImage / beginPaste / empty bracketed paste) and returns customInputImages", () => {
+		const image: ImageContent = { type: "image", data: "cG5nLWJ5dGVz", mimeType: "image/png" };
+		const onSubmit = vi.fn();
+		let finishPaste: ((text: string | undefined) => boolean) | undefined;
+		const component: AskDialogComponent = new AskDialogComponent(
+			[{ id: "q1", question: "Attach screenshot?", options: [{ label: "Skip" }] }],
+			{ onSubmit, onCancel: vi.fn(), onPrompt: vi.fn() },
+			{
+				autoInlineOther: true,
+				onPasteImage: () => {
+					finishPaste = component.beginPaste();
+					return Promise.resolve(true);
+				},
+			},
+		);
+
+		expect(component.acceptsImages).toBe(true);
+		// Empty Wayland bracketed paste while even on Option 0 focuses Other and reserves paste delivery
+		component.handleInput("\x1b[200~\x1b[201~");
+		const marker = component.attachImage(image, { width: 1280, height: 720 });
+		expect(marker).toBe("[Image #1, 1280x720]");
+		finishPaste?.(marker);
+		for (const ch of " see screenshot") component.handleInput(ch);
+
+		const plain = render(component);
+		expect(plain).toContain("1 image");
+		expect(plain.split("[Image #1, 1280x720]").length - 1).toBe(1);
+
+		component.handleInput(ENTER);
+		expect(onSubmit).toHaveBeenCalledTimes(1);
+		expect(onSubmit.mock.calls[0][0].results[0]).toMatchObject({
+			selectedOptions: [],
+			customInput: "[Image #1, 1280x720] see screenshot",
+			customInputImages: [image],
+		});
+	});
+
+	it("opens /skill: and @ autocomplete in Other, completes on Down + Tab/Enter without submitting, and Escape closes popup without cancelling", async () => {
+		const onSubmit = vi.fn();
+		const onCancel = vi.fn();
+		const flush = async () => {
+			await Promise.resolve();
+			await Promise.resolve();
+			await Promise.resolve();
+		};
+		const provider: AutocompleteProvider = {
+			async getSuggestions(lines, cursorLine, cursorCol) {
+				const before = (lines[cursorLine] ?? "").slice(0, cursorCol);
+				const atIdx = before.lastIndexOf("@");
+				if (atIdx >= 0) {
+					return {
+						items: [
+							{ value: "@src/first.ts", label: "first.ts" },
+							{ value: "@src/second.ts", label: "second.ts" },
+						],
+						prefix: before.slice(atIdx),
+					};
+				}
+				if (before.startsWith("/") && !before.includes(" ")) {
+					return {
+						items: [
+							{ value: "skill:alpha", label: "skill:alpha", description: "Alpha skill" },
+							{ value: "skill:beta", label: "skill:beta", description: "Beta skill" },
+						],
+						prefix: before,
+					};
+				}
+				return null;
+			},
+			applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+				const line = lines[cursorLine] ?? "";
+				const before = line.slice(0, cursorCol - prefix.length);
+				const after = line.slice(cursorCol);
+				const inserted = item.value.startsWith("@") ? `${item.value} ` : `/${item.value} `;
+				const next = [...lines];
+				next[cursorLine] = `${before}${inserted}${after}`;
+				return { lines: next, cursorLine, cursorCol: before.length + inserted.length };
+			},
+		};
+
+		const component = new AskDialogComponent(
+			[{ id: "q1", question: "Run skill?", options: [{ label: "Default" }] }],
+			{ onSubmit, onCancel, onPrompt: vi.fn() },
+			{ autoInlineOther: true, autocompleteProvider: provider },
+		);
+
+		component.handleInput(DOWN);
+		component.handleInput("/");
+		await flush();
+		for (const ch of "skill:") component.handleInput(ch);
+		await flush();
+		expect(render(component)).toContain("skill:alpha");
+
+		// Down selects second item ("skill:beta"), Enter applies completion WITHOUT submitting dialog!
+		component.handleInput(DOWN);
+		component.handleInput(ENTER);
+		expect(onSubmit).not.toHaveBeenCalled();
+		expect(render(component)).toContain("/skill:beta ");
+
+		// Trigger @ autocomplete, then press Escape/CANCEL to close popup WITHOUT cancelling AskDialog!
+		component.handleInput("@");
+		await flush();
+		expect(render(component)).toContain("first.ts");
+		component.handleInput("\x1b");
+		expect(onCancel).not.toHaveBeenCalled();
+		expect(render(component)).not.toContain("first.ts");
+
+		// Re-trigger @s, Down + Tab inserts @src/second.ts, then Enter submits dialog
+		component.handleInput("s");
+		await flush();
+		component.handleInput(DOWN);
+		component.handleInput(TAB);
+		expect(onSubmit).not.toHaveBeenCalled();
+		component.handleInput(ENTER);
+
+		expect(onSubmit).toHaveBeenCalledTimes(1);
+		expect(onSubmit.mock.calls[0][0].results[0].customInput).toBe("/skill:beta @src/second.ts ");
 	});
 });

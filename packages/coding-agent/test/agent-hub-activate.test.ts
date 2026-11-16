@@ -520,7 +520,7 @@ describe("Agent hub Enter activation", () => {
 	it("does not generically revive active or tombstoned Vibe children copied by a post-exit fork", async () => {
 		using tempDir = TempDir.createSync("@omp-agent-hub-vibe-fork-");
 		const manager = SessionManager.create(tempDir.path(), tempDir.path());
-		manager.appendModeChange("vibe");
+		manager.appendModeSetPatch({ base: { id: "vibe" } });
 		const parentSessionId = manager.getSessionId();
 		for (const id of ["ActiveVibe", "KilledVibe"]) {
 			manager.appendCustomEntry("vibe-session-lifecycle", {
@@ -543,7 +543,7 @@ describe("Agent hub Enter activation", () => {
 			parentSessionId,
 			reason: "mode-exit",
 		});
-		manager.appendModeChange("none");
+		manager.appendModeSetPatch({ base: { id: "none" } });
 		await manager.ensureOnDisk();
 		await manager.flush();
 		const sourceSessionFile = manager.getSessionFile();

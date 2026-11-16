@@ -2,10 +2,11 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { prompt, withFileLock } from "@oh-my-pi/pi-utils";
 
+import { createPolicyCompletion } from "../auto-thinking/completion";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
@@ -229,12 +230,17 @@ async function consolidateLocked(
 		if (cfgOffline.get(options.settings) && options.getSessionProvider?.() !== model.provider) {
 			return { ran: false, reason: "no_model" };
 		}
+		const complete = createPolicyCompletion({
+			registry: options.modelRegistry,
+			settings: options.settings,
+			role: "smol",
+		});
 		const response = await retryTransientCompletion(
 			() => {
 				if (cfgOffline.get(options.settings) && options.getSessionProvider?.() !== model.provider) {
 					throw new Error("Sharpshooter model provider differs from the active session provider");
 				}
-				return completeSimple(
+				return complete(
 					model,
 					{
 						systemPrompt: [system],

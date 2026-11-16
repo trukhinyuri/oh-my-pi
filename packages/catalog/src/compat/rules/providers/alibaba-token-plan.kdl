@@ -4,6 +4,9 @@ provider "alibaba-token-plan" {
 	default-model "qwen3.7-plus"
 	env "ALIBABA_TOKEN_PLAN_API_KEY" "BAILIAN_TOKEN_PLAN_API_KEY"
 	dynamic-models-authoritative #true
+	// Token Plan deployment limits are independent of the upstream vendor's
+	// direct API. Missing host limits must remain unknown.
+	skip-cross-provider-reference-fills #true
 	discovery label="QwenCloud Token Plan"
 
 	// QwenCloud Token Plan's documented Individual text-model allowlist, bundled

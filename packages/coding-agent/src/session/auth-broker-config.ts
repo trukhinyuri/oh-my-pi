@@ -19,6 +19,7 @@
  * policy is loaded from effective Settings by the SDK discovery wrapper.
  */
 
+import { Database } from "bun:sqlite";
 import * as path from "node:path";
 import {
 	type AuthAccountPolicyConfig,
@@ -40,7 +41,7 @@ import type { ModelRegistry } from "../config/model-registry";
 import { combine, effectsSettings, type ScopeLike } from "../config/registry";
 import { resolveConfigValue } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
-import type { AuthStorage } from "./auth-storage";
+import { AuthStorage, SqliteAuthCredentialStore } from "./auth-storage";
 
 import {
 	cfgAuthAccountPolicies,
@@ -51,6 +52,39 @@ import {
 import { cfgRetryUsageReservePct } from "./settings";
 
 export { type AuthBrokerClientConfig, getAuthBrokerTokenFilePath };
+
+/** Environment variables injected into a remote `omp` process by `ensureGatewayTunnel`. */
+export const REMOTE_GATEWAY_URL_ENV = "OMP_REMOTE_GATEWAY";
+export const REMOTE_GATEWAY_TOKEN_ENV = "OMP_REMOTE_GATEWAY_TOKEN";
+
+export interface RemoteGatewayEnvConfig {
+	/** Base URL of the tunnelled `omp auth-gateway` (e.g. `http://127.0.0.1:4000`). */
+	baseUrl: string;
+	/** Env-var reference (`"OMP_REMOTE_GATEWAY_TOKEN"`) resolved via `resolveConfigValue` at request time. */
+	apiKeyConfig: typeof REMOTE_GATEWAY_TOKEN_ENV;
+}
+
+/**
+ * Read the remote-gateway environment (`OMP_REMOTE_GATEWAY` +
+ * `OMP_REMOTE_GATEWAY_TOKEN`) when running inside an SSH-attached remote `omp`
+ * process (`omp remote <host>` or `omp worker`).
+ *
+ * Returns `null` unless both variables are non-empty. When active,
+ * `ModelRegistry` routes every bundled and configured provider through the
+ * tunnelled `auth-gateway` over `transport: "pi-native"` so the remote `omp`
+ * resolves every model through the gateway and stores no credentials locally.
+ */
+export function resolveRemoteGatewayEnv(
+	env: Readonly<Record<string, string | undefined>> = process.env,
+): RemoteGatewayEnvConfig | null {
+	const rawUrl = env[REMOTE_GATEWAY_URL_ENV]?.trim();
+	const token = env[REMOTE_GATEWAY_TOKEN_ENV]?.trim();
+	if (!rawUrl || !token) return null;
+	return {
+		baseUrl: rawUrl.replace(/\/+$/, ""),
+		apiKeyConfig: REMOTE_GATEWAY_TOKEN_ENV,
+	};
+}
 
 /** Where auth discovery reads effective settings from; see {@link loadEffectiveAuthAccountPolicyConfig}. */
 export interface EffectiveSettingsScope {
@@ -86,6 +120,9 @@ export async function resolveEffectiveSettings({
 export async function loadEffectiveAuthAccountPolicyConfig(
 	scope: EffectiveSettingsScope = {},
 ): Promise<AuthAccountPolicyConfig> {
+	if (resolveRemoteGatewayEnv()) {
+		return { accountPolicies: [], defaultReservePct: 0 };
+	}
 	const settings = await resolveEffectiveSettings(scope);
 	return loadAuthAccountPolicyConfig({
 		accountPolicies: cfgAuthAccountPolicies.get(settings),
@@ -114,6 +151,7 @@ let cachedConfigPromise: Promise<AuthBrokerClientConfig | null> | null = null;
  * retried. Concurrent callers share one in-flight resolution.
  */
 export function resolveAuthBrokerConfig(): Promise<AuthBrokerClientConfig | null> {
+	if (resolveRemoteGatewayEnv()) return Promise.resolve(null);
 	const key = `${process.env.OMP_AUTH_BROKER_URL ?? ""}\u0000${process.env.OMP_AUTH_BROKER_TOKEN ?? ""}\u0000${getAgentDir()}`;
 	if (cachedConfigPromise && cachedConfigKey === key) return cachedConfigPromise;
 	const promise = resolveAuthBrokerConfigShared({
@@ -180,6 +218,10 @@ export function createAuthStorageSettingsSync(
 	authStorage: AuthStorage,
 	modelRegistry?: Pick<ModelRegistry, "refreshProvider">,
 ): AuthStorageSettingsSync {
+	// A remote `omp` resolves every credential through the tunnelled gateway; local auth settings do not apply.
+	if (resolveRemoteGatewayEnv()) {
+		return { settled: () => Promise.resolve(), stop: () => {} };
+	}
 	const settings = "settings" in scope ? scope.settings : scope;
 	const agentDir = settings.getAgentDir();
 	const resolveOptions = { agentDir, configValueResolver: resolveConfigValue };
@@ -253,10 +295,22 @@ export function createAuthStorageSettingsSync(
  *
  * Default `agentDir` is the current configured agent directory.
  */
-export function discoverAuthStorage(
+export async function discoverAuthStorage(
 	agentDir: string = getAgentDir(),
 	options?: Omit<DiscoverAuthStorageOptions, "agentDir" | "configValueResolver">,
 ): Promise<AuthStorage> {
+	const remoteGateway = resolveRemoteGatewayEnv();
+	if (remoteGateway) {
+		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		const storage = new AuthStorage(store, {
+			...options?.authStorageOptions,
+			configValueResolver: resolveConfigValue,
+			sourceLabel: options?.sourceLabel ?? `remote-gateway ${remoteGateway.baseUrl}`,
+			accountPolicies: options?.accountPolicies,
+		});
+		await storage.credentials.reload();
+		return storage;
+	}
 	return discoverAuthStorageShared({
 		...options,
 		agentDir,

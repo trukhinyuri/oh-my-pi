@@ -38,6 +38,7 @@ import { type CacheInvalidation, CacheInvalidationMarkerComponent } from "./cach
 import { formatErrorBlock } from "../chrome/error-block";
 import { type ServedModelMismatch, ServedModelMarkerComponent } from "./served-model-marker";
 import { isReactionTarget, type ReactionSplit, type ReactionTarget, splitReaction } from "./reaction";
+import { isPartialScopeDirectiveLine, stripPartialScopeDirectives } from "./partial-scope";
 import { isRowPrefix, type TranscriptStableRow, trimBlankEdges } from "../chrome/transcript-container";
 import { formatTurnUsage, type TurnUsageSummary } from "../overlays/usage-row";
 import { FigureMarkdown } from "./figure-markdown";
@@ -144,14 +145,19 @@ function isSnapshotExtension(previous: readonly StablePart[], current: readonly 
 	return true;
 }
 
-function resolveThinkingDisplay(block: ThinkingContentBlock, proseOnly: boolean): { text: string; visible: boolean } {
+function resolveThinkingDisplay(
+	block: ThinkingContentBlock,
+	proseOnly: boolean,
+	streaming = false,
+): { text: string; visible: boolean } {
 	const rawThinking = (block as DisplayThinkingContentBlock).rawThinking;
 	// When rawThinking is set, `block.thinking` is already the formatted display
 	// text that buildDisplayMessage produced (then revealed/sliced by the
 	// streaming controller) — re-running the formatter would double-process it,
 	// and the growing revealed slice would never hit the per-tick memo. Only
 	// format raw (non-display) thinking blocks.
-	const formatted = rawThinking !== undefined ? block.thinking : formatThinkingForDisplay(block.thinking, proseOnly);
+	const formatted =
+		rawThinking !== undefined ? block.thinking : formatThinkingForDisplay(block.thinking, proseOnly, streaming);
 	return {
 		text: formatted.trim(),
 		visible: hasDisplayableThinking(rawThinking ?? block.thinking, formatted),
@@ -509,7 +515,10 @@ export class AssistantMessageComponent extends Container {
 			if (block instanceof AssistantMessageComponent) break;
 		}
 		if (this.#reaction !== undefined) this.#reactionTarget?.setReaction(this.#reaction);
-		if (this.#lastMessage && this.#openingText(this.#lastMessage)?.split.emoji !== undefined) {
+		if (
+			this.#lastMessage &&
+			this.#openingText(presentNarrationAsAnswer(this.#lastMessage))?.split.emoji !== undefined
+		) {
 			this.updateContent(this.#lastMessage, { transient: this.#lastUpdateTransient });
 		}
 	}
@@ -527,26 +536,72 @@ export class AssistantMessageComponent extends Container {
 	 * forwarded to the target once resolved, withheld entirely while a streaming
 	 * prefix could still become one, and left verbatim when there is no target.
 	 */
+	#stripPartialScope(message: AssistantMessage, transient: boolean): AssistantMessage {
+		const streaming = transient && !this.#transcriptBlockFinalized;
+		let lastActiveIndex = -1;
+		if (streaming) {
+			for (let i = message.content.length - 1; i >= 0; i--) {
+				const item = message.content[i];
+				if (
+					(item?.type === "text" && item.text.length > 0) ||
+					(item?.type === "thinking" && item.thinking.length > 0)
+				) {
+					lastActiveIndex = i;
+					break;
+				}
+			}
+		}
+		let nextContent: AssistantMessage["content"] | undefined;
+		for (let i = 0; i < message.content.length; i++) {
+			const block = message.content[i]!;
+			if (block.type === "text" && block.text.length > 0) {
+				const stripped = stripPartialScopeDirectives(block.text, {
+					streaming: streaming && i === lastActiveIndex,
+				});
+				if (stripped !== block.text) {
+					nextContent ??= message.content.slice();
+					nextContent[i] = { ...block, text: stripped };
+				}
+			} else if (
+				block.type === "thinking" &&
+				block.thinking.length > 0 &&
+				(block as DisplayThinkingContentBlock).rawThinking === undefined
+			) {
+				const stripped = stripPartialScopeDirectives(block.thinking, {
+					streaming: streaming && i === lastActiveIndex,
+				});
+				if (stripped !== block.thinking) {
+					nextContent ??= message.content.slice();
+					nextContent[i] = { ...block, thinking: stripped };
+				}
+			}
+		}
+		return nextContent ? { ...message, content: nextContent } : message;
+	}
+
 	#displayMessage(message: AssistantMessage, transient: boolean): AssistantMessage {
 		const opening = this.#openingText(message);
-		if (!opening) return message;
-		const { index, block, split } = opening;
-		let text: string;
-		if (split.emoji !== undefined) {
-			if (this.#reaction !== split.emoji) {
-				this.#reaction = split.emoji;
-				this.#reactionTarget?.setReaction(split.emoji);
+		if (opening) {
+			const { index, block, split } = opening;
+			let text: string | undefined;
+			if (split.emoji !== undefined) {
+				if (this.#reaction !== split.emoji) {
+					this.#reaction = split.emoji;
+					this.#reactionTarget?.setReaction(split.emoji);
+				}
+				if (this.#reactionTarget) {
+					text = split.body;
+				}
+			} else if (split.pending && transient) {
+				text = "";
 			}
-			if (!this.#reactionTarget) return message;
-			text = split.body;
-		} else if (split.pending && transient) {
-			text = "";
-		} else {
-			return message;
+			if (text !== undefined) {
+				const content = message.content.slice();
+				content[index] = { ...block, text };
+				message = { ...message, content };
+			}
 		}
-		const content = message.content.slice();
-		content[index] = { ...block, text };
-		return { ...message, content };
+		return this.#stripPartialScope(message, transient);
 	}
 
 	/**
@@ -1388,7 +1443,14 @@ export class AssistantMessageComponent extends Container {
 					const raw = md.getLastRenderStableText();
 					const frozen = raw.trim();
 					let past = streamingMarkdownSource(item.lastText).slice(raw.length);
-					if (item.blockType === "thinking") past = past.replace(UNSETTLED_THINKING_TAIL, "");
+					if (item.blockType === "thinking") {
+						past = past.replace(UNSETTLED_THINKING_TAIL, "");
+						const lastNl = past.lastIndexOf("\n");
+						const tailLine = lastNl === -1 ? past : past.slice(lastNl + 1);
+						if (isPartialScopeDirectiveLine(tailLine, true)) {
+							past = lastNl === -1 ? "" : past.slice(0, lastNl);
+						}
+					}
 					if (frozen.length > 0 && /\S/.test(past)) {
 						parts.push({ kind: item.blockType, text: frozen, contentIndex: item.contentIndex });
 						openTable = md.lastRenderStableTextEndsInOpenTable();

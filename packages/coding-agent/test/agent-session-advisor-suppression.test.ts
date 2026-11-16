@@ -28,7 +28,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { fixedAdvisorTools } from "./helpers/agent-session-setup";
@@ -95,9 +95,14 @@ describe("AgentSession advisor auto-resume suppression", () => {
 	 * First turn parks open (a 60s mock delay that abort cancels) so a steer/park
 	 * + interrupt can be sequenced while the agent is genuinely streaming. The
 	 * `streamStarted` promise resolves from the mock handler, before the delay, so
-	 * tests await the real stream-begin signal rather than a timer.
+	 * tests await the real stream-begin signal rather than a timer. With
+	 * `advisorMock`, the advisor role uses the same model and its reviews stream
+	 * from that mock once the test enables the advisor.
 	 */
-	async function createParkedSession(tailResponses: MockResponse[] = []): Promise<ParkedHarness> {
+	async function createParkedSession(
+		tailResponses: MockResponse[] = [],
+		advisorMock?: MockModel,
+	): Promise<ParkedHarness> {
 		const started = Promise.withResolvers<void>();
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const mock = createMockModel({
@@ -116,11 +121,18 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		});
 		const sessionManager = SessionManager.inMemory();
 		const settings = Settings.isolated({ "compaction.enabled": false });
+		if (advisorMock) settings.setModelRole("advisor", `${model.provider}/${model.id}`);
 		const authStorage = await AuthStorage.create(":memory:");
 		authStorages.push(authStorage);
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
-		session = new AgentSession({ agent, sessionManager, settings, modelRegistry });
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings,
+			modelRegistry,
+			...(advisorMock ? { advisorTools: fixedAdvisorTools(), advisorStreamFn: advisorMock.stream } : {}),
+		});
 		return { session, sessionManager, mock, streamStarted: started.promise };
 	}
 
@@ -359,6 +371,55 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(advisorCards).toHaveLength(1);
 		expect(persisted.at(-1)).toContain("Fixture verdict confirmed");
 		expect(advisorMock.calls.length).toBeGreaterThanOrEqual(1);
+		expect(mock.calls.length).toBe(1);
+	});
+
+	function skillPrompt(attribution: "user" | "agent") {
+		return {
+			customType: SKILL_PROMPT_MESSAGE_TYPE,
+			content: '[IMPORTANT: User invoked the "fixture" skill; follow its instructions.]\n\nAnswer in one line.',
+			display: true,
+			details: { name: "fixture", path: "/skills/fixture/SKILL.md", args: "", lineCount: 1 },
+			attribution,
+		};
+	}
+
+	it("lets a late advisor concern continue the run after the user resumed with a /skill: prompt", async () => {
+		const { session, mock, advisorMock } = await createCompletedAdvisorSession({ severity: "concern" });
+
+		// An earlier Esc suppressed advisor auto-resume until the user drives a new turn.
+		session.suppressAutoResumeUntilPrompt();
+		// The user's next turn is a `/skill:` command, not a typed message.
+		await session.promptCustomMessage(skillPrompt("user"));
+		await session.waitForIdle();
+		expect(mock.calls.length).toBe(1);
+
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const advisor = session.getAdvisorAgent();
+		if (!advisor) throw new Error("Expected advisor agent to be live");
+		await advisor.prompt("inspect the completed turn");
+		await session.waitForIdle();
+
+		expect(advisorMock.calls.length).toBeGreaterThanOrEqual(1);
+		// The concern meets advisor.continueSeverity, so the primary acts on it.
+		expect(mock.calls.length).toBe(2);
+	});
+
+	it("keeps advisor auto-resume suppressed after an agent-attributed custom prompt", async () => {
+		const { session, mock } = await createCompletedAdvisorSession({ severity: "concern" });
+
+		session.suppressAutoResumeUntilPrompt();
+		await session.promptCustomMessage(skillPrompt("agent"));
+		await session.waitForIdle();
+		expect(mock.calls.length).toBe(1);
+
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		const advisor = session.getAdvisorAgent();
+		if (!advisor) throw new Error("Expected advisor agent to be live");
+		await advisor.prompt("inspect the completed turn");
+		await session.waitForIdle();
+
+		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
 		expect(mock.calls.length).toBe(1);
 	});
 
@@ -635,6 +696,59 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(session.agent.peekSteeringQueue()).toEqual([]);
 		expect(mock.calls.length).toBe(2);
 		expect(userMessageText(session.agent.state.messages)).toContain("also rename the helper");
+	});
+
+	it("lets a blocker continue a run resumed by a flushed queued user steer", async () => {
+		// Enter on an empty editor with a steer queued interrupts with the user-interrupt label
+		// only so the post-abort drain delivers that steer. The run it resumes is the user's, so
+		// a blocker against its answer must continue the run like after any other resume, not
+		// stay a passive card behind the interrupt's suppression.
+		let blockerRaised = false;
+		const advisorMock = createMockModel({
+			// Silent until the resumed answer is in the review; then one blocker against it.
+			handler: context => {
+				if (blockerRaised || !JSON.stringify(context.messages).includes("resumed and done")) {
+					return { content: [], stopReason: "stop" };
+				}
+				blockerRaised = true;
+				return {
+					content: [
+						{
+							type: "toolCall",
+							name: "advise",
+							arguments: { note: "the rename missed the tests", severity: "blocker" },
+						},
+					],
+				};
+			},
+		});
+		const { session, mock, streamStarted } = await createParkedSession(
+			[
+				{ content: ["resumed and done"], stopReason: "stop" },
+				{ content: ["fixed the rename"], stopReason: "stop" },
+			],
+			advisorMock,
+		);
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+
+		const running = session.prompt("do the thing");
+		await streamStarted;
+		await session.prompt("also rename the helper", { streamingBehavior: "steer" });
+
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+		await session.waitForIdle();
+		await running.catch(() => {});
+		expect(await session.waitForAdvisorCatchup(1000)).toBe(true);
+		await session.waitForIdle();
+
+		// Aborted turn, the turn resumed on the steer, then the continuation the blocker drove:
+		// the blocker is answered instead of staying behind as the trailing card.
+		expect(blockerRaised).toBe(true);
+		expect(mock.calls).toHaveLength(3);
+		expect(session.agent.state.messages.slice(-2)).toMatchObject([
+			{ role: "custom", customType: ADVISOR_TYPE, content: expect.stringContaining("the rename missed the tests") },
+			{ role: "assistant", content: [{ type: "text", text: "fixed the rename" }] },
+		]);
 	});
 
 	it("leaves a queued user follow-up queued behind a preserved advisor card", async () => {

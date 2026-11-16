@@ -15,7 +15,6 @@ import {
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
 import { currentLoopPhase, TempDir } from "@oh-my-pi/pi-utils";
 
-// State construction uses the same preloaded, synchronous facade as memory-tools.test.ts.
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
 
 const SESSION_ID = "loop-phase-session";
@@ -216,22 +215,22 @@ it("labels every SQLite statement across scoped session memory flows", async () 
 		await state.forceRetainCurrentSession();
 		expect(state.lastRetainedTurn).toBe(3);
 
-		const updateId = state.rememberScoped("espresso launch checklist lives in the ops wiki", {
+		const updateId = await state.rememberScoped("espresso launch checklist lives in the ops wiki", {
 			source: "test",
 			scope: "bank",
 			extract: false,
 		});
-		const invalidateId = state.rememberScoped("espresso launch checklist has an obsolete rotation", {
+		const invalidateId = await state.rememberScoped("espresso launch checklist has an obsolete rotation", {
 			source: "test",
 			scope: "bank",
 			extract: false,
 		});
-		const forgetId = state.rememberScoped("espresso launch checklist has a temporary note", {
+		const forgetId = await state.rememberScoped("espresso launch checklist has a temporary note", {
 			source: "test",
 			scope: "bank",
 			extract: false,
 		});
-		state.rememberScoped(
+		await state.rememberScoped(
 			"The user prefers espresso while preparing the launch checklist",
 			{ source: "test", scope: "global", extract: false },
 			state.getGlobalRetainTarget(),
@@ -252,12 +251,12 @@ it("labels every SQLite statement across scoped session memory flows", async () 
 		expect(state.formatContextScoped(recalled, "json")).toContain("espresso");
 		expect(state.getScopedMemory(updateId)?.row.content).toContain("ops wiki");
 		expect(
-			state.editScopedMemory("update", updateId, { content: "espresso launch checklist moved to the wiki" }),
+			await state.editScopedMemory("update", updateId, { content: "espresso launch checklist moved to the wiki" }),
 		).toMatchObject({
 			status: "updated",
 		});
-		expect(state.editScopedMemory("invalidate", invalidateId)).toMatchObject({ status: "invalidated" });
-		expect(state.editScopedMemory("forget", forgetId)).toMatchObject({ status: "deleted" });
+		expect(await state.editScopedMemory("invalidate", invalidateId)).toMatchObject({ status: "invalidated" });
+		expect(await state.editScopedMemory("forget", forgetId)).toMatchObject({ status: "deleted" });
 
 		const beforeDiagnostics = monitoredExecutions;
 		const diagnostics = await mnemopiBackend.diagnose?.(root!.path(), activeCwd, state.session);

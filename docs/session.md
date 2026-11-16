@@ -446,9 +446,16 @@ as a single block.
 	"parentId": "d2e3f4a5",
 	"timestamp": "2026-02-16T10:30:00.000Z",
 	"mode": "plan",
-	"data": { "planFilePath": "local://PLAN.md" }
+	"data": { "planFilePath": "local://PLAN.md" },
+	"modes": {
+		"base": { "id": "plan", "paused": false, "planFilePath": "local://PLAN.md" },
+		"overlays": { "multitask": {}, "psi": {} },
+		"baselineTools": ["read", "bash"]
+	}
 }
 ```
+
+`modes` is the full mode set at that point: one base mode (`none`, `plan`, `vibe`) plus independent overlays (`multitask`, `psi`, `goal`). An overlay slot may carry `suspendedBy: "vibe"`; `goal` holds `{ paused, goal }`; `baselineTools` is the tool set with no mode applied. Each writer patches only its own slot on top of the set at the current leaf, so one mode never erases another. `mode` and `data` are the legacy single-mode projection (priority plan, vibe, goal, multitask, psi) for older readers. Entries without `modes` are legacy snapshots: the reader maps their single `mode` to a set, and the next entry patches on top of it.
 
 ## Versioning and Migration
 
@@ -519,11 +526,11 @@ Algorithm:
    - otherwise fallback to last entry.
 2. Walk `parentId` to root, stopping on a repeated id to bound corrupt cycles, then reverse to root->leaf.
 3. Derive runtime state across the path:
-   - resolved and configured thinking selectors from latest `thinking_level_change`
+   - resolved and configured thinking selectors from latest `thinking_level_change`, and `hasThinkingEntry`; when that entry is the one a retry-fallback hop wrote (right after a `model_change` with `resolvedModelIsFallback`), the selection in effect before the first hop is restored instead, including "no entry", so resume reapplies the configured default
    - service tier from latest `service_tier_change`
    - model map from `model_change` entries (`role ?? "default"`); assistant-message inference is legacy fallback only until an explicit default is seen
    - deduplicated `injectedTtsrRules`
-   - mode/modeData from latest `mode_change` (default mode `"none"`)
+   - mode set (`modes`: base mode, overlays, baseline tools) from latest `mode_change` (default: base `none`, no overlays)
 4. Choose the emission boundary:
    - a later `reset_boundary` hides everything through that boundary from model context and collapsed live transcript
    - otherwise the latest compaction emits its summary plus kept/post-compaction messages (provider-native replacement history may supply the kept model context)

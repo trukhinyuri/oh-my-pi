@@ -5,7 +5,9 @@
  *
  * Callers own ONE `readline.Interface` for the whole command and pass it to
  * every step: readline buffers whole input chunks, so a second interface on
- * piped stdin never sees lines the first one already consumed.
+ * piped stdin never sees lines the first one already consumed. The login
+ * commands create it with {@link createLoginReadline}, which also keeps piped
+ * lines that arrive before a prompt is asked.
  */
 import * as readline from "node:readline";
 import {
@@ -17,23 +19,68 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { openPath } from "../utils/open";
 
+interface LoginInput {
+	input: NodeJS.ReadableStream;
+	output: NodeJS.WritableStream;
+	/** Piped lines that arrived while no prompt was waiting, oldest first. */
+	earlyLines: string[];
+}
+
+const loginInputs = new WeakMap<readline.Interface, LoginInput>();
+
+/**
+ * Create the one readline interface a login command shares across its prompts.
+ *
+ * readline hands each line to the pending `question`, or emits it as `line`
+ * when no prompt is waiting. Piped stdin is usually read in full while the
+ * command is still loading providers or opening the credential store, so those
+ * lines are kept here and {@link promptLine} answers from them first. Terminal
+ * input is not kept: a key pressed before a prompt never answers it.
+ */
+export function createLoginReadline(
+	input: NodeJS.ReadableStream = process.stdin,
+	output: NodeJS.WritableStream = process.stdout,
+): readline.Interface {
+	const rl = readline.createInterface({ input, output });
+	const state: LoginInput = { input, output, earlyLines: [] };
+	if (!(input as NodeJS.ReadStream).isTTY) {
+		rl.on("line", line => {
+			state.earlyLines.push(line);
+		});
+	}
+	loginInputs.set(rl, state);
+	return rl;
+}
+
 /**
  * Interactive `readline` prompt that cleanly tears down on Ctrl-C / Escape so
  * cancelling a half-finished login flow doesn't leave the terminal in raw mode.
+ *
+ * On an interface from {@link createLoginReadline}, a piped line that arrived
+ * before the prompt answers it at once, and a last piped line without a
+ * newline answers it when stdin closes.
  *
  * Rejects with "Login cancelled" on Ctrl-C / Escape or when stdin closes
  * before an answer, or with the signal's reason when `signal` aborts.
  */
 export function promptLine(rl: readline.Interface, question: string, signal?: AbortSignal): Promise<string> {
+	const state = loginInputs.get(rl);
+	if (state && !signal?.aborted) {
+		const early = state.earlyLines.shift();
+		if (early !== undefined) {
+			state.output.write(question);
+			return Promise.resolve(early);
+		}
+	}
 	const { promise, resolve, reject } = Promise.withResolvers<string>();
-	const input = process.stdin as NodeJS.ReadStream;
+	const input = (state?.input ?? process.stdin) as NodeJS.ReadStream;
 	const supportsRawMode = input.isTTY && typeof input.setRawMode === "function";
 	const wasRaw = supportsRawMode ? input.isRaw : false;
 	let settled = false;
 
 	const cleanup = () => {
 		rl.off("SIGINT", onSigint);
-		rl.off("close", cancel);
+		rl.off("close", onClose);
 		signal?.removeEventListener("abort", onAbort);
 		if (supportsRawMode) {
 			input.off("keypress", onKeypress);
@@ -50,6 +97,14 @@ export function promptLine(rl: readline.Interface, question: string, signal?: Ab
 
 	const cancel = () => {
 		finish(() => reject(new Error("Login cancelled")));
+	};
+
+	// At EOF readline emits a last line that has no newline as `line` instead of
+	// answering the waiting question, then closes. Answer with that kept line.
+	const onClose = () => {
+		const last = state?.earlyLines.shift();
+		if (last === undefined) cancel();
+		else finish(() => resolve(last));
 	};
 
 	const onSigint = () => {
@@ -74,7 +129,7 @@ export function promptLine(rl: readline.Interface, question: string, signal?: Ab
 	}
 
 	rl.once("SIGINT", onSigint);
-	rl.once("close", cancel);
+	rl.once("close", onClose);
 	try {
 		if (signal?.aborted) {
 			onAbort();

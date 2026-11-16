@@ -62,7 +62,13 @@ async function runServe(args: BrowserRelayCommandArgs): Promise<void> {
 		: undefined;
 	let relay: RelayServer;
 	try {
-		relay = startRelayServer({ port: args.port, token: args.token, group: args.group !== false, log });
+		relay = startRelayServer({
+			port: args.port,
+			token: args.token,
+			group: args.group !== false,
+			log,
+			allowUpdateExit: true,
+		});
 	} catch (err) {
 		// The port is machine-global while relays can be started by any project's
 		// broker (or by hand): losing the bind to a live relay is success.
@@ -90,6 +96,14 @@ async function runServe(args: BrowserRelayCommandArgs): Promise<void> {
 
 	let announced = false;
 	const readiness = setInterval(() => {
+		// The installed systemd unit uses Restart=always. A queued request never interrupts a busy profile.
+		// Admission is fenced inside takeIdleUpdate; do not await between that decision and stop/exit.
+		if (relay.takeIdleUpdate()) {
+			console.log("Relay update admitted after all clients and cleanup drained; exiting for process-owner restart.");
+			clearInterval(readiness);
+			relay.stop();
+			process.exit(75);
+		}
 		if (relay.bridge.ready && !announced) {
 			announced = true;
 			console.log("Extension connected. The omp browser prelude can now drive your tabs.");

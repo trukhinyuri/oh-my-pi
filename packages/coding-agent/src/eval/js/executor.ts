@@ -1,4 +1,5 @@
 import { DEFAULT_MAX_BYTES, type OutputArtifactError, OutputSink } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type { ToolSession } from "../../tools";
 import {
 	resolveOutputMaxColumns,
@@ -9,7 +10,7 @@ import { isEvalTimeoutControlEvent, withBridgeTimeoutPause } from "../bridge-tim
 import { DisplayOutputCollector } from "../executor-base";
 import type { EvalDisplayOutput } from "../types";
 import { executeInVmContext } from "./context-manager";
-import { formatCellError } from "./error-text";
+import { type CellErrorSource, formatCellError } from "./error-text";
 import { installJsPackages } from "./package-installer";
 import type { JsPackageEnvironmentMode } from "./package-installer";
 import type { JsStatusEvent } from "./shared/types";
@@ -99,6 +100,34 @@ function formatPackageInstallTimeoutAnnotation(installDeadlineReached: boolean):
 		`JavaScript package installation ${timing}. ` +
 		"Any existing retained JS worker was not restarted; earlier variables, if any, remain available."
 	);
+}
+
+/** Browser globals a cell reaches for when it forgets it runs in Bun, not in the page. */
+const PAGE_GLOBAL_RE = /^(document|window|location|localStorage|sessionStorage|navigator) is not defined$/;
+
+/** The one-line hint for a `ReferenceError` on a page global, or undefined for every other error. */
+export function pageGlobalHint(error: Error): string | undefined {
+	if (error.name !== "ReferenceError") return undefined;
+	const name = PAGE_GLOBAL_RE.exec(error.message)?.[1];
+	return name
+		? `hint: this cell runs in Bun, not in the page; read \`${name}\` inside the page with \`await tab.evaluate(() => ${name}…)\``
+		: undefined;
+}
+
+/**
+ * Text the model gets for a failed cell. A ToolError's message says what failed, so only the
+ * message is shown. Any other error keeps the stack `formatCellError` leaves when `source` names
+ * the cell (the cell's and the user's own frames, omp's own frames counted), or its whole stack. A
+ * `ReferenceError` on a page global (`document is not defined`) carries the hint to evaluate inside
+ * the page.
+ */
+export function formatJsCellError(error: Error, source?: CellErrorSource): string {
+	const header = Error.prototype.toString.call(error);
+	if (error instanceof ToolError || error.name === "ToolError") return header;
+	const stack = error.stack || error.message || header;
+	const body = source ? formatCellError(stack, { ...source, header }) : stack;
+	const hint = pageGlobalHint(error);
+	return hint ? `${body}\n${hint}` : body;
 }
 
 export async function executeJs(code: string, options: JsExecutorOptions): Promise<JsResult> {
@@ -234,14 +263,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				displayOutputs,
 			};
 		}
-		const message =
-			error instanceof Error
-				? formatCellError(error.stack ?? error.message, {
-						filename,
-						cwd,
-						header: Error.prototype.toString.call(error),
-					})
-				: String(error);
+		const message = error instanceof Error ? formatJsCellError(error, { filename, cwd }) : String(error);
 		outputSink.push(message);
 		const summary = await outputSink.dump();
 		return {

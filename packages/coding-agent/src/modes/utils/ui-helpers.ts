@@ -14,6 +14,7 @@ import { InternalUrlRouter } from "../../internal-urls";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type CollabPromptDetails } from "../../collab/protocol";
 import { settings } from "../../config/settings";
 import { continuesConversation } from "./conversation-position";
+import { AdvisorReviewStatus } from "./advisor-review-status";
 import { createAdvisorMessageCard } from "@oh-my-pi/pi-tui/chat/advisor-message";
 import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
 import { readMediaPath } from "@oh-my-pi/pi-tui/native/blobs";
@@ -89,20 +90,29 @@ import type { SessionContext, StrippedToolCallsMarker } from "../../session/sess
 import { listSessionRecaps } from "../../session/session-index";
 import { executeBuiltinSlashCommand, lookupBuiltinSlashCommand } from "../../slash-commands/builtin-registry";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
-import { buildSkillCommandPrompt, invokeSkillCommandFromText, isKnownSkillCommand } from "../skill-command";
+import {
+	buildSkillCommandPrompt,
+	invokeSkillCommandFromText,
+	isKnownSkillCommand,
+	skillInvocationWarning,
+} from "../skill-command";
 import {
 	createAssistantMessageComponent,
 	getAssistantMessageLinkTargets,
 	refreshAssistantMessageLinkTargets,
 } from "@oh-my-pi/pi-tui/prompt/interactive-context-helpers";
 import {
+	advanceCoverageContinuation,
 	assistantHasVisibleContent,
+	assistantHasVisibleProse,
 	assistantUsageIsBilled,
 	buildAsyncResultComponent,
 	buildFileMentionBlock,
 	buildIrcMessageCard,
 	buildParentIrcMessageCard,
 	buildLaunchCompletionBlock,
+	createCoverageContinuationState,
+	isSilentPartialScopeTurn,
 	normalizeToolArgs,
 	resolveAssistantErrorPresentation,
 	splitAssistantMessageToolTimeline,
@@ -462,6 +472,7 @@ export class UiHelpers {
 				break;
 			}
 			case "assistant": {
+				if (isSilentPartialScopeTurn(message)) break;
 				const cached = options?.reuseSettledComponent
 					? this.ctx.transcriptMessageComponents.get(message)
 					: undefined;
@@ -559,6 +570,18 @@ export class UiHelpers {
 		let pendingReadUsageCallIds: string[] | undefined;
 		let pendingUsageTurnElapsed: number | undefined;
 		let turnStartedAt: number | undefined;
+		let pendingAdvisorReview: AssistantMessage | undefined;
+		const flushAdvisorReview = () => {
+			if (!pendingAdvisorReview) return;
+			const event = this.ctx.advisorReviewStates.get(pendingAdvisorReview);
+			if (event) {
+				this.ctx.chatContainer.addChild(new AdvisorReviewStatus(pendingAdvisorReview, event));
+				if (event.phase === "start") this.ctx.eventController?.inheritAdvisorReviewMessage(pendingAdvisorReview);
+				readGroup?.seal();
+				readGroup = null;
+			}
+			pendingAdvisorReview = undefined;
+		};
 		const flushPendingUsage = () => {
 			if (!pendingUsage) return;
 			const usageAttached =
@@ -635,6 +658,10 @@ export class UiHelpers {
 		// (not finalized) so replayed and live frames still route to the card;
 		// the ids are handed back to the controller after the loop (#10447).
 		const backgroundCallIds = new Set<string>();
+		const coverageContinuation = createCoverageContinuationState();
+		let lastVisibleAssistantComponent: AssistantMessageComponent | undefined;
+		let anchorAssistantComponent: AssistantMessageComponent | undefined;
+		let anchorAdvisorReview: AssistantMessage | undefined;
 		const messages = sessionContext.messages;
 		const count = messages.length;
 		for (let i = 0; i < count; i++) {
@@ -647,9 +674,21 @@ export class UiHelpers {
 			// the next iteration is reached no matter how the prior message exited.
 			if (i > 0) yield;
 			const message = messages[i]!;
-			if (message.role !== "toolResult") flushPendingUsage();
+			if (message.role !== "toolResult") {
+				flushPendingUsage();
+				flushAdvisorReview();
+			}
 			// Assistant messages need special handling for tool calls
 			if (message.role === "assistant") {
+				const { suppressDisplay } = advanceCoverageContinuation(coverageContinuation, message);
+				if (suppressDisplay) {
+					if (message.usage.cacheRead + message.usage.cacheWrite + message.usage.input > 0) {
+						this.ctx.lastAssistantUsage = message.usage;
+					}
+					this.ctx.servedModelTracker.check(message);
+					continue;
+				}
+				pendingAdvisorReview = message;
 				const timeline = splitAssistantMessageToolTimeline(message);
 				this.ctx.addMessageToChat(message, { reuseSettledComponent: options.reuseSettledComponents });
 				const lastChild = this.ctx.chatContainer.children[this.ctx.chatContainer.children.length - 1];
@@ -676,6 +715,7 @@ export class UiHelpers {
 				const errorPresentation = resolveAssistantErrorPresentation(message, this.ctx.viewSession.retryAttempt);
 				const hasErrorStop = errorPresentation.kind === "full";
 				const errorMessage = hasErrorStop ? errorPresentation.text : null;
+				let lastSegmentComponent = assistantComponent;
 				const appendAssistantSegment = (toolCallId: string) => {
 					const segment = timeline.afterToolCalls.get(toolCallId);
 					if (!segment || !assistantHasVisibleContent(segment)) return;
@@ -686,6 +726,7 @@ export class UiHelpers {
 						timeline.contentOffsets.get(toolCallId),
 					);
 					this.ctx.chatContainer.addChild(component);
+					lastSegmentComponent = component;
 				};
 
 				// Render tool call components
@@ -793,6 +834,14 @@ export class UiHelpers {
 					this.ctx.chatContainer.addChild(
 						new StrippedToolCallsPlaceholder(strippedToolCalls, !this.ctx.hideToolActivity),
 					);
+				}
+				if (
+					message.stopReason === "stop" &&
+					!message.errorMessage &&
+					assistantHasVisibleProse(message) &&
+					lastSegmentComponent
+				) {
+					lastVisibleAssistantComponent = lastSegmentComponent;
 				}
 				pendingUsage =
 					cfgDisplayShowTokenUsage.get(this.ctx.settings) && assistantUsageIsBilled(message.usage)
@@ -920,15 +969,22 @@ export class UiHelpers {
 				if (message.role === "user") resolveTodoSnapshot();
 				// Only genuinely user-attributed prompts anchor the delta; a mid-run
 				// agent-attributed `user` message (advisor tool-loop redirect) must not.
-				if (message.role === "user" && message.attribution !== "agent") turnStartedAt = message.timestamp;
-				// A synthetic developer message initiates a fresh run (auto-continue,
-				// /goal, approved plan): replay must not inherit the preceding user
-				// prompt's timestamp, mirroring the live agent_start clear. Same-turn
-				// continuation reminders (todo, plan) are persisted developer messages
-				// WITHOUT the synthetic marker, so their anchor survives the rebuild.
+				advanceCoverageContinuation(coverageContinuation, message);
+				if (coverageContinuation.anchorMessage) {
+					anchorAssistantComponent = lastVisibleAssistantComponent;
+					anchorAdvisorReview = coverageContinuation.anchorMessage;
+				} else if (!coverageContinuation.lastVisibleStop) {
+					lastVisibleAssistantComponent = undefined;
+					anchorAssistantComponent = undefined;
+					anchorAdvisorReview = undefined;
+				} else {
+					anchorAssistantComponent = undefined;
+					anchorAdvisorReview = undefined;
+				}
+				if (message.role === "user" && message.attribution !== "agent") {
+					turnStartedAt = message.timestamp;
+				}
 				if (message.role === "developer" && message.synthetic) {
-					// A deliberate operator action (`.`, `c` continue shortcut) is the
-					// turn's own prompt: anchor the delta to it instead of clearing.
 					if (message.userInitiated) turnStartedAt = message.timestamp;
 					else turnStartedAt = undefined;
 				}
@@ -940,6 +996,7 @@ export class UiHelpers {
 			}
 		}
 		flushPendingUsage();
+		flushAdvisorReview();
 
 		// The trailing read run has no following break to close it; seal so the
 		// rebuilt group can retire as history even with a never-persisted result.
@@ -964,6 +1021,12 @@ export class UiHelpers {
 		// usage row without the elapsed figure. Mirrors inheritDisplaceableTodo.
 		if (this.ctx.viewSession.isStreaming) {
 			this.ctx.eventController?.inheritTurnStart(turnStartedAt);
+			this.ctx.eventController?.inheritCoverageContinuation(
+				coverageContinuation.active,
+				anchorAssistantComponent,
+				lastVisibleAssistantComponent,
+				anchorAdvisorReview,
+			);
 		}
 		// Re-register parked background cards with the controller: focus
 		// attach resets its `#backgroundCallIds` before replaying, and unlike
@@ -1595,6 +1658,8 @@ export class UiHelpers {
 			let promptPromise: Promise<unknown>;
 			if (isKnownSkillCommand(this.ctx, first.text)) {
 				const built = await buildSkillCommandPrompt(this.ctx, first.text, first.mode, first.images);
+				const warning = built && skillInvocationWarning(built);
+				if (warning) this.ctx.showWarning(warning);
 				promptPromise = built
 					? this.ctx.session
 							.promptCustomMessage(built.message, {

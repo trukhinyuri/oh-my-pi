@@ -336,6 +336,26 @@ const CLAUDE_THINKING_BETA_HEADER = "interleaved-thinking-2025-05-14";
 const GOOGLE_GEMINI_REFRESH_SKEW_MS = 60_000;
 const ANTIGRAVITY_REFRESH_SKEW_MS = 60_000;
 
+/**
+ * Cloud Code Assist answers a response its output filter blocks with this
+ * canned notice: plain visible text, usually after streamed thinking, then the
+ * stream ends without a finish reason. It is the service's refusal, not model
+ * output and not a dropped connection.
+ */
+const OUTPUT_FILTER_NOTICE = "This request was blocked by Gemini's filters.";
+
+/** Whether visible text so far is the output-filter notice, may still become it, or is ordinary text. */
+function matchOutputFilterNotice(text: string): "prefix" | "match" | "miss" {
+	const normalized = text
+		.replace(/[\u2018\u2019\u02bc]/g, "'")
+		.replace(/\s+/g, " ")
+		.trimStart();
+	if (normalized.length < OUTPUT_FILTER_NOTICE.length) {
+		return OUTPUT_FILTER_NOTICE.startsWith(normalized) ? "prefix" : "miss";
+	}
+	return normalized.startsWith(OUTPUT_FILTER_NOTICE) ? "match" : "miss";
+}
+
 const optionalCredentialString = type("unknown").pipe(raw => {
 	const out = type("string")(raw);
 	return out instanceof type.errors ? undefined : out;
@@ -671,6 +691,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 				};
 				output.stopReason = "stop";
+				output.stopDetails = undefined;
 				output.errorMessage = undefined;
 				output.timestamp = Date.now();
 				sawFinishReason = false;
@@ -679,7 +700,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 			const streamResponse = async (
 				activeResponse: Response,
 				streamUrl: string,
-			): Promise<{ meaningful: boolean; strippedPlanningLeak: boolean }> => {
+			): Promise<{ meaningful: boolean; strippedPlanningLeak: boolean; outputFilterNotice: string | undefined }> => {
 				// Headers already passed the status check. Tell observers before the body
 				// is read; the pre-response watchdog was cleared by the caller.
 				await notifyProviderResponse(options, activeResponse, model, googleStreamRequestId(activeResponse));
@@ -707,6 +728,12 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 				let textBuffer = "";
 				let bufferedTextSignature: string | undefined;
 				let strippedPlanningLeak = false;
+				// The first visible text is held back while it may still be the
+				// output-filter notice, so a blocked turn never renders or keeps it.
+				let probingNotice = true;
+				let noticeProbeText = "";
+				let noticeProbeSignature: string | undefined;
+				let outputFilterNotice: string | undefined;
 
 				const emitHealingEvent = (event: StreamMarkupHealingEvent, thoughtSignature?: string): void => {
 					if (event.type === "text") {
@@ -728,6 +755,40 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 					}
 				};
 
+				const releaseNoticeProbe = (): void => {
+					if (noticeProbeText === "") return;
+					const held = noticeProbeText;
+					const heldSignature = noticeProbeSignature;
+					noticeProbeText = "";
+					noticeProbeSignature = undefined;
+					// Leading whitespace decides nothing; keep probing the text after it.
+					if (held.trim() !== "") probingNotice = false;
+					feedVisibleText(held, heldSignature);
+				};
+
+				const acceptVisibleText = (delta: string, thoughtSignature?: string): void => {
+					if (outputFilterNotice !== undefined) {
+						outputFilterNotice += delta;
+						return;
+					}
+					if (!probingNotice) {
+						feedVisibleText(delta, thoughtSignature);
+						return;
+					}
+					noticeProbeText += delta;
+					noticeProbeSignature = retainThoughtSignature(noticeProbeSignature, thoughtSignature);
+					const verdict = matchOutputFilterNotice(noticeProbeText);
+					if (verdict === "prefix") return;
+					if (verdict === "match") {
+						outputFilterNotice = noticeProbeText;
+						noticeProbeText = "";
+						noticeProbeSignature = undefined;
+						probingNotice = false;
+						return;
+					}
+					releaseNoticeProbe();
+				};
+
 				// Lands all held reply text; the signature the buffered text carried signs where it landed.
 				const settleVisibleText = (): void => {
 					const signature = bufferedTextSignature;
@@ -737,8 +798,10 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 						textBuffer = "";
 						bufferedTextSignature = undefined;
 						if (buffered.kind === "leak") strippedPlanningLeak = true;
-						if (buffered.kind !== "incomplete") feedVisibleText(buffered.visibleText);
+						if (buffered.kind !== "incomplete") acceptVisibleText(buffered.visibleText);
 					}
+					// Text that may still have been the output-filter notice is reply text after all.
+					releaseNoticeProbe();
 					flushVisibleText();
 					if (signature) textBlocks.sign(signature, false);
 				};
@@ -749,6 +812,13 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 						bufferedTextSignature = retainThoughtSignature(bufferedTextSignature, thoughtSignature);
 						return;
 					}
+					// Text held as a possible output-filter notice keeps its signature until it lands.
+					if (noticeProbeText !== "") {
+						noticeProbeSignature = retainThoughtSignature(noticeProbeSignature, thoughtSignature);
+						return;
+					}
+					// A matched notice is not reply text: there is nothing for the signature to sign.
+					if (outputFilterNotice !== undefined) return;
 					flushVisibleText();
 					textBlocks.sign(thoughtSignature, false);
 				};
@@ -863,7 +933,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 									textBuffer = text;
 									bufferedTextSignature = thoughtSignature;
 								} else {
-									feedVisibleText(text, thoughtSignature);
+									acceptVisibleText(text, thoughtSignature);
 								}
 
 								if (isBuffering) {
@@ -874,7 +944,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 										isBuffering = false;
 										textBuffer = "";
 										bufferedTextSignature = undefined;
-										feedVisibleText(buffered.visibleText, visibleSignature);
+										acceptVisibleText(buffered.visibleText, visibleSignature);
 									}
 								}
 							} else if (signatureOnly) {
@@ -883,6 +953,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 
 							if (part.functionCall) {
 								// Text still buffered here is the planning leak that precedes the call.
+								releaseNoticeProbe();
 								flushVisibleText();
 								textBlocks.close();
 								isBuffering = false;
@@ -935,6 +1006,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 				return {
 					meaningful: hasMeaningfulGoogleContent(output),
 					strippedPlanningLeak,
+					outputFilterNotice,
 				};
 			};
 
@@ -949,6 +1021,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 				const endpoint = endpoints[i];
 				const streamUrl = `${endpoint}/v1internal:streamGenerateContent?alt=sse`;
 				const isLastEndpoint = i === endpoints.length - 1;
+				let stopEndpointFallbackForSibling = false;
 				try {
 					started = false;
 					resetOutput();
@@ -966,7 +1039,25 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 							signal: watchdog.signal,
 							maxAttempts: isLastEndpoint ? MAX_RETRIES + 1 : 1,
 							defaultDelayMs: attempt => BASE_DELAY_MS * 2 ** attempt,
-							maxDelayMs: options?.maxRetryDelayMs ?? RATE_LIMIT_BUDGET_MS,
+							// A non-positive `maxRetryDelayMs` means the caller set no cap (`retry.maxDelayMs: 0`).
+							// fetchWithRetry would take it as a zero-length cap, so keep the transport's own budget.
+							maxDelayMs:
+								options?.maxRetryDelayMs !== undefined && options.maxRetryDelayMs > 0
+									? options.maxRetryDelayMs
+									: RATE_LIMIT_BUDGET_MS,
+							shouldRetryResponse: async (res, retryBody) => {
+								if (AIError.hasSafetyRefusalEvidence(retryBody)) return false;
+								if (
+									!isAntigravity &&
+									!AIError.isConcurrencyCapExclusion(res.status, retryBody) &&
+									AIError.isRateLimitOr429Outcome(res.status, retryBody) &&
+									(await options?.hasSiblingCredential?.(callerSignal)) === true
+								) {
+									stopEndpointFallbackForSibling = true;
+									return false;
+								}
+								return true;
+							},
 							fetch: options?.fetch,
 							timeout: false,
 						});
@@ -975,12 +1066,23 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 					}
 
 					if (!response.ok) {
-						if (AIError.isTransientStatus(response.status)) {
-							if (!isLastEndpoint) {
+						const errorText = await response.text();
+						const safetyBlocked = AIError.hasSafetyRefusalEvidence(errorText);
+						if (
+							!safetyBlocked &&
+							!isAntigravity &&
+							!stopEndpointFallbackForSibling &&
+							!AIError.isConcurrencyCapExclusion(response.status, errorText) &&
+							AIError.isRateLimitOr429Outcome(response.status, errorText) &&
+							(await options?.hasSiblingCredential?.(callerSignal)) === true
+						) {
+							stopEndpointFallbackForSibling = true;
+						}
+						if (!safetyBlocked && AIError.isTransientStatus(response.status)) {
+							if (!isLastEndpoint && !stopEndpointFallbackForSibling) {
 								continue;
 							}
 						}
-						const errorText = await response.text();
 						const validationUrl = extractGoogleValidationUrl(errorText);
 						const errorMessage = validationUrl
 							? formatGoogleValidationRequiredMessage(
@@ -1034,12 +1136,30 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 						}
 
 						const streamed = await streamResponse(currentResponse, streamUrl);
+						if (streamed.outputFilterNotice !== undefined) {
+							// The service swapped the answer for its output-filter notice.
+							// Replaying the request meets the same filter, and the notice is
+							// not model output: end the turn as a refusal (stop details survive
+							// the error path) so session recovery can try a different model.
+							output.stopReason = "error";
+							output.stopDetails = {
+								type: "refusal",
+								category: AIError.OUTPUT_FILTER_REFUSAL_CATEGORY,
+								explanation: streamed.outputFilterNotice.trim(),
+							};
+							output.errorMessage = `Refusal (${AIError.OUTPUT_FILTER_REFUSAL_CATEGORY}): ${OUTPUT_FILTER_NOTICE}`;
+							throw new AIError.ProviderResponseError(output.errorMessage, {
+								provider: model.provider,
+								kind: "output",
+							});
+						}
 						// Eventless silence may fail over to the alternate Antigravity
 						// endpoint. Once thinking has streamed, the endpoint is already
 						// committed downstream; Advisor mode may accept that silence,
 						// while normal sessions surface it to final-output recovery.
 						const thoughtOnly = hasThinkingOutput();
 						const acceptedSilence =
+							sawFinishReason &&
 							options?.acceptEmptyResponse === true &&
 							!streamed.strippedPlanningLeak &&
 							(isLastEndpoint || thoughtOnly);
@@ -1052,7 +1172,7 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 						// transiently empty transport. Replaying the identical request
 						// burns another full reasoning pass; let session recovery add
 						// an explicit final-output reminder instead.
-						if (thoughtOnly) break;
+						if (thoughtOnly && sawFinishReason) break;
 
 						if (emptyAttempt < MAX_EMPTY_STREAM_RETRIES) {
 							resetOutput();
@@ -1106,7 +1226,18 @@ export const streamGoogleGeminiCli: StreamFunction<"google-gemini-cli"> = (
 					break;
 				} catch (error) {
 					const status = extractHttpStatusFromError(error);
+					const errorMessage = error instanceof Error ? error.message : String(error);
+					const safetyBlocked = AIError.hasSafetyRefusalEvidence(error);
+					const rotateToSibling =
+						!safetyBlocked &&
+						!isAntigravity &&
+						(stopEndpointFallbackForSibling ||
+							(!AIError.isConcurrencyCapExclusion(status, errorMessage) &&
+								AIError.isRateLimitOr429Outcome(status, errorMessage) &&
+								(await options?.hasSiblingCredential?.(callerSignal)) === true));
 					if (
+						!safetyBlocked &&
+						!rotateToSibling &&
 						!isLastEndpoint &&
 						!started &&
 						(AIError.isTransientStatus(status) ||

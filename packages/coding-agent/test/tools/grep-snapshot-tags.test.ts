@@ -2,11 +2,14 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getEditStore } from "@oh-my-pi/pi-coding-agent/edit/store";
+import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { GrepTool } from "../../src/tools/grep";
+import { wrapToolWithMetaNotice } from "../../src/tools/output-meta";
 
 function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
 	return result.content
@@ -80,4 +83,78 @@ describe("grep hashline snapshot tags", () => {
 		expect(second).not.toBe(first);
 		expect(getEditStore(session).headHash(filePath)).toBe(second!);
 	}, 10_000);
+
+	it("does not grant edit authority to rows present only in a spill artifact", async () => {
+		const artifacts = new ArtifactManager(path.join(cwd, "artifacts"));
+		const session: ToolSession = {
+			cwd,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({ "edit.mode": "hashline", "tools.outputMaxColumns": 0 }),
+			allocateOutputArtifact: tool => artifacts.allocatePath(tool),
+		};
+		const file = path.join(cwd, "wide.txt");
+		await Bun.write(file, Array.from({ length: 150 }, (_, i) => `needle ${i} ${"漢😀".repeat(90)}`).join("\n"));
+		const result = await new GrepTool(session, { context: 0 }).execute("spill", {
+			pattern: "needle",
+			path: "wide.txt",
+		});
+		const shown = [...textOf(result).matchAll(/^\*(\d+):/gm)].map(match => Number(match[1]));
+		const store = getEditStore(session);
+		const seen = store.seenLines(file, store.headHash(file)!)?.filter(line => line > 0);
+		expect(seen?.sort((a, b) => a - b)).toEqual(shown);
+		expect(seen).toContain(1);
+		expect(seen).not.toContain(150);
+		const artifact = await artifacts.getPath(result.details!.meta!.truncation!.artifactId!);
+		expect(await Bun.file(artifact!).text()).toContain("*150:needle 149 ");
+	});
+
+	it("aligns wrapped grep's configured preview with edit authority without revoking earlier observations", async () => {
+		const artifacts = new ArtifactManager(path.join(cwd, "artifacts"));
+		const settings = Settings.isolated({
+			"edit.mode": "hashline",
+			"tools.outputMaxColumns": 0,
+			"tools.artifactSpillThreshold": 1,
+			"tools.artifactHeadBytes": 1,
+			"tools.artifactTailBytes": 1,
+		});
+		const session: ToolSession = {
+			cwd,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings,
+			allocateOutputArtifact: tool => artifacts.allocatePath(tool),
+		};
+		const context = {
+			settings,
+			sessionManager: { saveArtifact: (text: string, tool: string) => artifacts.save(text, tool) },
+		} as unknown as AgentToolContext;
+		const file = path.join(cwd, "wrapped.txt");
+		await Bun.write(file, Array.from({ length: 100 }, (_, i) => `needle ${i} ${"x".repeat(200)}`).join("\n"));
+		const tool = wrapToolWithMetaNotice(new GrepTool(session, { context: 0 }));
+		// This row was legitimately observed before the broad search; later
+		// preview clipping must not revoke its existing edit authority.
+		await tool.execute("earlier", { pattern: "needle", path: "wrapped.txt:51-51" }, undefined, undefined, context);
+		const result = await tool.execute(
+			"wrapped-spill",
+			{ pattern: "needle", path: "wrapped.txt" },
+			undefined,
+			undefined,
+			context,
+		);
+		const body = textOf(result);
+		const shown = [...body.matchAll(/^\*(\d+):/gm)].map(match => Number(match[1]));
+		expect(shown).toContain(1);
+		expect(shown).not.toContain(50);
+		expect(shown).not.toContain(51);
+		const store = getEditStore(session);
+		const seen = store.seenLines(file, store.headHash(file)!)?.filter(line => line > 0);
+		expect(seen?.sort((a, b) => a - b)).toEqual([...new Set([...shown, 51])].sort((a, b) => a - b));
+		expect(result.details?.meta?.truncation?.outputBytes).toBeLessThanOrEqual(1024);
+		expect(await artifacts.listFiles()).toHaveLength(1);
+		const artifact = await artifacts.getPath(result.details!.meta!.truncation!.artifactId!);
+		expect(await Bun.file(artifact!).text()).toContain("*50:needle 49 ");
+	});
 });

@@ -66,6 +66,7 @@ function makeHarness(showTokenUsage: boolean): { ctx: InteractiveModeContext; he
 	const ctx = {
 		chatContainer: new Container(),
 		transcriptMessageComponents: new WeakMap(),
+		advisorReviewStates: new WeakMap(),
 		pendingTools: new Map(),
 		ui: { requestRender: vi.fn() },
 		statusLine: { invalidate: vi.fn() },

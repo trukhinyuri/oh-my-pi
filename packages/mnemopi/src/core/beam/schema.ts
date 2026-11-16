@@ -21,6 +21,21 @@ function runAll(db: Database, statements: readonly string[]): void {
 	}
 }
 
+/**
+ * Upgrade persisted trigger definitions without rebuilding their FTS tables.
+ * Compare SQLite's stored SQL so ordinary opens do not keep taking schema write
+ * locks. Drop/create is atomic, including when the caller owns a transaction.
+ */
+function ensureFtsTrigger(db: Database, name: string, sql: string): void {
+	using statement = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?");
+	const current = statement.get(name) as { sql: string } | null;
+	if (current?.sql === sql) return;
+	db.transaction(() => {
+		db.run(`DROP TRIGGER IF EXISTS ${name}`);
+		db.run(sql);
+	})();
+}
+
 export function initBeam(db: Database): void {
 	db.run(`
 		CREATE TABLE IF NOT EXISTS working_memory (
@@ -148,23 +163,46 @@ export function initBeam(db: Database): void {
 		`CREATE TRIGGER IF NOT EXISTS em_ad AFTER DELETE ON episodic_memory BEGIN
 			INSERT INTO fts_episodes(fts_episodes, rowid, content) VALUES ('delete', old.rowid, old.content);
 		END`,
-		`CREATE TRIGGER IF NOT EXISTS em_au AFTER UPDATE ON episodic_memory BEGIN
+	]);
+	ensureFtsTrigger(
+		db,
+		"em_au",
+		`CREATE TRIGGER em_au AFTER UPDATE ON episodic_memory
+		WHEN old.rowid IS NOT new.rowid OR old.content IS NOT new.content BEGIN
 			INSERT INTO fts_episodes(fts_episodes, rowid, content) VALUES ('delete', old.rowid, old.content);
 			INSERT INTO fts_episodes(rowid, content) VALUES (new.rowid, new.content);
 		END`,
-		"DROP TRIGGER IF EXISTS wm_ai",
-		`CREATE TRIGGER IF NOT EXISTS wm_ai AFTER INSERT ON working_memory BEGIN
+	);
+	ensureFtsTrigger(
+		db,
+		"wm_ai",
+		`CREATE TRIGGER wm_ai AFTER INSERT ON working_memory BEGIN
 			INSERT INTO fts_working(id, content) VALUES (new.id, COALESCE(new.embed_text, new.content));
 		END`,
-		`CREATE TRIGGER IF NOT EXISTS wm_ad AFTER DELETE ON working_memory BEGIN
-			DELETE FROM fts_working WHERE id = old.id;
+	);
+	ensureFtsTrigger(
+		db,
+		"wm_ad",
+		`CREATE TRIGGER wm_ad AFTER DELETE ON working_memory BEGIN
+			DELETE FROM fts_working WHERE rowid = (
+				SELECT rowid FROM fts_working
+				WHERE id IS old.id AND content IS COALESCE(old.embed_text, old.content) LIMIT 1
+			);
 		END`,
-		"DROP TRIGGER IF EXISTS wm_au",
-		`CREATE TRIGGER IF NOT EXISTS wm_au AFTER UPDATE OF content, embed_text ON working_memory BEGIN
-			DELETE FROM fts_working WHERE id = old.id;
+	);
+	ensureFtsTrigger(
+		db,
+		"wm_au",
+		`CREATE TRIGGER wm_au AFTER UPDATE ON working_memory
+		WHEN old.id IS NOT new.id
+			OR COALESCE(old.embed_text, old.content) IS NOT COALESCE(new.embed_text, new.content) BEGIN
+			DELETE FROM fts_working WHERE rowid = (
+				SELECT rowid FROM fts_working
+				WHERE id IS old.id AND content IS COALESCE(old.embed_text, old.content) LIMIT 1
+			);
 			INSERT INTO fts_working(id, content) VALUES (new.id, COALESCE(new.embed_text, new.content));
 		END`,
-	]);
+	);
 
 	db.run(`
 		CREATE TABLE IF NOT EXISTS memoria_facts (
@@ -279,6 +317,13 @@ export function initBeam(db: Database): void {
 			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 		)
 	`);
+	// Covering index for recall's per-model vector listing: `model` sits after the ~22 KB
+	// `embedding_json` value, so without it every `WHERE model IS ?` walks each row's overflow
+	// chain. Recall reads `memory_id`, `rowid` and `created_at` from here and decodes only
+	// vectors its cache does not hold (embedding-vector-cache.ts).
+	db.run(
+		"CREATE INDEX IF NOT EXISTS idx_memory_embeddings_model_stamp ON memory_embeddings(model, memory_id, created_at)",
+	);
 
 	addColumnIfMissing(db, "working_memory", "recall_count", "INTEGER DEFAULT 0");
 	addColumnIfMissing(db, "working_memory", "last_recalled", "TIMESTAMP DEFAULT NULL");
@@ -385,6 +430,14 @@ export function initBeam(db: Database): void {
 	runAll(db, [
 		"CREATE INDEX IF NOT EXISTS idx_wm_event_date ON working_memory(event_date)",
 		"CREATE INDEX IF NOT EXISTS idx_em_event_date ON episodic_memory(event_date)",
+	]);
+	// Recall checks visibility (live, unexpired, in scope) for every lexical match and every
+	// vector candidate. Those columns sit after `content` (up to hundreds of KB per row on real
+	// banks), so a table read walks the row's overflow chain; these covering indexes answer the
+	// check without touching the row.
+	runAll(db, [
+		"CREATE INDEX IF NOT EXISTS idx_wm_visibility ON working_memory(id, superseded_by, valid_until, session_id, scope, channel_id, timestamp)",
+		"CREATE INDEX IF NOT EXISTS idx_em_visibility ON episodic_memory(id, superseded_by, valid_until, session_id, scope, channel_id, timestamp)",
 	]);
 
 	db.run(`

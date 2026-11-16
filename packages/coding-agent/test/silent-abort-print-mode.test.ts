@@ -46,6 +46,7 @@ function createMockSession(
 ): AgentSession {
 	return {
 		state: { messages },
+		messages,
 		getLastAssistantMessage: () => messages.findLast(message => message.role === "assistant"),
 		settings: Settings.isolated(),
 		sessionManager: {

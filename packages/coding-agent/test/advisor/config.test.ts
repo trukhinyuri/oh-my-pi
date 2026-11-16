@@ -152,6 +152,35 @@ describe("discoverAdvisorConfigs", () => {
 		expect(doc.warnings?.[0]).toContain('"Bad"');
 	});
 
+	it("parses a per-advisor maxToolCalls budget and leaves it unset when absent", async () => {
+		const file = path.join(tmp, "WATCHDOG.yml");
+		await Bun.write(file, "advisors:\n  - name: Bounded\n    maxToolCalls: 16\n  - name: Unbounded\n");
+		const { advisors, warnings } = await discoverAdvisorConfigs(tmp, agentDir);
+		expect(warnings).toEqual([]);
+		expect(advisors.map(a => [a.name, a.maxToolCalls])).toEqual([
+			["Bounded", 16],
+			["Unbounded", undefined],
+		]);
+		const doc = await loadWatchdogConfigFile(file);
+		expect(doc.advisors.map(a => a.maxToolCalls)).toEqual([16, undefined]);
+		expect(serializeWatchdogConfig(doc)).toContain("    maxToolCalls: 16\n");
+	});
+
+	it("rejects a non-positive, fractional or string maxToolCalls with a warning naming the entry", async () => {
+		const file = path.join(tmp, "WATCHDOG.yml");
+		for (const value of ["0", "-1", "1.5", "'16'", "sixteen"]) {
+			await Bun.write(file, `advisors:\n  - name: Invalid\n    maxToolCalls: ${value}\n  - name: Good\n`);
+			const result = await discoverAdvisorConfigs(tmp, agentDir);
+			expect(result.advisors.map(a => a.name)).toEqual(["Good"]);
+			expect(result.warnings).toHaveLength(1);
+			expect(result.warnings[0]).toContain('"Invalid"');
+			expect(result.warnings[0]).toContain("maxToolCalls");
+			const doc = await loadWatchdogConfigFile(file);
+			expect(doc.advisors.map(a => a.name)).toEqual(["Good"]);
+			expect(doc.warnings?.[0]).toContain('"Invalid"');
+		}
+	});
+
 	it("returns an empty roster when no config file exists", async () => {
 		const result = await discoverAdvisorConfigs(tmp, agentDir);
 		expect(result.advisors).toEqual([]);

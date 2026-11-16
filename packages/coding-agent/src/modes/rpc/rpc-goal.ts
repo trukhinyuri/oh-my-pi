@@ -11,18 +11,27 @@
 import type { Goal } from "@oh-my-pi/pi-tui/tools/goal";
 import { logger } from "@oh-my-pi/pi-utils";
 import { cfgGoalContinuationModes, cfgGoalEnabled } from "../../goals/settings";
-import { type GoalModeState, goalContinuationActivity, goalFromModeData } from "../../goals/state";
+import { type GoalModeState, goalContinuationActivity } from "../../goals/state";
 import type { AgentSession, AgentSessionEvent } from "../../session/agent-session";
 
 /** `goal.continuationModes` value that enables automatic continuation for RPC hosts. */
 export const RPC_GOAL_CONTINUATION_MODE = "rpc";
 
-export type RpcGoalOp = "get" | "create" | "resume" | "pause" | "drop";
+export type RpcGoalOp =
+	| "get"
+	| "create"
+	| "resume"
+	| "pause"
+	| "drop"
+	| "set_checks"
+	| "clear_checks"
+	| "refreeze_checks";
 
 export interface RpcGoalCommand {
 	op: RpcGoalOp;
 	objective?: string;
 	token_budget?: number;
+	checks?: string[];
 }
 
 export interface RpcGoalResult {
@@ -38,6 +47,7 @@ export type RpcGoalSession = Pick<
 	| "getGoalModeState"
 	| "setGoalModeState"
 	| "getPlanModeState"
+	| "onPlanModeStateChanged"
 	| "getEnabledToolNames"
 	| "setActiveToolsByName"
 	| "sendGoalModeContext"
@@ -97,6 +107,9 @@ export class RpcGoalController {
 	constructor(session: RpcGoalSession, onContinuationDropped?: () => void) {
 		this.#session = session;
 		this.#onContinuationDropped = onContinuationDropped;
+		session.onPlanModeStateChanged?.(planState => {
+			this.#queueExit(() => this.#syncPlanSuspension(Boolean(planState?.enabled)));
+		});
 	}
 
 	/**
@@ -221,6 +234,18 @@ export class RpcGoalController {
 				await this.#session.goalRuntime.dropGoal();
 				await this.#exitTask;
 				return this.#state;
+			case "set_checks":
+				if (!Array.isArray(command.checks) || !command.checks.every(check => typeof check === "string")) {
+					throw new Error("checks must be an array of strings when op=set_checks");
+				}
+				await this.#session.goalRuntime.setAcceptanceChecks(command.checks, "user");
+				return this.#state;
+			case "clear_checks":
+				await this.#session.goalRuntime.clearAcceptanceChecks();
+				return this.#state;
+			case "refreeze_checks":
+				await this.#session.goalRuntime.refreezeAcceptance();
+				return this.#state;
 			default: {
 				const op: never = command.op;
 				throw new Error(`Unknown goal op: ${String(op)}`);
@@ -231,9 +256,6 @@ export class RpcGoalController {
 	#assertCanEnter(): void {
 		if (!cfgGoalEnabled.get(this.#session.settings)) {
 			throw new Error("Goal mode is disabled (goal.enabled).");
-		}
-		if (this.#session.getPlanModeState()?.enabled) {
-			throw new Error("Exit plan mode before starting a goal.");
 		}
 	}
 
@@ -258,9 +280,39 @@ export class RpcGoalController {
 		this.#assertCanEnter();
 		const current = this.#session.getGoalModeState();
 		if (current?.enabled) return this.#state;
+		if (current && !current.enabled && current.goal.status === "active") {
+			if (this.#session.getPlanModeState()?.enabled) {
+				throw new Error("Exit plan mode before resuming the suspended goal.");
+			}
+			await this.#enter(async () => ({ ...current, enabled: true }));
+			return this.#state;
+		}
 		if (current?.goal.status !== "paused") throw new Error("No paused goal to resume.");
 		await this.#enter(() => this.#session.goalRuntime.resumeGoal());
 		return this.#state;
+	}
+
+	async #syncPlanSuspension(planEnabled: boolean): Promise<void> {
+		const current = this.#session.getGoalModeState();
+		if (!current || current.goal.status !== "active") return;
+		if (planEnabled && current.enabled) {
+			this.#session.setGoalModeState({ ...current, enabled: false });
+			this.#resetContinuation();
+			if (this.#previousTools) await this.#session.setActiveToolsByName(this.#previousTools);
+			return;
+		}
+		if (!planEnabled && !current.enabled) {
+			const previousTools = this.#previousTools ?? this.#session.getEnabledToolNames();
+			this.#previousTools = previousTools;
+			await this.#session.setActiveToolsByName([...new Set([...previousTools, "goal"])]);
+			this.#session.setGoalModeState({ ...current, enabled: true });
+			this.#resetContinuation();
+			if (this.#session.isStreaming) {
+				await this.#session.sendGoalModeContext({ deliverAs: "steer" });
+				return;
+			}
+			this.#scheduleContinuation();
+		}
 	}
 
 	async #enter(start: () => Promise<GoalModeState>): Promise<void> {
@@ -270,6 +322,11 @@ export class RpcGoalController {
 		const previousTools = this.#previousTools ?? this.#session.getEnabledToolNames();
 		const state = await start();
 		this.#previousTools = previousTools;
+		if (this.#session.getPlanModeState()?.enabled) {
+			this.#session.setGoalModeState({ ...state, enabled: false });
+			this.#resetContinuation();
+			return;
+		}
 		await this.#session.setActiveToolsByName([...new Set([...previousTools, "goal"])]);
 		this.#session.setGoalModeState(state);
 		this.#resetContinuation();
@@ -292,12 +349,14 @@ export class RpcGoalController {
 	#journalCompletion(): void {
 		const state = this.#session.getGoalModeState();
 		this.#session.setGoalModeState(undefined);
-		this.#session.sessionManager.appendModeChange("none");
+		this.#session.sessionManager.appendModeSetPatch({ overlays: { goal: null } });
 		this.#session.sessionManager.appendCustomEntry("goal-completed", {
 			objective: state?.goal.objective,
 			tokensUsed: state?.goal.tokensUsed,
 			tokenBudget: state?.goal.tokenBudget,
 			timeUsedSeconds: state?.goal.timeUsedSeconds,
+			acceptance: state?.goal.acceptance,
+			completion: state?.goal.lastCompletionAttempt,
 		});
 	}
 
@@ -336,19 +395,29 @@ export class RpcGoalController {
 		this.#session.setGoalModeState(undefined);
 		const context = this.#session.sessionManager.buildSessionContext();
 		const runtime = this.#session.goalRuntime;
-		if (context.mode !== "goal" && context.mode !== "goal_paused") {
+		const slot = context.modes.overlays.goal;
+		if (!slot) {
 			runtime.clearAccounting();
 			return;
 		}
-		const goal = cfgGoalEnabled.get(this.#session.settings) ? goalFromModeData(context.modeData) : undefined;
+		const goal = cfgGoalEnabled.get(this.#session.settings) ? slot.goal : undefined;
 		if (!goal) {
 			runtime.clearAccounting();
-			this.#session.sessionManager.appendModeChange("none");
+			this.#session.sessionManager.appendModeSetPatch({ overlays: { goal: null } });
 			return;
 		}
-		this.#session.setGoalModeState({ enabled: context.mode === "goal", mode: "active", goal });
+		const planEnabled = Boolean(this.#session.getPlanModeState()?.enabled);
+		this.#session.setGoalModeState({
+			enabled: !slot.paused && (goal.status === "active" || goal.status === "budget-limited"),
+			mode: "active",
+			goal,
+		});
 		const restored = await runtime.onThreadResumed({ preserveActiveGoal: options?.preserveActiveGoal });
 		if (!restored?.goal) return;
+		if (planEnabled && restored.enabled) {
+			this.#session.setGoalModeState({ ...restored, enabled: false });
+			return;
+		}
 		const previousTools = this.#session.getEnabledToolNames();
 		this.#previousTools = previousTools;
 		await this.#session.setActiveToolsByName([...new Set([...previousTools, "goal"])]);

@@ -260,7 +260,10 @@ export const imageGenTool: CustomTool<typeof imageGenSchema, ImageGenToolDetails
 			const pool = roleCandidatePool("image", effectiveSettings, ctx.modelRegistry);
 			let candidates: Model[];
 			if (params.model) {
-				const selected = resolveModelRoleValue(params.model, pool, { settings: effectiveSettings }).model;
+				const selected = resolveModelRoleValue(params.model, pool, {
+					settings: effectiveSettings,
+					role: "image",
+				}).model;
 				if (!selected)
 					throw new Error(`Image model selector did not match an available image model: ${params.model}`);
 				candidates = [selected];

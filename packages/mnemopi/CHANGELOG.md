@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Mnemopi facade writes and consolidation now return promises. Await their results; the lower-level Beam transaction primitives remain synchronous. Per-database serialization and a crash-released advisory lease keep yielded graph preparation from racing a cooperating retain, delete or consolidation.
+- Content deduplication preserves distinct supplied metadata as separate records instead of silently dropping provenance or durable transcript cursors; omitted-metadata deduplication is unchanged.
+
+### Fixed
+
+- Recall scoring yields between bounded CPU chunks without leaving a loop-phase label or SQLite transaction across an await.
+- Existing FTS triggers are upgraded atomically and only once: recall counters, metadata and vector updates no longer reindex unchanged text; content, row identity and effective embedding-text changes still update search.
+- Consolidation claims and enrichment now commit together; failed transactions leave no stranded claim or embedding request for a rolled-back episode.
+- Queued/preparing operations cancel per owner on close or bounded teardown, without draining or cancelling a sibling's shared-bank work. Recall also accepts an abort signal while queued.
+- Session transcript retention serializes cursor updates and advances them only after successful persistence, so overlapping retention or a cancelled/failed write cannot skip a turn.
+- Deleted Beam sources cannot be relinked through leftover gist/fact enrichment after asynchronous graph preparation; standalone graph behavior is unchanged.
+- Scoped, remote-alias and tool recall now propagate cancellation into query embedding continuations. Cancelled model/auth initialization cannot start a late inference/request or populate its query cache, without cancelling a sibling's shared initialization.
+- Background retain/batch/update/consolidation and startup-reconciliation embeddings now carry their facade owner's cancellation signal through initialization, inference/cache publication and persistence. Bounded disposal cannot start a late embedding after its final lease is released; independent owners and subsequent valid leases remain usable. Late extracted facts also cannot publish into an abandoned owner's still-live borrowed connection.
 ## [18.20.0] - 2026-11-12
 
 ### Fixed

@@ -6,6 +6,22 @@ dependency here through `[patch.crates-io]`. MIT licensed; see `LICENSE`.
 
 ## Local changes
 
+- `src/async_work.rs`, `src/bindgen_runtime/js_values/class.rs`: failed
+  async-work creation/queueing reclaims the unqueued task and native work
+  handle, settles its unexposed deferred, and marks cancellation state
+  terminal. Class construction retains pre-wrap allocation ownership,
+  restores the previous factory flag on every return, and transfers
+  ownership only after `napi_wrap` succeeds. A later tag failure remains
+  finalizer-owned; failed wraps allocate no reference callbacks.
+  Deterministic boundary regressions live in
+  `src/async_work_ownership_tests.rs` and
+  `src/bindgen_runtime/js_values/class_ownership_tests.rs`. They run the
+  owning functions with injected N-API errors and check resource drops,
+  kernel endpoint closure, deferred/work balance, flag restoration and
+  post-wrap ownership. Run `cargo test -p napi --lib --features napi8,tokio_rt ownership_`.
+  These tests do not replace a real-addon lifetime test or establish
+  all-platform/ZST conversion correctness.
+
 - `src/bindgen_runtime/module_register.rs`, `src/error.rs`: release a
   superseded env's per-thread handles when a new env registers on the same OS
   thread before the old one was torn down. The exact diff against the release
@@ -39,6 +55,15 @@ dependency here through `[patch.crates-io]`. MIT licensed; see `LICENSE`.
   uses it to trim freed heap pages after the JS GC releases a native result
   (`crates/pi-natives/src/memory.rs`); without a registered hook the
   finalizers behave as upstream.
+- `src/tokio_runtime.rs`: `set_default_tokio_worker_threads` records the
+  worker count of the default Tokio runtime that module registration builds.
+  The exact diff is `patches/0003-default-runtime-worker-threads.patch`.
+  Registration builds that runtime before the loader regains control, so
+  `create_custom_tokio_runtime` cannot replace it afterwards and calling it
+  from `#[module_init]` would spawn workers under the dynamic-loader lock;
+  recording a count spawns nothing. `pi-natives` caps the async workers at
+  four outside Windows (`crates/pi-natives/src/lib.rs`); without a recorded
+  count the runtime is built as upstream.
 - `Cargo.toml`: `publish = false` and a `[lints.clippy]` block that keeps the
   workspace's lint config off upstream code. `CHANGELOG.md`: the vendor
   import entries under `[Unreleased]`. The crates.io `Cargo.lock`,
@@ -51,9 +76,10 @@ Everything else is byte-identical to the 3.14.2 release.
 
 Copy the new release's `src/`, `build.rs`, `Cargo.toml` and `CHANGELOG.md`
 over this directory, then from here run
-`patch -p1 < patches/0001-release-superseded-env-handles.patch` and
-`patch -p1 < patches/0002-external-release-hook.patch` (drop a patch if
-upstream covers it) and regenerate them against the new release.
+`patch -p1 < patches/0001-release-superseded-env-handles.patch`,
+`patch -p1 < patches/0002-external-release-hook.patch` and
+`patch -p1 < patches/0003-default-runtime-worker-threads.patch` (drop a patch
+if upstream covers it) and regenerate them against the new release.
 Restore the `Cargo.toml` and `CHANGELOG.md` edits above, bump `version` in
 `BUILD.bazel` and sync its `crate_features` with
 `cargo tree -p pi-natives -i napi -e normal -f '{p} [{f}]'`, then run

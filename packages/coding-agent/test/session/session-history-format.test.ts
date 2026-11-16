@@ -388,6 +388,46 @@ describe("formatSessionHistoryMarkdown", () => {
 		expect(output).toContain("## assistant");
 	});
 
+	function skillPromptMessage(attribution: "user" | "agent", prompt?: string): unknown {
+		return {
+			role: "custom",
+			customType: "skill-prompt",
+			content: `[IMPORTANT: User invoked the "write-for-understanding" skill; follow its instructions. Full skill below.]\n\n# Write for Understanding\n\n${"Skill body. ".repeat(200)}`,
+			display: true,
+			attribution,
+			details: {
+				name: "write-for-understanding",
+				path: "/skills/write-for-understanding/SKILL.md",
+				args: "Rewrite draft.md for the recipient.",
+				...(prompt === undefined ? {} : { prompt }),
+				lineCount: 120,
+			},
+			timestamp: 1,
+		};
+	}
+
+	it("renders a user-invoked /skill: prompt as the user's own request, not a truncated skill header", () => {
+		const request = `/skill:write-for-understanding ${"Rewrite draft.md for Max and keep every fact. ".repeat(10)}`;
+		const output = formatSessionHistoryMarkdown([skillPromptMessage("user", request)], { watchedRoles: true });
+		expect(output).toContain("**user**:");
+		expect(output).toContain(request.trim());
+		expect(output).toContain("/skills/write-for-understanding/SKILL.md");
+		expect(output).not.toContain("[skill-prompt]");
+	});
+
+	it("rebuilds the request from the skill name and args when the submitted prompt is not recorded", () => {
+		const output = formatSessionHistoryMarkdown([skillPromptMessage("user")]);
+		expect(output).toContain("## user");
+		expect(output).toContain("/skill:write-for-understanding Rewrite draft.md for the recipient.");
+	});
+
+	// Upstream c8dc5a795c labels the one-liner with the skill name and its user text.
+	it("keeps an agent-attributed skill prompt as a one-liner", () => {
+		const output = formatSessionHistoryMarkdown([skillPromptMessage("agent")], { watchedRoles: true });
+		expect(output).toBe("[skill:write-for-understanding] User: Rewrite draft.md for the recipient.\n");
+		expect(output).not.toContain("**user**:");
+	});
+
 	it("middle-truncates an oversized expanded diff but leaves small and mid-size ones byte-identical", () => {
 		const renderDiff = (diff: string): string =>
 			formatSessionHistoryMarkdown(
@@ -515,9 +555,17 @@ describe("formatSessionHistoryMarkdown", () => {
 
 	// Current sessions record the submitted draft as `prompt`; older ones carry only `args`.
 	const args = "Now explain closures in your own words, focusing on the counter example";
-	for (const [label, extra] of [
-		["submitted draft", { prompt: `/skill:in-your-own-words ${args}` }],
-		["legacy args", {}],
+	// A user-invoked prompt renders as the user's own turn (fork contract above); an
+	// agent-invoked one keeps upstream's `[skill:<name>]` one-liner. Both keep the request.
+	for (const [label, extra, attribution, marker] of [
+		[
+			"submitted draft",
+			{ prompt: `/skill:in-your-own-words ${args}` },
+			"user",
+			"**user**:\n/skill:in-your-own-words",
+		],
+		["legacy args", {}, "user", "**user**:\n/skill:in-your-own-words"],
+		["agent-invoked", {}, "agent", "[skill:in-your-own-words] User:"],
 	] as const) {
 		it(`preserves a skill-prompt's user text past the 120-char body cap (${label})`, () => {
 			const body = `# in-your-own-words\n${"Instruction line filling the skill body. ".repeat(20)}`;
@@ -528,7 +576,7 @@ describe("formatSessionHistoryMarkdown", () => {
 						customType: "skill-prompt",
 						content: `[IMPORTANT: User invoked the "in-your-own-words" skill; follow its instructions. Full skill below.]\n\n${body}\n\n---\n\nUser: ${args}`,
 						display: true,
-						attribution: "user",
+						attribution,
 						details: {
 							name: "in-your-own-words",
 							path: "/skills/in-your-own-words/SKILL.md",
@@ -542,7 +590,7 @@ describe("formatSessionHistoryMarkdown", () => {
 				{ watchedRoles: true },
 			);
 
-			expect(output).toContain("[skill:in-your-own-words]");
+			expect(output).toContain(marker);
 			expect(output).toContain("counter example");
 		});
 	}

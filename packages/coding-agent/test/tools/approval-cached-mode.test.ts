@@ -241,13 +241,12 @@ describe("grant choices in the prompt", () => {
 		await requestApproval(ui, pathTool("write", "write", huge), { path: "entry-000.txt" }, { grants: true });
 		const compact = prompts[0]!.compact.split("\n");
 		expect(compact[1]).toContain("200+ entries");
-		expect(compact.slice(2)).toEqual([
-			"  - entry-000.txt",
-			"  - entry-001.txt",
-			"  - entry-002.txt",
-			"  - entry-003.txt",
-			"  … 196 more",
-		]);
+		// Directory enumeration order is filesystem-dependent; the bounded subset is sorted.
+		const listed = compact.slice(2, 6);
+		expect(listed).toHaveLength(4);
+		expect(listed).toEqual([...listed].sort());
+		for (const entry of listed) expect(entry).toMatch(/^  - entry-\d{3}\.txt$/);
+		expect(compact[6]).toBe("  … 196 more");
 	});
 
 	it("offers only the directory answer for a call that names just that directory", async () => {

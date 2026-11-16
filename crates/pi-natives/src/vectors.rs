@@ -7,11 +7,14 @@
 //! non-finite handling, same tie-breaking — so float scores are
 //! bit-identical to the TS versions and integer results are exactly equal.
 
+use std::collections::HashMap;
+
 use napi::{
 	Error, JsString, Result, Status,
-	bindgen_prelude::{Array, Float32Array, Float64Array, Uint32Array},
+	bindgen_prelude::{Array, Float32Array, Float64Array, Uint8Array, Uint32Array},
 };
 use napi_derive::napi;
+use rayon::prelude::*;
 
 use crate::js;
 
@@ -31,6 +34,7 @@ const fn finite_or_zero(value: f64) -> f64 {
 /// Splitting the shared prefix from the tails preserves bit-exactness: tail
 /// terms of the shorter side only ever add `±0.0` to `dot` and `+0.0` to its
 /// own norm, in the same index order as the TS loop.
+#[cfg(test)]
 #[inline]
 #[allow(
 	clippy::suboptimal_flops,
@@ -65,6 +69,85 @@ fn cosine_one(a: &[f64], b: &[f64]) -> f64 {
 	dot / (norm_a.sqrt() * norm_b.sqrt())
 }
 
+#[allow(
+	clippy::suboptimal_flops,
+	reason = "mul_add rounds differently; bit-exact with the TS loops is the contract"
+)]
+fn cosine_similarity_pairs_core(
+	data: &[f64],
+	count: usize,
+	dim: usize,
+	threshold: f64,
+) -> Vec<u32> {
+	if count < 2 {
+		return Vec::new();
+	}
+	// Pre-sanitize non-finite values to 0.0 and precompute per-row L2 norms in
+	// O(N * D) time using the exact left-to-right accumulation order of
+	// `cosine_one`.
+	let sanitized: Vec<f64> = data.iter().map(|&v| finite_or_zero(v)).collect();
+	let mut norms: Vec<f64> = Vec::with_capacity(count);
+	for i in 0..count {
+		let row = &sanitized[i * dim..(i + 1) * dim];
+		let mut norm_sq = 0.0f64;
+		for &v in row {
+			norm_sq += v * v;
+		}
+		norms.push(norm_sq.sqrt());
+	}
+
+	let zero_meets_threshold = 0.0f64 >= threshold;
+	let row_pairs = |i: usize| -> Vec<u32> {
+		let norm_i = norms[i];
+		if norm_i == 0.0 {
+			if !zero_meets_threshold {
+				return Vec::new();
+			}
+			let mut out = Vec::with_capacity((count - i - 1) * 2);
+			for j in (i + 1)..count {
+				out.push(i as u32);
+				out.push(j as u32);
+			}
+			return out;
+		}
+		let left = &sanitized[i * dim..(i + 1) * dim];
+		let mut out = Vec::new();
+		for (j, &norm_j) in norms.iter().enumerate().skip(i + 1) {
+			let sim = if norm_j == 0.0 {
+				0.0
+			} else {
+				let right = &sanitized[j * dim..(j + 1) * dim];
+				let mut dot = 0.0f64;
+				for (&lv, &rv) in left.iter().zip(right.iter()) {
+					dot += lv * rv;
+				}
+				dot / (norm_i * norm_j)
+			};
+			if sim >= threshold {
+				out.push(i as u32);
+				out.push(j as u32);
+			}
+		}
+		out
+	};
+
+	if count >= 64 {
+		let per_row: Vec<Vec<u32>> = (0..count).into_par_iter().map(row_pairs).collect();
+		let total_len: usize = per_row.iter().map(Vec::len).sum();
+		let mut pairs = Vec::with_capacity(total_len);
+		for mut row_out in per_row {
+			pairs.append(&mut row_out);
+		}
+		pairs
+	} else {
+		let mut pairs = Vec::new();
+		for i in 0..count {
+			pairs.extend(row_pairs(i));
+		}
+		pairs
+	}
+}
+
 /// All pairs `(i, j)` with `i < j` whose cosine similarity meets `threshold`.
 ///
 /// `vectors` is `count` vectors flattened row-major at `dim` `f64` elements
@@ -85,19 +168,7 @@ pub fn cosine_similarity_pairs(
 	if data.len() != count * dim {
 		return invalid("vectors length must equal count * dim");
 	}
-	let widened: &[f64] = data;
-	let mut pairs: Vec<u32> = Vec::new();
-	for i in 0..count {
-		let left = &widened[i * dim..(i + 1) * dim];
-		for j in (i + 1)..count {
-			let right = &widened[j * dim..(j + 1) * dim];
-			if cosine_one(left, right) >= threshold {
-				pairs.push(i as u32);
-				pairs.push(j as u32);
-			}
-		}
-	}
-	Ok(Uint32Array::new(pairs))
+	Ok(Uint32Array::new(cosine_similarity_pairs_core(data, count, dim, threshold)))
 }
 
 /// Top-k rows of a normalized vector matrix ranked by dot product with a
@@ -108,6 +179,73 @@ pub struct VectorTopK {
 	pub indices: Uint32Array,
 	/// Scores aligned with `indices`.
 	pub scores:  Float64Array,
+}
+
+/// Strict total-order comparator matching JS `(a, b) => b.score - a.score`
+/// under a stable sort: descending by score, ascending by row index on ties
+/// (including `±0.0`).
+#[inline]
+fn cmp_score_row(a: &(f64, u32), b: &(f64, u32)) -> core::cmp::Ordering {
+	let diff = b.0 - a.0;
+	if diff > 0.0 {
+		core::cmp::Ordering::Greater
+	} else if diff < 0.0 {
+		core::cmp::Ordering::Less
+	} else {
+		a.1.cmp(&b.1)
+	}
+}
+
+#[allow(
+	clippy::suboptimal_flops,
+	reason = "mul_add rounds differently; bit-exact with the TS loops is the contract"
+)]
+fn vector_index_top_k_core(
+	data: &[f32],
+	dims: usize,
+	q: &[f64],
+	limit: usize,
+) -> (Vec<u32>, Vec<f64>) {
+	let count = data.len() / dims;
+	let mut norm_sq = 0.0f64;
+	for &value in q {
+		norm_sq += value * value;
+	}
+	let norm = norm_sq.sqrt();
+	// Hoisting the per-column division out of the row loop is bitwise
+	// identical to the TS per-row `query[col] / queryNorm`.
+	let query_dims = q.len().min(dims);
+	let normalized: Vec<f64> = q[..query_dims].iter().map(|&v| v / norm).collect();
+
+	let score_row = |row: usize| -> (f64, u32) {
+		let base = row * dims;
+		let mut score = 0.0f64;
+		for (col, &qv) in normalized.iter().enumerate() {
+			score += f64::from(data[base + col]) * qv;
+		}
+		(score, row as u32)
+	};
+
+	let mut order: Vec<(f64, u32)> = if count >= 256 {
+		(0..count).into_par_iter().map(score_row).collect()
+	} else {
+		(0..count).map(score_row).collect()
+	};
+
+	let take = limit.min(order.len());
+	if take == 0 {
+		order.clear();
+	} else if take * 2 < order.len() {
+		order.select_nth_unstable_by(take - 1, cmp_score_row);
+		order.truncate(take);
+		order.sort_unstable_by(cmp_score_row);
+	} else {
+		order.sort_unstable_by(cmp_score_row);
+		order.truncate(take);
+	}
+
+	let (scores, indices): (Vec<f64>, Vec<u32>) = order.into_iter().unzip();
+	(indices, scores)
 }
 
 /// Score every row of a normalized `f32` matrix against `query` and return
@@ -121,10 +259,6 @@ pub struct VectorTopK {
 /// (`-0.0` and `+0.0` compare equal). Callers are expected to enforce the TS
 /// guards first (finite query with a positive norm, non-empty matrix).
 #[napi]
-#[allow(
-	clippy::suboptimal_flops,
-	reason = "mul_add rounds differently; bit-exact with the TS loops is the contract"
-)]
 pub fn vector_index_top_k(
 	matrix: Float32Array,
 	dimensions: u32,
@@ -136,42 +270,7 @@ pub fn vector_index_top_k(
 	if dims == 0 || !data.len().is_multiple_of(dims) {
 		return invalid("matrix length must be a positive multiple of dimensions");
 	}
-	let count = data.len() / dims;
-	let q: &[f64] = &query;
-	let mut norm_sq = 0.0f64;
-	for &value in q {
-		norm_sq += value * value;
-	}
-	let norm = norm_sq.sqrt();
-	// Hoisting the per-column division out of the row loop is bitwise
-	// identical to the TS per-row `query[col] / queryNorm`.
-	let query_dims = q.len().min(dims);
-	let normalized: Vec<f64> = q[..query_dims].iter().map(|&v| v / norm).collect();
-
-	let mut order: Vec<(f64, u32)> = Vec::with_capacity(count);
-	for row in 0..count {
-		let base = row * dims;
-		let mut score = 0.0f64;
-		for (col, &qv) in normalized.iter().enumerate() {
-			score += f64::from(data[base + col]) * qv;
-		}
-		order.push((score, row as u32));
-	}
-	// JS comparator `(a, b) => b.score - a.score` under a stable sort: strict
-	// score ordering, otherwise (equal, including ±0.0) original row order.
-	order.sort_by(|a, b| {
-		let diff = b.0 - a.0;
-		if diff > 0.0 {
-			core::cmp::Ordering::Greater
-		} else if diff < 0.0 {
-			core::cmp::Ordering::Less
-		} else {
-			a.1.cmp(&b.1)
-		}
-	});
-	let take = (limit as usize).min(order.len());
-	order.truncate(take);
-	let (scores, indices): (Vec<f64>, Vec<u32>) = order.into_iter().unzip();
+	let (indices, scores) = vector_index_top_k_core(data, dims, &query, limit as usize);
 	Ok(VectorTopK { indices: Uint32Array::new(indices), scores: Float64Array::new(scores) })
 }
 
@@ -218,6 +317,7 @@ fn word_set(text: &str) -> Vec<Box<str>> {
 /// Jaccard similarity of two sorted, deduplicated word sets. Matches the TS
 /// `jaccardSimilarity`: `0` when either set is empty, otherwise
 /// `|A ∩ B| / (|A| + |B| - |A ∩ B|)` with exact integer counts.
+#[cfg(test)]
 fn jaccard_sorted(a: &[Box<str>], b: &[Box<str>]) -> f64 {
 	if a.is_empty() || b.is_empty() {
 		return 0.0;
@@ -238,6 +338,27 @@ fn jaccard_sorted(a: &[Box<str>], b: &[Box<str>]) -> f64 {
 	intersection as f64 / (a.len() + b.len() - intersection) as f64
 }
 
+/// Jaccard similarity over sorted, deduplicated interned `u32` word IDs.
+#[inline]
+fn jaccard_sorted_u32(a: &[u32], b: &[u32]) -> f64 {
+	if a.is_empty() || b.is_empty() {
+		return 0.0;
+	}
+	let mut intersection = 0usize;
+	let (mut i, mut j) = (0usize, 0usize);
+	while i < a.len() && j < b.len() {
+		match a[i].cmp(&b[j]) {
+			core::cmp::Ordering::Less => i += 1,
+			core::cmp::Ordering::Greater => j += 1,
+			core::cmp::Ordering::Equal => {
+				intersection += 1;
+				i += 1;
+				j += 1;
+			},
+		}
+	}
+	intersection as f64 / (a.len() + b.len() - intersection) as f64
+}
 /// MMR selection over pre-sorted candidates using Jaccard word similarity.
 ///
 /// `contents[i]` and `scores[i]` describe candidate `i`, already sorted by
@@ -298,6 +419,23 @@ fn mmr_select_indices(
 	if limit == 0 || count == 0 {
 		return Vec::new();
 	}
+	// Intern distinct words across all candidate sets into contiguous `u32` IDs
+	// so pairwise Jaccard merges scan L1-resident integer slices instead of
+	// chasing heap-allocated string pointers.
+	let mut vocab: HashMap<&str, u32> = HashMap::new();
+	let mut id_sets: Vec<Vec<u32>> = Vec::with_capacity(count);
+	for set in sets {
+		let mut ids: Vec<u32> = Vec::with_capacity(set.len());
+		for word in set {
+			let next_id = vocab.len() as u32;
+			let id = *vocab.entry(word.as_ref()).or_insert(next_id);
+			ids.push(id);
+		}
+		ids.sort_unstable();
+		ids.dedup();
+		id_sets.push(ids);
+	}
+
 	let mut selected: Vec<u32> = Vec::with_capacity(limit.min(count));
 	selected.push(0);
 	let mut remaining: Vec<(u32, f64)> = (1..count as u32).map(|i| (i, 0.0)).collect();
@@ -307,7 +445,7 @@ fn mmr_select_indices(
 		let mut best_idx = 0usize;
 		let mut best_score = f64::NEG_INFINITY;
 		for (idx, (candidate, max_similarity)) in remaining.iter_mut().enumerate() {
-			let similarity = jaccard_sorted(&sets[*candidate as usize], &sets[last_picked]);
+			let similarity = jaccard_sorted_u32(&id_sets[*candidate as usize], &id_sets[last_picked]);
 			if similarity > *max_similarity {
 				*max_similarity = similarity;
 			}
@@ -329,9 +467,157 @@ fn mmr_select_indices(
 	selected
 }
 
+#[inline]
+fn hamming_bits_full(a: &[u8], b: &[u8]) -> u32 {
+	let shared = a.len().min(b.len());
+	let (a_chunks, a_rem) = a[..shared].as_chunks::<8>();
+	let (b_chunks, b_rem) = b[..shared].as_chunks::<8>();
+	let mut dist = 0u32;
+	for (&ca, &cb) in a_chunks.iter().zip(b_chunks.iter()) {
+		let va = u64::from_ne_bytes(ca);
+		let vb = u64::from_ne_bytes(cb);
+		dist += (va ^ vb).count_ones();
+	}
+	for (&ba, &bb) in a_rem.iter().zip(b_rem.iter()) {
+		dist += (ba ^ bb).count_ones();
+	}
+	for &byte in &a[shared..] {
+		dist += byte.count_ones();
+	}
+	for &byte in &b[shared..] {
+		dist += byte.count_ones();
+	}
+	dist
+}
+
+#[inline]
+fn hamming_distance_bits_slice(a: &[u8], b: &[u8], dim_bits: Option<u32>) -> u32 {
+	match dim_bits {
+		None => hamming_bits_full(a, b),
+		Some(dim) => {
+			let dim = dim as usize;
+			let whole_bytes = dim >> 3;
+			let mut dist =
+				hamming_bits_full(&a[..whole_bytes.min(a.len())], &b[..whole_bytes.min(b.len())]);
+			let rem = dim & 7;
+			if rem > 0 {
+				let mask = 0xffu8 << (8 - rem);
+				let av = a.get(whole_bytes).copied().unwrap_or(0);
+				let bv = b.get(whole_bytes).copied().unwrap_or(0);
+				dist += ((av ^ bv) & mask).count_ones();
+			}
+			dist
+		},
+	}
+}
+
+fn binary_vector_distances_core(
+	q: &[u8],
+	mat: &[u8],
+	stride: usize,
+	count: usize,
+	dim_bits: Option<u32>,
+) -> Vec<u32> {
+	binary_vector_distances_gated(q, mat, stride, count, dim_bits, binary_scan_parallel_min_bytes())
+}
+
+fn binary_vector_distances_gated(
+	q: &[u8],
+	mat: &[u8],
+	stride: usize,
+	count: usize,
+	dim_bits: Option<u32>,
+	parallel_min_bytes: usize,
+) -> Vec<u32> {
+	let row_dist = |i: usize| -> u32 {
+		let row = &mat[i * stride..(i + 1) * stride];
+		hamming_distance_bits_slice(q, row, dim_bits)
+	};
+	if binary_scan_runs_parallel(stride, count, parallel_min_bytes) {
+		// Each task scans at least BINARY_SCAN_TASK_MIN_BYTES, so a split never
+		// costs more than the rows it hands to a worker.
+		let min_rows = (BINARY_SCAN_TASK_MIN_BYTES / stride.max(1)).max(1);
+		(0..count)
+			.into_par_iter()
+			.with_min_len(min_rows)
+			.map(row_dist)
+			.collect()
+	} else {
+		(0..count).map(row_dist).collect()
+	}
+}
+
+/// Scan size (rows x stride bytes) from which the batch Hamming scan fans out
+/// to Rayon. A popcount scan streams several GB/s on one core, so small scans
+/// cost less than waking the global pool: on a 20-core aarch64 host (GB10,
+/// load 30-45) the old `count >= 512` gate made 512 rows of 1024 bits take
+/// 192-221 us against 3.5 us sequential. Measured there with 1 MiB tasks
+/// (medians of 31 calls, three processes each): 50,000 rows / 6.4 MB
+/// 254-305 us sequential vs 297-316 us parallel (a wash), 131,072 rows /
+/// 16 MiB 753-856 us vs 420-498 us, 1,048,576 rows / 128 MiB 6.2-7.3 ms vs
+/// 1.8-2.0 ms. The gate is therefore by bytes, at the first measured win.
+const BINARY_SCAN_PARALLEL_MIN_BYTES: usize = 16 << 20;
+
+/// Minimum bytes per Rayon task once the scan is parallel.
+const BINARY_SCAN_TASK_MIN_BYTES: usize = 1 << 20;
+
+/// `PI_NATIVES_BINARY_SCAN_PARALLEL_MIN_BYTES` overrides the gate (read once),
+/// so a host whose crossover differs can be measured and tuned without a
+/// rebuild: `0` always fans out, a huge value never does.
+fn binary_scan_parallel_min_bytes() -> usize {
+	static MIN_BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+	*MIN_BYTES.get_or_init(|| {
+		std::env::var("PI_NATIVES_BINARY_SCAN_PARALLEL_MIN_BYTES")
+			.ok()
+			.and_then(|raw| raw.trim().parse::<usize>().ok())
+			.unwrap_or(BINARY_SCAN_PARALLEL_MIN_BYTES)
+	})
+}
+
+fn binary_scan_runs_parallel(stride: usize, count: usize, parallel_min_bytes: usize) -> bool {
+	count > 1
+		&& stride.saturating_mul(count) >= parallel_min_bytes
+		&& rayon::current_num_threads() > 1
+}
+
+/// Bitwise Hamming distance between two packed binary vectors.
+///
+/// When `dim_bits` is `None`, compares across `max(a.len(), b.len())` bytes
+/// (treating missing tail bytes as `0u8`, matching TS `hammingDistance`).
+/// When `dim_bits` is `Some(dim)`, compares the first `dim` bits (matching TS
+/// `hammingDistanceForDimension`, masking the high `dim & 7` bits of byte
+/// `dim >> 3`).
+#[napi]
+pub fn hamming_distance_bits(a: Uint8Array, b: Uint8Array, dim_bits: Option<u32>) -> u32 {
+	hamming_distance_bits_slice(&a, &b, dim_bits)
+}
+
+/// Batch bitwise Hamming distances from `query` to `count` contiguous rows of
+/// `stride` bytes in `matrix`.
+#[napi]
+pub fn binary_vector_distances(
+	query: Uint8Array,
+	matrix: Uint8Array,
+	stride: u32,
+	count: u32,
+	dim_bits: Option<u32>,
+) -> Result<Uint32Array> {
+	let stride = stride as usize;
+	let count = count as usize;
+	let mat: &[u8] = &matrix;
+	if mat.len() != stride.saturating_mul(count) {
+		return invalid("matrix length must equal stride * count");
+	}
+	Ok(Uint32Array::new(binary_vector_distances_core(&query, mat, stride, count, dim_bits)))
+}
 #[cfg(test)]
 mod tests {
-	use super::{cosine_one, is_js_whitespace, jaccard_sorted, mmr_select_indices, word_set};
+	use super::{
+		BINARY_SCAN_PARALLEL_MIN_BYTES, binary_scan_runs_parallel, binary_vector_distances_core,
+		binary_vector_distances_gated, cosine_one, cosine_similarity_pairs_core,
+		hamming_distance_bits_slice, is_js_whitespace, jaccard_sorted, mmr_select_indices,
+		vector_index_top_k_core, word_set,
+	};
 
 	#[test]
 	fn cosine_matches_reference_semantics() {
@@ -343,6 +629,53 @@ mod tests {
 		let sim = cosine_one(&[f64::NAN, 1.0], &[0.5, 1.0, 2.0]);
 		let expect = 1.0 / (1.0f64.sqrt() * (0.25f64 + 1.0 + 4.0).sqrt());
 		assert!((sim - expect).abs() < 1e-12);
+	}
+
+	#[test]
+	fn cosine_pairs_matches_pairwise_cosine_one_sequential_and_parallel() {
+		for count in [12usize, 72usize] {
+			let dim = 16usize;
+			let mut data = Vec::with_capacity(count * dim);
+			for i in 0..(count * dim) {
+				let val = if i % 29 == 0 {
+					f64::NAN
+				} else {
+					((i as f64) * 0.37).sin()
+				};
+				data.push(val);
+			}
+			let threshold = 0.15;
+			let mut expected = Vec::new();
+			for i in 0..count {
+				let left = &data[i * dim..(i + 1) * dim];
+				for j in (i + 1)..count {
+					let right = &data[j * dim..(j + 1) * dim];
+					if cosine_one(left, right) >= threshold {
+						expected.push(i as u32);
+						expected.push(j as u32);
+					}
+				}
+			}
+			let actual = cosine_similarity_pairs_core(&data, count, dim, threshold);
+			assert_eq!(actual, expected);
+		}
+	}
+
+	#[test]
+	fn vector_index_top_k_matches_full_sort_across_parallel_and_selection_thresholds() {
+		let dims = 32usize;
+		let count = 300usize;
+		let matrix: Vec<f32> = (0..(count * dims))
+			.map(|i| ((i as f32) * 0.13).cos())
+			.collect();
+		let query: Vec<f64> = (0..dims).map(|i| ((i as f64) * 0.29).sin()).collect();
+		let (all_idx, all_scores) = vector_index_top_k_core(&matrix, dims, &query, count);
+		let (top_idx, top_scores) = vector_index_top_k_core(&matrix, dims, &query, 10);
+		assert_eq!(top_idx, all_idx[..10]);
+		assert_eq!(top_scores, all_scores[..10]);
+		let (empty_idx, empty_scores) = vector_index_top_k_core(&matrix, dims, &query, 0);
+		assert!(empty_idx.is_empty());
+		assert!(empty_scores.is_empty());
 	}
 
 	#[test]
@@ -398,5 +731,56 @@ mod tests {
 		let nan_sets = vec![word_set("a b"), word_set("c d"), word_set("e f"), word_set("g h")];
 		let nan_scores = vec![0.9, f64::NAN, 0.8, f64::NAN];
 		assert_eq!(mmr_select_indices(&nan_sets, &nan_scores, 0.5, 4), vec![0, 2, 1, 3]);
+	}
+
+	#[test]
+	fn hamming_distance_bits_and_batch_distances_match_ts_semantics() {
+		let a = [0b1010_0000u8, 0b1111_0000u8];
+		let b = [0b0011_0000u8, 0b1100_0000u8];
+		assert_eq!(hamming_distance_bits_slice(&a, &b, None), 4);
+		// Tail padding when lengths differ:
+		assert_eq!(hamming_distance_bits_slice(&a, &[0b0011_0000u8], None), 6);
+		// Sub-byte dimension masking:
+		// First 4 bits of a (1010) vs b (0011) -> 2 bits differ:
+		assert_eq!(hamming_distance_bits_slice(&a, &b, Some(4)), 2);
+		// First 12 bits -> 2 (byte 0) + 2 (top 4 bits of byte 1: 1111 vs 1100) =
+		// 4:
+		assert_eq!(hamming_distance_bits_slice(&a, &b, Some(12)), 4);
+		// First 11 bits -> 2 (byte 0) + 1 (top 3 bits of byte 1: 111 vs 110) = 3:
+		assert_eq!(hamming_distance_bits_slice(&a, &b, Some(11)), 3);
+		// Out-of-bounds dimension pads missing bytes with 0:
+		assert_eq!(hamming_distance_bits_slice(&a, &[], Some(16)), 6);
+
+		// 8-byte chunk + remainder coverage on both scan paths:
+		let stride = 19usize;
+		let count = 520usize;
+		let query: Vec<u8> = (0..stride)
+			.map(|i| (i as u8).wrapping_mul(37) ^ 0x5a)
+			.collect();
+		let matrix: Vec<u8> = (0..(count * stride))
+			.map(|i| (i as u8).wrapping_mul(13) ^ 0xa5)
+			.collect();
+		// Gate 0 forces the chunked Rayon path, usize::MAX the sequential one;
+		// both must agree with the scalar kernel row for row.
+		for gate in [0usize, usize::MAX] {
+			let batch_full = binary_vector_distances_gated(&query, &matrix, stride, count, None, gate);
+			let batch_dim =
+				binary_vector_distances_gated(&query, &matrix, stride, count, Some(147), gate);
+			assert_eq!(batch_full.len(), count);
+			assert_eq!(batch_dim.len(), count);
+			for i in 0..count {
+				let row = &matrix[i * stride..(i + 1) * stride];
+				assert_eq!(batch_full[i], hamming_distance_bits_slice(&query, row, None));
+				assert_eq!(batch_dim[i], hamming_distance_bits_slice(&query, row, Some(147)));
+			}
+		}
+		assert_eq!(
+			binary_vector_distances_core(&query, &matrix, stride, count, None),
+			binary_vector_distances_gated(&query, &matrix, stride, count, None, usize::MAX)
+		);
+		// The default gate is by bytes: 520 rows of 19 bytes stay sequential.
+		assert!(!binary_scan_runs_parallel(stride, count, BINARY_SCAN_PARALLEL_MIN_BYTES));
+		assert!(!binary_scan_runs_parallel(128, 50_000, BINARY_SCAN_PARALLEL_MIN_BYTES));
+		assert!(!binary_scan_runs_parallel(128, 1, 0));
 	}
 }

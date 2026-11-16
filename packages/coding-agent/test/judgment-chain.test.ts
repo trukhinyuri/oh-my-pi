@@ -5,6 +5,7 @@ import type { ChatUsageEvent } from "@oh-my-pi/pi-agent-core";
 import type { Api, AssistantMessage, ChoiceQuestion, ImageContent, Model, NoulQuestion } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { isCredentialScopedModelCacheProvider } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
 import { cfgJudgmentAttemptTimeoutMs, cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -112,9 +113,49 @@ function makeRegistry(models: Model<Api>[], keys: Record<string, string> = {}): 
 	const authStorage = createInMemoryAuthStorage();
 	for (const provider in keys) authStorage.keys.setRuntime(provider, keys[provider]!);
 	const registry = new ModelRegistry(authStorage, "/nonexistent/judgment-chain-models.yml");
+	publishCredentialScopedFixtures(registry, models, keys);
 	// Return the supplied fixtures directly; getAvailable's normal auth filtering is intentionally bypassed.
 	vi.spyOn(registry, "getAvailable").mockReturnValue(models);
 	return registry;
+}
+
+/**
+ * A credential-scoped provider's roster (OpenRouter since upstream babfee5671) is the catalog
+ * authority for its key: a request is admitted only for a row the registry publishes at that
+ * endpoint. Ad-hoc fixture rows are published the way an extension provider publishes its own
+ * models, so requests reach the fixture endpoints under the same authority check as production.
+ */
+function publishCredentialScopedFixtures(
+	registry: ModelRegistry,
+	models: Model<Api>[],
+	keys: Record<string, string>,
+): void {
+	const byProvider = new Map<string, Model<Api>[]>();
+	for (const model of models) {
+		// Without a key the provider has no roster to publish; requests fail on auth as before.
+		if (!isCredentialScopedModelCacheProvider(model.provider) || keys[model.provider] === undefined) continue;
+		byProvider.set(model.provider, [...(byProvider.get(model.provider) ?? []), model]);
+	}
+	for (const [provider, rows] of byProvider) {
+		registry.registerProvider(provider, {
+			baseUrl: rows[0]!.baseUrl,
+			apiKey: keys[provider],
+			api: rows[0]!.api,
+			models: rows.map(row => ({
+				id: row.id,
+				name: row.name,
+				api: row.api,
+				kind: row.kind,
+				baseUrl: row.baseUrl,
+				reasoning: row.reasoning,
+				input: row.input,
+				cost: row.cost,
+				// Fixture rows always carry their limits; the defaults only satisfy the nullable type.
+				contextWindow: row.contextWindow ?? 128_000,
+				maxTokens: row.maxTokens ?? 4096,
+			})),
+		});
+	}
 }
 
 /** Native judges on a loopback server; the primary hangs until `recover()`. Attempts get a 200 ms deadline. */

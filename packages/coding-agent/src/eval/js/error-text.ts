@@ -61,7 +61,9 @@ export function formatCellError(stack: string, source: CellErrorSource): string 
 	for (const line of stack.split("\n")) {
 		const frame = offset >= messageEnd ? FRAME_LINE.exec(line) : null;
 		offset += line.length + 1;
-		const location = frame ? (frame[1] ?? frame[2]).trim() : undefined;
+		const raw = frame ? (frame[1] ?? frame[2]).trim() : undefined;
+		// The JS prelude has no source URL of its own, so its frames name the runtime module by file:// URL.
+		const location = raw?.startsWith("file://") ? Bun.fileURLToPath(raw) : raw;
 		if (
 			location !== undefined &&
 			!location.startsWith(source.filename) &&

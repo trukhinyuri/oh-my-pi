@@ -8,6 +8,7 @@ import type { Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	type RecoveryCompactionResult,
 	kUsageLimitRequestProvider,
@@ -70,6 +71,10 @@ function createHost(
 		}
 	}
 	const agentState = { messages: options.messages ?? [] };
+	const sessionManager = SessionManager.inMemory();
+	if (options.lastModelChangeRole) {
+		sessionManager.appendModelChange(`${model.provider}/${model.id}`, options.lastModelChangeRole);
+	}
 	return {
 		agent: {
 			state: agentState,
@@ -77,12 +82,7 @@ function createHost(
 				agentState.messages = messages;
 			},
 		} as never,
-		sessionManager: {
-			getLastModelChangeRole: () => options.lastModelChangeRole,
-			getBranch: () => [],
-			getBranchView: () => [],
-			getSessionId: () => "test-session",
-		} as never,
+		sessionManager,
 		persistedAssistantEntryId: () => undefined,
 		settings,
 		modelRegistry,
@@ -106,6 +106,7 @@ function createHost(
 		scheduleAgentContinue: () => {},
 		waitForSessionMessagePersistence: async () => {},
 		appendSessionMessage: () => {},
+		retainTerminalFailure: () => {},
 		sessionMessageAlreadyPersisted: () => false,
 		setModelWithProviderSessionReset: async () => {},
 		resolveActiveEditMode: () => "hashline",
@@ -115,6 +116,7 @@ function createHost(
 		runAutoCompaction: async () => ({ continuationScheduled: false }) as RecoveryCompactionResult,
 		shakeForRequestBodyReadTimeout: async () => options.shakeSucceeds === true,
 		withBashBranchTransition: <T>(operation: () => T): T => operation(),
+		withAsyncBashBranchTransition: <T>(operation: () => Promise<T>): Promise<T> => operation(),
 	};
 }
 
@@ -1212,6 +1214,8 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		const responsesClose = "OpenAI responses stream closed before a terminal response event was received";
 		const codexClose = "Codex stream ended before terminal completion event";
 		const cursorClose = "Cursor stream ended before turnEnded";
+		const cloudCodeClose =
+			"Cloud Code Assist stream ended without a finish reason (connection dropped or response truncated)";
 
 		function gatewayMessage(content: AssistantMessage["content"], errorMessage: string): AssistantMessage {
 			const message = makeMessage(content, model);
@@ -1232,6 +1236,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			["responses", responsesClose],
 			["Codex responses", codexClose],
 			["Cursor", cursorClose],
+			["Cloud Code Assist", cloudCodeClose],
 		])("continues a premature %s close after a resolved tool call", (_provider, errorMessage) => {
 			const message = gatewayMessage(
 				[{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "pwd" } }],

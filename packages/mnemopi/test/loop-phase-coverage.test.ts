@@ -142,11 +142,15 @@ describe("Mnemopi SQLite loop-phase coverage", () => {
 						},
 					},
 				});
-				const ids = [
-					"Alice owns the espresso launch checklist",
-					"The espresso launch checklist lives in the ops wiki",
-					"The espresso launch checklist covers rollback",
-				].map(content => memory!.remember(content, { source: "test", extract: true, scope: "bank" }));
+				const ids = await Promise.all(
+					[
+						"Alice owns the espresso launch checklist",
+						"The espresso launch checklist lives in the ops wiki",
+						"The espresso launch checklist covers rollback",
+					].map(
+						async content => await memory!.remember(content, { source: "test", extract: true, scope: "bank" }),
+					),
+				);
 				await memory.flushExtractions();
 				expect(await memory.recall("espresso launch checklist", 5)).not.toHaveLength(0);
 				const options = { includeFacts: true, channelId: "loop-phase-bank" };
@@ -157,9 +161,9 @@ describe("Mnemopi SQLite loop-phase coverage", () => {
 					expect(memory.beam.caches.queryCache?.stats()).toMatchObject({ hits: 1, misses: 1 });
 				}
 				expect(memory.get(ids[0])).not.toBeNull();
-				expect(memory.update(ids[0], "Alice owns the revised espresso launch checklist")).toBe(true);
+				expect(await memory.update(ids[0], "Alice owns the revised espresso launch checklist")).toBe(true);
 				await memory.flushExtractions();
-				expect(memory.forget(ids[2])).toBe(true);
+				expect(await memory.forget(ids[2])).toBe(true);
 				expect(memory.getStats().total_memories).toBeGreaterThan(0);
 				// sleep() requires timestamps older than half the working-memory TTL.
 				checking = false;
@@ -169,7 +173,7 @@ describe("Mnemopi SQLite loop-phase coverage", () => {
 				]);
 				expect(currentLoopPhase()).toBeUndefined();
 				checking = true;
-				consolidatedItems = memory.sleep(false).items_consolidated ?? 0;
+				consolidatedItems = (await memory.sleep(false)).items_consolidated ?? 0;
 				await memory.flushExtractions();
 				memory.close();
 				memory = undefined;

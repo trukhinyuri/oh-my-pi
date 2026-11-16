@@ -1,6 +1,7 @@
 import type { Api, AuthStorage, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import type { ModelRegistry } from "../../../config/model-registry";
+import { modelPresetRequestTier } from "../../../config/model-preset-execution";
 import type { StructuredQuery } from "../query";
 import type { SearchProviderId, SearchResponse } from "../types";
 
@@ -80,6 +81,15 @@ export interface SearchParams {
 	 */
 	sessionId?: string;
 	antigravityEndpointMode?: "auto" | "production" | "sandbox";
+}
+
+/** Raw hosted-search transports do not currently realize per-request serving tiers. */
+export function assertHostedSearchPreset(params: Pick<SearchParams, "model" | "modelRegistry">): void {
+	const tier = modelPresetRequestTier(params.modelRegistry, params.model);
+	if (tier && tier !== "auto")
+		throw new Error(
+			`Hosted web search cannot honor required model preset service tier ${tier}; choose a supported conventional search engine or a profile without that tier`,
+		);
 }
 
 /** Base class for web search providers. */

@@ -14,6 +14,7 @@ import {
 } from "../../ai/test/fixtures/openai-responses-server";
 import { RpcClient } from "../src/modes/rpc/rpc-client";
 import type { AgentSessionEvent } from "../src/session/agent-session";
+import { CHILD_RUNTIME_ENV } from "./helpers/child-runtime";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 const promptTimeout = 25_000;
@@ -75,6 +76,9 @@ async function withCli(
 				cacheWarming: "off",
 			},
 			compaction: { enabled: false },
+			// The fork enables the advisor by default (frontier defaults), and RPC hosts start from that
+			// default; its review request would be one more Responses call on this scripted endpoint.
+			advisor: { enabled: false },
 			bash: { allowCompoundCommands: true, direnv: "off" },
 		}),
 	);
@@ -94,6 +98,7 @@ async function withCli(
 		NO_COLOR: "1",
 		TERM: "dumb",
 		...(process.env.PI_NATIVES_DIR ? { PI_NATIVES_DIR: process.env.PI_NATIVES_DIR } : {}),
+		...CHILD_RUNTIME_ENV,
 	};
 	const client = new RpcClient({
 		provider: "openai",

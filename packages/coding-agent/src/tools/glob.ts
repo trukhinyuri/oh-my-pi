@@ -7,7 +7,7 @@ import { formatGroupedPaths, hasFsCode, isEnoent, prompt, untilAborted } from "@
 import { InternalUrlRouter, sessionResolveContext } from "../internal-urls";
 import { InternalUrlFilesystem, type UrlFileStat } from "../internal-urls/url-filesystem";
 import globDescription from "../prompts/tools/glob.md" with { type: "text" };
-import { truncateHead } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { sessionDelegationBias } from "../task/prompt-policy";
 import { isScoutSpawnable } from "../task/spawn-policy";
 import type { ToolSession } from ".";
@@ -32,6 +32,7 @@ import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { toolResult } from "./tool-result";
 
 import { cfgTaskDisabledAgents } from "../task/settings";
+import { cfgGlobDefaultLimit, cfgGlobMaxLimit } from "./settings";
 
 const findSchema = type({
 	"path?": "string",
@@ -283,16 +284,18 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				}
 			}
 
-			const requestedLimit = limit ?? DEFAULT_LIMIT;
+			const defaultLimit = Math.max(1, Math.floor(cfgGlobDefaultLimit.get(this.session.settings) || DEFAULT_LIMIT));
+			const maxLimit = Math.max(defaultLimit, Math.floor(cfgGlobMaxLimit.get(this.session.settings) || MAX_LIMIT));
+			const requestedLimit = limit ?? defaultLimit;
 			if (!Number.isFinite(requestedLimit) || requestedLimit <= 0) {
 				throw new ToolError("Limit must be a positive number");
 			}
-			const effectiveLimit = Math.min(MAX_LIMIT, Math.max(1, Math.floor(requestedLimit)));
+			const effectiveLimit = Math.min(maxLimit, Math.max(1, Math.floor(requestedLimit)));
 			// A request above the hard cap is silently reduced today; say so up
 			// front so `limit=1000` no longer reads as "200 is all there is" (#13263).
 			const clampNotice =
-				requestedLimit > MAX_LIMIT
-					? `Requested limit ${requestedLimit} clamped to the max of ${MAX_LIMIT}`
+				requestedLimit > maxLimit
+					? `Requested limit ${requestedLimit} clamped to the max of ${maxLimit}`
 					: undefined;
 			const includeHidden = hidden ?? true;
 			const useGitignore = gitignore ?? true;
@@ -309,10 +312,10 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 			const missingPathsNote =
 				missingPaths.length > 0 ? `Skipped missing paths: ${missingPaths.join(", ")}` : undefined;
 
-			const buildResult = (
+			const buildResult = async (
 				files: string[],
 				opts?: { notice?: string; forceTruncated?: boolean; timedOut?: boolean },
-			): AgentToolResult<GlobToolDetails> => {
+			): Promise<AgentToolResult<GlobToolDetails>> => {
 				const notice = opts?.notice;
 				const forceTruncated = opts?.forceTruncated ?? false;
 				if (files.length === 0) {
@@ -345,16 +348,14 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				if (clampNotice) trailingNotes.push(clampNotice);
 				if (missingPathsNote) trailingNotes.push(missingPathsNote);
 				const rawOutput = trailingNotes.length > 0 ? `${baseOutput}\n\n${trailingNotes.join("\n")}` : baseOutput;
-				const truncation = truncateHead(rawOutput, { maxLines: Number.MAX_SAFE_INTEGER });
 
 				const details: GlobToolDetails = {
 					scopePath,
 					fileCount: limited.length,
 					files: limited,
-					truncated: Boolean(forceTruncated || limitMeta.resultLimit || truncation.truncated),
+					truncated: Boolean(forceTruncated || limitMeta.resultLimit),
 					timedOut: opts?.timedOut || undefined,
 					resultLimitReached: limitMeta.resultLimit?.reached,
-					truncation: truncation.truncated ? truncation : undefined,
 					cwd: this.session.cwd,
 					missingPaths: missingPaths.length > 0 ? missingPaths : undefined,
 				};
@@ -364,18 +365,22 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				// the advice rather than recommend a value that clamps back (#13263).
 				const reachedLimit = limitMeta.resultLimit;
 				const cappedSuggestion =
-					reachedLimit === undefined ? undefined : Math.min(reachedLimit.reached * 2, MAX_LIMIT);
+					reachedLimit === undefined ? undefined : Math.min(reachedLimit.reached * 2, maxLimit);
 				const resultLimitInput =
 					reachedLimit === undefined
 						? undefined
 						: cappedSuggestion !== undefined && cappedSuggestion > reachedLimit.reached
 							? { reached: reachedLimit.reached, suggestion: cappedSuggestion }
 							: { reached: reachedLimit.reached, suggestion: null };
-				const resultBuilder = toolResult(details)
-					.text(truncation.content)
-					.limits({ resultLimit: resultLimitInput });
+				const resultBuilder = toolResult(details).limits({ resultLimit: resultLimitInput });
+				const truncation = await resultBuilder.boundedText(rawOutput, {
+					maxBytes: DEFAULT_MAX_BYTES,
+					toolName: this.name,
+					allocateArtifact: this.session.allocateOutputArtifact,
+				});
 				if (truncation.truncated) {
-					resultBuilder.truncation(truncation, { direction: "head" });
+					details.truncated = true;
+					details.truncation = truncation;
 				}
 
 				return resultBuilder.done();

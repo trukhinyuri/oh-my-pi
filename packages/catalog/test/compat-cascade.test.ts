@@ -1,6 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { compileCascade } from "../scripts/compat-compiler/compile-cascade";
-import { AmbiguousOverlapError, globMatch, resolveCascade, resolveCascadeRules } from "../src/compat/cascade";
+import {
+	AmbiguousOverlapError,
+	globMatch,
+	hasModelScopedEffortsRule,
+	resolveCascade,
+	resolveCascadeRules,
+} from "../src/compat/cascade";
 import type { CompiledCascade, ResolveTarget } from "../src/compat/types";
 
 function compile(text: string) {
@@ -305,6 +311,17 @@ describe("resolveCascade over committed rules", () => {
 		expect(repeated).not.toBe(first);
 		expect(repeated.thinking.efforts).not.toBe(first.thinking.efforts);
 		expect(resolveCascade({ ...lookup, reasoning: false }).thinking).toEqual({});
+		expect(hasModelScopedEffortsRule(lookup)).toBe(true);
+		expect(hasModelScopedEffortsRule({ ...lookup, reasoning: false })).toBe(true);
+		expect(
+			hasModelScopedEffortsRule({
+				provider: "moonshot",
+				api: "openai-completions",
+				class: "unknown",
+				model: "nebula-9b-thinking",
+				reasoning: true,
+			}),
+		).toBe(false);
 	});
 
 	test("glob matching is anchored and case-insensitive", () => {

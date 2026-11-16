@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type {
+	Effort,
 	ImageContent,
 	Message,
 	MessageAttribution,
@@ -30,7 +31,13 @@ import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { moveFileAcrossDevices } from "../utils/atomic-file";
 import { hasAnnotationDraftsSync } from "../extensibility/custom-commands/bundled/annotate/draft-store";
-import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
+import {
+	ARTIFACT_OWNERSHIP_RECORD,
+	ArtifactManager,
+	type ArtifactManagerApi,
+	readArtifactOwnershipRecord,
+	writeArtifactOwnershipRecord,
+} from "./artifacts";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import type { CompactionMethod } from "./compaction-methods";
 import {
@@ -45,6 +52,7 @@ import {
 } from "./messages";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { createInterruptedToolResults, sessionExitFollowsLastMessage } from "./exit-diagnostics";
+import { readSessionHeaderIdSync } from "./session-header-id";
 import type { RetryFallbackRole } from "./retry-fallback-chains";
 import {
 	type BuildSessionContextOptions,
@@ -84,6 +92,14 @@ import {
 	type UsageStatistics,
 } from "./session-entries";
 import { currentRuntimeIdentity, type RuntimeIdentity } from "./runtime-identity";
+import {
+	applyModeSetPatch,
+	EMPTY_MODE_SET,
+	legacyModeOf,
+	readModeSet,
+	type SessionModeSet,
+	type SessionModeSetPatch,
+} from "./mode-set";
 import {
 	findMostRecentNonEmptySession,
 	findRecentSessionContinuation,
@@ -134,12 +150,14 @@ import {
 	normalizeWorkspaceDirectory,
 } from "./session-workspace";
 import { recordSessionRecap, recordSessionTitle } from "./session-index";
+import {
+	assistantDiscardIdentity,
+	assistantDiscardIdentityDigest,
+	type AssistantDiscardTarget,
+} from "./assistant-discard";
 
 const JSONL_SUFFIX_LENGTH = ".jsonl".length;
 const DRAFT_ONLY_SESSION_MARKER = ".draft-only-session";
-const DISCARDED_ENTRY_BRANCH_MARKER = "discarded-entry-branch";
-/** `model_usage` purpose carrying the billed usage of an assistant turn removed by `discardEntryDurably`. */
-const DISCARDED_TURN_USAGE_PURPOSE = "discarded-turn";
 /**
  * Read-back-and-retry passes one full rewrite makes after meeting another
  * writer's entries. Each pass re-reads the file, so only a writer that appends
@@ -278,7 +296,14 @@ async function mergeDirectoryInto(
 ): Promise<string[]> {
 	let { occupants, takenIds } = await destinationOccupancy(destination);
 	const strandedBefore = stranded.length;
+	const movedIds = new Set<string>();
+	let ownershipRecord = false;
 	for (const entry of await fs.promises.readdir(source, { withFileTypes: true })) {
+		// Decided last, once every id this merge places or strands is known.
+		if (entry.name === ARTIFACT_OWNERSHIP_RECORD && entry.isFile()) {
+			ownershipRecord = true;
+			continue;
+		}
 		const from = path.join(source, entry.name);
 		const to = path.join(destination, entry.name);
 		const label = prefix + entry.name;
@@ -302,6 +327,7 @@ async function mergeDirectoryInto(
 					}
 				} else {
 					await moveEntryWithoutReplacing(from, to, false);
+					if (id !== undefined) movedIds.add(id);
 				}
 			} else if (occupant?.isDirectory() && entry.isDirectory()) {
 				await mergeDirectoryInto(from, to, stranded, `${label}/`);
@@ -313,6 +339,7 @@ async function mergeDirectoryInto(
 			if (!isEnoent(err)) stranded.push(`${label} (${isFsError(err) ? err.code : String(err)})`);
 		}
 	}
+	if (ownershipRecord) await mergeOwnershipRecord(source, destination, movedIds);
 	try {
 		await fs.promises.rmdir(source);
 	} catch (err) {
@@ -323,6 +350,51 @@ async function mergeDirectoryInto(
 		}
 	}
 	return stranded;
+}
+
+/**
+ * Settle `source`'s artifact ownership record after the rest of a merge.
+ *
+ * It moves unchanged only into a clean destination: no record of its own, every
+ * id there arrived in this merge, and no id stayed behind at the source. Any
+ * other destination holds files the record was never written under (a stale
+ * writer's capture that won an id collision, a legacy file) or keeps an id the
+ * owner already issued, so the record is rebased one past the highest id on
+ * either side: those ids stay unattributed and the next allocation cannot
+ * reissue one. Without a readable owner the record is dropped. Failures fall
+ * back to dropping it; nothing here fails the move.
+ */
+async function mergeOwnershipRecord(source: string, destination: string, movedIds: ReadonlySet<string>): Promise<void> {
+	const from = path.join(source, ARTIFACT_OWNERSHIP_RECORD);
+	const to = path.join(destination, ARTIFACT_OWNERSHIP_RECORD);
+	try {
+		const here = await destinationOccupancy(destination);
+		const leftBehind = (await destinationOccupancy(source)).takenIds;
+		const clean =
+			!here.occupants.has(ARTIFACT_OWNERSHIP_RECORD) &&
+			leftBehind.size === 0 &&
+			[...here.takenIds].every(id => movedIds.has(id));
+		if (clean) {
+			await moveEntryWithoutReplacing(from, to, false);
+			return;
+		}
+		const incoming = await readArtifactOwnershipRecord(source);
+		const existing = await readArtifactOwnershipRecord(destination);
+		if (
+			incoming &&
+			(!here.occupants.has(ARTIFACT_OWNERSHIP_RECORD) || existing?.ownerSessionId === incoming.ownerSessionId)
+		) {
+			let highest = Math.max(incoming.ownedFrom, existing?.ownedFrom ?? 0) - 1;
+			for (const id of [...here.takenIds, ...leftBehind]) highest = Math.max(highest, Number(id));
+			await writeArtifactOwnershipRecord(destination, incoming.ownerSessionId, highest + 1);
+		} else {
+			await fs.promises.rm(to, { force: true });
+		}
+	} catch (err) {
+		logger.warn("Dropped artifact ownership record during merge", { destination, error: toError(err).message });
+		await fs.promises.rm(to, { force: true }).catch(() => undefined);
+	}
+	await fs.promises.rm(from, { force: true }).catch(() => undefined);
 }
 
 /**
@@ -824,6 +896,8 @@ interface AtomicEntryBatch {
 	preBatchLeafId: string | null;
 	externalLeafChanged: boolean;
 	externalLeafId: string | null;
+	/** Recovery boundaries bypass one failed leaf; rollback reconnects only their concurrent children. */
+	discardBoundary?: { entryId: string; restoreParentId: string };
 }
 
 /**
@@ -2188,7 +2262,10 @@ export class SessionManager {
 			const seen = new Set<string>();
 			while (id && batch.entryIds.has(id) && !seen.has(id)) {
 				seen.add(id);
-				id = this.#index.get(id)?.parentId ?? null;
+				id =
+					id === batch.discardBoundary?.entryId
+						? batch.discardBoundary.restoreParentId
+						: (this.#index.get(id)?.parentId ?? null);
 			}
 			return id;
 		};
@@ -2247,13 +2324,22 @@ export class SessionManager {
 			return null;
 		}
 
-		if (this.#artifactManager && this.#artifactManagerSessionFile === sessionFile) return this.#artifactManager;
+		// The journal that creates a namespace owns the ids it issues there; a
+		// different session id at the same path gets a fresh owner, not this one.
+		if (
+			this.#artifactManager &&
+			this.#artifactManagerSessionFile === sessionFile &&
+			this.#artifactManager.ownerSessionId === this.#sessionId
+		) {
+			return this.#artifactManager;
+		}
 
 		const pendingCopy = this.#pendingArtifactCopy;
 		this.#artifactManager = new ArtifactManager(
 			sessionFile.slice(0, -JSONL_SUFFIX_LENGTH),
 			pendingCopy?.sessionFile === sessionFile ? pendingCopy.done : undefined,
 			this.getSeanceSourceArtifactsDir() ?? undefined,
+			this.#sessionId,
 		);
 		this.#artifactManagerSessionFile = sessionFile;
 		return this.#artifactManager;
@@ -2518,6 +2604,19 @@ export class SessionManager {
 	/** Delete a session file and its artifact directory. ENOENT is treated as success. */
 	async dropSession(sessionPath: string): Promise<void> {
 		await this.#drainAndCloseWriter();
+		// Deletion refuses a session any live writer holds, and this manager's own
+		// claim is not one: it covers either the current file, or the predecessor a
+		// lazy `newSession({ drop: true })` successor keeps claimed until its first
+		// write. Leaving that claim would make the manager block its own /delete.
+		const claim = this.#sessionClaim;
+		if (
+			claim?.release &&
+			(path.resolve(sessionPath) === this.#sessionFile ||
+				(claim.sessionId !== this.#sessionId && claim.sessionId === readSessionHeaderIdSync(sessionPath)))
+		) {
+			claim.release();
+			claim.release = undefined;
+		}
 		try {
 			await this.#storage.deleteSessionWithArtifacts(sessionPath);
 		} catch (err) {
@@ -2829,13 +2928,27 @@ export class SessionManager {
 	 * prior durable file view, and clears the failed writer latch for retry.
 	 *
 	 * The callback MUST be synchronous.
+	 * `isCurrent` fences both staging and confirmed publication. `commitLive`
+	 * runs synchronously after confirmation, before entry observers; it must
+	 * not throw after mutating live state.
 	 */
-	appendEntriesAtomically<T>(append: () => T): Promise<T> {
-		return this.#withAtomicPersistenceLock(() => this.#appendEntriesAtomicallyLocked(append));
+	appendEntriesAtomically<T>(
+		append: () => T,
+		options?: { isCurrent?: () => boolean; commitLive?: () => void },
+	): Promise<T> {
+		return this.#withAtomicPersistenceLock(() =>
+			this.#appendEntriesAtomicallyLocked(append, options?.isCurrent, options?.commitLive),
+		);
 	}
 
-	async #appendEntriesAtomicallyLocked<T>(append: () => T): Promise<T> {
-		if (!this.#persist || !this.#sessionFile) return append();
+	async #appendEntriesAtomicallyLocked<T>(
+		append: () => T,
+		isCurrent?: () => boolean,
+		commitLive?: () => void,
+	): Promise<T> {
+		const persistent = this.#persist && this.#sessionFile !== undefined;
+		if (isCurrent && !isCurrent()) throw new DOMException("Session operation superseded", "AbortError");
+		if (!persistent && !isCurrent && !commitLive) return append();
 		if (this.#atomicEntryBatch) throw new Error("Atomic persistence lock ownership was violated.");
 		try {
 			await this.ensureOnDisk();
@@ -2863,10 +2976,16 @@ export class SessionManager {
 			} finally {
 				batch.collecting = false;
 			}
-			await this.#rewriteAtomically();
-			if (!this.#fileIsCurrent || this.#rewriteRequired) {
-				throw new Error("Atomic session batch was superseded before commit.");
+			if (persistent) {
+				await this.#rewriteAtomically();
+				if (!this.#fileIsCurrent || this.#rewriteRequired) {
+					throw new Error("Atomic session batch was superseded before commit.");
+				}
 			}
+			if (isCurrent && !isCurrent()) throw new DOMException("Session operation superseded", "AbortError");
+			// This callback only replaces the owning agent's message array. Run it
+			// before observer notification or promise settlement can start a new turn.
+			commitLive?.();
 			this.#atomicEntryBatch = undefined;
 			this.#notifyDurableEntries(batch.deferredNotifications);
 			return result;
@@ -2874,6 +2993,10 @@ export class SessionManager {
 			batch.collecting = false;
 			const operationError = toError(error);
 			this.#rollbackAtomicEntryBatch(batch);
+			if (!persistent) {
+				this.#atomicEntryBatch = undefined;
+				throw error;
+			}
 			try {
 				await this.#authoritativelyRewriteCurrentStateLocked(operationError);
 			} catch (repairError) {
@@ -3299,9 +3422,19 @@ export class SessionManager {
 	 * appending. Claims the session when it is free, as a write would.
 	 * `AgentSession` checks it before writing its exit record: a process that
 	 * only loaded a session it does not own has nothing of its own to save.
+	 * Always false for a backend without process-owned leases.
 	 */
 	isOwnedElsewhere(): boolean {
 		return this.#sessionOwnedElsewhere();
+	}
+
+	/**
+	 * Whether another live omp process writes this session, so `--restore`
+	 * must refuse it instead of moving it to a sibling file. Same check as
+	 * {@link isOwnedElsewhere}; it takes the lease when it is free.
+	 */
+	isWrittenByAnotherProcess(): boolean {
+		return this.isOwnedElsewhere();
 	}
 
 	getArtifactsDir(): string | null {
@@ -3341,6 +3474,17 @@ export class SessionManager {
 
 	async getArtifactPath(id: string): Promise<string | null> {
 		return (await this.#artifactManagerForSession()?.getPath(id)) ?? null;
+	}
+
+	/**
+	 * Canonical owner of a stored capture in the namespace this session allocates
+	 * into. With an adopted parent manager that is the parent's session id, not
+	 * {@link getSessionId}. Null when the namespace cannot attribute the id: a
+	 * fork's copied or seance source capture, a legacy directory, an in-memory
+	 * session. Path lookup ({@link getArtifactPath}) does not imply ownership.
+	 */
+	async getArtifactOwnerSessionId(id: string): Promise<string | null> {
+		return (await this.#artifactManagerForSession()?.ownerOf?.(id)) ?? null;
 	}
 
 	/**
@@ -3689,8 +3833,33 @@ export class SessionManager {
 		return entry.id;
 	}
 
-	appendModeChange(mode: string, data?: Record<string, unknown>): string {
-		const entry: ModeChangeEntry = { type: "mode_change", ...this.#freshEntryFields(), mode, data };
+	getModeSetAtLeaf(): SessionModeSet {
+		let id = this.getLeafId();
+		const seen = new Set<string>();
+		while (id && !seen.has(id)) {
+			seen.add(id);
+			const entry = this.getEntry(id);
+			if (!entry) break;
+			if (entry.type === "mode_change") return readModeSet(entry);
+			id = entry.parentId;
+		}
+		return EMPTY_MODE_SET;
+	}
+
+	/**
+	 * Appends a `mode_change` that applies `patch` to the mode set at the current leaf; `mode`/`data` stay the legacy
+	 * projection. `data` adds keys to that projection (e.g. `approvedPlanFilePath`, which the restore path reads).
+	 */
+	appendModeSetPatch(patch: SessionModeSetPatch, data?: Record<string, unknown>): string {
+		const modes = applyModeSetPatch(this.getModeSetAtLeaf(), patch);
+		const legacy = legacyModeOf(modes);
+		const entry: ModeChangeEntry = {
+			type: "mode_change",
+			...this.#freshEntryFields(),
+			...legacy,
+			...(data ? { data: { ...legacy.data, ...data } } : {}),
+			modes,
+		};
 		this.#recordEntry(entry);
 		return entry.id;
 	}
@@ -3724,6 +3893,7 @@ export class SessionManager {
 		perCallModel?: boolean;
 		perCallModelIdentity?: string;
 		perCallThinkingLevel?: ConfiguredThinkingLevel | null;
+		thinkingLevelCeiling?: Effort;
 		retryFallback?: RetryFallbackRole;
 		readOnly?: boolean;
 		outputSchema?: unknown;
@@ -4077,58 +4247,63 @@ export class SessionManager {
 	}
 
 	/**
-	 * Durably move the active branch past a discarded entry.
-	 *
-	 * The loader reconstructs the active branch from the last physical journal
-	 * entry, so changing the in-memory leaf alone is lost on reload. Known
-	 * metadata children are chained onto the discarded entry's parent before the
-	 * entry is removed. If any child may carry content, the subtree is preserved
-	 * off-branch instead. Both paths append a metadata-only branch marker and
-	 * rewrite the journal, making the selected path durable.
-	 *
-	 * A removed assistant turn was still billed, so its usage is re-journaled as
-	 * an off-branch `model_usage` entry; session totals and `omp stats` keep
-	 * counting it. A subtree preserved off-branch keeps its own usage.
+	 * Select a failed tail's parent through a NEW invisible boundary entry.
+	 * No existing entry or parent link changes. A successful write retains any
+	 * successor appended under the boundary; rollback reconnects those children
+	 * to the original failed leaf. Old readers need no new filtering semantics.
 	 */
-	async discardEntryDurably(entryId: string): Promise<void> {
-		const entry = this.#index.get(entryId);
-		if (!entry) return;
-		const children = this.#index.childrenOf(entryId);
-		const canReparentChildren = children.every(child => child.type === "service_tier_change");
-		let leafId = entry.parentId;
-		if (canReparentChildren) {
-			for (const child of children) {
-				child.parentId = leafId;
-				leafId = child.id;
-			}
-			this.#entries = this.#entries.filter(candidate => candidate.id !== entryId);
-			this.#index.rebuild(this.#entries);
-			if (entry.type === "message" && entry.message.role === "assistant") {
-				const { api, provider, model, usage, stopReason, errorMessage } = entry.message;
-				// Off-branch like late usage: totals count every entry, and the kept
-				// chain stays made of entries collab guests replicate.
-				this.#recordEntry({
-					type: "model_usage",
-					id: generateId(this.#index),
-					parentId: leafId,
-					timestamp: entry.timestamp,
-					runtime: currentRuntimeIdentity(),
-					activeLeafId: leafId,
-					purpose: DISCARDED_TURN_USAGE_PURPOSE,
-					api,
-					provider,
-					model,
-					usage,
-					stopReason,
-					...(errorMessage === undefined ? {} : { errorMessage }),
-				});
-			}
-		}
-		this.branchWithSummary(leafId, "", {
-			kind: DISCARDED_ENTRY_BRANCH_MARKER,
-			discardedEntryId: entryId,
-		});
-		await this.rewriteEntries();
+	appendAssistantDiscardBoundary(
+		target: AssistantDiscardTarget,
+		appendAfter?: () => void,
+		commitLive?: () => void,
+	): Promise<boolean> {
+		const sessionId = this.#sessionId;
+		let boundaryId: string | undefined;
+		const current = () =>
+			!this.#released &&
+			this.#sessionId === sessionId &&
+			target.isCurrent() &&
+			(boundaryId === undefined || this.getBranchView().some(entry => entry.id === boundaryId));
+		return this.#withAtomicPersistenceLock(() =>
+			this.#appendEntriesAtomicallyLocked(
+				() => {
+					if (!current()) throw new DOMException("Assistant discard superseded", "AbortError");
+					const entry = this.#index.get(target.entryId);
+					if (
+						entry?.type !== "message" ||
+						entry.message.role !== "assistant" ||
+						assistantDiscardIdentity(entry.message) !== target.identity ||
+						this.#index.leafId() !== entry.id ||
+						entry.message.content.some(block => block.type === "toolCall") ||
+						!target.canStage()
+					)
+						return false;
+					const boundary: BranchSummaryEntry = {
+						type: "branch_summary",
+						...this.#freshEntryFields(),
+						parentId: entry.parentId,
+						fromId: entry.parentId ?? "root",
+						summary: "",
+						details: {
+							kind: "discarded-entry-branch",
+							discardedEntryId: entry.id,
+							discardedIdentityDigest: assistantDiscardIdentityDigest(entry.message, entry.id),
+						},
+					};
+					const batch = this.#atomicEntryBatch;
+					if (!batch) throw new Error("Assistant discard requires an atomic entry batch");
+					batch.discardBoundary = { entryId: boundary.id, restoreParentId: entry.id };
+					boundaryId = boundary.id;
+					this.#recordEntry(boundary);
+					appendAfter?.();
+					return true;
+				},
+				current,
+				() => {
+					if (boundaryId !== undefined) commitLive?.();
+				},
+			),
+		);
 	}
 
 	/** Like branch(), but also records a branch_summary of the abandoned path. */
@@ -4799,6 +4974,7 @@ export interface PersistedSessionInit {
 	perCallModel?: boolean;
 	perCallModelIdentity?: string;
 	perCallThinkingLevel?: ConfiguredThinkingLevel | null;
+	thinkingLevelCeiling?: Effort;
 	retryFallback?: RetryFallbackRole;
 	readOnly?: boolean;
 	outputSchema?: unknown;
@@ -4831,6 +5007,9 @@ export function extractSessionInit(entries: readonly FileEntry[]): PersistedSess
 			...(entry.perCallModel ? { perCallModel: true } : undefined),
 			perCallModelIdentity: entry.perCallModelIdentity,
 			perCallThinkingLevel: entry.perCallThinkingLevel,
+			...(entry.thinkingLevelCeiling !== undefined
+				? { thinkingLevelCeiling: entry.thinkingLevelCeiling }
+				: undefined),
 			retryFallback: entry.retryFallback,
 			readOnly: entry.readOnly,
 			outputSchema: entry.outputSchema,

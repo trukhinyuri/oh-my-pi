@@ -1,8 +1,17 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { AgentBusyError, type AgentMessage, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
-import { getAgentDir, getBlobsDir, isEnoent, logger, type postmortem, VERSION } from "@oh-my-pi/pi-utils";
+import {
+	getAgentDir,
+	getBlobsDir,
+	isEnoent,
+	logger,
+	PRODUCT_NAME,
+	type postmortem,
+	prompt,
+	VERSION,
+} from "@oh-my-pi/pi-utils";
 import {
 	type Agent,
 	type AgentSideConnection,
@@ -55,7 +64,8 @@ import {
 } from "../../extensibility/extensions";
 import { runExtensionCompact } from "../../extensibility/extensions/compact-handler";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
-import { parseSkillInvocation } from "../../extensibility/skills";
+import { buildUserSkillInvocationPrompt } from "../../extensibility/skills";
+import { resolveSessionSkillInvocation } from "../skill-command";
 import { PYTHON_KERNEL_CANCEL_BUDGET_MS } from "../../eval/py/kernel";
 import { MCPManager } from "../../mcp/manager";
 import { reconnectMcpManagerServer } from "../../mcp/oauth-reauth";
@@ -110,16 +120,27 @@ import {
 	mapAgentSessionEventToAcpSessionUpdates,
 	normalizeReplayToolArguments,
 } from "./acp-event-mapper";
+import { handleOmpGuiExtMethod, isOmpGuiExtMethod } from "./acp-gui-extensions";
 import { ACP_TERMINAL_AUTH_FLAG } from "./terminal-auth";
+import { getTranslateModeState, transformInputIfTranslateModeActive } from "../../coordinator-mode";
 
 import { cfgDisabledExtensions, cfgExtensions } from "../../extensibility/settings";
 import { cfgMcpStartupTimeoutMs } from "../../mcp/settings";
 import { cfgPlanEnabled } from "../../plan-mode/settings";
+import { cfgMultitaskEnabled } from "../../multitask-mode/settings";
+import { cfgPsiEnabled } from "../../psi-mode/settings";
+import { composeOverlayTools, overlayAdmission } from "../mode-composition";
+import planModeApprovedPrompt from "../../prompts/system/plan-mode-approved.md" with { type: "text" };
+import { cfgAsyncEnabled, cfgTodoEnabled } from "../../tools/settings";
+import { applyModeSetPatch, type SessionModeSet, type SessionModeSetPatch } from "../../session/mode-set";
 
-const ACP_DEFAULT_MODE_ID = "default";
-const ACP_PLAN_MODE_ID = "plan";
+export const ACP_DEFAULT_MODE_ID = "default";
+export const ACP_PLAN_MODE_ID = "plan";
+export const ACP_OVERLAY_CONFIG_IDS = { multitask: "multitask", psi: "psi" } as const;
+export const ACP_OVERLAY_CATEGORY = "_omp_overlay";
 const DEFAULT_PLAN_FILE_URL = "local://PLAN.md";
 const APPROVE_OPTION = "Approve and execute";
+const APPROVE_PARALLEL_OPTION = "Approve and build in parallel (Multitask)";
 const REFINE_OPTION = "Refine plan";
 /** Title of the free-text property each `askDialog` question gets beside its options. */
 const OTHER_OPTION = "Other (type your own)";
@@ -380,6 +401,17 @@ type AcpCompactionNotification = {
 	params: Record<string, unknown>;
 };
 
+type AutonomousTurnStateName = "running" | "finished" | "failed" | "cancelled";
+
+type AutonomousTurnState = {
+	readonly id: string;
+	readonly note: string;
+	waitingForPromptResponse: boolean;
+	terminalQueued: boolean;
+	pendingNotifications: SessionNotification[];
+	deliveryTail: Promise<void>;
+};
+
 type ManagedSessionRecord = {
 	/** Stable ACP handle, independent of the underlying durable session. */
 	readonly protocolSessionId: string;
@@ -413,6 +445,7 @@ type ManagedSessionRecord = {
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
 	pendingCompactionNotifications: AcpCompactionNotification[] | undefined;
+	autonomousTurn: AutonomousTurnState | undefined;
 	closedError: RequestError | undefined;
 	promptEventHandlers: Set<Promise<void>>;
 	extensionUserMessageTasks: Set<Promise<void>>;
@@ -1019,6 +1052,10 @@ export class AcpAgent implements Agent {
 	#clientCapabilities: ClientCapabilities | undefined;
 	#cancelCleanupTimeoutMs = ACP_CANCEL_CLEANUP_TIMEOUT_MS;
 	#blobs = new BlobStore(getBlobsDir());
+	/** Plan base that is paused: reported as Plan, not executed as active Plan or as Default. */
+	#pausedPlan = new WeakMap<AgentSession, true>();
+	/** Tool names before the current mode composition. The journal copy is authoritative across processes. */
+	#modeToolBaseline = new WeakMap<AgentSession, string[]>();
 	/** ACP has no Agent Hub, so tree costs read each subagent's live session directly. */
 	#subagentObservers = new SessionObserverRegistry();
 	#subagentSessionCosts = new WeakMap<object, AgentCostSnapshot>();
@@ -1057,7 +1094,7 @@ export class AcpAgent implements Agent {
 			protocolVersion: PROTOCOL_VERSION,
 			agentInfo: {
 				name: "omp",
-				title: "omp",
+				title: PRODUCT_NAME,
 				version: VERSION,
 			},
 			authMethods,
@@ -1083,6 +1120,16 @@ export class AcpAgent implements Agent {
 			// agent-shell gate `_session/steering` on it.
 			_meta: {
 				steering: { supported: true },
+				omp: {
+					protocolVersion: 1,
+					independentFork: true,
+					preparedQueueTransfer: true,
+					followUpQueue: true,
+					promptErrorMeta: true,
+					typedToolOutputMeta: true,
+					artifactRead: true,
+					artifactRef: true,
+				},
 			},
 		};
 	}
@@ -1174,39 +1221,50 @@ export class AcpAgent implements Agent {
 
 	async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
-		this.#applyModeChange(record, params.modeId);
-		await this.#connection.sessionUpdate({
-			sessionId: record.protocolSessionId,
-			update: this.#buildCurrentModeUpdate(record.session),
-		});
+		const previousModeId = this.#getCurrentModeId(record.session);
+		if (params.modeId === "multitask" || params.modeId === "psi") {
+			await this.#setOverlay(record, params.modeId, true);
+		} else {
+			await this.#applyBaseMode(record, params.modeId);
+		}
+		if (previousModeId !== this.#getCurrentModeId(record.session)) {
+			await this.#connection.sessionUpdate({
+				sessionId: record.protocolSessionId,
+				update: this.#buildCurrentModeUpdate(record.session),
+			});
+		}
 		await this.#pushConfigOptionUpdate(record);
 		return {};
 	}
 
 	async setSessionConfigOption(params: SetSessionConfigOptionRequest): Promise<SetSessionConfigOptionResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
-		if (typeof params.value === "boolean") {
-			throw new Error(`Unsupported boolean ACP config option: ${params.configId}`);
+		const previousModeId = this.#getCurrentModeId(record.session);
+		if (params.configId === "multitask" || params.configId === "psi") {
+			if (typeof params.value !== "boolean") {
+				throw new Error(`Expected boolean ACP config option: ${params.configId}`);
+			}
+			await this.#setOverlay(record, params.configId, params.value);
+		} else {
+			if (typeof params.value !== "string") {
+				throw new Error(`Expected string ACP config option: ${params.configId}`);
+			}
+			switch (params.configId) {
+				case MODE_CONFIG_ID:
+					await this.#applyBaseMode(record, params.value);
+					break;
+				case MODEL_CONFIG_ID:
+					await this.#setModelById(record.session, params.value);
+					break;
+				case THINKING_CONFIG_ID:
+					this.#setThinkingLevelById(record.session, params.value);
+					break;
+				default:
+					throw new Error(`Unknown ACP config option: ${params.configId}`);
+			}
 		}
 
-		switch (params.configId) {
-			case MODE_CONFIG_ID:
-				this.#applyModeChange(record, params.value);
-				break;
-			case MODEL_CONFIG_ID:
-				await this.#setModelById(record.session, params.value);
-				break;
-			case THINKING_CONFIG_ID:
-				this.#setThinkingLevelById(record.session, params.value);
-				break;
-			default:
-				throw new Error(`Unknown ACP config option: ${params.configId}`);
-		}
-
-		// When mode is changed via the generic config-option API, mirror the
-		// `current_mode_update` notification that `setSessionMode` emits so
-		// ACP clients tracking session-mode state see a consistent transition.
-		if (params.configId === MODE_CONFIG_ID) {
+		if (previousModeId !== this.#getCurrentModeId(record.session)) {
 			await this.#connection.sessionUpdate({
 				sessionId: record.protocolSessionId,
 				update: this.#buildCurrentModeUpdate(record.session),
@@ -1225,9 +1283,19 @@ export class AcpAgent implements Agent {
 	}
 
 	async prompt(params: PromptRequest): Promise<PromptResponse> {
+		return this.#promptManaged(params);
+	}
+
+	/** Only a server-held queue claim can enter the prepared branch. */
+	async #promptManaged(params: PromptRequest, prepared?: readonly AgentMessage[]): Promise<PromptResponse> {
 		const record = this.#getSessionRecord(params.sessionId);
+		const blocked = this.#unsupportedJournalReason(record.session);
+		if (blocked) throw new Error(blocked);
 		this.#activateLifetimeUpdates(record);
 		const activeTurn = record.promptTurn;
+		if (prepared && (record.session.isStreaming || isPromptTurnInFlight(activeTurn))) {
+			throw RequestError.sessionBusy("Queued work requires an idle fork.", { reason: "session_busy" });
+		}
 		// A `_session/steering` refusal (`promptRequired`) now only ever
 		// happens while no client prompt owns the turn (idle, or an
 		// autonomous wake with no client forwarder) or during abort: the
@@ -1273,8 +1341,20 @@ export class AcpAgent implements Agent {
 					await previousTurn.cleanup;
 				}
 				this.#throwIfRecordClosed(record);
+				const autonomousTurn = record.autonomousTurn;
+				if (autonomousTurn) {
+					if (record.session.isStreaming) {
+						throw RequestError.sessionBusy(
+							"Agent is already processing. Use steer() or followUp() to queue messages, or wait for completion.",
+							{ reason: "session_busy", hint: "steer|followUp|wait" },
+						);
+					}
+					this.#flushAutonomousPendingNotifications(record, autonomousTurn);
+					this.#finishAutonomousTurn(record, autonomousTurn, "cancelled");
+					await autonomousTurn.deliveryTail;
+				}
 
-				const converted = this.#convertPromptBlocks(params.prompt);
+				const converted = prepared ? undefined : this.#convertPromptBlocks(params.prompt);
 				const pendingPrompt = Promise.withResolvers<PromptResponse>();
 				record.promptTurn = {
 					abortController: new AbortController(),
@@ -1318,7 +1398,10 @@ export class AcpAgent implements Agent {
 				// guard above cannot fire and a client prompt lands on AgentSession's busy
 				// guard. Type that failure for the wire instead of letting transport.ts wrap
 				// it as a generic -32603 internal error.
-				this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
+				const run = prepared
+					? this.#runPreparedQueuedPrompt(record, prepared)
+					: this.#runPromptOrCommand(record, converted!.text, converted!.images);
+				run.catch((error: unknown) => {
 					this.#finishPrompt(
 						record,
 						undefined,
@@ -1338,6 +1421,14 @@ export class AcpAgent implements Agent {
 			if (index >= 0) {
 				record.pendingPromptDispatches.splice(index, 1);
 			}
+		}
+	}
+
+	async #runPreparedQueuedPrompt(record: ManagedSessionRecord, messages: readonly AgentMessage[]): Promise<void> {
+		const invoked = await record.session.promptPreparedQueuedMessage(messages);
+		if (!invoked) {
+			await this.#waitForPromptEventHandlers(record);
+			this.#finishPrompt(record, { stopReason: "end_turn" });
 		}
 	}
 
@@ -1500,7 +1591,11 @@ export class AcpAgent implements Agent {
 		}
 
 		const extensionPromptBaseline = new Set(record.extensionUserMessageTasks);
-		const agentInvoked = await record.session.prompt(text, { images });
+		const translated = getTranslateModeState().enabled
+			? transformInputIfTranslateModeActive(text)
+			: { transformed: false, promptToSend: text };
+		const effectivePromptText = translated.transformed ? translated.promptToSend : text;
+		const agentInvoked = await record.session.prompt(effectivePromptText, { images });
 		// Extension and custom-TS commands are handled locally inside session.prompt().
 		// An ACP extension command can still call pi.sendUserMessage(), which starts
 		// an async nested prompt through the extension runtime. Keep the ACP turn
@@ -1514,18 +1609,11 @@ export class AcpAgent implements Agent {
 	}
 
 	async #tryRunSkillCommand(record: ManagedSessionRecord, text: string): Promise<boolean> {
-		if (!record.session.skillsSettings?.enableSkillCommands) {
+		const resolved = resolveSessionSkillInvocation(record.session, text);
+		if (!resolved) {
 			return false;
 		}
-		const parsed = parseSkillInvocation(text);
-		if (!parsed) {
-			return false;
-		}
-		const skill = record.session.skills.find(candidate => candidate.name === parsed.name);
-		if (!skill) {
-			return false;
-		}
-		const built = await record.session.buildUserSkillPrompt(skill, parsed);
+		const built = await buildUserSkillInvocationPrompt(record.session, resolved.skills, resolved.parsed);
 		await record.session.promptCustomMessage(
 			{
 				customType: SKILL_PROMPT_MESSAGE_TYPE,
@@ -1548,12 +1636,11 @@ export class AcpAgent implements Agent {
 			cancellation.cancelled = true;
 		}
 		const promptTurn = record.promptTurn;
+		const autonomousTurn = record.autonomousTurn;
+		if (autonomousTurn) record.session.suppressAutoResumeUntilPrompt();
 		// A turn whose cancel cleanup is still unwinding counts as in
 		// flight: a repeated cancel notification must reuse that barrier
-		// (#beginCancelCleanup is idempotent) instead of falling through to
-		// the autonomous-run branch below — a second, uncoalesced
-		// AgentSession.abort() there can reset or interrupt a replacement
-		// prompt that started after the first cleanup.
+		// (#beginCancelCleanup is idempotent) instead of aborting a replacement.
 		if (promptTurn && (!promptTurn.settled || promptTurn.cleanup)) {
 			const cleanup = this.#beginCancelCleanup(record, promptTurn);
 			try {
@@ -1564,33 +1651,37 @@ export class AcpAgent implements Agent {
 					error,
 				});
 				await this.#closeManagedSession(record.protocolSessionId, record);
+				return;
 			}
+		} else if (record.session.isStreaming) {
+			// Autonomous run (steer-triggered follow-up, IRC wake, scheduler turn):
+			// no client promptTurn owns it, so abort with the same bound as prompt cleanup.
+			const timeoutGate = Promise.withResolvers<never>();
+			const timer = setTimeout(
+				() => timeoutGate.reject(new Error("ACP cancel cleanup timed out")),
+				this.#cancelCleanupTimeoutMs,
+			);
+			try {
+				await Promise.race([record.session.abort({ reason: USER_INTERRUPT_LABEL }), timeoutGate.promise]);
+			} catch (error: unknown) {
+				logger.warn("ACP cancel cleanup timed out; closing session", {
+					acpSessionId: record.protocolSessionId,
+					error,
+				});
+				await this.#closeManagedSession(record.protocolSessionId, record);
+				return;
+			} finally {
+				clearTimeout(timer);
+			}
+		} else if (!autonomousTurn) {
 			return;
 		}
-		if (!record.session.isStreaming) {
-			return;
+
+		if (autonomousTurn && record.autonomousTurn === autonomousTurn) {
+			this.#flushAutonomousPendingNotifications(record, autonomousTurn);
+			this.#finishAutonomousTurn(record, autonomousTurn, "cancelled");
 		}
-		// Autonomous run (steer-triggered follow-up, IRC wake, scheduler turn):
-		// no client promptTurn owns it, so #beginCancelCleanup has nothing to
-		// settle — but the client's stop is still an explicit interrupt. Abort
-		// the run with the same bound as cancel cleanup instead of silently
-		// dropping it.
-		const timeoutGate = Promise.withResolvers<never>();
-		const timer = setTimeout(
-			() => timeoutGate.reject(new Error("ACP cancel cleanup timed out")),
-			this.#cancelCleanupTimeoutMs,
-		);
-		try {
-			await Promise.race([record.session.abort({ reason: USER_INTERRUPT_LABEL }), timeoutGate.promise]);
-		} catch (error: unknown) {
-			logger.warn("ACP cancel cleanup timed out; closing session", {
-				acpSessionId: record.protocolSessionId,
-				error,
-			});
-			await this.#closeManagedSession(record.protocolSessionId, record);
-		} finally {
-			clearTimeout(timer);
-		}
+		if (autonomousTurn) await autonomousTurn.deliveryTail;
 	}
 
 	/**
@@ -1719,8 +1810,54 @@ export class AcpAgent implements Agent {
 			}
 			case SESSION_STEERING_METHOD:
 				return await this.#handleSessionSteering(params);
-			default:
+			default: {
+				if (isOmpGuiExtMethod(method)) {
+					const result = await handleOmpGuiExtMethod(method, params, {
+						getSession: sessionId => {
+							if (sessionId) {
+								return this.#sessions.get(sessionId)?.session;
+							}
+							const [firstRecord] = this.#sessions.values();
+							return firstRecord?.session ?? this.#initialSession;
+						},
+						getAllSessions: () => {
+							const list: AgentSession[] = [];
+							for (const record of this.#sessions.values()) {
+								list.push(record.session);
+							}
+							if (this.#initialSession && !list.includes(this.#initialSession)) {
+								list.push(this.#initialSession);
+							}
+							return list;
+						},
+						runPreparedQueuedPrompt: (sessionId, messages) =>
+							this.#promptManaged({ sessionId, prompt: [] }, messages),
+						notifyQueuedRequestComplete: params =>
+							this.#connection.extNotification("_omp/queue/completed", params),
+						reloadSessionPlugins: async sessionId => {
+							if (sessionId) {
+								const record = this.#sessions.get(sessionId);
+								if (record) {
+									await this.#reloadPluginState(record);
+									return;
+								}
+							}
+							for (const record of this.#sessions.values()) {
+								await this.#reloadPluginState(record);
+							}
+						},
+					});
+					if (method === "_omp/psi/commit" || method === "_omp/psi/simulate") {
+						const record =
+							typeof params.sessionId === "string"
+								? this.#sessions.get(params.sessionId)
+								: this.#sessions.values().next().value;
+						if (record) await this.#pushConfigOptionUpdate(record);
+					}
+					return result;
+				}
 				throw new Error(`Unknown ACP ext method: ${method}`);
+			}
 		}
 	}
 
@@ -1890,7 +2027,69 @@ export class AcpAgent implements Agent {
 	}
 
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
-		const sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId);
+		const source = this.#sessions.get(params.sessionId);
+		if (
+			source &&
+			isPromptTurnInFlight(source.promptTurn) &&
+			(source.promptTurn.cancelRequested ||
+				source.promptTurn.cleanup !== undefined ||
+				(params._meta?.ompIndependent !== true && !source.session.getMultitaskModeState()?.enabled))
+		) {
+			// Keep the pre-existing busy contract outside the newly admitted
+			// Multitask path. In particular, a cancelling turn's cleanup is never
+			// a safe snapshot boundary even if Multitask remains armed.
+			throw new Error(`ACP session fork is unavailable while a prompt is in progress: ${params.sessionId}`);
+		}
+		const background = source && (isPromptTurnInFlight(source.promptTurn) || source.session.isStreaming);
+		const independent = background || params._meta?.ompIndependent === true;
+		if (independent && !source) throw new Error("Independent forks require a loaded source session.");
+		let sourcePath: string;
+		if (independent && source) {
+			const modes = source.session.sessionManager.getModeSetAtLeaf();
+			if (
+				source.session.getPlanModeState()?.enabled ||
+				modes.base.id !== "none" ||
+				!source.session.getMultitaskModeState()?.enabled ||
+				modes.overlays.multitask?.suspendedBy
+			) {
+				throw new Error("A running session can fork only with active Multitask outside Plan or Vibe.");
+			}
+			const sourceSessionId = source.session.sessionManager.getSessionId();
+			await source.session.sessionManager.ensureOnDisk();
+			await source.session.sessionManager.flush();
+			const currentModes = source.session.sessionManager.getModeSetAtLeaf();
+			if (
+				source.session.sessionManager.getSessionId() !== sourceSessionId ||
+				currentModes.base.id !== "none" ||
+				currentModes.overlays.multitask?.suspendedBy ||
+				source.session.getPlanModeState()?.enabled ||
+				!source.session.getMultitaskModeState()?.enabled
+			) {
+				throw new Error("Source conversation or mode changed before the Multitask snapshot.");
+			}
+			const file = source.session.sessionManager.getSessionFile();
+			if (!file) throw new Error("Multitask requires a persisted source session.");
+			const snapshot = await SessionManager.forkFrom(
+				file,
+				params.cwd,
+				source.session.sessionManager.getSessionDir(),
+				undefined,
+				{
+					suppressBreadcrumb: true,
+					resetInheritedCost: true,
+					repairInterruptedTail: true,
+				},
+			);
+			// Context is inherited; ownership of the parent's autonomous Goal is
+			// not. Loop and live permission state are runtime-only and the new
+			// session factory below creates fresh instances of those controllers.
+			snapshot.appendModeSetPatch({ base: { id: "none" }, overlays: { goal: null, multitask: {} } });
+			await snapshot.flush();
+			sourcePath = snapshot.getSessionFile()!;
+			await snapshot.close();
+		} else {
+			sourcePath = await this.#resolveForkSourceSessionPath(params.sessionId);
+		}
 		const { session, setToolUIContext } = normalizeCreatedAcpSession(
 			await this.#createSession(path.resolve(params.cwd), {
 				interactivePrompts: this.#clientCapabilities?.elicitation?.form != null,
@@ -1901,15 +2100,27 @@ export class AcpAgent implements Agent {
 			if (!success) {
 				throw new Error(`ACP session fork was cancelled: ${params.sessionId}`);
 			}
-			const forked = await session.fork();
-			if (!forked) {
-				throw new Error(`ACP session fork failed: ${params.sessionId}`);
+			if (!independent) {
+				const forked = await session.fork();
+				if (!forked) {
+					throw new Error(`ACP session fork failed: ${params.sessionId}`);
+				}
 			}
 		} catch (error) {
 			await this.#disposeStandaloneSession(session);
 			throw error;
 		}
-		return await this.#registerPreparedSession(session, params.mcpServers ?? [], setToolUIContext);
+		const record = await this.#registerPreparedSession(session, params.mcpServers ?? [], setToolUIContext);
+		if (independent) {
+			// Journal restore already ran. Re-assert the fork contract: no Plan, no Goal, Multitask armed.
+			// The snapshot removed Goal durably and recorded the armed overlay before this process existed.
+			this.#pausedPlan.delete(record.session);
+			record.session.setPlanProposalHandler?.(null);
+			record.session.setPlanModeState(undefined);
+			record.session.setGoalModeState(undefined);
+			record.session.setMultitaskModeState({ enabled: true });
+		}
+		return record;
 	}
 
 	async #openStoredSession(
@@ -1948,7 +2159,9 @@ export class AcpAgent implements Agent {
 			...createAcpClientBridge(this.#connection, record.protocolSessionId, this.#clientCapabilities),
 			get deferAgentInitiatedTurns() {
 				const promptTurn = record.promptTurn;
-				return !promptTurn || promptTurn.settled || promptTurn.cancelRequested;
+				const promptActive = Boolean(promptTurn && !promptTurn.settled && !promptTurn.cancelRequested);
+				const autonomousActive = Boolean(record.autonomousTurn && !record.autonomousTurn.terminalQueued);
+				return !promptActive && !autonomousActive;
 			},
 		});
 		// Client-declared servers live in `record.mcpManager`, not the session's
@@ -1963,6 +2176,7 @@ export class AcpAgent implements Agent {
 			await this.#configureExtensions(record);
 			await this.#configureMcpServers(record, mcpServers);
 			this.#sessions.set(record.protocolSessionId, record);
+			await this.#restorePersistedModes(record);
 			return record;
 		} catch (error) {
 			await this.#disposeSessionRecord(record);
@@ -1996,20 +2210,21 @@ export class AcpAgent implements Agent {
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
 			pendingCompactionNotifications: undefined,
+			autonomousTurn: undefined,
 		};
 	}
 
 	#handleLifetimeEvent(record: ManagedSessionRecord, event: AgentSessionEvent): void {
 		const sessionId = record.protocolSessionId;
-		let notification: AcpCompactionNotification;
+		let compactionNotification: AcpCompactionNotification | undefined;
 		if (event.type === "auto_compaction_start") {
-			notification = {
+			compactionNotification = {
 				method: "_omp/compaction/start",
 				params: { sessionId, reason: event.reason, action: event.action },
 			};
 		} else if (event.type === "auto_compaction_end") {
 			// Undefined members drop out of the JSON-RPC payload.
-			notification = {
+			compactionNotification = {
 				method: "_omp/compaction/end",
 				params: {
 					sessionId,
@@ -2021,18 +2236,38 @@ export class AcpAgent implements Agent {
 					tokensBefore: event.result?.tokensBefore,
 				},
 			};
-		} else {
-			if (
-				record.lifetimeUpdatesReady &&
-				(event.type === "thinking_level_changed" || event.type === "model_changed")
-			) {
-				this.#trackLifetimeDelivery(record, event.type, this.#pushConfigOptionUpdate(record));
-			}
+		}
+		if (compactionNotification) {
+			// Compaction transitions cannot be rebuilt from a snapshot, so buffer them until delivery opens.
+			if (record.lifetimeUpdatesReady) this.#deliverCompactionNotification(record, compactionNotification);
+			else (record.pendingCompactionNotifications ??= []).push(compactionNotification);
 			return;
 		}
-		// Compaction transitions cannot be rebuilt from a snapshot, so buffer them until delivery opens.
-		if (record.lifetimeUpdatesReady) this.#deliverCompactionNotification(record, notification);
-		else (record.pendingCompactionNotifications ??= []).push(notification);
+
+		if (record.lifetimeUpdatesReady && (event.type === "thinking_level_changed" || event.type === "model_changed")) {
+			this.#trackLifetimeDelivery(record, event.type, this.#pushConfigOptionUpdate(record));
+			return;
+		}
+
+		const autonomousTurn = record.autonomousTurn;
+		// The prompt subscription is removed before this state is allocated, so
+		// the lifetime subscription exclusively owns every autonomous event.
+		if (!autonomousTurn) return;
+
+		for (const notification of this.#mapEventToAcpSessionUpdates(record, event)) {
+			this.#queueAutonomousNotification(record, autonomousTurn, notification);
+		}
+		if (event.type !== "agent_end") return;
+		this.#queueAutonomousFinalAssistantText(record, autonomousTurn, event);
+		if (event.isTerminal === false) {
+			record.liveMessageId = undefined;
+			record.liveMessageProgress = undefined;
+			return;
+		}
+
+		record.liveMessageId = undefined;
+		record.liveMessageProgress = undefined;
+		this.#finishAutonomousTurn(record, autonomousTurn, this.#resolveAutonomousTerminalState(event));
 	}
 
 	#deliverCompactionNotification(record: ManagedSessionRecord, notification: AcpCompactionNotification): void {
@@ -2066,6 +2301,193 @@ export class AcpAgent implements Agent {
 				});
 			},
 		);
+	}
+
+	#mapEventToAcpSessionUpdates(record: ManagedSessionRecord, event: AgentSessionEvent): SessionNotification[] {
+		if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
+			record.toolArgsById.set(event.toolCallId, event.args);
+		}
+		this.#prepareLiveAssistantMessage(record, event);
+		const imageDataCache = new Map<string, string>();
+		const notifications = mapAgentSessionEventToAcpSessionUpdates(event, record.protocolSessionId, {
+			getMessageId: message => this.#getLiveMessageId(record, message),
+			getMessageProgress: message => this.#getLiveMessageProgress(record, message),
+			getToolArgs: toolCallId => record.toolArgsById.get(toolCallId),
+			cwd: record.session.sessionManager.getCwd(),
+			resolveImageData: (data, mimeType) => {
+				const key = `${mimeType ?? ""}\u0000${data}`;
+				const cached = imageDataCache.get(key);
+				if (cached !== undefined) return cached;
+				const resolved = resolveImageDataSync(this.#blobs, data);
+				imageDataCache.set(key, resolved);
+				return resolved;
+			},
+			// Only the live stream holds the allocator's per-invocation record.
+			liveArtifactRefs: true,
+		});
+		if (event.type === "tool_execution_end") record.toolArgsById.delete(event.toolCallId);
+		this.#clearLiveAssistantMessageAfterEvent(record, event);
+		return notifications;
+	}
+
+	#createAutonomousTurn(record: ManagedSessionRecord): AutonomousTurnState {
+		const state: AutonomousTurnState = {
+			id: crypto.randomUUID(),
+			note: "Agent background work is running",
+			waitingForPromptResponse: true,
+			terminalQueued: false,
+			pendingNotifications: [],
+			deliveryTail: Promise.resolve(),
+		};
+		record.autonomousTurn = state;
+		return state;
+	}
+
+	async #sendAutonomousRunningBoundary(record: ManagedSessionRecord, state: AutonomousTurnState): Promise<void> {
+		const boundary: SessionNotification = {
+			sessionId: record.protocolSessionId,
+			update: { sessionUpdate: "session_info_update" },
+		};
+		this.#tagAutonomousNotification(boundary, state, "running", state.note);
+		await this.#connection.sessionUpdate(boundary);
+	}
+
+	#flushAutonomousPendingNotifications(record: ManagedSessionRecord, state: AutonomousTurnState): void {
+		if (!state.waitingForPromptResponse) return;
+		state.waitingForPromptResponse = false;
+		const pending = state.pendingNotifications;
+		state.pendingNotifications = [];
+		for (const notification of pending) this.#deliverAutonomousNotification(record, state, notification);
+	}
+
+	#releaseAutonomousOutputAfterPromptResponse(record: ManagedSessionRecord, state: AutonomousTurnState): void {
+		const timer = setTimeout(() => this.#flushAutonomousPendingNotifications(record, state), 0);
+		timer.unref();
+	}
+
+	#observeAutonomousTurn(record: ManagedSessionRecord, state: AutonomousTurnState): void {
+		void (async () => {
+			try {
+				do {
+					await record.session.settleAsyncWork();
+				} while (record.autonomousTurn === state && record.session.hasPendingAsyncWork());
+				if (record.autonomousTurn === state && !record.closedError) {
+					this.#finishAutonomousTurn(record, state, "cancelled");
+				}
+			} catch (error) {
+				if (record.autonomousTurn === state && !record.closedError) {
+					this.#finishAutonomousTurn(record, state, "failed");
+				}
+				logger.warn("Failed to settle ACP autonomous turn", {
+					acpSessionId: record.protocolSessionId,
+					error,
+				});
+			}
+		})();
+	}
+
+	#queueAutonomousNotification(
+		record: ManagedSessionRecord,
+		state: AutonomousTurnState,
+		notification: SessionNotification,
+		status: AutonomousTurnStateName = "running",
+		note = state.note,
+	): void {
+		if (state.terminalQueued && status === "running") return;
+		this.#tagAutonomousNotification(notification, state, status, note);
+		if (state.waitingForPromptResponse) {
+			state.pendingNotifications.push(notification);
+			return;
+		}
+		this.#deliverAutonomousNotification(record, state, notification);
+	}
+
+	#deliverAutonomousNotification(
+		record: ManagedSessionRecord,
+		state: AutonomousTurnState,
+		notification: SessionNotification,
+	): void {
+		const delivery = state.deliveryTail.then(() => this.#connection.sessionUpdate(notification));
+		state.deliveryTail = delivery.catch(() => {});
+		this.#trackLifetimeDelivery(record, notification.update.sessionUpdate, delivery);
+	}
+
+	#tagAutonomousNotification(
+		notification: SessionNotification,
+		state: AutonomousTurnState,
+		status: AutonomousTurnStateName,
+		note: string,
+	): void {
+		const currentMeta = notification.update._meta ?? {};
+		const currentOmp =
+			typeof currentMeta.omp === "object" && currentMeta.omp !== null
+				? (currentMeta.omp as Record<string, unknown>)
+				: {};
+		notification.update._meta = {
+			...currentMeta,
+			omp: {
+				...currentOmp,
+				autonomousTurn: { version: 1, id: state.id, state: status, note },
+			},
+		};
+	}
+
+	#queueAutonomousFinalAssistantText(
+		record: ManagedSessionRecord,
+		state: AutonomousTurnState,
+		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
+	): void {
+		const progress = record.liveMessageProgress;
+		if (progress?.textEmitted) return;
+		const lastAssistant = event.messages.findLast(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		if (!lastAssistant) return;
+		const errorText =
+			lastAssistant.stopReason === "error" && !isSilentAbort(lastAssistant) ? lastAssistant.errorMessage : undefined;
+		const text = progress ? extractAssistantMessageText(lastAssistant) || errorText : errorText;
+		if (!text) return;
+		if (progress) progress.textEmitted = true;
+		this.#queueAutonomousNotification(record, state, {
+			sessionId: record.protocolSessionId,
+			update: {
+				sessionUpdate: "agent_message_chunk",
+				content: { type: "text", text },
+				messageId: record.liveMessageId ?? crypto.randomUUID(),
+			},
+		});
+	}
+
+	#finishAutonomousTurn(
+		record: ManagedSessionRecord,
+		state: AutonomousTurnState,
+		status: Exclude<AutonomousTurnStateName, "running">,
+	): void {
+		if (record.autonomousTurn !== state || state.terminalQueued) return;
+		state.terminalQueued = true;
+		const note = `Agent background work ${status}`;
+		this.#queueAutonomousNotification(
+			record,
+			state,
+			{
+				sessionId: record.protocolSessionId,
+				update: { sessionUpdate: "session_info_update" },
+			},
+			status,
+			note,
+		);
+		record.autonomousTurn = undefined;
+	}
+
+	#resolveAutonomousTerminalState(
+		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
+	): Exclude<AutonomousTurnStateName, "running"> {
+		const lastAssistant = event.messages.findLast(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		if (lastAssistant?.stopReason === "aborted") return "cancelled";
+		if (lastAssistant?.stopReason === "error") return "failed";
+		return "finished";
 	}
 
 	#getSessionRecord(sessionId: string): ManagedSessionRecord {
@@ -2111,31 +2533,11 @@ export class AcpAgent implements Agent {
 			return;
 		}
 
-		if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
-			record.toolArgsById.set(event.toolCallId, event.args);
-		}
-
-		this.#prepareLiveAssistantMessage(record, event);
-		const imageDataCache = new Map<string, string>();
-		const resolveImageDataForAcp = (data: string, mimeType: string | undefined): string => {
-			const key = `${mimeType ?? ""}\u0000${data}`;
-			const cached = imageDataCache.get(key);
-			if (cached !== undefined) return cached;
-			const resolved = resolveImageDataSync(this.#blobs, data);
-			imageDataCache.set(key, resolved);
-			return resolved;
-		};
 		const streamedAssistantError =
 			event.type === "message_update" &&
 			event.message.role === "assistant" &&
 			event.assistantMessageEvent.type === "error";
-		for (const notification of mapAgentSessionEventToAcpSessionUpdates(event, record.protocolSessionId, {
-			getMessageId: message => this.#getLiveMessageId(record, message),
-			getMessageProgress: message => this.#getLiveMessageProgress(record, message),
-			getToolArgs: toolCallId => record.toolArgsById.get(toolCallId),
-			cwd: record.session.sessionManager.getCwd(),
-			resolveImageData: resolveImageDataForAcp,
-		})) {
+		for (const notification of this.#mapEventToAcpSessionUpdates(record, event)) {
 			const delivery = this.#connection.sessionUpdate(notification);
 			if (streamedAssistantError) {
 				// Resolves true only once the error chunk actually reached the
@@ -2149,15 +2551,34 @@ export class AcpAgent implements Agent {
 			}
 			await delivery;
 		}
-		if (event.type === "tool_execution_end") {
-			record.toolArgsById.delete(event.toolCallId);
-		}
-		this.#clearLiveAssistantMessageAfterEvent(record, event);
 
 		if (event.type === "agent_end") {
+			const autonomousTurn =
+				event.isTerminal === false && event.awaitingAsyncWork === true
+					? (() => {
+							promptTurn.unsubscribe?.();
+							promptTurn.unsubscribe = undefined;
+							return this.#createAutonomousTurn(record);
+						})()
+					: undefined;
 			await this.#flushMissedFinalAssistantText(record, event);
 			await this.#flushUnreportedTurnError(record, event);
 			await this.#emitEndOfTurnUpdates(record);
+			if (autonomousTurn) {
+				await this.#sendAutonomousRunningBoundary(record, autonomousTurn);
+				record.liveMessageId = undefined;
+				record.liveMessageProgress = undefined;
+				this.#finishPrompt(record, {
+					stopReason: "end_turn",
+					usage: this.#buildTurnUsage(
+						promptTurn.usageBaseline,
+						record.session.sessionManager.getUsageStatistics(),
+					),
+				});
+				this.#releaseAutonomousOutputAfterPromptResponse(record, autonomousTurn);
+				if (record.autonomousTurn === autonomousTurn) this.#observeAutonomousTurn(record, autonomousTurn);
+				return;
+			}
 			await this.#waitForAcpPromptIdle(record, promptTurn);
 			// A follow-up turn's `agent_end` handler can settle the prompt first; this
 			// handler must not then reset or settle the next prompt's state.
@@ -2165,7 +2586,7 @@ export class AcpAgent implements Agent {
 			record.liveMessageId = undefined;
 			record.liveMessageProgress = undefined;
 			this.#finishPrompt(record, {
-				stopReason: this.#resolveStopReason(event, promptTurn.cancelRequested),
+				...this.#resolvePromptTerminalState(event, promptTurn.cancelRequested),
 				usage: this.#buildTurnUsage(promptTurn.usageBaseline, record.session.sessionManager.getUsageStatistics()),
 			});
 		}
@@ -2333,31 +2754,34 @@ export class AcpAgent implements Agent {
 		promptTurn.resolve(response ?? { stopReason: "end_turn" });
 	}
 
-	#resolveStopReason(
+	#resolvePromptTerminalState(
 		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
 		cancelRequested: boolean,
-	): PromptResponse["stopReason"] {
-		if (cancelRequested) {
-			return "cancelled";
-		}
-		const lastAssistant = [...event.messages]
-			.reverse()
-			.find((message): message is AssistantMessage => message.role === "assistant");
-		const reason = lastAssistant?.stopReason;
-		switch (reason) {
+	): Pick<PromptResponse, "stopReason" | "_meta"> {
+		if (cancelRequested) return { stopReason: "cancelled" };
+		const lastAssistant = event.messages.findLast(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		switch (lastAssistant?.stopReason) {
 			case "aborted":
-				return "cancelled";
+				return { stopReason: "cancelled" };
 			case "length":
-				return "max_tokens";
+				return { stopReason: "max_tokens" };
 			case "error": {
-				const errorMessage = lastAssistant?.errorMessage ?? "";
-				if (/content[_ ]?filter|refus(al|ed)/i.test(errorMessage)) {
-					return "refusal";
-				}
-				return "end_turn";
+				const errorMessage = lastAssistant.errorMessage ?? "";
+				if (/content[_ ]?filter|refus(al|ed)/i.test(errorMessage)) return { stopReason: "refusal" };
+				// ACP has no provider-error stopReason. Preserve its standard
+				// end_turn framing without turning a fatal failure into success.
+				return {
+					stopReason: "end_turn",
+					_meta: {
+						ompError: errorMessage || "Provider failed without an error message.",
+						ompStopReason: "error",
+					},
+				};
 			}
 			default:
-				return "end_turn";
+				return { stopReason: "end_turn" };
 		}
 	}
 
@@ -2458,6 +2882,24 @@ export class AcpAgent implements Agent {
 				options: modeOptions,
 			},
 		];
+		if (cfgMultitaskEnabled.get(session.settings)) {
+			configOptions.push({
+				id: ACP_OVERLAY_CONFIG_IDS.multitask,
+				name: "Multitask",
+				category: ACP_OVERLAY_CATEGORY,
+				type: "boolean",
+				currentValue: session.getMultitaskModeState()?.enabled === true,
+			});
+		}
+		if (cfgPsiEnabled.get(session.settings)) {
+			configOptions.push({
+				id: ACP_OVERLAY_CONFIG_IDS.psi,
+				name: "Psi",
+				category: ACP_OVERLAY_CATEGORY,
+				type: "boolean",
+				currentValue: session.getPsiModeState()?.enabled === true,
+			});
+		}
 
 		const models = session.getAvailableModels();
 		const currentModel = session.model;
@@ -2531,34 +2973,168 @@ export class AcpAgent implements Agent {
 		return `${model.provider}/${model.id}`;
 	}
 
+	#unsupportedJournalReason(session: AgentSession): string | undefined {
+		const modes = session.sessionManager.getModeSetAtLeaf();
+		if (modes.base.id === "vibe") {
+			return "ACP cannot restore Vibe as the default mode. Choose Default or Plan explicitly.";
+		}
+		if (modes.overlays.goal) {
+			return "ACP cannot run a persisted Goal as the default mode. Choose Default or Plan explicitly.";
+		}
+		if (modes.base.id === "plan" && !cfgPlanEnabled.get(session.settings)) {
+			return "Plan is disabled in settings. The saved Plan stays read-only until you choose Default explicitly.";
+		}
+		return undefined;
+	}
+
+	async #applyGuardedTools(session: AgentSession, persisted?: readonly string[]): Promise<void> {
+		const baseline = this.#baselineFor(session, persisted);
+		const readOnly = ["read", "grep", "glob", "web_search"];
+		await this.#setTools(
+			session,
+			baseline.filter(name => readOnly.includes(name)),
+		);
+	}
+
 	#getAvailableModes(session: AgentSession): Array<{ id: string; name: string; description: string }> {
-		const modes = [{ id: ACP_DEFAULT_MODE_ID, name: "Default", description: "Standard ACP headless mode" }];
-		if (cfgPlanEnabled.get(session.settings)) {
+		const journal = session.sessionManager.getModeSetAtLeaf();
+		const modes = [
+			{
+				id: ACP_DEFAULT_MODE_ID,
+				name: "Default",
+				description: journal.overlays.goal
+					? "Persisted Goal is not running. Choose Default or Plan explicitly to continue without it."
+					: "Standard ACP headless mode",
+			},
+		];
+		if (cfgPlanEnabled.get(session.settings) || journal.base.id === "plan") {
 			modes.push({
 				id: ACP_PLAN_MODE_ID,
-				name: "Plan",
-				description: "Read-only planning mode that drafts a plan to a markdown file before any code changes",
+				name: this.#pausedPlan.has(session) ? "Plan (paused)" : "Plan",
+				description: !cfgPlanEnabled.get(session.settings)
+					? "Saved Plan stays read-only until you choose Default explicitly."
+					: this.#pausedPlan.has(session)
+						? "Planning is paused; normal tools are available. Choose Plan explicitly to resume read-only planning."
+						: "Read-only planning mode that drafts a plan to a markdown file before any code changes",
 			});
 		}
-		void session;
 		return modes;
 	}
 
 	#getCurrentModeId(session: AgentSession): string {
-		return session.getPlanModeState()?.enabled ? ACP_PLAN_MODE_ID : ACP_DEFAULT_MODE_ID;
+		if (session.getPlanModeState()?.enabled || this.#pausedPlan.has(session)) return ACP_PLAN_MODE_ID;
+		if (session.sessionManager.getModeSetAtLeaf().base.id === "plan") return ACP_PLAN_MODE_ID;
+		return ACP_DEFAULT_MODE_ID;
 	}
 
-	#applyModeChange(record: ManagedSessionRecord, modeId: string): void {
+	#readEnabledTools(session: AgentSession): string[] {
+		if (typeof session.getEnabledToolNames !== "function") return [];
+		return session.getEnabledToolNames().filter(name => name !== "goal");
+	}
+
+	#overlayCaps(session: AgentSession): {
+		hasBuiltInTool(name: string): boolean;
+		asyncEnabled: boolean;
+		todoEnabled: boolean;
+	} {
+		const hasBuiltIn = session.hasBuiltInTool;
+		return {
+			hasBuiltInTool: name => typeof hasBuiltIn === "function" && hasBuiltIn.call(session, name) === true,
+			asyncEnabled: cfgAsyncEnabled.get(session.settings),
+			todoEnabled: cfgTodoEnabled.get(session.settings),
+		};
+	}
+
+	/** Captures the pre-mode tool set once. A persisted baseline wins over the live set on reopen. */
+	#baselineFor(session: AgentSession, persisted?: readonly string[]): string[] {
+		const cached = this.#modeToolBaseline.get(session);
+		if (cached) return cached;
+		const baseline = persisted ? [...persisted] : this.#readEnabledTools(session);
+		this.#modeToolBaseline.set(session, baseline);
+		return baseline;
+	}
+
+	#modeToolsIdle(session: AgentSession): boolean {
+		return (
+			!session.getPlanModeState()?.enabled &&
+			!this.#pausedPlan.has(session) &&
+			session.getMultitaskModeState()?.enabled !== true &&
+			session.getPsiModeState()?.enabled !== true
+		);
+	}
+
+	async #setTools(session: AgentSession, names: readonly string[]): Promise<void> {
+		if (typeof session.setActiveToolsByName !== "function") return;
+		await session.setActiveToolsByName([...names]);
+	}
+
+	/** Plan keeps built-in `write` as the propose transport and drops a shadowing extension `write`. */
+	#planToolNames(session: AgentSession, baseline: readonly string[]): string[] {
+		const names = baseline.filter(name => name !== "write" && name !== "goal");
+		if (this.#overlayCaps(session).hasBuiltInTool("write")) names.push("write");
+		return [...new Set(names)];
+	}
+
+	async #applyPlanTools(session: AgentSession, baseline: readonly string[]): Promise<void> {
+		await this.#setTools(session, this.#planToolNames(session, baseline));
+	}
+
+	async #applyComposedTools(session: AgentSession): Promise<void> {
+		const baseline = this.#modeToolBaseline.get(session);
+		if (!baseline || session.getPlanModeState()?.enabled) return;
+		const requesting: Array<"multitask" | "psi"> = [];
+		if (session.getMultitaskModeState()?.enabled) requesting.push("multitask");
+		if (session.getPsiModeState()?.enabled) requesting.push("psi");
+		await this.#setTools(session, composeOverlayTools(baseline, requesting, this.#overlayCaps(session)));
+	}
+
+	/**
+	 * Writes the mode set and flushes it before the client can observe an acknowledgement. `data` rides the
+	 * entry's legacy projection (a plan approval), so an entry carrying it is written even when the set is unchanged.
+	 */
+	async #persistModeChoice(
+		session: AgentSession,
+		patch: SessionModeSetPatch,
+		data?: Record<string, unknown>,
+	): Promise<void> {
+		const current = session.sessionManager.getModeSetAtLeaf();
+		const next = applyModeSetPatch(current, patch);
+		if (data === undefined && JSON.stringify(current) === JSON.stringify(next)) return;
+		session.sessionManager.appendModeSetPatch(patch, data);
+		await session.sessionManager.flush();
+	}
+
+	async #persistRuntimeMode(
+		session: AgentSession,
+		patch: SessionModeSetPatch,
+		data?: Record<string, unknown>,
+	): Promise<void> {
+		const idle = this.#modeToolsIdle(session);
+		await this.#persistModeChoice(
+			session,
+			{
+				...patch,
+				baselineTools: idle ? null : this.#baselineFor(session),
+			},
+			data,
+		);
+		if (idle) this.#modeToolBaseline.delete(session);
+	}
+
+	async #applyBaseMode(record: ManagedSessionRecord, modeId: string): Promise<void> {
 		const session = record.session;
 		const availableModes = this.#getAvailableModes(session);
 		if (!availableModes.some(mode => mode.id === modeId)) {
 			throw new Error(`Unsupported ACP mode: ${modeId}`);
 		}
+		this.#pausedPlan.delete(session);
 		if (modeId === ACP_PLAN_MODE_ID) {
+			const baseline = this.#baselineFor(session);
 			const previous = session.getPlanModeState();
+			const planFilePath = previous?.planFilePath ?? DEFAULT_PLAN_FILE_URL;
 			session.setPlanModeState({
 				enabled: true,
-				planFilePath: previous?.planFilePath ?? DEFAULT_PLAN_FILE_URL,
+				planFilePath,
 				workflow: previous?.workflow ?? "parallel",
 				reentry: previous !== undefined,
 			});
@@ -2567,10 +3143,138 @@ export class AcpAgent implements Agent {
 			// this, proposal dispatch falls through and plan mode has no approval
 			// path (issue #1869).
 			session.setPlanProposalHandler?.(title => this.#handleAcpPlanProposal(record, title));
-		} else {
-			session.setPlanProposalHandler?.(null);
-			session.setPlanModeState(undefined);
+			await this.#applyPlanTools(session, baseline);
+			await this.#persistModeChoice(session, {
+				base: { id: "plan", paused: false, planFilePath },
+				overlays: { goal: null },
+				baselineTools: baseline,
+			});
+			return;
 		}
+		session.setPlanProposalHandler?.(null);
+		session.setPlanModeState(undefined);
+		await this.#applyComposedTools(session);
+		await this.#persistRuntimeMode(session, { base: { id: "none" }, overlays: { goal: null } });
+	}
+
+	async #setOverlay(record: ManagedSessionRecord, overlay: "multitask" | "psi", enabled: boolean): Promise<void> {
+		const session = record.session;
+		const available =
+			overlay === "multitask" ? cfgMultitaskEnabled.get(session.settings) : cfgPsiEnabled.get(session.settings);
+		if (!available) throw new Error(`Disabled ACP overlay: ${overlay}`);
+		const base = session.getPlanModeState()?.enabled || this.#pausedPlan.has(session) ? "plan" : "none";
+		if (enabled && overlayAdmission(base, overlay) !== "compose") {
+			throw new Error(`ACP overlay conflicts with ${base}: ${overlay}`);
+		}
+		if (enabled) this.#baselineFor(session);
+		if (overlay === "multitask") {
+			session.setMultitaskModeState(enabled ? { enabled: true } : undefined);
+		} else {
+			session.setPsiModeState(enabled ? { ...session.getPsiModeState(), enabled: true } : undefined);
+		}
+		if (!session.getPlanModeState()?.enabled) await this.#applyComposedTools(session);
+		await this.#persistRuntimeMode(session, { overlays: { [overlay]: enabled ? {} : null } });
+	}
+
+	/**
+	 * Applies the journal's ACP-supported base and overlays before config, modes, or a prompt.
+	 * Vibe and Goal are never adopted as Default. An explicit overlay absence stays off.
+	 */
+	async #restorePersistedModes(record: ManagedSessionRecord): Promise<void> {
+		const session = record.session;
+		const modes = session.sessionManager.getModeSetAtLeaf();
+		if (modes.base.id === "vibe") {
+			this.#clearUnsupportedRuntime(session);
+			await this.#applyGuardedTools(session, modes.baselineTools);
+			return;
+		}
+		session.setGoalModeState?.(undefined);
+		session.setVibeModeState?.(undefined);
+		await this.#restorePlanBase(record, modes);
+		await this.#restoreOverlay(session, "multitask", modes);
+		await this.#restoreOverlay(session, "psi", modes);
+		if (this.#unsupportedJournalReason(session)) {
+			await this.#applyGuardedTools(session, modes.baselineTools);
+			return;
+		}
+		if (!session.getPlanModeState()?.enabled && (modes.baselineTools || !this.#modeToolsIdle(session))) {
+			this.#baselineFor(session, modes.baselineTools);
+			await this.#applyComposedTools(session);
+		}
+	}
+
+	#clearUnsupportedRuntime(session: AgentSession): void {
+		this.#pausedPlan.delete(session);
+		this.#modeToolBaseline.delete(session);
+		session.setPlanModeState(undefined);
+		session.setPlanProposalHandler?.(null);
+		session.setVibeModeState?.(undefined);
+		session.setGoalModeState?.(undefined);
+		session.setMultitaskModeState(undefined);
+		session.setPsiModeState(undefined);
+	}
+
+	async #restorePlanBase(record: ManagedSessionRecord, modes: SessionModeSet): Promise<void> {
+		const session = record.session;
+		if (modes.base.id !== "plan") {
+			this.#pausedPlan.delete(session);
+			if (session.getPlanModeState()?.enabled) {
+				session.setPlanModeState(undefined);
+				session.setPlanProposalHandler?.(null);
+			}
+			return;
+		}
+		if (!cfgPlanEnabled.get(session.settings)) {
+			const planFilePath = modes.base.planFilePath ?? DEFAULT_PLAN_FILE_URL;
+			this.#pausedPlan.delete(session);
+			session.setPlanModeState({
+				enabled: true,
+				planFilePath,
+				workflow: "parallel",
+				reentry: true,
+			});
+			session.setPlanProposalHandler?.(null);
+			await this.#applyGuardedTools(session, modes.baselineTools);
+			return;
+		}
+		if (modes.base.paused) {
+			this.#pausedPlan.set(session, true);
+			session.setPlanModeState(undefined);
+			session.setPlanProposalHandler?.(null);
+			return;
+		}
+		const planFilePath = modes.base.planFilePath ?? DEFAULT_PLAN_FILE_URL;
+		const current = session.getPlanModeState();
+		const handler =
+			typeof session.peekPlanProposalHandler === "function" ? session.peekPlanProposalHandler() : undefined;
+		if (!current?.enabled || current.planFilePath !== planFilePath || typeof handler !== "function") {
+			this.#pausedPlan.delete(session);
+			session.setPlanModeState({
+				enabled: true,
+				planFilePath,
+				workflow: "parallel",
+				reentry: true,
+			});
+			session.setPlanProposalHandler?.(title => this.#handleAcpPlanProposal(record, title));
+		}
+		await this.#applyPlanTools(session, this.#baselineFor(session, modes.baselineTools));
+	}
+
+	async #restoreOverlay(session: AgentSession, overlay: "multitask" | "psi", modes: SessionModeSet): Promise<void> {
+		const slot = modes.overlays[overlay];
+		const enabledInSettings =
+			overlay === "multitask" ? cfgMultitaskEnabled.get(session.settings) : cfgPsiEnabled.get(session.settings);
+		const current = overlay === "multitask" ? session.getMultitaskModeState() : session.getPsiModeState();
+		const set = (enabled: boolean): void => {
+			if (overlay === "multitask") session.setMultitaskModeState(enabled ? { enabled: true } : undefined);
+			else session.setPsiModeState(enabled ? { ...session.getPsiModeState(), enabled: true } : undefined);
+		};
+		if (!slot || !enabledInSettings || slot.suspendedBy) {
+			if (current) set(false);
+			if (slot && !enabledInSettings) await this.#persistModeChoice(session, { overlays: { [overlay]: null } });
+			return;
+		}
+		if (current?.enabled !== true) set(true);
 	}
 
 	/**
@@ -2602,7 +3306,9 @@ export class AcpAgent implements Agent {
 			readPlan: url => this.#readAcpPlanFile(session, url),
 			listPlanFiles: () => this.#listAcpLocalPlanFiles(session),
 		});
-		const approved = await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, planContent);
+		const choice = await this.#requestAcpPlanApprovalChoice(record.protocolSessionId, resolvedTitle, planContent);
+		const isParallel = choice === APPROVE_PARALLEL_OPTION;
+		const approved = choice === APPROVE_OPTION || isParallel;
 		const details: PlanApprovalDetails = {
 			planFilePath,
 			title: resolvedTitle,
@@ -2614,6 +3320,7 @@ export class AcpAgent implements Agent {
 			// targets the plan just reviewed, not the stale state path.
 			if (state.planFilePath !== planFilePath) {
 				session.setPlanModeState({ ...state, planFilePath });
+				await this.#persistModeChoice(session, { base: { id: "plan", paused: false, planFilePath } });
 			}
 			const normalizedTitle = normalizePlanTitle(resolvedTitle).title;
 			return {
@@ -2631,7 +3338,22 @@ export class AcpAgent implements Agent {
 		session.setPlanReferencePath(planFilePath);
 		session.setPlanProposalHandler?.(null);
 		session.setPlanModeState(undefined);
-		session.sessionManager.appendModeChange("none", { approvedPlanFilePath: planFilePath });
+		this.#pausedPlan.delete(session);
+		if (isParallel) {
+			this.#baselineFor(session);
+			session.setMultitaskModeState({ enabled: true });
+		}
+		await this.#applyComposedTools(session);
+		// The approval rides the mode entry: only a recorded approval turns the plan file into
+		// an execution reference when the session is loaded again.
+		await this.#persistRuntimeMode(
+			session,
+			{
+				base: { id: "none" },
+				overlays: { goal: null, ...(isParallel ? { multitask: {} } : {}) },
+			},
+			{ approvedPlanFilePath: planFilePath },
+		);
 		let autosaveFailed = false;
 		try {
 			await autosaveApprovedPlan({
@@ -2658,6 +3380,25 @@ export class AcpAgent implements Agent {
 				acpSessionId: record.protocolSessionId,
 				error,
 			});
+		}
+		if (isParallel) {
+			const renderedPlanPrompt = prompt.render(planModeApprovedPrompt, {
+				planFilePath,
+				planContent,
+				contextPreserved: true,
+				multitaskMode: true,
+			});
+			return {
+				content: [
+					{
+						type: "text" as const,
+						text: autosaveFailed
+							? `Plan approved at ${planFilePath} for parallel Multitask execution. Plan mode exited; proceed with the implementation. (Plan autosave failed; continuing.)\n\n${renderedPlanPrompt}`
+							: `Plan approved at ${planFilePath} for parallel Multitask execution. Plan mode exited; proceed with the implementation.\n\n${renderedPlanPrompt}`,
+					},
+				],
+				details,
+			};
 		}
 		return {
 			content: [
@@ -2723,27 +3464,45 @@ export class AcpAgent implements Agent {
 	 * confirmation surface available; without that, plan mode would strand
 	 * the agent (the bug this method exists to fix).
 	 */
-	async #requestAcpPlanApprovalChoice(sessionId: string, title: string, planContent: string): Promise<boolean> {
+	async #requestAcpPlanApprovalChoice(
+		sessionId: string,
+		title: string,
+		planContent: string,
+	): Promise<string | undefined> {
 		const supportsForm = this.#clientCapabilities?.elicitation?.form != null;
-		if (!supportsForm) return true;
+		if (!supportsForm) return APPROVE_OPTION;
 		// Include a short preview of the plan so the user has context in the
 		// dialog. Keep the body bounded — Zed renders elicitation messages
 		// inline and a multi-thousand-line plan blows out the dialog.
 		const previewLines = planContent.split("\n").slice(0, 12).join("\n");
 		const ellipsis = planContent.split("\n").length > 12 ? "\n…" : "";
 		const message = `Approve plan "${title}" and start implementation?\n\n${previewLines}${ellipsis}`;
-		const value = await elicitFromAcpClient(
+		const content = await elicitFormFromAcpClient(
 			this.#connection,
 			sessionId,
 			"select",
 			message,
-			{ type: "string", enum: [APPROVE_OPTION, REFINE_OPTION] },
+			{
+				value: {
+					type: "string",
+					enum: [APPROVE_OPTION, APPROVE_PARALLEL_OPTION, REFINE_OPTION],
+				},
+			},
+			["value"],
 			undefined,
 		);
 		// Approve ONLY on the explicit approve selection. Dismissal, cancel,
 		// timeout, or any other non-approve response falls through to refine
 		// semantics so closing the dialog can never grant write access.
-		return value === APPROVE_OPTION;
+		const value = typeof content?.value === "string" ? content.value : undefined;
+		const decision = typeof content?.decision === "string" ? content.decision : undefined;
+		if (value === APPROVE_PARALLEL_OPTION || decision === "approve_parallel") {
+			return APPROVE_PARALLEL_OPTION;
+		}
+		if (value === APPROVE_OPTION || decision === "approve") {
+			return APPROVE_OPTION;
+		}
+		return undefined;
 	}
 
 	#buildModeState(session: AgentSession): SessionModeState {
@@ -2761,7 +3520,101 @@ export class AcpAgent implements Agent {
 	}
 
 	async #buildAvailableCommands(session: AgentSession): Promise<AvailableCommand[]> {
-		return toAcpAvailableCommands(await buildAvailableSlashCommands(session));
+		const commands = toAcpAvailableCommands(await buildAvailableSlashCommands(session));
+		const extraBuiltins: AvailableCommand[] = [
+			{
+				name: "coordinator",
+				description: "Render live Coordinator HUD, Whittle SLA queue, Fast-Ack & 6-Gate Anti-Slop status",
+				input: { hint: "[status|rank|fast-ack|verify <text>|trabajo|работа|карьера|финансы|личное|семья]" },
+			},
+			{
+				name: "coord",
+				description: "Alias for /coordinator (SLA Radar, Two-Stage Fast-Ack & 6-Gate Anti-Slop)",
+				input: { hint: "[status|rank|fast-ack|verify <text>|trabajo|работа|карьера|финансы|личное|семья]" },
+			},
+			{
+				name: "translate",
+				description:
+					"Universal Translator — Sticky RU ↔ EN auto-translation or explicit target language (nl, de, es, fr, en, ru, off)",
+				input: { hint: "[auto|en|ru|nl|de|es|fr|it|pt|zh|ja|uk|hy|off] [text]" },
+			},
+			{
+				name: "tr",
+				description: "Alias for /translate — Universal RU ↔ EN & multi-language translator",
+				input: { hint: "[auto|en|ru|nl|de|es|fr|off] [text]" },
+			},
+			{
+				name: "priority",
+				description:
+					"Set or inspect ARMv9 P-Core / E-Core Realtime Session Priority (realtime | high | normal | low | background)",
+				input: { hint: "[realtime|high|normal|low|background|status]" },
+			},
+			{
+				name: "prio",
+				description: "Alias for /priority (ARMv9 Realtime Session Scheduler)",
+				input: { hint: "[realtime|high|normal|low|background|status]" },
+			},
+			{
+				name: "multitask",
+				description: "Orchestrate parallel subagent DAGs with Scalable RSI & PCEK",
+			},
+			{
+				name: "psi",
+				description:
+					"Probabilistic Scenario & Causal Foresight (Ψ) mode — simulate actions, do-calculus & critical paths",
+			},
+			{
+				name: "computer",
+				description: "Native Wayland / SSH remote desktop automation (@computer)",
+				input: { hint: "[on|off|status]" },
+			},
+			{
+				name: "browser",
+				description: "Chrome Relay (ports 10000..20002) & headless browser automation",
+			},
+			{
+				name: "security",
+				description: "Plan, run, and inspect OMP-native security scans",
+			},
+			{
+				name: "fast",
+				description: "Cycle service speed tier (Standard / Fast / Ultrafast)",
+			},
+			{
+				name: "slow",
+				description: "Toggle flex / low-priority service tier",
+			},
+			{
+				name: "jobs",
+				description: "Inspect background jobs (proc://)",
+			},
+			{
+				name: "worktree",
+				description: "Create or switch isolated Git worktree",
+			},
+			{
+				name: "mentor",
+				description: "Goal progress & decision premortem",
+			},
+			{
+				name: "morning",
+				description: "Executive morning brief",
+			},
+			{
+				name: "learn",
+				description: "Record durable lesson into memory",
+			},
+			{
+				name: "clear",
+				description: "Clear composer input buffer",
+			},
+		];
+		for (const item of extraBuiltins) {
+			if (!commands.some(cmd => cmd.name === item.name)) {
+				commands.push(item);
+			}
+		}
+		return commands;
 	}
 
 	#toSessionInfo(session: StoredSessionInfo): SessionInfo {
@@ -3528,16 +4381,29 @@ export class AcpAgent implements Agent {
 	}
 
 	async #cancelPromptForClose(record: ManagedSessionRecord): Promise<void> {
+		const autonomousTurn = record.autonomousTurn;
+		if (autonomousTurn) {
+			record.session.suppressAutoResumeUntilPrompt();
+			this.#flushAutonomousPendingNotifications(record, autonomousTurn);
+			this.#finishAutonomousTurn(record, autonomousTurn, "cancelled");
+		}
+
 		const promptTurn = record.promptTurn;
-		if (!isPromptTurnInFlight(promptTurn)) {
-			return;
+		if (isPromptTurnInFlight(promptTurn)) {
+			const cleanup = promptTurn.cleanup ?? this.#beginCancelCleanup(record, promptTurn);
+			try {
+				await cleanup;
+			} catch (error) {
+				logger.warn("Failed to abort ACP prompt during session close", { error });
+			}
+		} else if (autonomousTurn && record.session.isStreaming) {
+			try {
+				await record.session.abort({ reason: USER_INTERRUPT_LABEL });
+			} catch (error) {
+				logger.warn("Failed to abort ACP autonomous turn during session close", { error });
+			}
 		}
-		const cleanup = promptTurn.cleanup ?? this.#beginCancelCleanup(record, promptTurn);
-		try {
-			await cleanup;
-		} catch (error) {
-			logger.warn("Failed to abort ACP prompt during session close", { error });
-		}
+		if (autonomousTurn) await autonomousTurn.deliveryTail;
 	}
 
 	async #disposeSessionRecord(record: ManagedSessionRecord, reason?: postmortem.Reason): Promise<void> {

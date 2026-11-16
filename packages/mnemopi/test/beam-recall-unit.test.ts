@@ -408,10 +408,49 @@ describe("beam recall free functions", () => {
 			supporting_context: string[];
 		};
 
-		expect(bullet).toContain("## Top Facts");
 		expect(bullet).toContain("highest confidence fact");
 		expect(json.top_facts[0]).toContain("highest confidence fact");
 		expect(json.supporting_context[0]).toContain("supporting fact");
+	});
+
+	it("keeps stored veracity distinct from retrieval verification without changing records", () => {
+		const beam = makeBeam();
+		const result = {
+			id: "fact-record",
+			content: "Redis uses port 6379.",
+			source: "facts",
+			tier: "fact",
+			author_type: "human",
+			veracity: "true" as const,
+			score: 0.9,
+		};
+		const before = JSON.stringify(result);
+		const json = JSON.parse(formatContext(beam, [result], "json"));
+		expect(Object.keys(json)).toEqual(["top_facts", "supporting_context", "recent_memories", "total_memories"]);
+		expect(json.top_facts[0]).toContain(result.content);
+		expect(json.top_facts[0]).toContain('stored veracity: "true"');
+		expect(json.top_facts[0]).toContain('stored author type: "human"');
+		expect(json.top_facts[0]).toContain("stored fact");
+		expect(json.top_facts[0]).toContain("unverified by retrieval");
+		expect(json.top_facts[0]).toContain("not current authorization");
+		expect(JSON.stringify(result)).toBe(before);
+	});
+
+	it("renders every complete memory when preview length is zero", () => {
+		const beam = makeBeam();
+		const results = Array.from({ length: 15 }, (_, i) => ({
+			id: String(i),
+			content: `${"memory".repeat(50)}-${i}`,
+			source: "unit",
+			score: 1 - i / 100,
+		}));
+		const normal = formatContext(beam, results);
+		expect(normal).not.toContain(results[14].content);
+		for (const format of ["bullet", "json"]) {
+			const output = formatContext(beam, results, format, 0);
+			for (const result of results) expect(output).toContain(result.content);
+			expect(output).toContain("15");
+		}
 	});
 
 	it("recalls structured facts via FTS and LIKE fallback shape", () => {

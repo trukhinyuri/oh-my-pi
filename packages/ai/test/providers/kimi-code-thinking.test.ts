@@ -404,9 +404,11 @@ describe("Kimi K3 thinking transport", () => {
 						expect(payload?.thinking).toEqual(
 							disableReasoning ? { type: "disabled" } : { type: "enabled", effort: Effort.Max },
 						);
+					} else if (model.id.startsWith("k3.1-pro")) {
+						expect(payload?.tool_choice).toEqual({ type: "auto" });
+						expect(payload?.thinking).toEqual({ type: "adaptive" });
 					} else {
 						expect(payload?.tool_choice).toEqual({ type: "tool", name: "set_title" });
-						// Forced Anthropic choices omit thinking; native K3 keeps its
 						// mandatory provider default rather than receiving a disabled block.
 						expect(payload?.thinking).toBeUndefined();
 					}
@@ -414,6 +416,47 @@ describe("Kimi K3 thinking transport", () => {
 			}
 		});
 	}
+
+	it("downgrades K3.1 Pro forced choice while preserving K3 behavior", async () => {
+		vi.spyOn(kimiOauth, "getKimiCommonHeaders").mockReturnValue(KIMI_HEADERS);
+		for (const { id, toolChoice, thinking } of [
+			{
+				id: "k3.1-pro",
+				toolChoice: { type: "auto" },
+				thinking: { type: "adaptive" },
+			},
+			{
+				id: "k3",
+				toolChoice: { type: "tool", name: "set_title" },
+				thinking: undefined,
+			},
+		] as const) {
+			const model = buildModel({
+				...K3_MODEL,
+				id,
+				name: id,
+				compat: K3_MODEL.compatConfig,
+			} satisfies ModelSpec<"openai-completions">);
+			let payload: MessageCreateParamsStreaming | undefined;
+			const stream = streamKimi(model, TITLE_CONTEXT, {
+				apiKey: "test-key",
+				format: "anthropic",
+				reasoning: Effort.Max,
+				toolChoice: { type: "tool", name: "set_title" },
+				onPayload: body => {
+					payload = body as MessageCreateParamsStreaming;
+					throw new Error("stop after payload capture");
+				},
+			});
+			await stream.result();
+
+			expect(payload?.tool_choice).toEqual(toolChoice);
+			expect(payload?.thinking).toEqual(thinking);
+			if (id === "k3.1-pro") {
+				expect(payload?.output_config).toEqual({ effort: Effort.Max });
+			}
+		}
+	});
 
 	it("honors native Moonshot K3 forced choice without relaxing other Anthropic hosts", async () => {
 		for (const { provider, baseUrl, forced } of [
@@ -537,7 +580,9 @@ describe("Kimi K2.7 Code thinking policy", () => {
 
 			await stream.result();
 
-			expect(payload?.tool_choice).toEqual({ type: "tool", name: "set_title" });
+			expect(payload?.tool_choice).toEqual(
+				id.startsWith("k3.1-pro") ? { type: "auto" } : { type: "tool", name: "set_title" },
+			);
 		}
 	});
 

@@ -13,6 +13,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { assistantDiscardIdentityDigest } from "./assistant-discard";
 import {
 	createBranchSummaryMessage,
 	createCompactionSummaryMessage,
@@ -22,8 +23,11 @@ import {
 	PREWALK_PLAN_MESSAGE_TYPE,
 	REWIND_REPORT_MESSAGE_TYPE,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
+	MULTITASK_MODE_CONTEXT_MESSAGE_TYPE,
+	PSI_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
+import { EMPTY_MODE_SET, readModeSet, type SessionModeSet } from "./mode-set";
 import {
 	type CompactionEntry,
 	type CustomMessageEntry,
@@ -117,15 +121,19 @@ export interface SessionContext {
 	thinkingLevel?: string;
 	/** Configured thinking selector (`"auto"` or a concrete level) from the latest change. */
 	configuredThinkingLevel?: string;
+	/**
+	 * Whether a `thinking_level_change` selection is in effect at the leaf. False when
+	 * the branch has none, or when its only ones came from a retry-fallback hop that
+	 * resume discards: the configured default (`auto` included) then applies again.
+	 */
+	hasThinkingEntry?: boolean;
 	serviceTier?: ServiceTierByFamily;
 	/** Model roles: { default: "provider/modelId", small: "provider/modelId", ... } */
 	models: Record<string, string>;
 	/** Names of TTSR rules that have been injected this session */
 	injectedTtsrRules: string[];
-	/** Active mode (e.g. "plan") or "none" if no special mode is active */
-	mode: string;
-	/** Mode-specific data from the last mode_change entry */
-	modeData?: Record<string, unknown>;
+	/** Base mode and all independently armed overlays at the current leaf. */
+	modes: SessionModeSet;
 	/**
 	 * Array parallel to messages, indicating which assistant turns should
 	 * have their prompt-cache misses suppressed/explained (because a model,
@@ -287,10 +295,11 @@ export function buildSessionContext(
 		return {
 			messages: [],
 			thinkingLevel: "off",
+			hasThinkingEntry: false,
 			serviceTier: undefined,
 			models: {},
 			injectedTtsrRules: [],
-			mode: "none",
+			modes: EMPTY_MODE_SET,
 		};
 	}
 	let leaf = byId.get(resolvedLeafId);
@@ -303,10 +312,11 @@ export function buildSessionContext(
 		return {
 			messages: [],
 			thinkingLevel: "off",
+			hasThinkingEntry: false,
 			serviceTier: undefined,
 			models: {},
 			injectedTtsrRules: [],
-			mode: "none",
+			modes: EMPTY_MODE_SET,
 		};
 	}
 
@@ -329,8 +339,7 @@ export function buildSessionContext(
 	const models: Record<string, string> = {};
 	let compaction: CompactionEntry | null = null;
 	const injectedTtsrRulesSet = new Set<string>();
-	let mode = "none";
-	let modeData: Record<string, unknown> | undefined;
+	let modes = EMPTY_MODE_SET;
 	// Track whether an explicit `model_change` with role="default" has been
 	// seen on this path. Once a user (or the agent itself) records an
 	// explicit default, later assistant-message inference must NOT overwrite
@@ -341,10 +350,14 @@ export function buildSessionContext(
 	let hasExplicitDefaultModel = false;
 	// A retry-fallback hop is ephemeral: resume and revival restore the
 	// pre-fallback model, so the thinking level the hop applied (a chain entry's
-	// `:level` suffix) must not outlive it either. Snapshot the level in effect
-	// before the first hop; it wins unless a later change (user pick, restore,
-	// non-fallback model switch) superseded the hop's own entry.
-	let preFallbackThinking: { thinkingLevel: string | undefined; configured: string | undefined } | undefined;
+	// `:level` suffix) must not outlive it either. Snapshot the selection in
+	// effect before the first hop, including "no entry yet" (a new `auto` session
+	// journals none before its first resolution), so the configured default applies
+	// again; it wins unless a later change (user pick, restore, non-fallback model
+	// switch) superseded the hop's own entry.
+	let preFallbackThinking:
+		| { thinkingLevel: string | undefined; configured: string | undefined; hasEntry: boolean }
+		| undefined;
 	let thinkingFromFallbackHop = false;
 	let hasThinkingEntry = false;
 	let previous: SessionEntry | undefined;
@@ -358,8 +371,8 @@ export function buildSessionContext(
 		} else if (entry.type === "model_change") {
 			if (entry.resolvedModelIsFallback !== true) {
 				preFallbackThinking = undefined;
-			} else if (!preFallbackThinking && hasThinkingEntry) {
-				preFallbackThinking = { thinkingLevel, configured: configuredThinkingLevel };
+			} else if (!preFallbackThinking) {
+				preFallbackThinking = { thinkingLevel, configured: configuredThinkingLevel, hasEntry: hasThinkingEntry };
 			}
 			// New format: { model: "provider/id", role?: string }
 			if (entry.model) {
@@ -389,14 +402,14 @@ export function buildSessionContext(
 				injectedTtsrRulesSet.add(ruleName);
 			}
 		} else if (entry.type === "mode_change") {
-			mode = entry.mode;
-			modeData = entry.data;
+			modes = readModeSet(entry);
 		}
 		previous = entry;
 	}
 	if (preFallbackThinking && thinkingFromFallbackHop) {
 		thinkingLevel = preFallbackThinking.thinkingLevel;
 		configuredThinkingLevel = preFallbackThinking.configured;
+		hasThinkingEntry = preFallbackThinking.hasEntry;
 	}
 
 	if (options?.model && !options.transcript) {
@@ -418,7 +431,7 @@ export function buildSessionContext(
 	const messages: AgentMessage[] = [];
 	const cacheMissExplainedAt: boolean[] = [];
 	let pendingReset = false;
-	let currentMode = "none";
+	let currentModes = EMPTY_MODE_SET;
 	let lastAssistantModel: string | undefined;
 
 	const handleEntryResetTracking = (entry: SessionEntry) => {
@@ -427,11 +440,18 @@ export function buildSessionContext(
 		} else if (entry.type === "model_change") {
 			pendingReset = true;
 		} else if (entry.type === "mode_change") {
-			const isPlanTransition = (entry.mode === "plan") !== (currentMode === "plan");
-			if (isPlanTransition) {
+			const next = readModeSet(entry);
+			const isPlanTransition =
+				(next.base.id === "plan" && !next.base.paused) !==
+				(currentModes.base.id === "plan" && !currentModes.base.paused);
+			const effective = (set: SessionModeSet, key: "multitask" | "psi") =>
+				set.overlays[key] !== undefined && !set.overlays[key]?.suspendedBy;
+			const isMultitaskTransition = effective(next, "multitask") !== effective(currentModes, "multitask");
+			const isPsiTransition = effective(next, "psi") !== effective(currentModes, "psi");
+			if (isPlanTransition || isMultitaskTransition || isPsiTransition) {
 				pendingReset = true;
 			}
-			currentMode = entry.mode;
+			currentModes = next;
 		}
 	};
 
@@ -484,14 +504,48 @@ export function buildSessionContext(
 		} else if (entry.type === "custom_message") {
 			if (
 				!options?.transcript &&
-				(entry.customType === PREWALK_PLAN_MESSAGE_TYPE || entry.customType === VIBE_MODE_CONTEXT_MESSAGE_TYPE)
+				(entry.customType === PREWALK_PLAN_MESSAGE_TYPE ||
+					entry.customType === VIBE_MODE_CONTEXT_MESSAGE_TYPE ||
+					entry.customType === MULTITASK_MODE_CONTEXT_MESSAGE_TYPE ||
+					entry.customType === PSI_MODE_CONTEXT_MESSAGE_TYPE)
 			) {
 				return;
 			}
 			const message = customMessageEntryMessage(entry);
 			if (message) pushMessage(message);
-		} else if (entry.type === "branch_summary" && entry.summary && !rewindSummaryIds.has(entry.id)) {
-			pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
+		} else if (entry.type === "branch_summary") {
+			const details = entry.details;
+			if (
+				options?.transcript &&
+				entry.summary === "" &&
+				entry.fromExtension !== true &&
+				typeof details === "object" &&
+				details !== null &&
+				"kind" in details &&
+				details.kind === "discarded-entry-branch" &&
+				"discardedEntryId" in details &&
+				typeof details.discardedEntryId === "string" &&
+				"discardedIdentityDigest" in details &&
+				typeof details.discardedIdentityDigest === "string" &&
+				!seenPathIds.has(details.discardedEntryId)
+			) {
+				const discarded = byId.get(details.discardedEntryId);
+				// Recovery audit belongs in the display, not provider replay.
+				// Only this boundary's original failed sibling may be projected.
+				if (
+					discarded?.type === "message" &&
+					discarded.parentId === entry.parentId &&
+					entry.fromId === (discarded.parentId ?? "root") &&
+					discarded.message.role === "assistant" &&
+					discarded.message.retryRecovery &&
+					!discarded.message.content.some(block => block.type === "toolCall") &&
+					assistantDiscardIdentityDigest(discarded.message, discarded.id) === details.discardedIdentityDigest
+				)
+					pushMessage(discarded.message);
+			}
+			if (entry.summary && !rewindSummaryIds.has(entry.id)) {
+				pushMessage(createBranchSummaryMessage(entry.summary, entry.fromId, entry.timestamp));
+			}
 		}
 	};
 
@@ -844,10 +898,10 @@ export function buildSessionContext(
 		cacheMissExplainedAt: options?.transcript ? cacheMissExplainedAt : undefined,
 		thinkingLevel,
 		configuredThinkingLevel,
+		hasThinkingEntry,
 		serviceTier,
 		models,
 		injectedTtsrRules,
-		mode,
-		modeData,
+		modes,
 	};
 }

@@ -3,7 +3,14 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
-import { resolvedApiKeyBearer, withAuth } from "@oh-my-pi/pi-ai";
+import {
+	createAuthRetryKeyState,
+	resolvedApiKeyBearer,
+	resolveNextAuthRetryKey,
+	resolveRetryKey,
+	withAuth,
+	withOAuthAccess,
+} from "@oh-my-pi/pi-ai";
 import { type AuthCredentialStore, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
@@ -245,13 +252,26 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 		expect(await authStorage.keys.get(PROVIDER, sessionId)).toBe(sibling.credential.access);
 	});
 
-	test("resolver binds stored API keys to their credential rows", async () => {
+	test("resolver binds stored API keys to their credential rows and probes sibling eligibility", async () => {
 		if (!authStorage || !store) throw new Error("test setup failed");
 		await authStorage.credentials.set(PROVIDER, { type: "api_key", key: "stored-key" });
 		const row = store.listAuthCredentials(PROVIDER).find(entry => entry.credential.type === "api_key");
 		if (!row) throw new Error("expected stored API key row");
 		const resolved = await authStorage.keys.resolver(PROVIDER)({ lastChance: false, error: undefined });
-		expect(resolved).toEqual({ apiKey: "stored-key", credentialId: row.id });
+		if (!resolved || typeof resolved === "string") throw new Error("expected structured resolution");
+		expect(resolved.apiKey).toBe("stored-key");
+		expect(resolved.credentialId).toBe(row.id);
+		expect(await resolved.hasSiblingCredential?.()).toBe(false);
+
+		await authStorage.credentials.set(PROVIDER, [
+			{ type: "api_key", key: "stored-key" },
+			{ type: "api_key", key: "sibling-key" },
+		]);
+		const resolvedWithSibling = await authStorage.keys.resolver(PROVIDER)({ lastChance: false, error: undefined });
+		if (!resolvedWithSibling || typeof resolvedWithSibling === "string") {
+			throw new Error("expected structured resolution with sibling");
+		}
+		expect(await resolvedWithSibling.hasSiblingCredential?.()).toBe(true);
 	});
 
 	test("resolver rotates the credential matching previousKey instead of a stale sticky", async () => {
@@ -613,26 +633,111 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 		expect(second).not.toBe(first);
 	});
 
-	test("rotateSessionCredential(cyber policy) soft-blocks the denied account and rotates", async () => {
-		if (!authStorage) throw new Error("test setup failed");
-		registerProvider();
-		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "acc-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "acc-B", refresh: "ref-B", expires: farExpiry() },
-		]);
-
-		const first = await authStorage.keys.get(PROVIDER, "cyber-policy");
-		const usageLimitSpy = vi.spyOn(authStorage.limits, "markReached");
-		const rotated = await authStorage.limits.rotate(PROVIDER, "cyber-policy", {
+	test.each<{ label: string; provider?: string; modelId?: string; error: unknown }>([
+		{
+			label: "pure cyber_policy",
 			error: new Error(
 				"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
 			),
-		});
+		},
+		{
+			label: "pure content_filter",
+			error: new Error("Provider returned error finish_reason: content_filter"),
+		},
+		{
+			label: "stopDetails content_filter without content_filter in errorMessage",
+			provider: CODEX_PROVIDER,
+			modelId: DAYBREAK_MODEL,
+			error: {
+				role: "assistant",
+				stopReason: "error",
+				stopDetails: { type: "content_filter", category: "PROHIBITED_CONTENT" },
+				errorStatus: 403,
+				errorMessage: CODEX_CHATGPT_MODEL_DENIAL,
+			},
+		},
+		{
+			label: "mixed 429 quota + cyber_policy",
+			error: new ProviderHttpError(
+				"429 You have hit your ChatGPT usage limit (usage_limit_reached, code=cyber_policy)",
+				429,
+				{ code: "cyber_policy" },
+			),
+		},
+		{
+			label: "mixed Codex model entitlement + cyber_policy",
+			provider: CODEX_PROVIDER,
+			modelId: DAYBREAK_MODEL,
+			error: new ProviderHttpError(`${CODEX_CHATGPT_MODEL_DENIAL} (code=cyber_policy)`, 403, {
+				code: "cyber_policy",
+			}),
+		},
+		{
+			label: "mixed Anthropic permission_error + content_filter",
+			provider: "anthropic",
+			error: new ProviderHttpError(
+				"403 permission_error: OAuth authentication is currently not allowed for this organization (content_filter)",
+				403,
+				{ code: "permission_error" },
+			),
+		},
+	])(
+		"rotateSessionCredential and resolvers fail closed without refreshing, blocking, or rotating on safety refusal ($label)",
+		async ({ provider = PROVIDER, modelId, error }) => {
+			if (!authStorage) throw new Error("test setup failed");
+			registerProvider();
+			await authStorage.credentials.set(provider, [
+				{ type: "oauth", access: "acc-A", refresh: "ref-A", expires: farExpiry() },
+				{ type: "oauth", access: "acc-B", refresh: "ref-B", expires: farExpiry() },
+			]);
 
-		expect(rotated.switched).toBe(true);
-		expect(usageLimitSpy).not.toHaveBeenCalled();
-		expect(await authStorage.keys.get(PROVIDER, "cyber-policy")).not.toBe(first);
-	});
+			const first = await authStorage.keys.get(provider, "cyber-policy", { modelId });
+			const usageLimitSpy = vi.spyOn(authStorage.limits, "markReached");
+			const hasSiblingSpy = vi.spyOn(authStorage.limits, "hasSibling");
+			const rotated = await authStorage.limits.rotate(provider, "cyber-policy", {
+				error,
+				modelId,
+				apiKey: first,
+			});
+
+			expect(rotated).toEqual({ switched: false });
+			expect(usageLimitSpy).not.toHaveBeenCalled();
+			expect(hasSiblingSpy).not.toHaveBeenCalled();
+			expect(authStorage.blocks.list(authStorage.credentials.list(provider).map(row => row.id))).toEqual([]);
+			expect(await authStorage.keys.get(provider, "cyber-policy", { modelId })).toBe(first);
+
+			const resolver = authStorage.keys.resolver(provider, { sessionId: "cyber-policy", modelId });
+			expect(await resolver({ lastChance: false, error, previousKey: first })).toBeUndefined();
+			expect(await resolver({ lastChance: true, error, previousKey: first })).toBeUndefined();
+
+			const resolverCalls: boolean[] = [];
+			const spyResolver = async ({ lastChance }: { lastChance: boolean }) => {
+				resolverCalls.push(lastChance);
+				return lastChance ? "key-2" : "key-1-refreshed";
+			};
+			const state = createAuthRetryKeyState("key-1");
+			expect(await resolveRetryKey(spyResolver, false, error, undefined, "key-1")).toBeUndefined();
+			expect(await resolveRetryKey(spyResolver, true, error, undefined, "key-1")).toBeUndefined();
+			expect(await resolveNextAuthRetryKey(state, spyResolver, error)).toBeUndefined();
+			expect(resolverCalls).toEqual([]);
+
+			let oauthAttempts = 0;
+			await expect(
+				withOAuthAccess(
+					authStorage,
+					provider,
+					async () => {
+						oauthAttempts += 1;
+						throw error;
+					},
+					{ sessionId: "cyber-policy", isAuthError: () => true },
+				),
+			).rejects.toBe(error);
+			expect(oauthAttempts).toBe(1);
+			expect(usageLimitSpy).not.toHaveBeenCalled();
+			expect(hasSiblingSpy).not.toHaveBeenCalled();
+		},
+	);
 
 	test.each([
 		{ usageLimit: false, waitForSibling: undefined },
@@ -664,7 +769,7 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 			const rotation = await authStorage.limits.rotate(PROVIDER, sessionId, {
 				error: usageLimit
 					? usageLimitError()
-					: "This content was flagged for possible cybersecurity risk. (code=cyber_policy)",
+					: "403 OAuth authentication is currently not allowed for this organization. (oauth_not_allowed_for_organization)",
 				waitForSibling,
 			});
 			if (waitForSibling === false) {
@@ -815,6 +920,21 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 
 		expect(mark.switched).toBe(false);
 		expect(mark.retryAtMs).toBe(quotaOnlyUntil);
+
+		// Once every blocked sibling was refused the model, no expiry is worth waiting for.
+		codexStorage.blocks.upsert({
+			credentialId: idOf("quota-only"),
+			providerKey,
+			blockScope: modelPolicyScope,
+			blockedUntilMs: now + 60_000,
+		});
+		const allRefused = await codexStorage.limits.markReached(CODEX_PROVIDER, "spent-account", {
+			credentialId: idOf("spent"),
+			modelId: DAYBREAK_MODEL,
+			retryAfterMs: 3 * 24 * 60 * 60_000,
+		});
+		expect(allRefused.switched).toBe(false);
+		expect(allRefused.retryAtMs).toBeUndefined();
 	});
 
 	test.each([
@@ -1074,12 +1194,11 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 		expect(usageLimitSpy).not.toHaveBeenCalled();
 	});
 
-	test("rotateSessionCredential leaves informative transient 429s out of the quota block path", async () => {
+	test("rotateSessionCredential leaves informative transient 429s out of the quota block path without an eligible sibling, and rotates eligible 429s when a sibling is available", async () => {
 		if (!authStorage) throw new Error("test setup failed");
 		registerProvider();
 		await authStorage.credentials.set(PROVIDER, [
-			{ type: "oauth", access: "acc-A", refresh: "ref-A", expires: farExpiry() },
-			{ type: "oauth", access: "acc-B", refresh: "ref-B", expires: farExpiry() },
+			{ type: "oauth", access: "only-acc", refresh: "only-ref", expires: farExpiry() },
 		]);
 
 		const transient429Bodies = [
@@ -1089,21 +1208,53 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 		];
 
 		for (const [index, body] of transient429Bodies.entries()) {
-			const sessionId = `transient-429-${index}`;
+			const sessionId = `transient-429-single-${index}`;
 			await authStorage.keys.get(PROVIDER, sessionId);
 			const usageLimitSpy = vi.spyOn(authStorage.limits, "markReached");
 
-			await authStorage.limits.rotate(PROVIDER, sessionId, {
+			const rotated = await authStorage.limits.rotate(PROVIDER, sessionId, {
 				error: Object.assign(new Error(body), { status: 429 }),
 			});
 
-			// `Too many requests`, server retry hints, and capacity overload are
-			// owned by the provider's own retry layer — burning a sibling
-			// credential here would orphan a healthy account for the default
-			// backoff window.
+			expect(rotated).toEqual({ switched: false });
 			expect(usageLimitSpy).not.toHaveBeenCalled();
 			usageLimitSpy.mockRestore();
 		}
+
+		for (const [index, body] of [
+			"Cloud Code Assist API error (429): Too many requests",
+			"Please retry in 5s",
+		].entries()) {
+			await authStorage.credentials.set(PROVIDER, [
+				{ type: "oauth", access: "acc-A", refresh: "ref-A", expires: farExpiry() },
+				{ type: "oauth", access: "acc-B", refresh: "ref-B", expires: farExpiry() },
+			]);
+			const sessionId = `transient-429-sibling-${index}`;
+			const first = await authStorage.keys.get(PROVIDER, sessionId);
+			const usageLimitSpy = vi.spyOn(authStorage.limits, "markReached");
+
+			const rotated = await authStorage.limits.rotate(PROVIDER, sessionId, {
+				error: Object.assign(new Error(body), { status: 429 }),
+			});
+
+			expect(rotated.switched).toBe(true);
+			expect(usageLimitSpy).toHaveBeenCalledTimes(1);
+			expect(await authStorage.keys.get(PROVIDER, sessionId)).not.toBe(first);
+			usageLimitSpy.mockRestore();
+		}
+
+		await authStorage.credentials.set(PROVIDER, [
+			{ type: "oauth", access: "acc-A", refresh: "ref-A", expires: farExpiry() },
+			{ type: "oauth", access: "acc-B", refresh: "ref-B", expires: farExpiry() },
+		]);
+		await authStorage.keys.get(PROVIDER, "transient-529-sibling");
+		const overloadedSpy = vi.spyOn(authStorage.limits, "markReached");
+		const overloadedRotated = await authStorage.limits.rotate(PROVIDER, "transient-529-sibling", {
+			error: Object.assign(new Error("Service overloaded 529"), { status: 429 }),
+		});
+		expect(overloadedRotated).toEqual({ switched: false });
+		expect(overloadedSpy).not.toHaveBeenCalled();
+		overloadedSpy.mockRestore();
 	});
 
 	test("rotateSessionCredential reports no sibling for a single-credential setup", async () => {

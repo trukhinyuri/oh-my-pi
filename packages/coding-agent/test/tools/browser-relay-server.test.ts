@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import { relayCdpClientsOf } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
+import type { TabSnapshot } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/protocol";
 import {
 	type RelayServer,
 	type RelayUnavailableInfo,
@@ -72,13 +73,13 @@ function parseVersion(response: string): Record<string, string> {
 	>;
 }
 
-async function connectExtension(port: number): Promise<WebSocket> {
+async function connectExtension(port: number, tabs: TabSnapshot[] = []): Promise<WebSocket> {
 	const { promise, resolve, reject } = Promise.withResolvers<WebSocket>();
 	const ws = new WebSocket(`ws://127.0.0.1:${port}/ext`);
 	ws.addEventListener(
 		"open",
 		() => {
-			ws.send(JSON.stringify(EXTENSION_HELLO));
+			ws.send(JSON.stringify({ ...EXTENSION_HELLO, tabs }));
 			resolve(ws);
 		},
 		{ once: true },
@@ -107,13 +108,37 @@ describe("browser relay discovery endpoint", () => {
 		relay = undefined;
 	});
 
-	async function startReadyRelay(): Promise<number> {
+	async function startReadyRelay(tabs: TabSnapshot[] = []): Promise<number> {
 		const port = await findFreeCdpPort();
 		relay = startRelayServer({ port });
-		extension = await connectExtension(port);
+		extension = await connectExtension(port, tabs);
 		await waitForDiscovery(port);
 		return port;
 	}
+
+	it("refuses a Host that names another site, so a DNS-rebinding page cannot list the user's tabs", async () => {
+		const tab: TabSnapshot = {
+			tabId: 7,
+			url: "https://mail.example/inbox",
+			title: "Inbox (3) - mail.example",
+			active: true,
+			discarded: false,
+			windowId: 1,
+			pinned: false,
+			groupId: -1,
+		};
+		const port = await startReadyRelay([tab]);
+		const listTabs = (host: string) =>
+			rawGet(port, `GET /json/list HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
+
+		const local = await listTabs(`localhost:${port}`);
+		expect(local.slice(0, local.indexOf("\r\n"))).toContain(" 200 ");
+		expect(local).toContain(tab.title);
+
+		const rebound = await listTabs(`rebind.example:${port}`);
+		expect(rebound.slice(0, rebound.indexOf("\r\n"))).toContain(" 403 ");
+		expect(rebound).not.toContain(tab.title);
+	});
 
 	it("advertises the requested Host authority so a remote Puppeteer client dials the relay", async () => {
 		const port = await startReadyRelay();

@@ -398,4 +398,38 @@ describe("BashTool ACP terminal routing", () => {
 		const text = result.content.find(c => c.type === "text");
 		expect(text?.text).toContain("done");
 	}, 8000);
+
+	it("owns a missing-status rejection while terminal release is pending", async () => {
+		const unhandled: unknown[] = [];
+		const onUnhandled = (error: unknown) => {
+			unhandled.push(error);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		let released = false;
+		const handle: ClientBridgeTerminalHandle = {
+			terminalId: "term-missing-status",
+			waitForExit: async () => ({ exitCode: null, signal: null }),
+			currentOutput: async () => ({ output: "", truncated: false }),
+			kill: async () => {},
+			// Exercise Bun's real unhandled-rejection turn while release is in flight.
+			// Fake timers do not drive the runtime's rejection notification checkpoint.
+			release: async () => {
+				await Bun.sleep(40);
+				released = true;
+			},
+		};
+		try {
+			const tool = new BashTool(
+				makeSession({
+					capabilities: { terminal: true },
+					createTerminal: async () => handle,
+				}),
+			);
+			await expect(tool.execute("missing-status", { command: "true" })).rejects.toThrow("missing exit status");
+			expect(released).toBe(true);
+			expect(unhandled).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+	});
 });

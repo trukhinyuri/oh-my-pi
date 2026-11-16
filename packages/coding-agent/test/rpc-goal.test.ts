@@ -11,6 +11,13 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
 import type { RpcSessionState } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	applyModeSetPatch,
+	readModeSet,
+	type SessionModeSet,
+	type SessionModeSetPatch,
+} from "@oh-my-pi/pi-coding-agent/session/mode-set";
+import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { isSessionSettled, type SessionSettleState } from "@oh-my-pi/pi-coding-agent/session/session-settle";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
 import { removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
@@ -84,12 +91,38 @@ describe("RPC goal command", () => {
 		expect(state.isStreaming).toBe(false);
 	}, 30_000);
 
-	test("plan mode refuses create and resume", async () => {
+	test("RPC manages frozen checks in active and paused goals", async () => {
+		const rpc = await start({ continuation: false });
+		expect(await rejectionOf(rpc.goal("set_checks", { checks: ["test -f output"] }))).toMatchObject({
+			command: "goal",
+		});
+		await Bun.write(path.join(directory!, "verify.sh"), "test -f output\n");
+		await rpc.goal("create", { objective: "ship" });
+		const set = await rpc.goal("set_checks", { checks: ["bash verify.sh"] });
+		expect(set.goal?.acceptance).toMatchObject({ source: "user", checks: ["bash verify.sh"] });
+		const oldHash = set.goal?.acceptance?.scriptHashes["verify.sh"];
+		await rpc.promptAndWait("work");
+		await rpc.promptAndWait("complete");
+		expect((await rpc.goal("get")).goal).toMatchObject({
+			acceptance: { source: "user", checks: ["bash verify.sh"] },
+			lastCompletionAttempt: { outcome: "refused", refusedAt: "checks" },
+		});
+		await rpc.goal("pause");
+		await Bun.write(path.join(directory!, "verify.sh"), "test -s output\n");
+		const refrozen = await rpc.goal("refreeze_checks");
+		expect(refrozen.goal?.acceptance?.scriptHashes["verify.sh"]).not.toBe(oldHash);
+		expect((await rpc.goal("get")).goal?.acceptance).toEqual(refrozen.goal?.acceptance);
+		expect(await rejectionOf(rpc.goal("set_checks", { checks: ["true"] }))).toMatchObject({ command: "goal" });
+		expect((await rpc.goal("clear_checks")).goal?.acceptance).toBeUndefined();
+	}, 30_000);
+
+	test("plan mode creates goal in suspended state without running continuations", async () => {
 		const rpc = await start({ continuation: true, plan: true });
-		const refused = await rejectionOf(rpc.goal("create", { objective: "not while planning" }));
-		expect(refused).toMatchObject({ command: "goal", message: "Exit plan mode before starting a goal." });
+		const created = await rpc.goal("create", { objective: "ship after plan approval" });
+		expect(created.goal?.objective).toBe("ship after plan approval");
+		expect(created.state?.enabled).toBe(false);
 		const state = await rpc.getState();
-		expect(state.goal).toBeNull();
+		expect(state.goal?.enabled).toBe(false);
 		expect(state.messageCount).toBe(0);
 	}, 30_000);
 
@@ -297,7 +330,9 @@ describe("RPC goal command", () => {
 		expect(state.dumpTools?.map(tool => tool.name)).toContain("goal");
 		const { entries } = await rpc.getEntries();
 		// The branch journaled no pause.
-		expect(entries.flatMap(entry => (entry.type === "mode_change" ? [entry.mode] : []))).toEqual(["goal"]);
+		expect(
+			entries.flatMap(entry => (entry.type === "mode_change" ? [readModeSet(entry).overlays.goal?.paused] : [])),
+		).toEqual([false]);
 	}, 30_000);
 
 	test("with rpc continuation opted in, the goal continues in the branch", async () => {
@@ -434,7 +469,7 @@ describe("RpcGoalController continuation gate", () => {
 		idle.resolve();
 		const journal: string[] = [];
 		let tools: string[] = ["read"];
-		let journaledGoal = false;
+		let modes: SessionModeSet = { base: { id: "none" }, overlays: {} };
 		let resumed = Promise.withResolvers<void>();
 		resumed.resolve();
 		let threadResumes = 0;
@@ -446,24 +481,13 @@ describe("RpcGoalController continuation gate", () => {
 			sessionId: "pinned-provider-id",
 			sessionManager: {
 				getSessionId: () => transcript.id,
-				buildSessionContext: () =>
-					journaledGoal
-						? {
-								mode: "goal_paused",
-								modeData: {
-									goal: {
-										id: "j1",
-										objective: "journaled",
-										status: "paused",
-										tokensUsed: 0,
-										timeUsedSeconds: 0,
-										createdAt: 0,
-										updatedAt: 0,
-									},
-								},
-							}
-						: { mode: "none" },
-				appendModeChange: (mode: string) => journal.push(`${transcript.id}:mode:${mode}`),
+				buildSessionContext: () => ({ modes }),
+				getModeSetAtLeaf: () => modes,
+				appendModeSetPatch: (patch: SessionModeSetPatch) => {
+					modes = applyModeSetPatch(modes, patch);
+					journal.push(`${transcript.id}:modes:${JSON.stringify(patch)}`);
+					return "mode-change";
+				},
 				appendCustomEntry: (type: string) => journal.push(`${transcript.id}:${type}`),
 			},
 			isDisposed: false,
@@ -521,8 +545,37 @@ describe("RpcGoalController continuation gate", () => {
 			threadResumes: () => threadResumes,
 			/** `preserveActiveGoal` of each `onThreadResumed` call, in order. */
 			preservedActive: () => preservedActive,
-			journalGoal: () => {
-				journaledGoal = true;
+			journalGoal: (options: { legacy?: boolean; overlays?: boolean } = {}) => {
+				const goal = {
+					id: "j1",
+					objective: "journaled",
+					status: "paused" as const,
+					tokensUsed: 0,
+					timeUsedSeconds: 0,
+					createdAt: 0,
+					updatedAt: 0,
+				};
+				modes = buildSessionContext([
+					{
+						type: "mode_change",
+						id: "journaled-goal",
+						parentId: null,
+						timestamp: new Date(0).toISOString(),
+						mode: "goal_paused",
+						data: { goal },
+						...(options.legacy
+							? {}
+							: {
+									modes: {
+										base: { id: "none" as const },
+										overlays: {
+											...(options.overlays ? { multitask: {}, psi: {} } : {}),
+											goal: { paused: true, goal },
+										},
+									},
+								}),
+					},
+				]).modes;
 			},
 			holdResume: () => {
 				resumed = Promise.withResolvers<void>();
@@ -536,6 +589,23 @@ describe("RpcGoalController continuation gate", () => {
 			release: () => idle.resolve(),
 		};
 	}
+
+	test.each([false, true])("restores a paused goal from the mode set (legacy entry: %s)", async legacy => {
+		const f = fakeSession(async () => true);
+		f.session.setGoalModeState(undefined);
+		f.journalGoal({ legacy, overlays: !legacy });
+		await f.controller.reconcile();
+		expect(f.goalState()).toMatchObject({
+			enabled: false,
+			goal: { id: "j1", objective: "journaled", status: "paused" },
+		});
+		expect(f.tools()).toContain("goal");
+		expect(f.journal).toEqual([]);
+		if (!legacy) {
+			// Reading the goal slot must not drop or journal the sibling overlay slots.
+			expect(f.session.sessionManager.getModeSetAtLeaf().overlays).toMatchObject({ multitask: {}, psi: {} });
+		}
+	});
 
 	test("a continuation decided before the session closes is never admitted after it", async () => {
 		const admitted: string[] = [];
@@ -734,7 +804,7 @@ describe("RpcGoalController continuation gate", () => {
 		transcript.id = "t2";
 		await controller.settled();
 		await controller.endSessionChange();
-		expect(journal).toEqual(["t1:mode:none", "t1:goal-completed"]);
+		expect(journal).toEqual(['t1:modes:{"overlays":{"goal":null}}', "t1:goal-completed"]);
 	});
 
 	test("a session change with no goal turn to hold does not withhold settlement", async () => {

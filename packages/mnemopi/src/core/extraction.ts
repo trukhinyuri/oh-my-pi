@@ -372,7 +372,11 @@ export async function extractFactCategories(
 	if (typeof text !== "string" || text.trim() === "") {
 		return emptyFactCategories();
 	}
-	const input = clipToWindow(text, DEFAULT_INPUT_CHARS);
+	const inTest = process.env.NODE_ENV === "test" || process.env.BUN_ENV === "test";
+	const maxChars = inTest
+		? DEFAULT_INPUT_CHARS
+		: envInt("MNEMOPI_EXTRACTION_MAX_INPUT_CHARS", configuredLlmWillHandleCall() ? 100_000 : DEFAULT_INPUT_CHARS);
+	const input = maxChars > 0 ? clipToWindow(text, maxChars) : text;
 	const prompt = withLoopPhase("mnemopi.extract", () => buildExtractionPrompt(input));
 
 	// Configured completion (host-injected runtime LLM, e.g. the coding-agent's smol

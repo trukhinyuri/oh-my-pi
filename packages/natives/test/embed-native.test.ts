@@ -55,6 +55,8 @@ describe("native addon embedding", () => {
 		const cacheDir = path.join(root, "cache");
 		// A pre-stamp addon whose legacy sentinel matches the version (the loader accepts it).
 		const addon = "binary__piNativesV18_1_1\0";
+		const digest = new Bun.CryptoHasher("sha256").update(addon).digest("hex");
+		const cacheFilename = `pi_natives.win32-arm64.${digest}.node`;
 		try {
 			await Bun.write(path.join(nativeDir, "pi_natives.win32-arm64.node"), addon);
 			await fs.mkdir(cacheDir);
@@ -72,15 +74,15 @@ describe("native addon embedding", () => {
 			expect(embeddedAddon.files).toEqual([
 				{
 					variant: "default",
-					filename: "pi_natives.win32-arm64.node",
+					filename: cacheFilename,
 					size: addon.length,
 					zstdPath: path.join(await fs.realpath(outDir), "pi_natives.win32-arm64.node.zst"),
 				},
 			]);
 			expect(extractEmbeddedAddons({ files: embeddedAddon.files, targetDir: cacheDir })).toEqual([
-				path.join(cacheDir, "pi_natives.win32-arm64.node"),
+				path.join(cacheDir, cacheFilename),
 			]);
-			expect(await Bun.file(path.join(cacheDir, "pi_natives.win32-arm64.node")).text()).toBe(addon);
+			expect(await Bun.file(path.join(cacheDir, cacheFilename)).text()).toBe(addon);
 		} finally {
 			await fs.rm(root, { recursive: true, force: true });
 		}
@@ -134,11 +136,15 @@ describe("native addon embedding", () => {
 				const extracted = (await fs.readdir(path.join(cache, packageJson.version)))
 					.filter(filename => filename.endsWith(".node"))
 					.sort();
+				const expectedVariants = variant === "modern" ? ["modern", "baseline"] : ["baseline"];
 				expect(extracted).toEqual(
-					(variant === "modern"
-						? [`pi_natives.${tag}-modern.node`, `pi_natives.${tag}-baseline.node`]
-						: [`pi_natives.${tag}-baseline.node`]
-					).sort(),
+					expectedVariants
+						.map(expectedVariant => {
+							const bytes = `fake ${expectedVariant} PI_NATIVES_VERSION_STAMP:${packageJson.version}\0`;
+							const digest = new Bun.CryptoHasher("sha256").update(bytes).digest("hex");
+							return `pi_natives.${tag}-${expectedVariant}.${digest}.node`;
+						})
+						.sort(),
 				);
 			}
 		} finally {

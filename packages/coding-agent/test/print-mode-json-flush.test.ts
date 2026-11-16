@@ -16,7 +16,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runPrintMode } from "@oh-my-pi/pi-coding-agent/modes/print-mode";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { postmortem } from "@oh-my-pi/pi-utils";
+import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 
 interface FlushHarness {
 	session: AgentSession;
@@ -175,6 +175,99 @@ describe("print-mode JSON flush (#7635)", () => {
 		expect(agentEndLine).toContain(payload);
 		expect(JSON.parse(agentEndLine as string)).toMatchObject({ type: "agent_end" });
 	});
+
+	it("owns an early stdout EPIPE without a second fatal path", async () => {
+		const unhandled: unknown[] = [];
+		const onUnhandled = (error: unknown) => {
+			unhandled.push(error);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		const error = Object.assign(new Error("closed stdout"), { code: "EPIPE", syscall: "write" });
+		let writes = 0;
+		vi.spyOn(process.stdout, "write").mockImplementation((...args: unknown[]) => {
+			writes++;
+			const callback = args.at(-1);
+			if (typeof callback === "function") callback(error);
+			return false;
+		});
+		const harness = createFlushHarness();
+		try {
+			const run = runPrintMode(harness.session, { mode: "json", initialMessage: "probe" });
+			const outcome = run.then(
+				value => ({ value }),
+				caught => ({ caught }),
+			);
+			await harness.promptStarted;
+			harness.emit(makeLargeAgentEnd("first"));
+			// Cross Bun's actual rejection checkpoint; fake time cannot drive it.
+			await Bun.sleep(20);
+			harness.emit(makeLargeAgentEnd("second"));
+			harness.resolvePrompt();
+			expect(await outcome).toEqual({ value: 0 });
+			expect(unhandled).toEqual([]);
+			expect(writes).toBe(1);
+			expect(harness.disposed()).toBe(true);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+		}
+	});
+
+	for (const fault of ["EIO", "ENOSPC"]) {
+		it(`keeps stdout ${fault} fail-fast with CLI cleanup`, async () => {
+			const temp = TempDir.createSync("@print-stdout-fatal-");
+			const marker = temp.join("marks");
+			const child = `
+import fs from "node:fs";
+import * as postmortem from ${JSON.stringify(new URL("../../utils/src/postmortem.ts", import.meta.url).href)};
+import { Settings } from ${JSON.stringify(new URL("../src/config/settings.ts", import.meta.url).href)};
+import { runPrintMode } from ${JSON.stringify(new URL("../src/modes/print-mode.ts", import.meta.url).href)};
+const mark = value => fs.appendFileSync(process.env.AUDIT_MARKER, value + "\\n");
+postmortem.installProcessHandlers();
+postmortem.registerStdioDisconnectHandling();
+process.stdout.write = (...args) => {
+    const callback = args.at(-1);
+    if (typeof callback === "function") callback(Object.assign(new Error(process.env.AUDIT_FAULT), {
+        code: process.env.AUDIT_FAULT, syscall: "write",
+    }));
+    return false;
+};
+const session = {
+    sessionManager: { getHeader: () => ({ type: "session" }), buildSessionContext: () => ({ messages: [] }),
+        getEntries: () => [], onPersistenceError: () => () => {}, onPersistenceNotice: () => () => {} },
+    settings: Settings.isolated({ "async.printWake": false }), getLastAssistantMessage: () => undefined,
+    subscribe: () => () => {}, disableStopTimeTodoReminders: () => {}, prepareForHeadlessAdvisorDrain: () => {},
+    waitForIdle: async () => {}, waitForAdvisorCatchup: async () => {},
+    prompt: async () => { mark("prompt-start"); await Bun.sleep(10000); mark("prompt-end"); return true; },
+    dispose: async () => { mark("dispose"); },
+};
+try { await runPrintMode(session, { mode: "json", initialMessage: "probe" }); }
+catch (error) { mark("caller-caught"); await postmortem.fatal(error); }
+`;
+			const proc = Bun.spawn([process.execPath, "--no-install", "--no-env-file", "-e", child], {
+				stdin: "ignore",
+				stdout: "pipe",
+				stderr: "pipe",
+				env: {
+					PATH: process.env.PATH ?? "",
+					HOME: temp.join("."),
+					BUN_BE_BUN: "1",
+					XDG_CACHE_HOME: temp.join("cache"),
+					AUDIT_MARKER: marker,
+					AUDIT_FAULT: fault,
+				},
+			});
+			try {
+				const [exitCode, stderr] = await Promise.all([proc.exited, new Response(proc.stderr).text()]);
+				expect(exitCode).toBe(1);
+				expect(stderr).toContain(fault);
+				expect(await Bun.file(marker).text()).toBe("prompt-start\ndispose\n");
+			} finally {
+				proc.kill();
+				await proc.exited;
+				temp.removeSync();
+			}
+		}, 15000);
+	}
 });
 
 // Regression (#18450): postmortem exits as soon as the `print-mode-session`

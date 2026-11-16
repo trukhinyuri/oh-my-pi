@@ -5,13 +5,13 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import * as toolTimeouts from "@oh-my-pi/pi-coding-agent/tools/tool-timeouts";
 
-function makeSession(): ToolSession {
+function makeSession(settings: Record<string, unknown> = {}): ToolSession {
 	return {
 		cwd: process.cwd(),
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
-		settings: Settings.isolated(),
+		settings: Settings.isolated(settings),
 	} as unknown as ToolSession;
 }
 
@@ -68,6 +68,46 @@ describe("EvalTool timeout semantics", () => {
 
 		const cell = result.details?.cells?.[0];
 		expect(cell?.exitCode).toBeUndefined();
+	});
+
+	it("gives a cell without a timeout eval.defaultTimeout, and lets the cell's own timeout win", async () => {
+		// Warm the shared worker so its startup cannot eat into the short budgets below.
+		await new EvalTool(makeSession()).execute("call-warm-worker", {
+			language: "js",
+			code: "print('ready')",
+			timeout: 0,
+		});
+		// Keep the worker path real but count each requested second as 20 ms:
+		// eval.defaultTimeout 1 -> 20 ms, timeout 40 -> 800 ms, the built-in 30 -> 600 ms.
+		vi.spyOn(toolTimeouts, "clampTimeout").mockImplementation(
+			(_tool, raw = toolTimeouts.TOOL_TIMEOUTS.eval.default) => raw / 50,
+		);
+		const code = "await Bun.sleep(300); print('slept');";
+
+		const ownTimeout = await new EvalTool(makeSession({ "eval.defaultTimeout": 1 })).execute("call-own-timeout", {
+			language: "js",
+			code,
+			timeout: 40,
+		});
+		// Last, because a timed-out JS cell force-kills the worker.
+		const noTimeout = await new EvalTool(makeSession({ "eval.defaultTimeout": 1 })).execute("call-no-timeout", {
+			language: "js",
+			code,
+		});
+
+		const outcomes = [ownTimeout, noTimeout].map(result => {
+			const cell = result.details?.cells?.[0];
+			const output = cell?.output ?? "";
+			return {
+				status: cell?.status,
+				slept: output.includes("slept"),
+				timedOut: output.includes("timed out after 1 seconds"),
+			};
+		});
+		expect(outcomes).toEqual([
+			{ status: "complete", slept: true, timedOut: false },
+			{ status: "error", slept: false, timedOut: true },
+		]);
 	});
 
 	it("reports a dead JS worker instead of waiting for the cell timeout", async () => {

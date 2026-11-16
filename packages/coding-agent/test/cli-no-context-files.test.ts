@@ -68,11 +68,12 @@ describe("--no-context-files", () => {
 		await tempDir.remove();
 	});
 
-	async function createSession(flags: string[]) {
+	async function createSession(flags: string[], subagentAgentsMd = false) {
 		const settings = Settings.isolated({
 			"async.enabled": false,
 			"task.isolation.enabled": false,
 			"task.enableLsp": false,
+			"task.subagentAgentsMd": subagentAgentsMd,
 			"advisor.enabled": false,
 			"compaction.enabled": false,
 			"retry.enabled": false,
@@ -148,6 +149,18 @@ describe("--no-context-files", () => {
 			for (const marker of MARKERS) expect(session.systemPrompt.join("\n")).not.toContain(marker);
 			const childPrompt = await subagentPrompt(session);
 			for (const marker of MARKERS) expect(childPrompt).not.toContain(marker);
+		} finally {
+			await session.dispose();
+		}
+	}, 60_000);
+
+	it("includes each parent AGENTS.md once when enabled, including rediscovered roots", async () => {
+		const session = await createSession([], true);
+		try {
+			const childPrompt = await subagentPrompt(session);
+			for (const marker of [PRIMARY_MARKER, EXTRA_ROOT_MARKER, IMPORTED_MARKER, USER_AGENTS_MARKER]) {
+				expect(childPrompt.split(marker)).toHaveLength(2);
+			}
 		} finally {
 			await session.dispose();
 		}

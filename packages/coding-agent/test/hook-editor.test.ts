@@ -6,7 +6,7 @@ import type { DescribeContext } from "@oh-my-pi/pi-tui/native/node";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { getThemeByName, setThemeInstance } from "@oh-my-pi/pi-tui/theme";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { CURSOR_MARKER, isFocusable, setKeybindings, type TUI } from "@oh-my-pi/pi-tui";
+import { type AutocompleteProvider, CURSOR_MARKER, isFocusable, setKeybindings, type TUI } from "@oh-my-pi/pi-tui";
 
 beforeAll(async () => {
 	const theme = await getThemeByName("dark");
@@ -777,5 +777,132 @@ describe("ExtensionUiController dialog serialization", () => {
 		expect(await result).toBe(false);
 		expect(ctx.hookSelector).toBeUndefined();
 		expect(editorContainer.children).toEqual([editor]);
+	});
+});
+
+describe("HookEditorComponent autocomplete and image paste integration", () => {
+	const flush = async () => {
+		await Promise.resolve();
+		await Promise.resolve();
+		await Promise.resolve();
+	};
+
+	function makeProvider(): AutocompleteProvider {
+		return {
+			async getSuggestions(lines, cursorLine, cursorCol) {
+				const before = (lines[cursorLine] ?? "").slice(0, cursorCol);
+				const atIdx = before.lastIndexOf("@");
+				if (atIdx >= 0) {
+					return {
+						items: [
+							{ value: "@README.md", label: "README.md" },
+							{ value: "@package.json", label: "package.json" },
+						],
+						prefix: before.slice(atIdx),
+					};
+				}
+				if (before.startsWith("/") && !before.includes(" ")) {
+					return {
+						items: [
+							{ value: "skill:first", label: "skill:first" },
+							{ value: "skill:second", label: "skill:second" },
+						],
+						prefix: before,
+					};
+				}
+				return null;
+			},
+			applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+				const line = lines[cursorLine] ?? "";
+				const before = line.slice(0, cursorCol - prefix.length);
+				const after = line.slice(cursorCol);
+				const inserted = item.value.startsWith("@") ? `${item.value} ` : `/${item.value} `;
+				const next = [...lines];
+				next[cursorLine] = `${before}${inserted}${after}`;
+				return { lines: next, cursorLine, cursorCol: before.length + inserted.length };
+			},
+		};
+	}
+
+	it("delegates Escape, Up/Down, Tab, and Enter to autocomplete in both prompt-style and hook-style modes", async () => {
+		const onSubmitPrompt = vi.fn();
+		const onCancelPrompt = vi.fn();
+		const onReturnToOptions = vi.fn();
+		const promptComp = new HookEditorComponent(createTui(), "Refine", undefined, onSubmitPrompt, onCancelPrompt, {
+			promptStyle: true,
+			onReturnToOptions,
+			autocompleteProvider: makeProvider(),
+		});
+
+		promptComp.handleInput("/");
+		await flush();
+		for (const ch of "skill:") promptComp.handleInput(ch);
+		await flush();
+		expect(renderText(promptComp)).toContain("skill:first");
+
+		// Down + Up navigates popup instead of firing onReturnToOptions; Down + Enter applies completion without submitting!
+		promptComp.handleInput("\x1b[B");
+		promptComp.handleInput("\x1b[A");
+		expect(onReturnToOptions).not.toHaveBeenCalled();
+		promptComp.handleInput("\x1b[B");
+		promptComp.handleInput("\r");
+		expect(onSubmitPrompt).not.toHaveBeenCalled();
+		expect(renderText(promptComp)).toContain("/skill:second ");
+
+		// @ opens file popup; Escape closes popup without cancelling dialog
+		promptComp.handleInput("@");
+		await flush();
+		expect(renderText(promptComp)).toContain("README.md");
+		promptComp.handleInput("\x1b");
+		expect(onCancelPrompt).not.toHaveBeenCalled();
+		expect(renderText(promptComp)).not.toContain("README.md");
+
+		// Backspace removes dangling '@' and Enter submits completed text
+		promptComp.handleInput("\x7f");
+		promptComp.handleInput("\r");
+		expect(onSubmitPrompt).toHaveBeenCalledWith("/skill:second ");
+
+		// Also verify hook-style mode (default): Enter on active popup completes instead of inserting raw newline
+		const onSubmitHook = vi.fn();
+		const onCancelHook = vi.fn();
+		const hookComp = new HookEditorComponent(createTui(), "Hook", undefined, onSubmitHook, onCancelHook, {
+			autocompleteProvider: makeProvider(),
+		});
+		hookComp.handleInput("@");
+		await flush();
+		hookComp.handleInput("\x1b[B");
+		hookComp.handleInput("\r");
+		expect(onCancelHook).not.toHaveBeenCalled();
+		hookComp.handleInput("\x11"); // Ctrl+Q submits hook editor
+		expect(onSubmitHook).toHaveBeenCalledWith("@package.json ");
+	});
+
+	it("wires getAutocompleteProvider and image attachments through ExtensionUiController.showHookEditorWithImages", async () => {
+		const { ctx } = createControllerContext();
+		const provider = makeProvider();
+		ctx.getAutocompleteProvider = () => provider;
+		const controller = new ExtensionUiController(ctx);
+		const image: ImageContent = { type: "image", data: "aW1n", mimeType: "image/png" };
+
+		const resultPromise = controller.showHookEditorWithImages("Refine plan", undefined, undefined, {
+			promptStyle: true,
+			acceptImages: true,
+		});
+		const editor = ctx.hookEditor!;
+		expect(editor).toBeDefined();
+		expect(editor.acceptsImages).toBe(true);
+
+		editor.handleInput("/");
+		await Promise.resolve();
+		editor.handleInput("\t");
+		const marker = editor.attachImage(image);
+		editor.pasteText(marker ?? "");
+		expect(renderText(editor)).toContain("[Image #1]");
+		editor.handleInput("\r");
+
+		expect(await resultPromise).toEqual({
+			text: "/skill:first [Image #1]",
+			images: [image],
+		});
 	});
 });

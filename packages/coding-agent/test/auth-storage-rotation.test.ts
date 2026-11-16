@@ -276,6 +276,7 @@ describe("AuthStorage account rotation", () => {
 				const apiKey = resolvedKeys.shift();
 				return apiKey === undefined ? undefined : { apiKey };
 			},
+			getModelAccountIds: () => undefined,
 			authStorage,
 		};
 		const resolver = createApiKeyResolver(registry, "openai-codex", {
@@ -302,6 +303,7 @@ describe("AuthStorage account rotation", () => {
 				const apiKey = resolvedKeys.shift();
 				return apiKey === undefined ? undefined : { apiKey };
 			},
+			getModelAccountIds: () => undefined,
 			authStorage,
 		};
 		const attemptedKeys: string[] = [];
@@ -317,6 +319,70 @@ describe("AuthStorage account rotation", () => {
 
 		expect(attemptedKeys).toEqual(["quota-blocked-B"]);
 		expect(resolvedKeys).toEqual(["quota-blocked-A"]);
+	});
+
+	test.each([
+		{
+			name: "model entitlement",
+			error: Object.assign(
+				new Error(
+					JSON.stringify({
+						type: "error",
+						error: { type: "not_found_error", message: "model: claude-opus-4-5" },
+					}),
+				),
+				{ status: 404 },
+			),
+		},
+		{ name: "rate limit", error: Object.assign(new Error("rate limit exceeded"), { status: 429 }) },
+	])("API key resolver does not re-resolve a $name refusal without a sibling", async ({ error }) => {
+		const resolve = vi.fn(async () => ({ apiKey: "still-blocked" }));
+		const rotate = vi.spyOn(authStorage.limits, "rotate").mockResolvedValue({ switched: false });
+		const accountIds = ["authorized-account"];
+		const registry: Parameters<typeof createApiKeyResolver>[0] = {
+			getApiKeyWithCredentialForProvider: resolve,
+			getModelAccountIds: () => accountIds,
+			authStorage,
+		};
+		const resolver = createApiKeyResolver(registry, "anthropic", {
+			sessionId: "scoped-rotation",
+			baseUrl: "https://api.anthropic.com",
+			modelId: "claude-opus-4-5",
+		});
+
+		expect(await resolver({ lastChance: true, error, previousKey: "blocked-bearer" })).toBeUndefined();
+		expect(resolve).not.toHaveBeenCalled();
+		expect(rotate).toHaveBeenCalledWith(
+			"anthropic",
+			"scoped-rotation",
+			expect.objectContaining({
+				baseUrl: "https://api.anthropic.com",
+				modelId: "claude-opus-4-5",
+				accountIds,
+				apiKey: "blocked-bearer",
+			}),
+		);
+	});
+
+	test("API key resolver preserves credential identity and the sibling-wait marker after rotation", async () => {
+		vi.spyOn(authStorage.limits, "rotate").mockResolvedValue({ switched: true, afterSiblingWait: true });
+		const resolve = vi.fn(async () => ({ apiKey: "freed-sibling", credentialId: 17 }));
+		const registry: Parameters<typeof createApiKeyResolver>[0] = {
+			getApiKeyWithCredentialForProvider: resolve,
+			getModelAccountIds: () => undefined,
+			authStorage,
+		};
+
+		const resolution = await createApiKeyResolver(
+			registry,
+			"anthropic",
+		)({
+			lastChance: true,
+			error: Object.assign(new Error("rate limit exceeded"), { status: 429 }),
+			previousKey: "blocked-bearer",
+		});
+		expect(resolution).toMatchObject({ apiKey: "freed-sibling", credentialId: 17, afterSiblingWait: true });
+		expect(resolve).toHaveBeenCalledTimes(1);
 	});
 
 	test("API key resolver waits out a sibling's sub-second block instead of surfacing a drained account's quota error", async () => {

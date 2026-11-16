@@ -81,6 +81,38 @@ describe("Anthropic priority service tier → speed='fast'", () => {
 			expect(payload.speed).toBeUndefined();
 		}
 	});
+
+	it("does not retry a required profile tier at ordinary speed after provider refusal", async () => {
+		const payloads: Array<{ speed?: string }> = [];
+		let requests = 0;
+		const result = await streamAnthropic(makeAnthropicModel("claude-opus-4-5"), CONTEXT, {
+			apiKey: "test-key",
+			serviceTier: "priority",
+			requireServiceTier: true,
+			fetch: async () => {
+				requests++;
+				return new Response(
+					JSON.stringify({
+						type: "error",
+						error: {
+							type: "invalid_request_error",
+							message: "'claude-opus-4-5' does not support the `speed` parameter.",
+						},
+					}),
+					{ status: 400, headers: { "content-type": "application/json" } },
+				);
+			},
+			onPayload: payload => {
+				payloads.push(payload as { speed?: string });
+			},
+		}).result();
+		expect(requests).toBe(1);
+		expect(payloads).toHaveLength(1);
+		expect(payloads[0]?.speed).toBe("fast");
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("speed");
+	});
+
 	describe("provider-session fallback scope", () => {
 		function stateKey(model: Model<"anthropic-messages">): string {
 			return `anthropic-messages:${model.baseUrl}\u0000${model.id}`;

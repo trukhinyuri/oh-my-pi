@@ -1,4 +1,8 @@
-import type { AuthApiKeyOptions, AuthStorage, SessionRestrictionLease } from "@oh-my-pi/pi-ai/auth-storage";
+import {
+	type AuthStorage,
+	parseSessionRestrictionEntries,
+	type SessionRestrictionLease,
+} from "@oh-my-pi/pi-ai/auth-storage";
 import type { Api, Model } from "@oh-my-pi/pi-ai/types";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { type ApiKeyResolverModel, type ApiKeyResolverOptions, createApiKeyResolver } from "./api-key-resolver";
@@ -7,7 +11,13 @@ import type { ModelRegistry } from "./model-registry";
 /**
  * Provider id → OAuth identity keys one session may authenticate with; see
  * `AuthStorage.sessions.restrict`. A listed provider uses only those accounts
- * and never an API key; an empty list allows no account.
+ * and never an API key. `*` names every account stored for the provider,
+ * including ones added later; an entry prefixed with `!` excludes that
+ * account (`["*", "!k"]` or `["!k"]`: all except `k`; identity keys with
+ * exclusions: those keys minus the exclusions). Keys beside `*` are redundant
+ * and accepted, so `["*", "!k", a, b]` also reads as the allow-list `{a, b}`
+ * on an older build that a live config reload reaches. An empty list allows
+ * no account.
  */
 export type OAuthAccountPools = Readonly<Record<string, readonly string[]>>;
 
@@ -16,8 +26,12 @@ export type OAuthAccountPools = Readonly<Record<string, readonly string[]>>;
  * id → identity keys). An absent or empty (`null`) mapping means no pools, and
  * a `null` agent entry clears one inherited from a lower-priority settings
  * layer. Any other malformed level fails settings load: dropping it would
- * silently widen a restricted agent to every account. Both levels are
- * null-prototype maps, so a name such as `__proto__` stays an own entry.
+ * silently widen a restricted agent to every account. Each list is parsed by
+ * the same `parseSessionRestrictionEntries` that `sessions.restrict` applies,
+ * so what loads here is exactly what restricts later: a bare or doubled `!`,
+ * whitespace, an empty key, or a key both listed and excluded fails load.
+ * Both levels are null-prototype maps, so a name such as `__proto__` stays an
+ * own entry.
  */
 export function validateAgentAccountPools(value: unknown): Record<string, OAuthAccountPools> {
 	if (value === undefined || value === null) return {};
@@ -36,13 +50,16 @@ export function validateAgentAccountPools(value: unknown): Record<string, OAuthA
 		}
 		const agentPools: Record<string, readonly string[]> = Object.create(null);
 		for (const [provider, identityKeys] of Object.entries(providers)) {
-			if (
-				!Array.isArray(identityKeys) ||
-				!identityKeys.every((key): key is string => typeof key === "string" && key.length > 0 && key.trim() === key)
-			) {
+			const where = `Invalid task.agentAccountPools.${agentName}.${provider}`;
+			if (!Array.isArray(identityKeys) || !identityKeys.every((key): key is string => typeof key === "string")) {
 				throw new Error(
-					`Invalid task.agentAccountPools.${agentName}.${provider}: expected a list of OAuth identity keys such as "email:you@example.com|org:<org-id>".`,
+					`${where}: expected a list of OAuth identity keys such as "email:you@example.com|org:<org-id>", or exclusions such as "!email:you@example.com|org:<org-id>".`,
 				);
+			}
+			try {
+				parseSessionRestrictionEntries(identityKeys);
+			} catch (error) {
+				throw new Error(`${where}: ${error instanceof Error ? error.message : String(error)}.`, { cause: error });
 			}
 			agentPools[provider] = identityKeys;
 		}
@@ -53,7 +70,18 @@ export function validateAgentAccountPools(value: unknown): Record<string, OAuthA
 
 /** Unscoped registry behind each registry {@link SessionAccountPoolScope.registry} returned. */
 const scopedRegistryTargets = new WeakMap<ModelRegistry, ModelRegistry>();
+/** Account pools behind each registry {@link SessionAccountPoolScope.registry} returned. */
+const scopedRegistryPools = new WeakMap<ModelRegistry, OAuthAccountPools>();
 
+/** Unwrap a {@link SessionAccountPoolScope.registry} proxy to its canonical unscoped {@link ModelRegistry}. */
+export function unwrapScopedModelRegistry(registry: ModelRegistry): ModelRegistry {
+	return scopedRegistryTargets.get(registry) ?? registry;
+}
+
+/** Account pools of a {@link SessionAccountPoolScope.registry} proxy, or `undefined` when unscoped. */
+export function scopedModelRegistryPools(registry: ModelRegistry): OAuthAccountPools | undefined {
+	return scopedRegistryPools.get(registry);
+}
 /**
  * One agent session's OAuth account pools, enforced at its key lookups.
  *
@@ -129,8 +157,11 @@ export class SessionAccountPoolScope {
 		const target = scopedRegistryTargets.get(registry) ?? registry;
 		const getApiKey = (model: Model<Api>, sessionId?: string, options?: { signal?: AbortSignal }) =>
 			target.getApiKey(model, this.#sessionIdFor(model.provider, sessionId), options);
-		const getApiKeyWithCredentialForProvider = (provider: string, sessionId?: string, options?: AuthApiKeyOptions) =>
-			target.getApiKeyWithCredentialForProvider(provider, this.#sessionIdFor(provider, sessionId), options);
+		const getApiKeyWithCredentialForProvider = (
+			provider: string,
+			sessionId?: string,
+			options?: Parameters<ModelRegistry["getApiKeyWithCredentialForProvider"]>[2],
+		) => target.getApiKeyWithCredentialForProvider(provider, this.#sessionIdFor(provider, sessionId), options);
 		const scoped: Partial<ModelRegistry> = {
 			getApiKey,
 			getApiKeyWithCredentialForProvider,
@@ -154,15 +185,31 @@ export class SessionAccountPoolScope {
 				const options =
 					typeof optionsOrSessionId === "string" ? { sessionId: optionsOrSessionId } : (optionsOrSessionId ?? {});
 				const provider = typeof resolverTarget === "string" ? resolverTarget : resolverTarget.provider;
+				const model =
+					typeof resolverTarget === "string"
+						? options.modelId
+							? target.find(provider, options.modelId)
+							: undefined
+						: resolverTarget;
 				return createApiKeyResolver(
-					{ getApiKeyWithCredentialForProvider, authStorage: target.authStorage },
+					{
+						getApiKeyWithCredentialForProvider,
+						getModelAccountIds: target.getModelAccountIds.bind(target),
+						authStorage: target.authStorage,
+					},
 					provider,
 					{
 						...options,
-						...(typeof resolverTarget === "string"
-							? {}
-							: { baseUrl: resolverTarget.baseUrl, modelId: resolverTarget.id }),
 						sessionId: this.#sessionIdFor(provider, options.sessionId),
+						baseUrl:
+							typeof resolverTarget === "string" ? (options.baseUrl ?? model?.baseUrl) : resolverTarget.baseUrl,
+						modelId: model?.id ?? options.modelId,
+						catalogBinding:
+							options.catalogBinding !== undefined
+								? options.catalogBinding
+								: model
+									? target.getModelRequestBinding(model)
+									: undefined,
 					},
 				);
 			}) as ModelRegistry["resolver"],
@@ -184,6 +231,7 @@ export class SessionAccountPoolScope {
 			},
 		});
 		scopedRegistryTargets.set(proxy, target);
+		scopedRegistryPools.set(proxy, this.#pools);
 		return proxy;
 	}
 }

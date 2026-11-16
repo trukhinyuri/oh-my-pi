@@ -9,6 +9,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { SESSION_EXIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -524,6 +525,107 @@ describe("AgentSession manual retry", () => {
 		const delivery = messages[3];
 		expect(delivery.role === "custom" ? delivery.customType : undefined).toBe("async-result");
 		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "retried with job result" });
+	});
+
+	it("asks the model instead of re-executing a call a process exit cut off, after the session is reopened", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) {
+			throw new Error("Expected bundled Anthropic test model to exist");
+		}
+
+		const toolSchema = type({ value: type("string") });
+		const executed: string[] = [];
+		// No approval declared: an `exec` tool, like `bash`.
+		const probeTool: AgentTool<typeof toolSchema, { value: string }> = {
+			name: "probe",
+			label: "Probe",
+			description: "Probe tool",
+			parameters: toolSchema,
+			async execute(_toolCallId, params) {
+				executed.push(params.value);
+				return { content: [{ type: "text", text: `ok:${params.value}` }], details: params };
+			},
+		};
+		const mock = createMockModel({ responses: [{ content: ["checked first"], stopReason: "stop" }] });
+		const zeroUsage = {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		};
+		// SIGTERM while `probe` ran: the dying process recorded its exit, then wrote the
+		// call's abort result and an aborted boundary, as on a live Esc.
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendMessage({ role: "user", content: "run the probe", timestamp: Date.now() });
+		sessionManager.appendMessage({
+			role: "assistant",
+			content: [{ type: "toolCall", id: "call_1", name: "probe", arguments: { value: "again" } }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: zeroUsage,
+			stopReason: "toolUse",
+			timestamp: Date.now(),
+		});
+		sessionManager.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, {
+			reason: "sigterm",
+			kind: "signal",
+			recordedAt: new Date().toISOString(),
+			pendingToolCalls: [{ toolCallId: "call_1", toolName: "probe" }],
+		});
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call_1",
+			toolName: "probe",
+			content: [{ type: "text", text: "[Command cancelled]" }],
+			isError: true,
+			timestamp: Date.now(),
+		});
+		sessionManager.appendMessage({
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: zeroUsage,
+			stopReason: "aborted",
+			errorMessage: "Request was aborted",
+			timestamp: Date.now(),
+		});
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [probeTool],
+				messages: sessionManager.buildSessionContext().messages,
+			},
+			streamFn: mock.stream,
+		});
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+			modelRegistry,
+		});
+		session.subscribe(() => {});
+
+		// The reopened session offers F5 for the cut-off call…
+		expect(session.hasAbortedToolCallTail).toBe(true);
+		await expect(session.retry()).resolves.toBe(true);
+		await session.waitForIdle();
+
+		// …which goes to the model with the call's abort result instead of running it again.
+		expect(executed).toEqual([]);
+		expect(mock.calls.length).toBe(1);
+		expect(mock.calls[0]!.context.messages.at(-1)).toMatchObject({
+			role: "toolResult",
+			toolCallId: "call_1",
+			content: [{ type: "text", text: "[Command cancelled]" }],
+		});
+		expect(lastAgentMessage(session).content).toContainEqual({ type: "text", text: "checked first" });
 	});
 
 	it("retries a persisted failed turn after rebuilding provider context", async () => {

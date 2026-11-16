@@ -113,6 +113,46 @@ describe("startServer access", () => {
 		}
 	});
 
+	it("refuses a Host that names another site on a loopback bind, for session reads and the judge action", async () => {
+		const server = await startServer(0);
+
+		try {
+			const origin = `http://${server.hostname}:${server.port}`;
+			const reboundHost = `rebind.example:${server.port}`;
+			const local = await fetch(`${origin}/api/sessions`, { headers: { Host: `localhost:${server.port}` } });
+			expect(local.status).toBe(200);
+			await local.body?.cancel();
+
+			const read = await fetch(`${origin}/api/sessions`, { headers: { Host: reboundHost } });
+			expect(read.status).toBe(403);
+			await read.body?.cancel();
+
+			// The action header passes: a same-origin page sends no preflight that could refuse it.
+			const judge = await fetch(`${origin}/api/frustration/judge`, {
+				method: "POST",
+				headers: { Host: reboundHost, "X-Omp-Stats-Action": "1" },
+			});
+			expect(judge.status).toBe(403);
+			await judge.body?.cancel();
+		} finally {
+			server.stop();
+		}
+	});
+
+	it("keeps serving any Host name when explicitly bound to all interfaces", async () => {
+		const server = await startServer(0, "0.0.0.0");
+
+		try {
+			const response = await fetch(`http://${STATS_DASHBOARD_HOSTNAME}:${server.port}/api/stats/models`, {
+				headers: { Host: `stats.lan:${server.port}` },
+			});
+			expect(response.status).toBe(200);
+			await response.body?.cancel();
+		} finally {
+			server.stop();
+		}
+	});
+
 	it("serves non-loopback requests only when explicitly requested", async () => {
 		const nonLoopbackHostname = getNonLoopbackHostname();
 		if (!nonLoopbackHostname) return;

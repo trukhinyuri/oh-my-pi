@@ -2904,6 +2904,65 @@ describe("AuthStorage codex oauth ranking", () => {
 	});
 
 	test.each([
+		[
+			"account-policy",
+			new Error(
+				"The 'gpt-daybreak-blue-latest' model is not supported when using Codex with a ChatGPT account. (code=model_not_found)",
+			),
+		],
+		["usage-limit", Object.assign(new Error("insufficient_quota"), { status: 429 })],
+	])("%s rotation reports no free sibling once every account the model lists failed", async (kind, error) => {
+		if (!authStorage) throw new Error("test setup failed");
+
+		await authStorage.credentials.set("openai-codex", [
+			{ type: "oauth", ...createCredential("account-A", "a@example.com") },
+			{ type: "oauth", ...createCredential("account-B", "b@example.com") },
+			{ type: "oauth", ...createCredential("account-C", "c@example.com") },
+			{ type: "oauth", ...createCredential("account-D", "d@example.com") },
+		]);
+		// Discovery saw only A and B serve the model; C and D are healthy but unlisted.
+		const request = { modelId: "gpt-daybreak-blue-latest", accountIds: ["account-A", "account-B"] };
+		const listedKeys: Array<string | undefined> = ["api-account-A", "api-account-B"];
+		const sessionId = `listed-accounts-${kind}`;
+
+		const first = await authStorage.keys.get("openai-codex", sessionId, request);
+		expect(listedKeys).toContain(first);
+		expect(await authStorage.limits.rotate("openai-codex", sessionId, { error, ...request })).toEqual({
+			switched: true,
+		});
+		const second = await authStorage.keys.get("openai-codex", sessionId, request);
+		expect(listedKeys).toContain(second);
+		expect(second).not.toBe(first);
+
+		// Once both listed accounts have failed, accountIds-scoped rotation reports
+		// no free listed sibling even though unlisted accounts C and D exist.
+		expect(await authStorage.limits.rotate("openai-codex", sessionId, { error, ...request })).toEqual({
+			switched: false,
+		});
+	});
+
+	test("cyber-policy refusal fails closed without rotating or blocking listed Codex accounts", async () => {
+		if (!authStorage) throw new Error("test setup failed");
+
+		await authStorage.credentials.set("openai-codex", [
+			{ type: "oauth", ...createCredential("account-A", "a@example.com") },
+			{ type: "oauth", ...createCredential("account-B", "b@example.com") },
+		]);
+		const request = { modelId: "gpt-daybreak-blue-latest", accountIds: ["account-A", "account-B"] };
+		const sessionId = "cyber-policy-no-rotate";
+		const first = await authStorage.keys.get("openai-codex", sessionId, request);
+		const error = new Error(
+			"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
+		);
+
+		expect(await authStorage.limits.rotate("openai-codex", sessionId, { error, ...request })).toEqual({
+			switched: false,
+		});
+		expect(authStorage.blocks.list(authStorage.credentials.list("openai-codex").map(row => row.id))).toEqual([]);
+		expect(await authStorage.keys.get("openai-codex", sessionId, request)).toBe(first);
+	});
+
+	test.each([
 		["gpt-5.6-sol", "free", "plus"],
 		["gpt-5.6-luna", "go", "business"],
 		["gpt-5.6-sol-pro", "free", "team"],

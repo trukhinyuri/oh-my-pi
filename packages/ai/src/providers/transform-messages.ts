@@ -480,18 +480,21 @@ function sanitizeMalformedToolCalls(messages: Message[], model: Model): Message[
 
 /**
  * Whether {@link transformMessages} drops `msg` from every replay: a turn cut
- * off by `length` / `error` / `aborted` that carries no text and no tool call.
+ * off by `length` / `error` / `aborted` that carries no non-whitespace text and no tool call.
  */
 export function shouldDropTruncatedThinkingOnlyAssistant(msg: AssistantMessage): boolean {
 	const isTruncatedStop = msg.stopReason === "length" || msg.stopReason === "error" || msg.stopReason === "aborted";
-	return isTruncatedStop && !msg.content.some(block => block.type === "toolCall" || block.type === "text");
+	return (
+		isTruncatedStop &&
+		!msg.content.some(block => block.type === "toolCall" || (block.type === "text" && block.text.trim().length > 0))
+	);
 }
 
 /**
  * Whether `msg` reaches a replay as an assistant turn, so it can be the latest
  * surviving one: {@link sanitizeMalformedToolCalls} drops its malformed tool
  * calls, then {@link shouldDropTruncatedThinkingOnlyAssistant} a truncated
- * turn left with no text and no tool call. On an already sanitized list this
+ * turn left with no non-whitespace text and no tool call. On an already sanitized list this
  * is `!shouldDropTruncatedThinkingOnlyAssistant(msg)`. Pass the target `model`
  * to apply its tool-name limits; without one, any provider-declarable name survives.
  */
@@ -502,7 +505,7 @@ export function isSurvivingAssistant(msg: AssistantMessage, model?: Model): bool
 	return msg.content.some(block =>
 		block.type === "toolCall"
 			? !isMalformedToolCall(block, allowedName, maxLength)
-			: !isTruncatedStop || block.type === "text",
+			: !isTruncatedStop || (block.type === "text" && block.text.trim().length > 0),
 	);
 }
 
@@ -808,13 +811,29 @@ export function redactSensitiveInObject(val: unknown): { result: unknown; change
 	return { result: val, changed: false };
 }
 
+/**
+ * Redaction of the last text each owner (a content block, or a message with
+ * string content) carried. History re-enters every request with the same
+ * objects, so each text is scanned once instead of once per request; an owner
+ * whose text changed no longer matches its entry and is scanned again.
+ */
+const redactedTextByOwner = new WeakMap<object, { text: string; redacted: string }>();
+
+function redactOwnedText(owner: object, text: string): string {
+	const cached = redactedTextByOwner.get(owner);
+	if (cached !== undefined && cached.text === text) return cached.redacted;
+	const redacted = redactSensitiveCredentials(text);
+	redactedTextByOwner.set(owner, { text, redacted });
+	return redacted;
+}
+
 function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 	if (!isCredentialRedactionActive()) return messages;
 	return messages.map((msg): Message => {
 		if (msg.role === "user" || msg.role === "developer") {
 			const userMsg = msg as UserMessage | DeveloperMessage;
 			if (typeof userMsg.content === "string") {
-				const redacted = redactSensitiveCredentials(userMsg.content);
+				const redacted = redactOwnedText(userMsg, userMsg.content);
 				if (redacted === userMsg.content) return msg;
 				return { ...userMsg, content: redacted } as Message;
 			}
@@ -822,7 +841,7 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 			let changed = false;
 			const content = contentArray.map((block): UserMessage["content"][number] => {
 				if (block.type === "text") {
-					const redacted = redactSensitiveCredentials(block.text);
+					const redacted = redactOwnedText(block, block.text);
 					if (redacted !== block.text) {
 						changed = true;
 						return { ...block, text: redacted };
@@ -838,7 +857,7 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 			let changed = false;
 			const content = toolResultMsg.content.map((block): ToolResultMessage["content"][number] => {
 				if (block.type === "text") {
-					const redacted = redactSensitiveCredentials(block.text);
+					const redacted = redactOwnedText(block, block.text);
 					if (redacted !== block.text) {
 						changed = true;
 						return { ...block, text: redacted };
@@ -854,13 +873,13 @@ function redactSensitiveCredentialsInMessages(messages: Message[]): Message[] {
 			let changed = false;
 			const content = assistantMsg.content.map((block): AssistantMessage["content"][number] => {
 				if (block.type === "text") {
-					const redacted = redactSensitiveCredentials(block.text);
+					const redacted = redactOwnedText(block, block.text);
 					if (redacted !== block.text) {
 						changed = true;
 						return { ...block, text: redacted };
 					}
 				} else if (block.type === "thinking") {
-					const redacted = redactSensitiveCredentials(block.thinking);
+					const redacted = redactOwnedText(block, block.thinking);
 					if (redacted !== block.thinking) {
 						changed = true;
 						return { ...block, thinking: redacted, thinkingSignature: undefined };
@@ -1463,7 +1482,7 @@ export function transformMessages<TApi extends Api>(
 
 			const assistantMsg = msg as AssistantMessage;
 
-			// Drop assistant turns that carry no actionable content (no `text`, no `toolCall`)
+			// Drop assistant turns that carry no actionable content (no non-whitespace text or tool call)
 			// AND were terminated by a truncating stop reason (`length` / `error` / `aborted`).
 			// These are produced when the provider returns `stop_reason: "max_tokens"` (or a
 			// stream error) mid-thinking, leaving a `[thinking]`-only message with a valid

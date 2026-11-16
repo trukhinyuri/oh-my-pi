@@ -3,10 +3,9 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 
-// Anthropic priced Fable 5.1 cache reads at $0.25/MTok, 0.025x its $10 input,
-// a 75% cut from Fable 5's $1.00. Every other current Claude model keeps the
-// Anthropic-wide 0.1x.
-//   https://www.anthropic.com/claude/fable
+// Fable/Mythos cache rates are revision-specific, not a fixed input multiplier.
+//   https://platform.claude.com/docs/en/models/fable-5-2/overview
+//   https://platform.claude.com/docs/en/models/mythos-5-2/overview
 //   https://www.anthropic.com/claude-fable-and-mythos-5-1
 //
 // `classes/anthropic.kdl` pins Fable pricing family-wide because Anthropic's
@@ -56,6 +55,23 @@ describe("anthropic Fable cache-read rules", () => {
 
 	test("other Claude families stay on their own patches", () => {
 		expect(buildModel(spec("claude-opus-4-5")).cost?.cacheRead).toBe(0.5);
+	});
+
+	test.each(["claude-fable-5-2", "claude-mythos-5-2"])("%s does not inherit the older family's price", id => {
+		const built = buildModel(spec(id));
+		expect(built.cost).toMatchObject({ input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10 });
+		expect(built.contextWindow).toBe(1_000_000);
+		expect(built.maxTokens).toBe(128_000);
+	});
+
+	test("first-party price corrections do not overwrite a gateway's rate card", () => {
+		const built = buildModel({
+			...spec("claude-fable-5-2"),
+			provider: "openrouter",
+			baseUrl: "https://openrouter.ai/api/v1",
+			cost: { input: 11, output: 55, cacheRead: 0.3, cacheWrite: 14 },
+		});
+		expect(built.cost).toMatchObject({ input: 11, output: 55, cacheRead: 0.3, cacheWrite: 14 });
 	});
 });
 

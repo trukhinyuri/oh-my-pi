@@ -77,12 +77,39 @@ type TodoOpEntryValue = TodoParams;
 // State helpers
 // =============================================================================
 
+/**
+ * Lookup key that ignores spelling the model does not reproduce reliably when it
+ * refers back to a task: arrow/dash glyphs (`→` vs `->`, `—` vs `-`), a leading
+ * critical-path marker (`◆`), whitespace runs and letter case.
+ */
+function taskLookupKey(content: string): string {
+	return content
+		.replace(/\u2192|\u27f6|=>/gu, "->")
+		.replace(/[\u2013\u2014\u2212]/gu, "-")
+		.replace(/^[\s\u25c6]+/u, "")
+		.replace(/\s+/gu, " ")
+		.trim()
+		.toLowerCase();
+}
+
 function findTaskByContent(phases: TodoPhase[], content: string): { task: TodoItem; phase: TodoPhase } | undefined {
 	for (const phase of phases) {
 		const task = phase.tasks.find(t => t.content === content);
 		if (task) return { task, phase };
 	}
-	return undefined;
+	// Exact text missed: accept a single task whose normalized text matches. Ambiguous
+	// matches stay "not found" so a reference never lands on the wrong task.
+	const key = taskLookupKey(content);
+	if (!key) return undefined;
+	let match: { task: TodoItem; phase: TodoPhase } | undefined;
+	for (const phase of phases) {
+		for (const task of phase.tasks) {
+			if (taskLookupKey(task.content) !== key) continue;
+			if (match) return undefined;
+			match = { task, phase };
+		}
+	}
+	return match;
 }
 
 function findPhaseByName(phases: TodoPhase[], name: string): TodoPhase | undefined {

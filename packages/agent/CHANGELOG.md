@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Anthropic native compaction includes request controls placed before retained turns, preserves full-prefix coverage through overflow folds, and avoids splitting tool calls from their results.
+- The native compaction host supplies both prefix and retained messages from one provider transformation. Date/cwd reminders follow their journal anchors into the summarized prefix or retained tail, preserving controls even when a reminder falls exactly at the cut.
+
+### Changed
+
+- `SummaryOptions.buildProviderContext` returns `CompactionProviderContext` and must include `retainedMessages` from the same transformation as `messages`.
 ## [18.20.1] - 2026-11-14
 
 ### Fixed

@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { Agent, type AgentTool, type ToolTier } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -13,6 +13,7 @@ import {
 	createInterruptedToolResults,
 	createInterruptedTurnAbortMessage,
 	INTERRUPTED_TURN_ERROR,
+	SESSION_EXIT_CUSTOM_TYPE,
 } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -43,13 +44,14 @@ function assistant(model: Model, fields: Partial<AssistantMessage>): AssistantMe
 
 const probeSchema = type({ value: "string" });
 
-/** A `probe` tool recording each run's `value` in `executed`. */
-function probeTool(executed: string[]): AgentTool {
+/** A `probe` tool recording each run's `value` in `executed`; without `approval` it is an `exec` tool. */
+function probeTool(executed: string[], approval?: ToolTier): AgentTool {
 	const tool: AgentTool<typeof probeSchema, { value: string }> = {
 		name: "probe",
 		label: "Probe",
 		description: "Probe tool",
 		parameters: probeSchema,
+		approval,
 		async execute(_toolCallId, params) {
 			executed.push(params.value);
 			return { content: [{ type: "text", text: `ok:${params.value}` }], details: params };
@@ -91,16 +93,19 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		tempDir.removeSync();
 	});
 
-	/** A session reopened from `persisted` as `--resume` builds it, its model answering from `responses`. */
+	/**
+	 * A session reopened from `persisted` (messages, or the session holding them) as
+	 * `--resume` builds it, its model answering from `responses`.
+	 */
 	function reopen(
 		model: Model,
-		persisted: Message[],
+		persisted: Message[] | SessionManager,
 		tools: AgentTool[],
 		responses: MockResponse[],
 		evalToolSession?: ToolSession,
 	) {
-		const sessionManager = SessionManager.inMemory();
-		for (const message of persisted) sessionManager.appendMessage(message);
+		const sessionManager = persisted instanceof SessionManager ? persisted : SessionManager.inMemory();
+		if (Array.isArray(persisted)) for (const message of persisted) sessionManager.appendMessage(message);
 		return open(model, sessionManager, tools, responses, evalToolSession);
 	}
 
@@ -134,7 +139,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		return { session, mock };
 	}
 
-	it("goes on with a turn a crash cut off mid tool call, running the cut-off call again", async () => {
+	it("goes on with a turn a crash cut off mid tool call, running the cut-off read-only call again", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
 		const executed: string[] = [];
@@ -148,7 +153,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 					stopReason: "toolUse",
 				}),
 			],
-			[probeTool(executed)],
+			[probeTool(executed, "read")],
 			[{ content: ["done after restore"], stopReason: "stop" }],
 		);
 
@@ -198,7 +203,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 					stopReason: "toolUse",
 				}),
 			]),
-			[probeTool(executed)],
+			[probeTool(executed, "read")],
 			[{ content: ["done after restore"], stopReason: "stop" }],
 			evalToolSession,
 		);
@@ -214,6 +219,104 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		expect(mock.calls.length).toBe(1);
 		const last = session.agent.state.messages.at(-1);
 		expect(last?.role === "assistant" && last.content).toContainEqual({ type: "text", text: "done after restore" });
+	});
+
+	for (const fork of [false, true]) {
+		const cutOff = fork ? "a fork copied while its parent ran it" : "a crash cut off";
+		it(`asks the model instead of running a call again that ${cutOff}, unless it is read-only`, async () => {
+			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+			const executed: string[] = [];
+			const sessionManager = SessionManager.inMemory();
+			sessionManager.appendMessage({ role: "user", content: "run the probe", timestamp: Date.now() });
+			sessionManager.appendMessage(
+				assistant(model, {
+					content: [{ type: "toolCall", id: "call_1", name: "probe", arguments: { value: "again" } }],
+					stopReason: "toolUse",
+				}),
+			);
+			// A crash leaves the call with no result and no session_exit record; a fork taken
+			// while the parent still runs it pairs the call with an unknown outcome.
+			if (fork) {
+				for (const result of createInterruptedToolResults(sessionManager.getBranch(), "fork")) {
+					sessionManager.appendMessage(result);
+				}
+			}
+			const { session, mock } = reopen(
+				model,
+				sessionManager,
+				[probeTool(executed)],
+				[{ content: ["checked first"], stopReason: "stop" }],
+			);
+
+			await expect(session.restoreInterruptedTurn()).resolves.toBe(true);
+			await session.waitForIdle();
+
+			expect(executed).toEqual([]);
+			// One model call, sent the cut-off call paired with its unknown outcome.
+			expect(mock.calls.length).toBe(1);
+			expect(mock.calls[0]!.context.messages.at(-1)).toMatchObject({
+				role: "toolResult",
+				toolCallId: "call_1",
+				content: [
+					{
+						type: "text",
+						text: fork
+							? "The parent session may still be running this tool; its outcome is unknown."
+							: "Previous OMP process exited before this tool returned; its outcome is unknown.",
+					},
+				],
+			});
+			const last = session.agent.state.messages.at(-1);
+			expect(last?.role === "assistant" && last.content).toContainEqual({ type: "text", text: "checked first" });
+		});
+	}
+
+	it("does not run a call again that a recorded exit cut off, after the dying process wrote its abort result", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+		const executed: string[] = [];
+		// SIGTERM while `probe` ran: the exit was recorded first, then the dying process
+		// wrote the call's own abort result and nothing after it.
+		const sessionManager = SessionManager.inMemory();
+		sessionManager.appendMessage({ role: "user", content: "run the probe", timestamp: Date.now() });
+		sessionManager.appendMessage(
+			assistant(model, {
+				content: [{ type: "toolCall", id: "call_1", name: "probe", arguments: { value: "again" } }],
+				stopReason: "toolUse",
+			}),
+		);
+		sessionManager.appendCustomEntry(SESSION_EXIT_CUSTOM_TYPE, {
+			reason: "sigterm",
+			kind: "signal",
+			recordedAt: new Date().toISOString(),
+			pendingToolCalls: [{ toolCallId: "call_1", toolName: "probe" }],
+		});
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call_1",
+			toolName: "probe",
+			content: [{ type: "text", text: "Operation aborted" }],
+			isError: true,
+			timestamp: Date.now(),
+		});
+		const { session, mock } = reopen(
+			model,
+			sessionManager,
+			[probeTool(executed)],
+			[{ content: ["checked first"], stopReason: "stop" }],
+		);
+
+		await expect(session.restoreInterruptedTurn()).resolves.toBe(true);
+		await session.waitForIdle();
+
+		expect(executed).toEqual([]);
+		expect(mock.calls.length).toBe(1);
+		expect(mock.calls[0]!.context.messages.at(-1)).toMatchObject({
+			role: "toolResult",
+			toolCallId: "call_1",
+			content: [{ type: "text", text: "Operation aborted" }],
+		});
 	});
 
 	it("goes on with a request its owner's shutdown cut off, not with one a normal quit stopped", async () => {
@@ -273,11 +376,14 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
 		let started = Promise.withResolvers<void>();
+		// Read-only, so restore runs the cut-off call again; a call that may have had
+		// effects is answered by the model instead (see the cases above).
 		const hang: AgentTool<typeof probeSchema> = {
 			name: "probe",
 			label: "Probe",
 			description: "Probe tool",
 			parameters: probeSchema,
+			approval: "read",
 			async execute(_toolCallId, _params, signal) {
 				started.resolve();
 				const aborted = Promise.withResolvers<void>();
@@ -311,7 +417,7 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 		const { session: third, mock } = open(
 			model,
 			await SessionManager.open(file),
-			[probeTool(executed)],
+			[probeTool(executed, "read")],
 			[{ content: ["done after restore"], stopReason: "stop" }],
 		);
 		await expect(third.restoreInterruptedTurn()).resolves.toBe(true);

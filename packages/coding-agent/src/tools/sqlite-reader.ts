@@ -125,7 +125,7 @@ export interface SqlitePathCandidate {
 }
 
 export type SqliteSelector =
-	| { kind: "list" }
+	| { kind: "list"; offset: number }
 	| { kind: "schema"; table: string; sampleLimit: number }
 	| { kind: "row"; table: string; key: string }
 	| { kind: "query"; table: string; limit: number; offset: number; order?: string; where?: string }
@@ -242,7 +242,18 @@ function buildVerticalBlocks(columns: string[], rows: SqliteRow[]): string {
 		.join("\n\n");
 }
 
-function buildAsciiTable(columns: string[], rows: SqliteRow[]): string {
+function buildAsciiTable(columns: string[], rows: SqliteRow[], unlimited = false): string {
+	if (unlimited) {
+		if (rows.length === 0) return columns.length ? `${columns.join(" | ")}\n(no rows)` : "(no rows)";
+		return rows
+			.map((row, index) =>
+				[
+					`── Row ${index + 1} ──`,
+					...columns.map(column => `${column}: ${stringifySqliteValue(row[column])}`),
+				].join("\n"),
+			)
+			.join("\n\n");
+	}
 	if (columns.length === 0) {
 		return rows.length === 0 ? "(no rows)" : "(rows returned without named columns)";
 	}
@@ -608,10 +619,10 @@ export function parseSqliteSelector(subPath: string, queryString: string): Sqlit
 	}
 
 	if (!normalizedSubPath) {
-		if (params.size > 0) {
-			throw new ToolError("SQLite query parameters require a table selector or q=SELECT...");
+		for (const key of params.keys()) {
+			if (key !== "offset") throw new ToolError("SQLite table listing accepts only offset");
 		}
-		return { kind: "list" };
+		return { kind: "list", offset: parseOffset(params.get("offset")) };
 	}
 
 	const separatorIndex = normalizedSubPath.indexOf(":");
@@ -945,28 +956,40 @@ function formatRowCount(count: TableRowCount): string {
 	}
 }
 
-export function renderTableList(tables: SqliteTableSummary[]): string {
+export function renderTableList(tables: SqliteTableSummary[], unlimited = false): string {
 	if (tables.length === 0) {
 		return "(no tables)";
 	}
 
 	return tables
-		.map(table => truncateToWidth(replaceTabs(`${table.name} (${formatRowCount(table.count)})`), MAX_RENDER_WIDTH))
+		.map(table =>
+			unlimited
+				? `${table.name} (${formatRowCount(table.count)})`
+				: truncateToWidth(replaceTabs(`${table.name} (${formatRowCount(table.count)})`), MAX_RENDER_WIDTH),
+		)
 		.join("\n");
 }
 
 export function renderSchema(
 	createSql: string,
 	sampleRows: { columns: string[]; rows: Record<string, unknown>[] },
+	unlimited = false,
 ): string {
-	const schemaLines = replaceTabs(createSql)
-		.split("\n")
-		.map(line => truncateToWidth(line, MAX_RENDER_WIDTH));
-	const parts = [schemaLines.join("\n"), "", "Sample rows:", buildAsciiTable(sampleRows.columns, sampleRows.rows)];
+	const schemaLines = unlimited
+		? createSql.split("\n")
+		: replaceTabs(createSql)
+				.split("\n")
+				.map(line => truncateToWidth(line, MAX_RENDER_WIDTH));
+	const parts = [
+		schemaLines.join("\n"),
+		"",
+		"Sample rows:",
+		buildAsciiTable(sampleRows.columns, sampleRows.rows, unlimited),
+	];
 	return parts.join("\n");
 }
 
-export function renderRow(row: Record<string, unknown>): string {
+export function renderRow(row: Record<string, unknown>, unlimited = false): string {
 	const entries = Object.entries(row);
 	if (entries.length === 0) {
 		return "(no columns)";
@@ -974,7 +997,9 @@ export function renderRow(row: Record<string, unknown>): string {
 
 	return entries
 		.map(([column, value]) =>
-			truncateToWidth(replaceTabs(`${column}: ${stringifySqliteValue(value)}`), MAX_RENDER_WIDTH),
+			unlimited
+				? `${column}: ${stringifySqliteValue(value)}`
+				: truncateToWidth(replaceTabs(`${column}: ${stringifySqliteValue(value)}`), MAX_RENDER_WIDTH),
 		)
 		.join("\n");
 }
@@ -990,9 +1015,10 @@ export function renderTable(
 		dbPath: string;
 		where?: string;
 		order?: string;
+		unlimited?: boolean;
 	},
 ): string {
-	const parts = [buildAsciiTable(columns, rows)];
+	const parts = [buildAsciiTable(columns, rows, meta.unlimited)];
 	const shown = Math.min(meta.totalCount, meta.offset + rows.length);
 	if (shown < meta.totalCount) {
 		const remaining = meta.totalCount - shown;

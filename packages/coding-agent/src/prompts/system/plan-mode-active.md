@@ -43,6 +43,17 @@ Resolve unknowns by discovery, not questions.
 
 Every question MUST alter plan or resolve load-bearing choice; batch. NEVER ask what exploration answers or filler.
 
+## External feasibility probes
+
+Read-only probes are not resource-free: they can consume the same rate limits, quotas, and login sessions execution needs. Plan-mode access does not grant permission for external writes or account changes.
+
+- Before a live probe, identify the external resource it uses; reuse already-read evidence when it answers the question.
+- When credentials or a login session are already available and authorized for the task, prefer that authenticated route over anonymous requests. Authentication does not imply unlimited capacity.
+- Probe only what changes feasibility or a load-bearing choice; avoid repeated requests that spend execution capacity without new evidence.
+- Record observed limits, quota/reset information, and session requirements with their source. Unknown capacity stays `unverified — confirm first`, not assumed available.
+- Shared constraints belong in an **Approach** item: name the resource, affected steps, and how execution respects the limit or session requirement. Include capacity already consumed by probes when known.
+- Every step depending on an external system MUST specify `if blocked → alternative`: the observable blocker and the concrete authorized fallback. If no alternative can achieve the step, specify the prerequisite for deferring it or requesting user input; NEVER silently drop the outcome.
+
 {{#if reentry}}
 ## Re-entry
 

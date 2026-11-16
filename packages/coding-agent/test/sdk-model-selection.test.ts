@@ -9,7 +9,11 @@ import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { DEFAULT_MODEL_PER_PROVIDER } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
-import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import {
+	ModelCatalogAuthorityError,
+	ModelRegistry,
+	type ProviderConfigInput,
+} from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { getModelMatchPreferences, resolveModelScope } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -35,6 +39,7 @@ import { EPHEMERAL_MODEL_CHANGE_ROLE } from "@oh-my-pi/pi-coding-agent/session/s
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { AUTO_THINKING } from "@oh-my-pi/pi-tui/thinking";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 import {
@@ -416,6 +421,93 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
+	for (const state of ["cold", "cached", "warm"] as const) {
+		test(`resolves a native command-backed deferred selector through actual SDK startup: ${state}`, async () => {
+			const modelsPath = path.join(tempDir, "models.yml");
+			const cacheDbPath = path.join(tempDir, "models.db");
+			const commandRuns = path.join(tempDir, "credential-runs");
+			const commandScript = path.join(tempDir, "credential.cjs");
+			const key = "fixture-sdk-account-a";
+			const id = "claude-sdk-command-only-a";
+			fs.writeFileSync(
+				commandScript,
+				`const fs = require("node:fs"); fs.appendFileSync(${JSON.stringify(commandRuns)}, "x"); process.stdout.write(${JSON.stringify(key)});`,
+			);
+			const command = `!${JSON.stringify(process.execPath)} --no-env-file --no-install ${JSON.stringify(commandScript)}`;
+			fs.writeFileSync(
+				modelsPath,
+				JSON.stringify({
+					providers: { anthropic: { baseUrl: "https://native-sdk.invalid/v1", apiKey: command } },
+				}),
+			);
+			const settings = Settings.isolated({
+				disabledProviders: ["ollama", "llama.cpp", "lm-studio", "apple"],
+				"power.sleepPrevention": "off",
+			});
+			let modelGets = 0;
+			const transport: FetchImpl = async input => {
+				const url = String(input);
+				if (url === "https://catalog.stencil.so/models.json.zstd") return Response.json({});
+				if (url.startsWith("https://native-sdk.invalid/") && url.endsWith("/models")) {
+					modelGets++;
+					return Response.json({ data: [{ id, display_name: id }] });
+				}
+				throw new Error(`Unexpected fixture URL: ${url}`);
+			};
+			if (state !== "cold") {
+				// A real writer supplies the same key without warming the command
+				// resolver. The fresh reader must execute that command normally.
+				const writerAuth = createInMemoryAuthStorage();
+				authStoragesToClose.push(writerAuth);
+				writerAuth.keys.setRuntime("anthropic", key);
+				const writer = new ModelRegistry(writerAuth, modelsPath, { cacheDbPath, fetch: transport, settings });
+				await writer.refreshProvider("anthropic", "online");
+				expect(writer.find("anthropic", id)).toBeDefined();
+				expect(fs.existsSync(commandRuns)).toBe(false);
+				modelGets = 0;
+			}
+			const authStorage = createInMemoryAuthStorage();
+			authStoragesToClose.push(authStorage);
+			const modelRegistry = new ModelRegistry(authStorage, modelsPath, { cacheDbPath, fetch: transport, settings });
+			expect(modelRegistry.getDiscoverableProviders()).toHaveLength(0);
+			await modelRegistry.hydrateCredentialScopedModelCaches();
+			expect(fs.existsSync(commandRuns)).toBe(false);
+			if (state === "warm") await modelRegistry.refreshProvider("anthropic", "online-if-uncached");
+			const refresh = vi.spyOn(modelRegistry, "refresh");
+			const { session, modelFallbackMessage } = await createAgentSession({
+				cwd: tempDir,
+				agentDir: tempDir,
+				authStorage,
+				modelRegistry,
+				settings,
+				sessionManager: SessionManager.inMemory(),
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				rules: [],
+				preloadedCustomToolPaths: [],
+				toolNames: [],
+				hasUI: false,
+				modelPattern: `anthropic/${id}`,
+			});
+			try {
+				expect(session.model?.id).toBe(id);
+				expect(modelFallbackMessage).toBeUndefined();
+				expect(fs.readFileSync(commandRuns, "utf8")).toBe("x");
+				expect(modelGets).toBe(state === "cold" ? 1 : 0);
+				expect(refresh).toHaveBeenCalledTimes(state === "warm" ? 0 : 1);
+			} finally {
+				await session.dispose();
+			}
+		});
+	}
+
 	test("defers online runtime discovery until the UI starts it after first paint", async () => {
 		const authStorage = createInMemoryAuthStorage();
 		authStoragesToClose.push(authStorage);
@@ -533,6 +625,74 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			await session.dispose();
 		}
 	});
+
+	for (const input of ["bundled", "stale", "serialized", "other-endpoint"] as const) {
+		test(`SDK model authority acquisition preserves the selection boundary: ${input}`, async () => {
+			const authStorage = createInMemoryAuthStorage();
+			authStoragesToClose.push(authStorage);
+			authStorage.keys.setRuntime("github-copilot", "ghp_sdk_account_a");
+			const modelsPath = path.join(tempDir, "models.yml");
+			if (input === "other-endpoint") {
+				fs.writeFileSync(
+					modelsPath,
+					JSON.stringify({
+						providers: { "github-copilot": { baseUrl: "https://other-account.invalid/v1" } },
+					}),
+				);
+			}
+			const modelRegistry = new ModelRegistry(authStorage, modelsPath, {
+				cacheDbPath: path.join(tempDir, "models.db"),
+				fetch: () => Promise.reject(new Error("offline fixture")),
+			});
+			await modelRegistry.hydrateCredentialScopedModelCaches();
+			const bundled = getBundledModel("github-copilot", "gpt-5.6-sol");
+			if (!bundled) throw new Error("bundled Copilot fixture missing");
+			let supplied = bundled;
+			if (input === "stale" || input === "serialized") {
+				const captured = modelRegistry.find(bundled.provider, bundled.id);
+				if (!captured) throw new Error("captured Copilot fixture missing");
+				supplied = input === "serialized" ? (JSON.parse(JSON.stringify(captured)) as typeof captured) : captured;
+				authStorage.keys.setRuntime("github-copilot", "ghp_sdk_account_b");
+				await modelRegistry.hydrateCredentialScopedModelCaches();
+			}
+			const { session } = await createAgentSession({
+				cwd: tempDir,
+				agentDir: tempDir,
+				authStorage,
+				modelRegistry,
+				model: supplied,
+				settings: Settings.isolated({ "async.enabled": false }),
+				sessionManager: SessionManager.inMemory(),
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				rules: [],
+				preloadedCustomToolPaths: [],
+				toolNames: [],
+			});
+			try {
+				if (!session.model) throw new Error("SDK selected no model");
+				if (input === "bundled") {
+					expect(modelRegistry.getModelRequestBinding(session.model)).toBeTruthy();
+					expect(await modelRegistry.getApiKey(session.model)).toBe("ghp_sdk_account_a");
+				} else if (input === "serialized") {
+					// omp-ng: a serialized pick has no binding; it re-attests to the row the current account publishes at
+					// the same endpoint (a resumed session keeps working after an account switch). A captured object that
+					// still carries the old account's binding ("stale") and another endpoint stay refused.
+					expect(await modelRegistry.getApiKey(session.model)).toBe("ghp_sdk_account_b");
+				} else {
+					await expect(modelRegistry.getApiKey(session.model)).rejects.toBeInstanceOf(ModelCatalogAuthorityError);
+				}
+			} finally {
+				await session.dispose();
+			}
+		});
+	}
 
 	test("hydrates credential-scoped model caches before fallback validation", async () => {
 		const authStorage = createInMemoryAuthStorage();
@@ -1329,6 +1489,81 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		}
 	});
 
+	for (const authFallback of [false, true]) {
+		test(`deferred preset routing bounds ${authFallback ? "auth" : "listed"} fallback targets`, async () => {
+			const primary = "runtime-provider/runtime-model";
+			const fallback = "runtime-provider/runtime-fallback-model";
+			const role = "subagent:preset-deferred";
+			const policy = { default: authFallback ? [primary, fallback] : [primary] };
+			const modelRoles = { default: primary };
+			const settings = Settings.isolated({
+				activeModelPreset: "fast",
+				modelRoles,
+				modelPresets: { fast: { modelRoles, fallbackChains: policy } },
+				"retry.fallbackChains": { default: [fallback], [fallback]: ["anthropic/claude-sonnet-4-5"] },
+			});
+			const options = buildSessionOptions([primary, fallback]);
+			if (authFallback) {
+				vi.spyOn(options.modelRegistry, "getApiKey").mockImplementation(async model =>
+					model.id === "runtime-model" ? undefined : "test-key",
+				);
+			}
+			const { session } = await createAgentSession({
+				...options,
+				settings,
+				modelPatternFallbackRole: role,
+				modelPatternAuthFallback: "anthropic/claude-sonnet-4-5",
+			});
+			try {
+				expect(session.model?.id).toBe(authFallback ? "runtime-fallback-model" : "runtime-model");
+				const recovery = new TurnRecovery({
+					model: () => session.model,
+					thinkingLevel: () => undefined,
+					settings: session.settings,
+					sessionManager: session.sessionManager,
+					modelRegistry: session.modelRegistry,
+					configWarnings: [],
+				} as unknown as TurnRecoveryHost);
+				const current = `${session.model!.provider}/${session.model!.id}`;
+				expect(
+					recovery
+						.retryFallbackChainKeys(current)
+						.flatMap(key => recovery.findRetryFallbackCandidates(key, current).map(candidate => candidate.raw)),
+				).toEqual(authFallback ? [primary] : []);
+				expect(getRetryFallbackRole(session.settings, role)?.policy).toMatchObject(policy);
+				expect(cfgRetryFallbackChains.get(session.settings)).toEqual({
+					default: [fallback],
+					[fallback]: ["anthropic/claude-sonnet-4-5"],
+				});
+			} finally {
+				await session.dispose();
+			}
+		});
+	}
+
+	test("startup uses the selected preset policy when its configured default is unavailable", async () => {
+		const modelRoles = { default: "runtime-provider/missing-primary" };
+		const settings = Settings.isolated({
+			activeModelPreset: "fast",
+			modelRoles,
+			modelPresets: {
+				fast: { modelRoles, fallbackChains: { default: ["runtime-provider/runtime-model"] } },
+			},
+			"retry.fallbackChains": { default: ["anthropic/claude-sonnet-4-5"] },
+		});
+		const { session } = await createAgentSession({
+			...buildSessionOptions("unused"),
+			modelPattern: undefined,
+			settings,
+		});
+		try {
+			expect(session.model?.id).toBe("runtime-model");
+			expect(cfgRetryFallbackChains.get(settings)).toEqual({ default: ["anthropic/claude-sonnet-4-5"] });
+		} finally {
+			await session.dispose();
+		}
+	});
+
 	test("installs an inherited fallback chain for a deferred singleton modelPattern", async () => {
 		const settings = Settings.isolated({
 			"retry.fallbackChains": {
@@ -1570,17 +1805,27 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 	test.each([
 		// Not in the catalog at all.
-		["anthropic/claude-sonnet-9-9", "not found"],
-		// In the catalog, but its provider has no credentials here.
-		["google/gemini-2.5-pro", "is unavailable (no credentials, or not in enabledModels)"],
+		"anthropic/claude-sonnet-9-9",
+		// In the catalog, but explicitly outside the allowed model set.
+		"google/gemini-2.5-pro",
 	] as const)(
 		"names a configured default %s that does not resolve instead of switching silently",
-		async (configured, reason) => {
+		async configured => {
 			const authStorage = createInMemoryAuthStorage();
 			authStorage.keys.setRuntime("anthropic", "test-key");
+			// Runtime credentials are isolated, but source() also sees the developer's environment.
+			// Hold this test's unavailable-provider premise independently of ambient Google keys.
+			const authSource = authStorage.keys.source.bind(authStorage.keys);
+			vi.spyOn(authStorage.keys, "source").mockImplementation((provider, options) =>
+				provider === "google" ? undefined : authSource(provider, options),
+			);
 			const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"));
-			const settings = Settings.isolated();
+			const settings = Settings.isolated({ enabledModels: ["anthropic/*"] });
 			settings.setModelRole("default", configured);
+			const originalGeminiKey = Bun.env.GEMINI_API_KEY;
+			const originalGoogleKey = Bun.env.GOOGLE_API_KEY;
+			delete Bun.env.GEMINI_API_KEY;
+			delete Bun.env.GOOGLE_API_KEY;
 
 			try {
 				const { session, modelFallbackMessage } = await createAgentSession({
@@ -1605,12 +1850,16 @@ describe("createAgentSession deferred model pattern resolution", () => {
 
 				try {
 					expect(session.model).toBeDefined();
-					expect(modelFallbackMessage).toContain(`Default model ${configured} ${reason}`);
+					expect(modelFallbackMessage).toContain(configured);
 					expect(modelFallbackMessage).toContain(`${session.model?.provider}/${session.model?.id}`);
 				} finally {
 					await session.dispose();
 				}
 			} finally {
+				if (originalGeminiKey === undefined) delete Bun.env.GEMINI_API_KEY;
+				else Bun.env.GEMINI_API_KEY = originalGeminiKey;
+				if (originalGoogleKey === undefined) delete Bun.env.GOOGLE_API_KEY;
+				else Bun.env.GOOGLE_API_KEY = originalGoogleKey;
 				authStorage.close();
 			}
 		},
@@ -1833,7 +2082,9 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		try {
 			expect(session.model).toBeDefined();
 			expect(modelFallbackMessage).toContain("Could not restore model missing-provider/missing-model");
-			expect(modelFallbackMessage).toContain("Default model anthropic/claude-sonnet-9-9 not found");
+			expect(modelFallbackMessage).toContain(
+				"Default model anthropic/claude-sonnet-9-9 is not in the model catalog",
+			);
 		} finally {
 			await session.dispose();
 		}
@@ -1885,6 +2136,82 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			try {
 				expect(`${session.model?.provider}/${session.model?.id}`).toBe("anthropic/claude-sonnet-4-5");
 				expect(session.configuredThinkingLevel()).toBe(expected);
+			} finally {
+				await session.dispose();
+			}
+		}
+	});
+
+	test("applies a revival selector's level only when the transcript holds no thinking selection", async () => {
+		const transcript = (pick?: Effort) => {
+			const sessionManager = SessionManager.inMemory();
+			sessionManager.appendModelChange("anthropic/claude-sonnet-4-5");
+			if (pick) sessionManager.appendThinkingLevelChange(pick, pick);
+			sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
+			return sessionManager;
+		};
+		// A subagent revival re-supplies the spawn selector, `:level` included.
+		const revive = async (sessionManager: SessionManager, thinkingLevel?: Effort) => {
+			const { session } = await createAgentSession({
+				...buildResumeOptions(),
+				sessionManager,
+				settings: Settings.isolated({ modelRoles: { default: "anthropic/claude-sonnet-4-5" } }),
+				modelPattern: "anthropic/claude-sonnet-4-5:high",
+				...(thinkingLevel ? { thinkingLevel } : {}),
+			});
+			try {
+				return session.configuredThinkingLevel();
+			} finally {
+				await session.dispose();
+			}
+		};
+		// Nothing recorded: the selector's level applies.
+		expect(await revive(transcript())).toBe(Effort.High);
+		// A recorded pick outranks the re-supplied selector.
+		expect(await revive(transcript(Effort.Low))).toBe(Effort.Low);
+		// An explicit caller override outranks the transcript.
+		expect(await revive(transcript(Effort.Low), Effort.Medium)).toBe(Effort.Medium);
+	});
+
+	test.each([
+		{ name: "one hop", hops: [["openai-codex/gpt-5.6-sol", Effort.Max]] },
+		{
+			name: "chained hops",
+			hops: [
+				["openai-codex/gpt-5.6-sol", Effort.Max],
+				["openai-codex/gpt-6.1-sol", Effort.XHigh],
+			],
+		},
+	] as const)("resumes auto after a retry fallback that preceded any thinking entry ($name)", async ({ hops }) => {
+		const transcript = () => {
+			const sessionManager = SessionManager.inMemory();
+			// A new `auto` session journals no thinking entry before its first differing resolution.
+			sessionManager.appendModelChange("anthropic/claude-sonnet-4-5");
+			for (const [fallback, level] of hops) {
+				// A `:level` chain entry: the hop records the fallback model, then the entry's level.
+				sessionManager.appendModelChange(fallback, EPHEMERAL_MODEL_CHANGE_ROLE, true);
+				sessionManager.appendThinkingLevelChange(level, level);
+			}
+			sessionManager.appendMessage({ role: "user", content: "continue", timestamp: Date.now() });
+			return sessionManager;
+		};
+		const context = transcript().buildSessionContext();
+		expect(context).toMatchObject({ hasThinkingEntry: false, thinkingLevel: "off" });
+		expect(context.configuredThinkingLevel).toBeUndefined();
+		// Bare resume, and a subagent revival that re-supplies its role selector.
+		for (const modelPattern of [undefined, "anthropic/claude-sonnet-4-5"]) {
+			const { session } = await createAgentSession({
+				...buildResumeOptions(),
+				sessionManager: transcript(),
+				settings: Settings.isolated({
+					defaultThinkingLevel: AUTO_THINKING,
+					modelRoles: { default: "anthropic/claude-sonnet-4-5" },
+				}),
+				...(modelPattern ? { modelPattern } : {}),
+			});
+			try {
+				expect(`${session.model?.provider}/${session.model?.id}`).toBe("anthropic/claude-sonnet-4-5");
+				expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
 			} finally {
 				await session.dispose();
 			}
@@ -2210,6 +2537,86 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			await session.dispose();
 		}
 	});
+
+	test.each([
+		{
+			reason: "is outside enabledModels",
+			defaultModel: "openai/gpt-5.5",
+			config: { enabledModels: ["anthropic/*"] },
+			keys: ["anthropic", "openai"],
+			mentions: /enabledModels/,
+		},
+		{
+			reason: "is not in the model catalog",
+			defaultModel: "openai/no-such-model",
+			config: {},
+			keys: ["anthropic"],
+			mentions: /catalog/,
+		},
+		{
+			reason: "has no usable credentials",
+			defaultModel: "openai/gpt-5.5",
+			config: {},
+			keys: ["anthropic"],
+			mentions: /credentials/,
+		},
+		{
+			reason: "belongs to a disabled provider",
+			defaultModel: "openai/gpt-5.5",
+			config: { disabledProviders: ["openai"] },
+			keys: ["anthropic", "openai"],
+			mentions: /disabled/,
+		},
+	])(
+		"names the default and the model that starts instead when the default $reason",
+		async ({ defaultModel, config, keys, mentions }) => {
+			// Regression: the startup fallback replaced an unusable `default` role with
+			// the first available model and said nothing, so `omp -p` answered from
+			// another model without a word on stderr.
+			const authStorage = createInMemoryAuthStorage();
+			authStoragesToClose.push(authStorage);
+			for (const provider of keys) authStorage.keys.setRuntime(provider, "test-key");
+			const settings = Settings.isolated(config);
+			settings.setModelRole("default", defaultModel);
+			const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings });
+			// Host provider keys (OPENAI_API_KEY, GEMINI_API_KEY, …) would give the default or
+			// another provider credentials; only the runtime keys above may count.
+			const hostKeys = Object.keys(Bun.env).filter(name => /(?:API_KEY|_TOKEN)$/.test(name));
+			const savedHostKeys = Object.fromEntries(hostKeys.map(name => [name, Bun.env[name]]));
+			for (const name of hostKeys) delete Bun.env[name];
+			try {
+				const { session, modelFallbackMessage } = await createAgentSession({
+					cwd: tempDir,
+					agentDir: tempDir,
+					authStorage,
+					modelRegistry,
+					settings,
+					sessionManager: SessionManager.inMemory(),
+					disableExtensionDiscovery: true,
+					skills: [],
+					contextFiles: [],
+					promptTemplates: [],
+					slashCommands: [],
+					enableMCP: false,
+					enableLsp: false,
+					skipPythonPreflight: true,
+					rules: [],
+					preloadedCustomToolPaths: [],
+					toolNames: ["read"],
+				});
+				try {
+					expect(session.model?.provider).toBe("anthropic");
+					expect(modelFallbackMessage).toContain(defaultModel);
+					expect(modelFallbackMessage).toMatch(mentions);
+					expect(modelFallbackMessage).toContain(`${session.model?.provider}/${session.model?.id}`);
+				} finally {
+					await session.dispose();
+				}
+			} finally {
+				for (const [name, value] of Object.entries(savedHostKeys)) Bun.env[name] = value;
+			}
+		},
+	);
 
 	test("resolves the default thinking level against the startup fallback model", async () => {
 		// Regression: with no configured model, the provider-default fallback kept

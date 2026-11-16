@@ -43,6 +43,7 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import { resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
+import { getModelPresetExecutionScope } from "../config/model-preset-execution";
 import { DEFAULT_TTS_VOICE, TTS_LOCAL_MODELS } from "./models";
 import { SpeakableStream } from "./speakable";
 import { BlockAccumulator, type SpeechEnhancer } from "./speech-enhancer";
@@ -72,6 +73,12 @@ export function resolveLocalSpeechModelId(source: VocalizerModelSource): string 
 			candidate.model.api === "local-inference" &&
 			(!cfgOffline.get(source.settings) || candidate.model.provider === source.getSessionProvider?.()),
 	);
+	const scope = getModelPresetExecutionScope(source.settings);
+	if (scope?.active) {
+		scope.assertRole("speech");
+		if (!local) throw new Error("Model preset has no permitted local speech model");
+		scope.tier(local.model);
+	}
 	return local?.model.id ?? TTS_LOCAL_MODELS[0].key;
 }
 

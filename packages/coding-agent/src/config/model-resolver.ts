@@ -5,6 +5,12 @@ import {
 	parseModelString,
 	splitUpstreamRouting,
 } from "@oh-my-pi/pi-tui/overlays/model-selector";
+import {
+	getModelPresetExecutionScope,
+	userRetryFallbackChains,
+	ModelPresetExecutionScope,
+	unwrapModelPresetRegistry,
+} from "./model-preset-execution";
 /**
  * Model resolution, scoping, and initial selection.
  *
@@ -25,6 +31,7 @@ import {
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { ModelRoleLookup } from "@oh-my-pi/pi-tui/overlays/model-browser";
 import type { Api, Effort, KnownProvider, Model, ModelSpec } from "@oh-my-pi/pi-ai";
+import { providerPauseReason } from "@oh-my-pi/pi-ai/oauth";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import { resolveBareVariantSelector, resolveVariantSelector } from "@oh-my-pi/pi-catalog/compat/collapse";
@@ -56,11 +63,12 @@ import {
 	MODEL_ROLE_ALIAS_PREFIX,
 	MODEL_ROLE_IDS,
 	type ModelRole,
+	isKindRole,
 } from "./model-roles";
 import type { Settings } from "./settings";
 
 import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder } from "./model-settings";
-import { cfgRetryFallbackChains } from "../session/settings";
+import { getPresetRetryFallbackSelectors } from "../session/retry-fallback-chains";
 
 function isKnownProvider(provider: string): provider is KnownProvider {
 	return provider in DEFAULT_MODEL_PER_PROVIDER;
@@ -570,7 +578,9 @@ export interface ModelMatchPreferences {
 }
 
 export type ModelLookupRegistry = Pick<ModelRegistry, "getAvailable">;
-type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> & Partial<Pick<ModelRegistry, "hasProvider">>;
+type CliModelRegistry = Pick<ModelRegistry, "getAll" | "getAvailable"> &
+	Partial<Pick<ModelRegistry, "hasProvider">> &
+	Partial<Pick<ModelRegistry, "getProviderModels">>;
 type InitialModelRegistry = Pick<ModelRegistry, "getAvailable" | "find" | "hasConcreteAuth">;
 type RestorableModelRegistry = Pick<ModelRegistry, "getAvailable" | "find" | "getApiKey" | "hasConcreteAuth">;
 
@@ -1166,7 +1176,9 @@ function isSessionInheritedAgentPattern(value: string): boolean {
 }
 
 function shouldInheritDefaultBeforePriority(role: ModelRole): boolean {
-	return role === "smol" || role === "slow";
+	return (
+		role === "smol" || role === "slow" || role === "plan" || role === "task" || role === "commit" || role === "vision"
+	);
 }
 
 /**
@@ -1180,6 +1192,8 @@ function shouldInheritDefaultBeforePriority(role: ModelRole): boolean {
  * same `smol` priority list. The `widget` role — the author of background-job
  * widget specs — resolves exactly like `smol` until configured on its own.
  */
+// Upstream: only these roles borrow another role's built-in priority list. `default`, `plan`,
+// `task`, `commit` and `vision` inherit the active session/preset model when unconfigured.
 const ROLE_PRIORITY_ALIAS: Partial<Record<ModelRole, string>> = {
 	advisor: "slow",
 	memory: "smol",
@@ -1194,6 +1208,10 @@ interface ConfiguredRoleFallback {
 }
 
 const ROLE_CONFIGURED_FALLBACK: Partial<Record<ModelRole, ConfiguredRoleFallback>> = {
+	plan: { role: "default", configuredOnly: true },
+	task: { role: "default", configuredOnly: true },
+	commit: { role: "default", configuredOnly: true },
+	vision: { role: "default", configuredOnly: true },
 	advisor: { role: "slow", configuredOnly: true },
 	memory: { role: "tiny", configuredOnly: false },
 	tiny: { role: "smol", configuredOnly: false },
@@ -1497,7 +1515,13 @@ export interface ResolvedModelRoleValue {
 export function resolveModelRoleValue(
 	roleValue: string | undefined,
 	availableModels: Model<Api>[],
-	options?: { settings?: Settings; roleLookup?: ModelRoleLookup; matchPreferences?: ModelMatchPreferences },
+	options?: {
+		settings?: Settings;
+		roleLookup?: ModelRoleLookup;
+		matchPreferences?: ModelMatchPreferences;
+		role?: string;
+		eligibilityScope?: ModelPresetExecutionScope;
+	},
 ): ResolvedModelRoleValue {
 	if (!roleValue) {
 		return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning: undefined };
@@ -1508,7 +1532,29 @@ export function resolveModelRoleValue(
 		return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning: undefined };
 	}
 
-	const effectivePatterns = resolveConfiguredModelPatterns(normalized, options?.roleLookup ?? options?.settings);
+	const scope =
+		options?.eligibilityScope ?? (options?.settings ? getModelPresetExecutionScope(options.settings) : undefined);
+	const lookup = options?.roleLookup ?? options?.settings;
+	const unavailable = scope?.unavailableRoles;
+	const guardedLookup = unavailable
+		? {
+				getModelRole: (role: string) => {
+					if (unavailable[role]) scope!.assertRole(role);
+					return lookup?.getModelRole(role);
+				},
+			}
+		: lookup;
+	let effectivePatterns: string[];
+	try {
+		effectivePatterns = resolveConfiguredModelPatterns(normalized, guardedLookup);
+	} catch (error) {
+		return {
+			model: undefined,
+			thinkingLevel: undefined,
+			explicitThinkingLevel: false,
+			warning: error instanceof Error ? error.message : String(error),
+		};
+	}
 	if (!effectivePatterns || effectivePatterns.length === 0) {
 		return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning: undefined };
 	}
@@ -1519,9 +1565,27 @@ export function resolveModelRoleValue(
 	// models) once and reuse it across every fallback pattern instead of
 	// rebuilding it per pattern inside parseModelPattern.
 	const preferenceContext = buildPreferenceContext(availableModels, matchPreferences);
+	const selectionRole =
+		options?.role ?? resolveExplicitModelRole(normalized, options?.roleLookup ?? options?.settings);
+	try {
+		if (selectionRole) scope?.assertRole(selectionRole);
+	} catch (error) {
+		return {
+			model: undefined,
+			thinkingLevel: undefined,
+			explicitThinkingLevel: false,
+			warning: error instanceof Error ? error.message : String(error),
+		};
+	}
 	for (const [patternIndex, effectivePattern] of effectivePatterns.entries()) {
 		const resolved = matchPatternWithContext(effectivePattern, availableModels, preferenceContext);
 		if (resolved.model) {
+			try {
+				scope?.assertSelection(resolved.model, resolved.thinkingLevel, selectionRole);
+			} catch (error) {
+				warning ??= error instanceof Error ? error.message : String(error);
+				continue;
+			}
 			return {
 				model: resolved.model,
 				matchedPatternIndex: patternIndex,
@@ -1644,12 +1708,31 @@ export interface RoleChainCandidate {
 
 /** Resolve a role's primary and retry candidates in effective attempt order. */
 export function resolveRoleChain(role: string, settings: Settings, pool: Model<Api>[]): RoleChainCandidate[] {
+	const scope = getModelPresetExecutionScope(settings);
+	scope?.assertRole(role);
 	const configuredRoles = settings.getModelRoles();
 	const configured = settings.getModelRole(role)?.trim();
 	const primarySelector = configured || formatModelRoleAlias(role);
-	const configuredFallbacks = cfgRetryFallbackChains.get(settings)[role];
+	const chains = settings.getRetryFallbackChains();
+	const policy = settings.getRetryFallbackPolicy();
+	const userFallbacks =
+		chains[role] ?? (policy !== undefined ? (isKindRole(role) ? [] : (chains.default ?? [])) : undefined);
+	// An active scope serves its own chain for a role it declares. A chat role it does not declare
+	// (memory, tiny, …) keeps the user's configured chain; the scope still removes every model it
+	// forbids at dispatch, so the preset only narrows that chain, never empties it.
+	const declaredFallbacks = scope?.active ? scope.execution?.fallbackChains?.[role] : undefined;
+	const configuredFallbacks = scope?.active
+		? (declaredFallbacks ?? (isKindRole(role) ? [] : (userRetryFallbackChains(settings)[role] ?? [])))
+		: userFallbacks;
 	const hasConfiguredFallbackChain = Array.isArray(configuredFallbacks);
-	const fallbackSelectors = hasConfiguredFallbackChain ? configuredFallbacks : rolePriorityDefaults(role);
+	// A preset that pins a kind role (image, search, speech, dictation) owns that route: the built-in
+	// priority defaults would otherwise hand a Mistral team's failed image to Codex or Gemini, and a
+	// failed search to a foreign engine (2026-11-15: an image call fell through to gpt-image-2).
+	const fallbackSelectors = hasConfiguredFallbackChain
+		? configuredFallbacks
+		: scope?.active && configured && isKindRole(role)
+			? []
+			: rolePriorityDefaults(role);
 	const selectors = [
 		{ selector: primarySelector, explicit: Object.hasOwn(configuredRoles, role) },
 		...fallbackSelectors.map(selector => ({ selector, explicit: hasConfiguredFallbackChain })),
@@ -1660,7 +1743,7 @@ export function resolveRoleChain(role: string, settings: Settings, pool: Model<A
 	// nothing; the next candidate carries it so callers can say what replaced it.
 	let unresolvedExplicit: string | undefined;
 	for (const { selector, explicit } of selectors) {
-		const resolved = resolveModelRoleValue(selector, pool, { settings });
+		const resolved = resolveModelRoleValue(selector, pool, { settings, role });
 		// An explicit value that resolved nothing, or a list that matched on a later
 		// entry, skipped expanded patterns (role aliases included): record the first
 		// provider-qualified one among them.
@@ -1686,6 +1769,14 @@ export function resolveRoleChain(role: string, settings: Settings, pool: Model<A
 	return candidates;
 }
 
+/** Result of {@link resolveModelOverride}: the matched model, if any, and its thinking level. */
+export interface ModelOverrideResolution {
+	model?: Model<Api>;
+	thinkingLevel?: ConfiguredThinkingLevel;
+	explicitThinkingLevel: boolean;
+	warning?: string;
+}
+
 /**
  * Resolve a list of override patterns to the first matching model.
  *
@@ -1698,7 +1789,7 @@ export function resolveModelOverride(
 	modelRegistry: ModelLookupRegistry,
 	settings?: Settings,
 	options?: { exactOnly?: boolean },
-): { model?: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel; explicitThinkingLevel: boolean; warning?: string } {
+): ModelOverrideResolution {
 	if (modelPatterns.length === 0) return { explicitThinkingLevel: false };
 	const availableModels = modelRegistry.getAvailable();
 	if (options?.exactOnly) {
@@ -1834,6 +1925,15 @@ export function sessionModelDiscoveryProviders(
  * configured local model is never silently rerouted to the parent's remote
  * provider (see #1008).
  *
+ * Before any of that, an ordered list skips candidates the registry reports
+ * `exhausted` (every eligible OAuth account blocked for that model's scopes —
+ * a local, network-free check): the first candidate with an unblocked or
+ * unjudgeable pool becomes the primary. When every candidate is exhausted the
+ * first match stays primary, so turn recovery still owns the wait. The same
+ * order holds when the primary turns out unauthenticated: an authenticated
+ * entry that is not exhausted beats an exhausted one, which still beats the
+ * parent's model. Every fallback entry resolves with the caller's `options`.
+ *
  * If neither the subagent nor the parent has working auth, returns the
  * primary resolution unchanged so the existing error path still surfaces
  * a meaningful failure downstream.
@@ -1841,10 +1941,12 @@ export function sessionModelDiscoveryProviders(
 export async function resolveModelOverrideWithAuthFallback(
 	modelPatterns: string[],
 	parentActiveModelPattern: string | undefined,
-	modelRegistry: ModelLookupRegistry & Pick<ModelRegistry, "getApiKey">,
+	modelRegistry: ModelLookupRegistry &
+		Pick<ModelRegistry, "getApiKey"> &
+		Partial<Pick<ModelRegistry, "credentialAvailability">>,
 	settings?: Settings,
 	sessionId?: string,
-	options?: { exactOnly?: boolean; allowedProvider?: string | null },
+	options?: { exactOnly?: boolean; role?: string; allowedProvider?: string | null },
 ): Promise<{
 	model?: Model<Api>;
 	thinkingLevel?: ConfiguredThinkingLevel;
@@ -1864,7 +1966,27 @@ export async function resolveModelOverrideWithAuthFallback(
 			);
 		lookupRegistry = { getAvailable: () => enabledModels };
 	}
-	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
+	let primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
+	const availability = modelRegistry.credentialAvailability?.bind(modelRegistry);
+	if (primary.model && availability?.(primary.model, sessionId) === "exhausted") {
+		const servable = firstServableModelOverride(
+			modelPatterns,
+			lookupRegistry,
+			availability,
+			primary.model,
+			settings,
+			sessionId,
+			{ exactOnly: options?.exactOnly },
+		);
+		if (servable?.model) {
+			logger.info("Skipping model whose credentials are all rate-limit blocked", {
+				requested: modelPatterns,
+				skipped: `${primary.model.provider}/${primary.model.id}`,
+				selected: `${servable.model.provider}/${servable.model.id}`,
+			});
+			primary = servable;
+		}
+	}
 	if (!primary.model && options?.allowedProvider !== undefined && parentActiveModelPattern && !options.exactOnly) {
 		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
 		if (fallback.model) return { ...fallback, authFallbackUsed: true };
@@ -1878,17 +2000,41 @@ export async function resolveModelOverrideWithAuthFallback(
 		return { ...primary, authFallbackUsed: false };
 	}
 	// The ordered override list is the caller's own fallback chain: an
-	// authenticated later entry beats the parent's model.
-	for (const pattern of resolveConfiguredModelPatterns(modelPatterns, settings)) {
-		const candidate = resolveModelOverride([pattern], lookupRegistry, settings);
+	// authenticated later entry beats the parent's model. Entries reported
+	// exhausted would only reach rate-limit-blocked accounts, so they are
+	// tried only once no other entry authenticates.
+	const presetFallbacks = settings
+		? getPresetRetryFallbackSelectors(
+				settings,
+				formatModelStringWithRouting(primary.model),
+				primary.model,
+				lookupRegistry.getAvailable(),
+				options?.role ?? resolveExplicitModelRole(modelPatterns, settings),
+			)
+		: undefined;
+	const exhausted: Array<ModelOverrideResolution & { model: Model<Api> }> = [];
+	for (const pattern of presetFallbacks ?? resolveConfiguredModelPatterns(modelPatterns, settings)) {
+		const candidate = resolveModelOverride([pattern], lookupRegistry, settings, options);
 		if (!candidate.model || modelsAreEqual(candidate.model, primary.model)) continue;
+		if (availability?.(candidate.model, sessionId) === "exhausted") {
+			exhausted.push({ ...candidate, model: candidate.model });
+			continue;
+		}
 		const candidateKey = await modelRegistry.getApiKey(candidate.model, sessionId);
 		if (candidateKey === kNoAuth || isAuthenticated(candidateKey)) {
 			return { ...candidate, authFallbackUsed: false };
 		}
 	}
+	for (const candidate of exhausted) {
+		const candidateKey = await modelRegistry.getApiKey(candidate.model, sessionId);
+		if (candidateKey === kNoAuth || isAuthenticated(candidateKey)) {
+			return { ...candidate, authFallbackUsed: false };
+		}
+	}
+	// A preset's complete target set cannot be extended by the parent's current model.
+	if (presetFallbacks !== undefined) return { ...primary, authFallbackUsed: false };
 
-	const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);
+	const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings, options);
 	if (!fallback.model) {
 		return { ...primary, authFallbackUsed: false };
 	}
@@ -1901,6 +2047,33 @@ export async function resolveModelOverrideWithAuthFallback(
 	}
 
 	return { ...fallback, authFallbackUsed: true, warning: primary.warning ?? fallback.warning };
+}
+
+/**
+ * First entry of an ordered override list whose model the registry does not
+ * report `exhausted`. Each configured pattern resolves on its own, so a
+ * role alias contributes its expanded chain in order. `exhausted` is the
+ * already-judged primary; each distinct model is probed at most once.
+ */
+function firstServableModelOverride(
+	modelPatterns: string[],
+	lookupRegistry: ModelLookupRegistry,
+	availability: ModelRegistry["credentialAvailability"],
+	exhausted: Model<Api>,
+	settings: Settings | undefined,
+	sessionId: string | undefined,
+	options: { exactOnly?: boolean },
+): ModelOverrideResolution | undefined {
+	const judged = new Set([formatModelStringWithRouting(exhausted)]);
+	for (const pattern of resolveConfiguredModelPatterns(modelPatterns, settings)) {
+		const candidate = resolveModelOverride([pattern], lookupRegistry, settings, options);
+		if (!candidate.model) continue;
+		const key = formatModelStringWithRouting(candidate.model);
+		if (judged.has(key)) continue;
+		judged.add(key);
+		if (availability(candidate.model, sessionId) !== "exhausted") return candidate;
+	}
+	return undefined;
 }
 
 /**
@@ -1954,9 +2127,19 @@ export function resolveAdvisorRoleSelection(
  * The algorithm tries to match the full pattern first, then progressively
  * strips colon-suffixes to find a match.
  */
+
+/**
+ * Real scope misses already reported, per registry and per available-model count. The scope is re-resolved on every
+ * allowed-model lookup, so a typo would otherwise warn on each lookup; a registry that gained or lost models (discovery
+ * settled, config reloaded) reports it again, and a fresh registry (worker mirror, new session) always does.
+ */
+const reportedScopeMisses = new WeakMap<object, Map<string, string>>();
+/** Paused providers whose scope patterns were already reported in this process (the pause is process-wide). */
+const reportedPausedScopeProviders = new Set<string>();
+
 export async function resolveModelScope(
 	patterns: string[],
-	modelRegistry: Pick<ModelRegistry, "getAvailable">,
+	modelRegistry: Pick<ModelRegistry, "getAvailable"> & Partial<Pick<ModelRegistry, "isProviderDiscoveryPending">>,
 	preferences?: ModelMatchPreferences,
 	settings?: Settings,
 ): Promise<ScopedModel[]> {
@@ -1973,21 +2156,94 @@ export async function resolveModelScope(
 			explicitThinkingLevel: explicit,
 		});
 	};
+	// A selector on a provider whose discovery this process has not finished
+	// (cold cache after an upgrade bumped the cache namespace) may still
+	// materialize. The post-discovery scope rebuild re-resolves it and warns
+	// then if it stays unmatched, so it is not reported as a typo at startup.
+	const scopeMissOwner = () => unwrapModelPresetRegistry(modelRegistry as ModelRegistry) as object;
+	const scopeMissState = (owner: object) =>
+		`${(owner as { catalogRevision?: unknown }).catalogRevision ?? ""}:${availableModels.length}`;
+	const warnUnmatched = (pattern: string) => {
+		if (modelRegistry.isProviderDiscoveryPending) {
+			const selectors =
+				settings && modelRoleAliasPrefixLength(pattern) !== undefined
+					? resolveConfiguredModelPatterns(pattern, settings)
+					: [pattern];
+			for (const selector of selectors) {
+				const provider = parseModelString(selector)?.provider;
+				if (provider && modelRegistry.isProviderDiscoveryPending(provider)) {
+					logger.debug(`Scope pattern "${pattern}" waits for ${provider} model discovery`);
+					// Discovery is running again: the miss is re-reported once it settles.
+					reportedScopeMisses.get(scopeMissOwner())?.delete(pattern);
+					return;
+				}
+			}
+		}
+		// A provider the user turned off (dormant teams, paused subscriptions) is not a typo: log it at debug.
+		// Those patterns were 95.6% of all warn lines (the scope is re-resolved on every allowed-model lookup).
+		const provider = parseModelString(pattern)?.provider;
+		if (settings && provider && disabledProviderIds(settings).has(provider)) {
+			logger.debug(`Scope pattern "${pattern}" names disabled provider ${provider}`);
+			return;
+		}
+		// A provider paused by its auth rules (e.g. google-antigravity upstream) is not a typo either: one warning per
+		// provider and process names the pause, each pattern goes to debug (a live config listed 60 of them).
+		const pauseReason = provider ? providerPauseReason(provider) : undefined;
+		if (provider && pauseReason !== undefined) {
+			logger.debug(`Scope pattern "${pattern}" names paused provider ${provider}`);
+			if (!reportedPausedScopeProviders.has(provider)) {
+				reportedPausedScopeProviders.add(provider);
+				logger.warn(`Scope patterns name paused provider ${provider}: ${pauseReason}`);
+			}
+			return;
+		}
+		// A real miss warns once per registry state: again after discovery settles or the catalog changes.
+		const owner = scopeMissOwner();
+		const state = scopeMissState(owner);
+		let reported = reportedScopeMisses.get(owner);
+		if (!reported) reportedScopeMisses.set(owner, (reported = new Map()));
+		if (reported.get(pattern) === state) {
+			logger.debug(`Scope pattern "${pattern}" still matches no model`);
+			return;
+		}
+		reported.set(pattern, state);
+		logger.warn(`No models match pattern "${pattern}"`);
+	};
 	// The scope is chat-only (it feeds Ctrl+P cycling and the initial model). A
 	// pattern naming an available non-chat runner (judge, search, image, …) is
 	// not a typo: the model hub and role resolution use runners outside the scope.
+	const unwrapped = unwrapModelPresetRegistry(modelRegistry as ModelRegistry);
 	let runnerModels: Model<Api>[] | undefined;
-	const reportUnmatched = (pattern: string, glob: boolean) => {
+	let runnerContext: ModelPreferenceContext | undefined;
+	let unscopedAvailable: Model<Api>[] | undefined;
+	let unscopedContext: ModelPreferenceContext | undefined;
+	let unscopedEligibilityScope: ModelPresetExecutionScope | undefined;
+	const getRunnerModels = () => {
 		runnerModels ??= modelRegistry.getAvailable("all").filter(model => modelKind(model) !== "chat");
+		return runnerModels;
+	};
+	const reportUnmatched = (pattern: string, glob: boolean) => {
+		const runners = getRunnerModels();
+		runnerContext ??= buildPreferenceContext(runners, preferences);
 		const namesRunner = glob
-			? resolveGlobScopePattern(pattern, runnerModels).models.length > 0
-			: parseModelPatternWithContext(pattern, runnerModels, buildPreferenceContext(runnerModels, preferences))
-					.model !== undefined;
+			? resolveGlobScopePattern(pattern, runners).models.length > 0
+			: parseModelPatternWithContext(pattern, runners, runnerContext).model !== undefined;
 		if (namesRunner) {
 			logger.debug(`Scope pattern "${pattern}" names a non-chat model; it stays out of the chat scope`);
 			return;
 		}
-		logger.warn(`No models match pattern "${pattern}"`);
+		if (unwrapped !== modelRegistry) {
+			unscopedAvailable ??= unwrapped.getAvailable("all");
+			unscopedContext ??= buildPreferenceContext(unscopedAvailable, preferences);
+			const matchesUnscoped = glob
+				? resolveGlobScopePattern(pattern, unscopedAvailable).models.length > 0
+				: parseModelPatternWithContext(pattern, unscopedAvailable, unscopedContext).model !== undefined;
+			if (matchesUnscoped) {
+				logger.debug(`Scope pattern "${pattern}" is excluded by the active model preset policy`);
+				return;
+			}
+		}
+		warnUnmatched(pattern);
 	};
 
 	for (const pattern of patterns) {
@@ -2018,11 +2274,31 @@ export async function resolveModelScope(
 		// glob above; scope semantics, not the default-role alias.)
 		if (settings && modelRoleAliasPrefixLength(pattern) !== undefined) {
 			const resolved = resolveModelRoleValue(pattern, availableModels, { settings, matchPreferences: preferences });
-			if (resolved.warning) logger.warn(resolved.warning);
 			if (!resolved.model) {
-				logger.warn(`No models match pattern "${pattern}"`);
+				if (resolveModelRoleValue(pattern, getRunnerModels(), { settings, matchPreferences: preferences }).model) {
+					logger.debug(`Scope pattern "${pattern}" names a non-chat model; it stays out of the chat scope`);
+					continue;
+				}
+				const activePresetScope = getModelPresetExecutionScope(settings);
+				if (unwrapped !== modelRegistry || activePresetScope?.active) {
+					unscopedAvailable ??= unwrapped.getAvailable("all");
+					unscopedEligibilityScope ??= new ModelPresetExecutionScope();
+					if (
+						resolveModelRoleValue(pattern, unscopedAvailable, {
+							settings,
+							matchPreferences: preferences,
+							eligibilityScope: unscopedEligibilityScope,
+						}).model
+					) {
+						logger.debug(`Scope pattern "${pattern}" is excluded by the active model preset policy`);
+						continue;
+					}
+				}
+				if (resolved.warning) logger.warn(resolved.warning);
+				warnUnmatched(pattern);
 				continue;
 			}
+			if (resolved.warning) logger.warn(resolved.warning);
 			if (resolved.thinkingLevel === AUTO_THINKING) {
 				addScopedModel(resolved.model, undefined, false);
 			} else {
@@ -2110,6 +2386,7 @@ export function filterAvailableModelsByEnabledPatterns(
 	available: Model<Api>[],
 	patterns: readonly string[],
 	settings?: Settings,
+	eligibilityScope?: ModelPresetExecutionScope,
 ): Model<Api>[] {
 	if (patterns.length === 0) return available;
 
@@ -2129,7 +2406,7 @@ export function filterAvailableModelsByEnabledPatterns(
 
 		// Mirror resolveModelScope: role aliases resolve to the role's model.
 		if (settings && modelRoleAliasPrefixLength(pattern) !== undefined) {
-			const { model } = resolveModelRoleValue(pattern, available, { settings });
+			const { model } = resolveModelRoleValue(pattern, available, { settings, eligibilityScope });
 			if (model) addAllowed(model);
 			continue;
 		}
@@ -2231,6 +2508,9 @@ interface CliModelScope {
  * (issue #13079); an unqualified selector falls through to an enabled provider
  * carrying the same id. The unfiltered catalog is consulted only after that
  * failed, to report which disabled provider the selector wanted.
+ *
+ * A selector that names its provider is matched against that provider's models
+ * first; the whole catalog is composed only when that finds nothing.
  */
 export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult {
 	const { cliProvider, cliModel, modelRegistry, settings, availableModels: preferredModels } = options;
@@ -2240,11 +2520,27 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 	}
 
 	const scoped = { ...options, cliModel };
+	const disabled = disabledProviderIds(settings);
+	let available = preferredModels;
+	// `getAll()` composes every provider's catalog (thousands of models through
+	// the compat classifier), which dominates startup with `--model provider/id`.
+	// Such a selector only ever binds within its provider or among the available
+	// models, so a match there is the match the whole catalog would give. A miss
+	// falls through to the unchanged full-catalog path below.
+	const providerModels = cliSelectorProviderModels(scoped, modelRegistry, disabled);
+	if (providerModels) {
+		available ??= modelRegistry.getAvailable();
+		const resolved = resolveCliModelInScope(scoped, {
+			all: providerModels,
+			available: disabled.size === 0 ? available : available.filter(model => !disabled.has(model.provider)),
+		});
+		if (resolved.model) return resolved;
+	}
+
 	const scope: CliModelScope = {
 		all: modelRegistry.getAll(),
-		available: preferredModels ?? modelRegistry.getAvailable(),
+		available: available ?? modelRegistry.getAvailable(),
 	};
-	const disabled = disabledProviderIds(settings);
 	if (disabled.size === 0) return resolveCliModelInScope(scoped, scope);
 
 	const enabled = resolveCliModelInScope(scoped, {
@@ -2268,6 +2564,40 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 		error: `Provider "${blocked}" is disabled. Remove "${blocked}" from disabledProviders to use "${cliModel.trim()}".`,
 		disabledProvider: blocked,
 	};
+}
+
+/**
+ * The enabled chat models of the provider a CLI selector names: `--provider`,
+ * or a `provider/` prefix on a selector that is not a role alias or a
+ * configured role name (those resolve against the whole catalog). Returns
+ * `undefined` when there is no such provider, or when the registry cannot list
+ * one provider's models.
+ */
+function cliSelectorProviderModels(
+	options: CliModelOptions & { cliModel: string },
+	modelRegistry: CliModelRegistry,
+	disabled: ReadonlySet<string>,
+): Model<Api>[] | undefined {
+	if (!modelRegistry.getProviderModels) return undefined;
+	const { cliProvider, cliModel, settings } = options;
+	let provider = cliProvider;
+	if (!provider) {
+		const trimmedModel = cliModel.trim();
+		const { base } = splitThinkingSuffix(trimmedModel, -1, MAX_THINKING_SUFFIX_OPTIONS);
+		if (modelRoleAliasPrefixLength(trimmedModel) !== undefined || settings?.getModelRole(base) !== undefined) {
+			return undefined;
+		}
+		const slashIndex = cliModel.indexOf("/");
+		if (slashIndex <= 0) return undefined;
+		provider = cliModel.substring(0, slashIndex);
+		// `getProviderModels` trims the prefix but the selector parser does not:
+		// it would read ` google/x` as provider-less and search only these models.
+		if (provider !== provider.trim()) return undefined;
+	}
+	const models = modelRegistry
+		.getProviderModels(provider)
+		.filter(model => !disabled.has(model.provider) && modelKind(model) === "chat");
+	return models.length > 0 ? models : undefined;
 }
 
 function resolveCliModelInScope(

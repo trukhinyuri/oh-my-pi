@@ -35,7 +35,7 @@ describe("InteractiveMode session pin indicator", () => {
 	});
 
 	it("keeps a direct pin change when a pins-file reload started earlier resolves later", async () => {
-		const dir = TempDir.createSync("omp-session-pin-");
+		const dir = TempDir.createSync("@omp-session-pin-");
 		cleanups.push(() => dir.removeSync());
 		await Settings.init({ inMemory: true, cwd: dir.path() });
 		const registry = new ModelRegistry(createInMemoryAuthStorage());

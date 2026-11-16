@@ -454,7 +454,11 @@ describe("GitLab Duo Workflow discovery", () => {
 			},
 		});
 
-		const selection = await discoverGitLabDuoWorkflowNamespace({ apiKey: TEST_TOKEN, fetch });
+		// This scenario discovers groups, independently of the checkout's GitLab remotes.
+		const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "omp-gitlab-duo-groups-"));
+		const selection = await discoverGitLabDuoWorkflowNamespace({ apiKey: TEST_TOKEN, fetch, cwd }).finally(() =>
+			fs.rm(cwd, { recursive: true, force: true }),
+		);
 
 		expect(selection).toEqual({
 			rootNamespaceId: "usable-models",

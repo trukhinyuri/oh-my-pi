@@ -3,6 +3,7 @@ import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { isCredentialScopedModelCacheProvider } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
 import { getGroundedSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
 import type { SearchParams } from "@oh-my-pi/pi-coding-agent/web/search/providers/base";
 import { searchOpenAIResponses } from "@oh-my-pi/pi-coding-agent/web/search/providers/openai";
@@ -41,7 +42,26 @@ function createFixture(modelOptions: OpenAITestModelOptions = {}) {
 		maxTokens: 16_384,
 		...modelOptions,
 	});
-	return { authStorage, modelRegistry, model };
+	if (!isCredentialScopedModelCacheProvider(model.provider)) return { authStorage, modelRegistry, model };
+	// Credential-scoped rosters (LiteLLM virtual keys) require the registry's catalog
+	// binding: select the model the registry publishes, as a session does.
+	modelRegistry.registerProvider(model.provider, {
+		baseUrl: model.baseUrl,
+		api: model.api,
+		apiKey: API_KEY,
+		headers: model.headers,
+		models: [
+			{
+				...model,
+				input: [...model.input],
+				contextWindow: model.contextWindow ?? 128_000,
+				maxTokens: model.maxTokens ?? 16_384,
+			},
+		],
+	});
+	const published = modelRegistry.find(model.provider, model.id);
+	if (!published) throw new Error(`registry did not publish ${model.provider}/${model.id}`);
+	return { authStorage, modelRegistry, model: published as typeof model };
 }
 
 function makeParams(fixture: OpenAITestFixture, fetch: FetchImpl, query = "Bun latest release"): SearchParams {

@@ -5,6 +5,7 @@ import { isFactoryDroidModel } from "../providers/factory-droid";
 import { generateFactoryDroidImage } from "./factory-droid";
 import { generateAntigravityImage } from "./google-antigravity";
 import { generateGoogleImage } from "./google-generative-ai";
+import { generateMistralImage } from "./mistral-images";
 import { generateOpenAIImage } from "./openai-images";
 import { generateHostedImage } from "./openai-hosted";
 import { generateOpenRouterImage } from "./openrouter-images";
@@ -13,6 +14,7 @@ import type { ImageGenerationOptions, ImageGenerationRequest, ImageGenerationRes
 export * from "./factory-droid";
 export * from "./google-antigravity";
 export * from "./google-generative-ai";
+export * from "./mistral-images";
 export * from "./openai-hosted";
 export * from "./openai-images";
 export * from "./openrouter-images";
@@ -39,6 +41,8 @@ export async function generateImage(
 			return generateOpenAIImage(model, request, options);
 		case "openrouter-images":
 			return generateOpenRouterImage(model, request, options);
+		case "mistral-image-generation":
+			return generateMistralImage(model, request, options);
 		case "google-generative-ai":
 			return generateGoogleImage(model, request, options);
 		case "google-gemini-cli":

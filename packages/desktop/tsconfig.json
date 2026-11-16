@@ -1,0 +1,10 @@
+{
+	"extends": "../tsconfig.workspace.json",
+	"compilerOptions": {
+		"jsx": "react-jsx",
+		"lib": ["ESNext", "DOM", "DOM.Iterable"],
+		"types": ["bun"],
+		"noUncheckedSideEffectImports": false
+	},
+	"include": ["src", "scripts"]
+}

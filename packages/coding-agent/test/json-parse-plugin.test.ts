@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { createJsonParsePlugin } from "../scripts/json-parse-plugin";
+import { compiledExecutableEnv } from "./helpers/bun-runtime-env";
 
 describe("large JSON build assets", () => {
 	for (const compiled of [false, true]) {
@@ -42,6 +43,7 @@ describe("large JSON build assets", () => {
 				compiled ? [`${relocated}/${executable}`] : [process.execPath, `${relocated}/entry.js`],
 				{
 					cwd: dir.path(),
+					env: compiled ? compiledExecutableEnv() : undefined,
 					stdout: "pipe",
 					stderr: "pipe",
 				},

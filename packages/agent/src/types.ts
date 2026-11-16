@@ -41,6 +41,9 @@ export interface QueuedMessagePreparation {
 /** Which agent queue a batch came from: steering amends the running task, follow-ups start the next one. */
 export type QueuedMessageQueue = "steering" | "followUp";
 
+/** Whether `next` joins `previous` in one `one-at-a-time` delivery from `queue`. Synchronous, side-effect-free. */
+export type QueuedMessageGrouping = (previous: AgentMessage, next: AgentMessage, queue: QueuedMessageQueue) => boolean;
+
 /** Prepare an exclusively claimed batch. Undefined delivers unchanged; the signal also aborts when the claim is cancelled. */
 export type PrepareQueuedMessages = (
 	messages: readonly AgentMessage[],
@@ -202,6 +205,15 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 *   waits are still cut short, since they have no work to complete
 	 */
 	interruptMode?: "immediate" | "wait";
+
+	/**
+	 * Restart an output-less model request when user steering arrives.
+	 * - "off" = queued steering waits for the next boundary (default)
+	 * - "pre-output" = while the response has produced no content block and the
+	 *   provider is not listening for live steering, cancel the request without
+	 *   recording it and re-issue it with the steering appended (capped per run)
+	 */
+	steeringRestart?: "off" | "pre-output";
 
 	/**
 	 * Optional session identifier forwarded to LLM providers.
@@ -1008,6 +1020,8 @@ export interface AfterToolCallContext {
 	result: AgentToolResult<any>;
 	/** Whether the executed tool result is currently treated as an error. */
 	isError: boolean;
+	/** Original thrown value, available to the host without discarding protocol metadata. */
+	caughtError?: unknown;
 	/** Current agent context at the time the tool call is finalized. */
 	context: AgentContext;
 }

@@ -4,7 +4,11 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { findFreeCdpPort, gracefulKillTreeOnce, waitForCdp } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
-import { ensureChromiumExecutable, RENDERER_PRIORITY_ARGS } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
+import {
+	chromiumSpawnEnv,
+	ensureChromiumExecutable,
+	RENDERER_PRIORITY_ARGS,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import {
 	acquireBrowser,
 	type PuppeteerBrowserHandle,
@@ -72,7 +76,7 @@ async function connectedBrowser(): Promise<PuppeteerBrowserHandle> {
 			`--user-data-dir=${root}`,
 			`--remote-debugging-port=${port}`,
 		],
-		{ stdin: "ignore", stdout: "ignore", stderr: "ignore" },
+		{ stdin: "ignore", stdout: "ignore", stderr: "ignore", env: chromiumSpawnEnv() },
 	);
 	cleanups.push(async () => {
 		await gracefulKillTreeOnce(child.pid);
@@ -95,11 +99,13 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser screenshots of background tabs", (
 		const userPage = await handle.browser.newPage();
 		await userPage.goto(page("user-tab", "#ffffff"));
 		await userPage.bringToFront();
+		expect(await visibility(userPage), "after bringToFront").toBe("visible");
 		const name = `background-target-${process.pid}`;
 		cleanups.push(async () => {
 			await releaseTab(name);
 		});
 		await acquireTab(name, handle, { target: "agent-tab", timeoutMs: 30_000 });
+		expect(await visibility(userPage), "after acquireTab").toBe("visible");
 		// Attaching emulates focus, which macOS Chromium reports as `visible` and Linux as `hidden`;
 		// either way the capture itself must leave it as it was.
 		const agentVisibility = await visibility(agentPage);

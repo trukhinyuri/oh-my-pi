@@ -36,7 +36,8 @@ import type {
 import { deterministicUuid } from "../utils/deterministic-id";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { toolNamesByWire } from "../utils/tool-names";
-import { type AnthropicOptions, shouldStripThinkingHistory } from "./anthropic";
+import type { AnthropicOptions } from "./anthropic";
+import { shouldStripThinkingHistory } from "./anthropic-thinking-history";
 import { createProviderErrorMessage } from "./error-message";
 import droidIdentity from "./factory-droid/droid-identity.md" with { type: "text" };
 import { streamFactoryDroidGemini } from "./factory-droid/gemini";

@@ -91,14 +91,15 @@ use std::sync::{
 
 #[cfg(target_os = "windows")]
 use napi::bindgen_prelude::create_custom_tokio_runtime;
+#[cfg(not(target_os = "windows"))]
+use napi::bindgen_prelude::set_default_tokio_worker_threads;
 use napi_derive::{module_init, napi};
 
-/// Upper bound on Windows Tokio *scheduler* workers. These only drive async I/O
+/// Upper bound on Tokio *scheduler* workers. These only drive async I/O
 /// futures (shell/process/PTY/ISO) and light glue tasks; all CPU-heavy and
 /// blocking native work runs elsewhere — libuv tasks (`task::blocking`), Rayon,
 /// or Tokio's separate blocking pool via `spawn_blocking` — so a handful of
 /// async workers is plenty regardless of core count.
-#[cfg(target_os = "windows")]
 const NAPI_TOKIO_MAX_WORKER_THREADS: usize = 4;
 /// Cap on Tokio's lazily-grown blocking pool (used by `spawn_blocking` offloads
 /// such as `iso_start`/`iso_stop`/`pty.start`/`walk_diff`). Threads here are
@@ -115,10 +116,9 @@ const RAYON_MAX_THREADS: usize = 8;
 #[cfg(any(target_os = "windows", test))]
 const RAYON_RESERVED_NON_RAYON_THREADS: usize = 1;
 
-/// Windows worker count we'd *like*, before checking what the OS will actually
-/// grant: the Tokio default (one per core) clamped to
-/// [`NAPI_TOKIO_MAX_WORKER_THREADS`].
-#[cfg(target_os = "windows")]
+/// Worker count we'd *like*: the Tokio default (one per core) clamped to
+/// [`NAPI_TOKIO_MAX_WORKER_THREADS`]. Windows then checks how many workers the
+/// OS will actually grant.
 fn desired_worker_threads() -> usize {
 	std::thread::available_parallelism()
 		.map_or(1, |threads| threads.get())
@@ -314,18 +314,27 @@ pub fn pi_natives_build_version() -> Option<String> {
 /// Native module entry point: install crash diagnostics before any tool can
 /// invoke a panicking or allocating native call. This runs during `.node`
 /// load, while the dynamic-loader lock is held, so it MUST NOT spawn threads —
-/// the Tokio runtime is installed afterwards on Windows by
+/// the custom Windows Tokio runtime is installed afterwards by
 /// [`omp_install_tokio_runtime`], which the JS loader calls once `dlopen` has
 /// returned.
 ///
 /// On Windows, the custom Tokio runtime is host-sized to prevent aborts under
-/// memory limits (see [`create_windows_napi_tokio_runtime`]). Non-Windows
-/// builds intentionally use napi-rs's default path. Linux source builds can
-/// deadlock if this module initializer or post-load setup performs its own
-/// thread probe, so we keep the probe and custom runtime Windows-only.
+/// memory limits (see [`create_windows_napi_tokio_runtime`]). Linux source
+/// builds can deadlock if this module initializer or post-load setup performs
+/// its own thread probe, so we keep the probe and custom runtime Windows-only.
+///
+/// Elsewhere napi-rs builds its default runtime when the module registers,
+/// right after this initializer and before the loader regains control, with
+/// one async worker per CPU. Cap it at [`desired_worker_threads`]; recording
+/// the count spawns nothing. An explicit `TOKIO_WORKER_THREADS` still sizes
+/// the runtime.
 #[module_init]
 fn install_native_crash_handler() {
 	crash_handler::install();
+	#[cfg(not(target_os = "windows"))]
+	if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+		set_default_tokio_worker_threads(desired_worker_threads());
+	}
 }
 
 /// Guards [`omp_install_tokio_runtime`] so the runtime is built at most once

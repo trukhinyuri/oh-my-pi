@@ -1156,6 +1156,71 @@ describe("CustomEditor space-hold push-to-talk", () => {
 		expect(editor.getCursor()).toEqual({ line: 0, col: 2 });
 		expect(events).toEqual([]);
 	});
+
+	it("rolls back all spaces including the initial press when holding Space across OS repeat_delay (0/250/275/300/325 ms) on an empty editor", () => {
+		const { editor, events } = makeEditor();
+		editor.handleInput(" ");
+		for (const deltaMs of [250, 25, 25, 25]) {
+			vi.advanceTimersByTime(deltaMs);
+			editor.handleInput(" ");
+		}
+		expect(events).toEqual(["start"]);
+		expect(editor.getText()).toBe("");
+
+		vi.advanceTimersByTime(SPACE_HOLD_RELEASE_MS + 1);
+		expect(events).toEqual(["start", "end"]);
+	});
+
+	it("preserves all spaces during fast prose typing ('a b c d') and double-space without triggering onStart", () => {
+		const { editor, events } = makeEditor();
+		for (const ch of "a b c d") {
+			editor.handleInput(ch);
+			vi.advanceTimersByTime(25);
+		}
+		expect(editor.getText()).toBe("a b c d");
+		expect(events).toEqual([]);
+
+		// Double-space without hold continuation keeps both spaces.
+		vi.advanceTimersByTime(200);
+		editor.handleInput(" ");
+		vi.advanceTimersByTime(80);
+		editor.handleInput(" ");
+		expect(editor.getText()).toBe("a b c d  ");
+		expect(events).toEqual([]);
+	});
+
+	it("rejects a burst of 4 spaces at dt = 1 ms (batched stdin / event-loop stall) without false hold start", () => {
+		const { editor, events } = makeEditor();
+		editor.handleInput(" ");
+		for (let i = 0; i < 3; i++) {
+			vi.advanceTimersByTime(1);
+			editor.handleInput(" ");
+		}
+		expect(events).toEqual([]);
+		expect(editor.getText()).toBe("    ");
+	});
+
+	it("triggers Space hold push-to-talk through handleDraftEdit without stamping getLastUserKeyAtMs or submitting on Enter during active dictation", () => {
+		const { editor, events } = makeEditor();
+		const onSubmit = vi.fn();
+		editor.onSubmit = onSubmit;
+		editor.composerState = () => ({ running: false, dictation: "recording" });
+		editor.handleDraftEdit(" ");
+		for (const deltaMs of [250, 25, 25, 25]) {
+			vi.advanceTimersByTime(deltaMs);
+			editor.handleDraftEdit(" ");
+		}
+		expect(events).toEqual(["start"]);
+		expect(editor.getText()).toBe("");
+		expect(editor.getLastUserKeyAtMs()).toBe(0);
+
+		// Enter while dictation holds the draft is swallowed in handleDraftEdit just like handleInput.
+		editor.handleDraftEdit("\r");
+		expect(onSubmit).not.toHaveBeenCalled();
+
+		vi.advanceTimersByTime(SPACE_HOLD_RELEASE_MS + 1);
+		expect(events).toEqual(["start", "end"]);
+	});
 });
 
 describe("magic-keyword shimmer honours tui.motion", () => {

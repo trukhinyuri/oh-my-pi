@@ -16,11 +16,13 @@
  * on main. Main pushes the resulting changes before it answers the call, so the
  * mirror has applied them when the call resolves.
  */
-import type { Api, AssistantMessageEvent, Context, Model, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
+import type { Api, AssistantMessageEvent, Context, Model, ResolvedApiKey, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { ModelRefreshStrategy } from "@oh-my-pi/pi-catalog/model-manager";
 import { type FetchImpl, logger } from "@oh-my-pi/pi-utils";
+import { ModelCatalogAuthorityError } from "../../config/api-key-resolver";
 import type {
+	ModelRegistryApiKeyOptions,
 	ModelRegistryMirrorBatch,
 	ModelRegistryMirrorChange,
 	ModelRegistryOwner,
@@ -43,6 +45,9 @@ import { ignoreSettle } from "./support";
 
 // `fetch` reports network failures as `TypeError`; keep the class across the bridge.
 registerRpcError("TypeError", message => new TypeError(message));
+registerRpcError("ModelCatalogAuthorityError", message =>
+	Object.assign(new ModelCatalogAuthorityError(""), { message }),
+);
 
 type StreamSimple = NonNullable<ProviderConfigInput["streamSimple"]>;
 type ProviderOAuth = NonNullable<ProviderConfigInput["oauth"]>;
@@ -264,13 +269,23 @@ export function fromWireMirrorBatch(batch: WireMirrorBatch): ModelRegistryMirror
 /** Worker side: the main-thread registry a mirror forwards discovery and refresh calls to. */
 export class RemoteModelRegistryOwner implements ModelRegistryOwner {
 	readonly #remote: RemoteObject<ModelRegistryProtocol>;
+	readonly catalogAuthorityVersion: number | undefined;
 
-	constructor(remote: RemoteObject<ModelRegistryProtocol>) {
+	constructor(remote: RemoteObject<ModelRegistryProtocol>, catalogAuthorityVersion?: number) {
 		this.#remote = remote;
+		this.catalogAuthorityVersion = catalogAuthorityVersion;
 	}
 
 	invalidateCommandConfigs(provider?: string): void {
 		this.#remote.notify("invalidateCommandConfigs", provider);
+	}
+
+	getApiKeyWithCredentialForProvider(
+		provider: string,
+		sessionId?: string,
+		options?: ModelRegistryApiKeyOptions,
+	): Promise<ResolvedApiKey | undefined> {
+		return this.#remote.call("getApiKeyWithCredentialForProvider", provider, sessionId, options);
 	}
 
 	refresh(strategy: ModelRefreshStrategy, options?: ModelRegistryRefreshOptions): Promise<void> {
@@ -319,5 +334,17 @@ export class RemoteModelRegistryOwner implements ModelRegistryOwner {
 
 	awaitInitialBackgroundRefresh(signal?: AbortSignal): Promise<void> {
 		return this.#remote.call("awaitInitialBackgroundRefresh", signal);
+	}
+
+	suppressSelector(selector: string, untilMs: number): void {
+		this.#remote.notify("suppressSelector", selector, untilMs);
+	}
+
+	clearSuppressedSelector(selector: string): void {
+		this.#remote.notify("clearSuppressedSelector", selector);
+	}
+
+	clearSuppressedSelectors(): void {
+		this.#remote.notify("clearSuppressedSelectors");
 	}
 }

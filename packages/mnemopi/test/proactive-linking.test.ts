@@ -102,7 +102,7 @@ describe("proactive memory linking", () => {
 		}
 	});
 
-	it("keeps host configuration scoped to each Mnemopi instance", () => {
+	it("keeps host configuration scoped to each Mnemopi instance", async () => {
 		delete process.env.MNEMOPI_PROACTIVE_LINKING;
 		const enabled = new Mnemopi({
 			sessionId: "proactive-mnemopi-on",
@@ -116,18 +116,21 @@ describe("proactive memory linking", () => {
 			proactiveLinking: false,
 		});
 		try {
-			const enabledFirst = enabled.remember("Database indexing improves query performance significantly", {
+			const enabledFirst = await enabled.remember("Database indexing improves query performance significantly", {
 				importance: 0.8,
 			});
-			const enabledSecond = enabled.remember("Database indexing optimizes query performance and efficiency", {
+			const enabledSecond = await enabled.remember("Database indexing optimizes query performance and efficiency", {
 				importance: 0.8,
 			});
-			const disabledFirst = disabled.remember("Database indexing improves query performance significantly", {
+			const disabledFirst = await disabled.remember("Database indexing improves query performance significantly", {
 				importance: 0.8,
 			});
-			const disabledSecond = disabled.remember("Database indexing optimizes query performance and efficiency", {
-				importance: 0.8,
-			});
+			const disabledSecond = await disabled.remember(
+				"Database indexing optimizes query performance and efficiency",
+				{
+					importance: 0.8,
+				},
+			);
 
 			expect(linkedIds(graphOf(enabled.beam).findRelatedMemories(enabledSecond, 1)).has(enabledFirst)).toBe(true);
 			expect(linkedIds(graphOf(disabled.beam).findRelatedMemories(disabledSecond, 1)).has(disabledFirst)).toBe(

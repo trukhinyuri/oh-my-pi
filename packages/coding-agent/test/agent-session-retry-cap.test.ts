@@ -16,10 +16,12 @@ import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
+import * as oauth from "@oh-my-pi/pi-ai/oauth";
 import * as aiStream from "@oh-my-pi/pi-ai/stream";
 import { kCursorExecResolved, kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
 import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
@@ -44,6 +46,43 @@ const CYBER_POLICY_FAILURE: MockResponse = {
 	content: [{ type: "thinking", thinking: "Checking whether this security request is allowed." }],
 	stopReason: "error",
 	errorMessage: CYBER_POLICY_ERROR,
+};
+const CONTENT_FILTER_ERROR = "Provider returned error finish_reason: content_filter";
+const CONTENT_FILTER_FAILURE: MockResponse = {
+	content: [{ type: "thinking", thinking: "Checking whether this request passes content filters." }],
+	stopReason: "error",
+	errorMessage: CONTENT_FILTER_ERROR,
+};
+const STOP_DETAILS_CONTENT_FILTER_FAILURE: MockResponse = {
+	content: [{ type: "thinking", thinking: "Checking structured stopDetails content filter." }],
+	stopReason: "error",
+	stopDetails: { type: "content_filter", category: "PROHIBITED_CONTENT" },
+	errorMessage: "Generation halted by upstream safety policy (PROHIBITED_CONTENT)",
+};
+const MIXED_429_QUOTA_CYBER_POLICY_FAILURE: MockResponse = {
+	content: [{ type: "thinking", thinking: "Checking mixed 429 quota + cyber policy." }],
+	stopReason: "error",
+	errorMessage: "429 You have hit your ChatGPT usage limit (usage_limit_reached, code=cyber_policy)",
+};
+const MIXED_ENTITLEMENT_CYBER_POLICY_FAILURE: MockResponse = {
+	content: [{ type: "thinking", thinking: "Checking mixed entitlement + cyber policy." }],
+	stopReason: "error",
+	errorMessage:
+		"Codex error event: The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account. (code=cyber_policy)",
+};
+const MIXED_ENTITLEMENT_STOP_DETAILS_FAILURE: MockResponse = {
+	content: [{ type: "thinking", thinking: "Checking mixed entitlement + stopDetails content_filter." }],
+	stopReason: "error",
+	stopDetails: { type: "content_filter", category: "SAFETY" },
+	errorMessage:
+		"429 The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account. (code=model_not_found)",
+};
+const CODEX_MODEL_POLICY_ERROR =
+	"Codex error event: The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account. (code=model_not_found)";
+const CODEX_MODEL_POLICY_FAILURE: MockResponse = {
+	content: [{ type: "thinking", thinking: "Checking whether this account supports the requested model." }],
+	stopReason: "error",
+	errorMessage: CODEX_MODEL_POLICY_ERROR,
 };
 
 function lastAssistant(session: AgentSession): AssistantMessage {
@@ -81,13 +120,18 @@ describe("AgentSession retry delay cap", () => {
 	let modelRegistry: ModelRegistry;
 	let session: AgentSession | undefined;
 
-	beforeAll(async () => {
+	let authStorageSeq = 0;
+
+	beforeAll(() => {
 		tempDir = TempDir.createSync("@pi-retry-cap-");
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
 	});
 
 	beforeEach(async () => {
+		// Fresh credentials and catalog per test. The catalog authority treats a runtime key that is
+		// removed and set again as an account change that discovery must revalidate, so a store shared
+		// across tests would leave credential-scoped picks (OpenRouter, OpenCode Go, Cursor) refused.
+		authStorage = await AuthStorage.create(path.join(tempDir.path(), `testauth-${++authStorageSeq}.db`));
+		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
 		// A live env var now overrides a stored static api_key; these tests rotate stored Anthropic
 		// credentials, so neutralize env resolution (ignores every provider's ambient env key).
 		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
@@ -117,12 +161,39 @@ describe("AgentSession retry delay cap", () => {
 		}
 		unregisterCustomApis(RETRY_CAP_MOCK_API_SOURCE);
 		vi.restoreAllMocks();
+		authStorage.close();
 	});
 
 	afterAll(() => {
-		authStorage.close();
 		tempDir.removeSync();
 	});
+
+	/**
+	 * Cursor and OpenRouter rosters are credential-scoped (OpenRouter since upstream babfee5671): the
+	 * catalog authority admits a request only for a row the registry publishes at that endpoint. A
+	 * scripted mock row is published the way an extension provider publishes its own models.
+	 */
+	function publishMockRow(model: Model, apiKey: string): void {
+		modelRegistry.registerProvider(model.provider, {
+			baseUrl: model.baseUrl,
+			apiKey,
+			api: model.api,
+			models: [
+				{
+					id: model.id,
+					name: model.name,
+					api: model.api,
+					baseUrl: model.baseUrl,
+					reasoning: model.reasoning,
+					input: model.input,
+					cost: model.cost,
+					// Mock and helper rows always carry their limits; the defaults only satisfy the nullable type.
+					contextWindow: model.contextWindow ?? 200_000,
+					maxTokens: model.maxTokens ?? 32_768,
+				},
+			],
+		});
+	}
 
 	it("bails immediately when retry-after exceeds retry.maxDelayMs", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
@@ -2370,13 +2441,109 @@ describe("AgentSession retry delay cap", () => {
 		expect(last.content).toContainEqual({ type: "text", text: "recovered after sibling account" });
 	});
 
-	it("tries every Codex account before the configured model fallback on cyber-policy denials", async () => {
+	it.each([
+		["cyber-policy", CYBER_POLICY_FAILURE, "code=cyber_policy"],
+		["content-filter", CONTENT_FILTER_FAILURE, "content_filter"],
+		["stop-details-only", STOP_DETAILS_CONTENT_FILTER_FAILURE, "PROHIBITED_CONTENT"],
+		["mixed-429-quota-cyber-policy", MIXED_429_QUOTA_CYBER_POLICY_FAILURE, "code=cyber_policy"],
+		["mixed-entitlement-cyber-policy", MIXED_ENTITLEMENT_CYBER_POLICY_FAILURE, "code=cyber_policy"],
+		["mixed-entitlement-stop-details", MIXED_ENTITLEMENT_STOP_DETAILS_FAILURE, "not supported when using Codex"],
+	])("fails closed without rotating Codex accounts or falling back on %s refusals", async (label, failure, marker) => {
 		const primaryModel = getBundledModel("openai-codex", "gpt-5.6-sol");
 		const fallbackModel = getBundledModel("openai", "gpt-5.5");
 		if (!primaryModel || !fallbackModel) {
 			throw new Error("Expected bundled primary and fallback test models to exist");
 		}
-		const providerSessionId = "cyber-policy-account-rotation";
+		const providerSessionId = `${label}-fail-closed`;
+
+		registerMockApi(RETRY_CAP_MOCK_API_SOURCE);
+		authStorage.keys.setRuntime("openai", "openai-fallback-key");
+		await authStorage.credentials.set("openai-codex", [
+			{ type: "api_key", key: "codex-key-A" },
+			{ type: "api_key", key: "codex-key-B" },
+			{ type: "api_key", key: "codex-key-C" },
+			{ type: "api_key", key: "codex-key-D" },
+		]);
+		const hasSiblingSpy = vi.spyOn(authStorage.limits, "hasSibling");
+		const rotateSpy = vi.spyOn(authStorage.limits, "rotate");
+		const markReachedSpy = vi.spyOn(authStorage.limits, "markReached");
+		const requestedKeys: string[] = [];
+		const mock = createMockModel({
+			id: primaryModel.id,
+			provider: primaryModel.provider,
+			handler: (_context, options) => {
+				const apiKey = typeof options?.apiKey === "string" ? options.apiKey : undefined;
+				if (!apiKey) throw new Error("Expected streamSimple to pass a resolved string API key");
+				requestedKeys.push(apiKey);
+				return requestedKeys.length > 1
+					? { content: ["unexpected retry on sibling account"], stopReason: "stop" }
+					: failure;
+			},
+		});
+		const requestedModels: string[] = [];
+		const agent = new Agent({
+			getApiKey: model => modelRegistry.resolver(model, providerSessionId),
+			sessionId: providerSessionId,
+			initialState: {
+				model: primaryModel,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: (requestedModel, context, options) => {
+				requestedModels.push(`${requestedModel.provider}/${requestedModel.id}`);
+				return aiStream.streamSimple(mock.model, context, options);
+			},
+		});
+
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.maxRetries": 2,
+			"retry.modelFallback": true,
+			"retry.fallbackChains": {
+				default: [`${fallbackModel.provider}/${fallbackModel.id}`],
+			},
+		});
+		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			providerSessionId,
+		});
+
+		const fallbackEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>> = [];
+		session.subscribe(event => {
+			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+		});
+
+		await session.prompt("Continue authorized security work");
+		await session.waitForIdle();
+
+		expect(requestedModels).toEqual([`${primaryModel.provider}/${primaryModel.id}`]);
+		expect(requestedKeys).toHaveLength(1);
+		expect(hasSiblingSpy).not.toHaveBeenCalled();
+		expect(rotateSpy).not.toHaveBeenCalled();
+		expect(markReachedSpy).not.toHaveBeenCalled();
+		expect(await authStorage.keys.get("openai-codex", providerSessionId)).toBe(requestedKeys[0]);
+		expect(authStorage.blocks.list(authStorage.credentials.list("openai-codex").map(row => row.id))).toEqual([]);
+		expect(fallbackEvents).toEqual([]);
+		expect(session.model?.provider).toBe(primaryModel.provider);
+		expect(session.model?.id).toBe(primaryModel.id);
+		const last = lastAssistant(session);
+		expect(last.stopReason).toBe("error");
+		expect(last.errorMessage).toContain(marker);
+	});
+
+	it("tries every Codex account before the configured model fallback on model-entitlement denials", async () => {
+		const primaryModel = getBundledModel("openai-codex", "gpt-5.6-sol");
+		const fallbackModel = getBundledModel("openai", "gpt-5.5");
+		if (!primaryModel || !fallbackModel) {
+			throw new Error("Expected bundled primary and fallback test models to exist");
+		}
+		const providerSessionId = "model-entitlement-account-rotation";
 
 		registerMockApi(RETRY_CAP_MOCK_API_SOURCE);
 		authStorage.keys.setRuntime("openai", "openai-fallback-key");
@@ -2396,8 +2563,8 @@ describe("AgentSession retry delay cap", () => {
 				if (!apiKey) throw new Error("Expected streamSimple to pass a resolved string API key");
 				requestedKeys.push(apiKey);
 				return new Set(requestedKeys).size >= 4
-					? { content: ["recovered on cyber-approved account"], stopReason: "stop" }
-					: CYBER_POLICY_FAILURE;
+					? { content: ["recovered on entitled account"], stopReason: "stop" }
+					: CODEX_MODEL_POLICY_FAILURE;
 			},
 		});
 		const requestedModels: string[] = [];
@@ -2439,7 +2606,7 @@ describe("AgentSession retry delay cap", () => {
 			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
 		});
 
-		await session.prompt("Continue authorized security work");
+		await session.prompt("Continue work on entitled account");
 		await session.waitForIdle();
 
 		expect(requestedModels).toEqual([
@@ -2455,7 +2622,7 @@ describe("AgentSession retry delay cap", () => {
 		expect(session.model?.id).toBe(primaryModel.id);
 		expect(lastAssistant(session).content).toContainEqual({
 			type: "text",
-			text: "recovered on cyber-approved account",
+			text: "recovered on entitled account",
 		});
 	});
 
@@ -2485,6 +2652,7 @@ describe("AgentSession retry delay cap", () => {
 			// Simulate a selector repeatedly offering the same two accounts despite
 			// their denials. Recovery must stay bounded independently of block expiry.
 			const rotateSpy = vi.spyOn(authStorage.limits, "rotate").mockResolvedValue({ switched: true });
+			const firstDenial = `Codex error event: The '${primaryModel.provider}/${primaryModel.id}' model is not supported when using Codex with a ChatGPT account. (code=invalid_request_error)`;
 			const modelDenial = `Codex error event: The '${primaryModel.id}' model is not supported when using Codex with a ChatGPT account. (code=model_not_found)`;
 			const requestedKeys: string[] = [];
 			let sagaAttempts = 0;
@@ -2501,7 +2669,7 @@ describe("AgentSession retry delay cap", () => {
 					}
 					return {
 						stopReason: "error",
-						errorMessage: key === keys[0] ? CYBER_POLICY_ERROR : modelDenial,
+						errorMessage: key === keys[0] ? firstDenial : modelDenial,
 					};
 				},
 			});
@@ -2584,24 +2752,26 @@ describe("AgentSession retry delay cap", () => {
 		registerMockApi(RETRY_CAP_MOCK_API_SOURCE);
 		const rows = authStorage.credentials.list("openai-codex");
 		const requestedKeys: string[] = [];
+		const firstDenial = `Codex error event: The '${primaryModel.provider}/${primaryModel.id}' model is not supported when using Codex with a ChatGPT account. (code=invalid_request_error)`;
 		const modelDenial = `Codex error event: The '${primaryModel.id}' model is not supported when using Codex with a ChatGPT account. (code=model_not_found)`;
+		const modelPolicyScope = `model-policy:${primaryModel.id}`;
 		const primaryMock = createMockModel({
 			id: primaryModel.id,
 			provider: primaryModel.provider,
 			handler: (_context, options) => {
 				requestedKeys.push(resolveInitialApiKey(options?.apiKey));
-				if (requestedKeys.length === 1) return { stopReason: "error", errorMessage: CYBER_POLICY_ERROR };
+				if (requestedKeys.length === 1) return { stopReason: "error", errorMessage: firstDenial };
 				// The first denied account is about to unblock, but the saga has
 				// already tried both accounts and must not wait to offer it again.
 				const firstRow = rows.find(
 					row => row.credential.type === "api_key" && row.credential.key === requestedKeys[0],
 				);
 				if (!firstRow) throw new Error("Expected first denied credential");
-				authStorage.blocks.delete(firstRow.id, "openai-codex:api_key", "account-policy");
+				authStorage.blocks.delete(firstRow.id, "openai-codex:api_key", modelPolicyScope);
 				authStorage.blocks.upsert({
 					credentialId: firstRow.id,
 					providerKey: "openai-codex:api_key",
-					blockScope: "account-policy",
+					blockScope: modelPolicyScope,
 					blockedUntilMs: now + 2_000,
 				});
 				return { stopReason: "error", errorMessage: modelDenial };
@@ -2718,7 +2888,194 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).stopReason).toBe("stop");
 	});
 
-	it("tries sibling Codex accounts before advisor model fallback on cyber-policy denials", async () => {
+	/**
+	 * Store OAuth Codex accounts A-D and have the registry report that discovery
+	 * saw only A and B serve `model`; C and D stay healthy but unlisted.
+	 */
+	async function storeCodexAccountsListedFor(model: Model): Promise<Model> {
+		const listedModel = { ...model, accountAccess: { "acct-A": {}, "acct-B": {} } };
+		const registryFind = modelRegistry.find.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "find").mockImplementation((provider, modelId) =>
+			provider === listedModel.provider && modelId === listedModel.id
+				? listedModel
+				: registryFind(provider, modelId),
+		);
+		vi.spyOn(openaiCodexUsageProvider, "fetchUsage").mockResolvedValue(null);
+		vi.spyOn(oauth, "getOAuthApiKey").mockImplementation(async (_provider, credentials) => {
+			const credential = credentials["openai-codex"];
+			return credential ? { apiKey: credential.access, newCredentials: credential } : null;
+		});
+		await authStorage.credentials.set(
+			"openai-codex",
+			["A", "B", "C", "D"].map(account => ({
+				type: "oauth" as const,
+				access: `codex-access-${account}`,
+				refresh: `codex-refresh-${account}`,
+				expires: Date.now() + 3_600_000,
+				accountId: `acct-${account}`,
+			})),
+		);
+		return listedModel;
+	}
+
+	it("stops model-entitlement rotation once every Codex account the model lists has denied", async () => {
+		const bundledModel = getBundledModel("openai-codex", "gpt-5.6-sol");
+		if (!bundledModel) {
+			throw new Error("Expected bundled Codex test model to exist");
+		}
+		const primaryModel = await storeCodexAccountsListedFor(bundledModel);
+		const providerSessionId = "model-policy-listed-accounts";
+
+		registerMockApi(RETRY_CAP_MOCK_API_SOURCE);
+		const requestedKeys: string[] = [];
+		const mock = createMockModel({
+			id: primaryModel.id,
+			provider: primaryModel.provider,
+			handler: (_context, options) => {
+				const apiKey = typeof options?.apiKey === "string" ? options.apiKey : undefined;
+				if (!apiKey) throw new Error("Expected streamSimple to pass a resolved string API key");
+				requestedKeys.push(apiKey);
+				// Loop guard: rotation that keeps reporting a sibling would retry forever.
+				return requestedKeys.length >= 12
+					? { content: ["loop guard"], stopReason: "stop" }
+					: CODEX_MODEL_POLICY_FAILURE;
+			},
+		});
+		const agent = new Agent({
+			getApiKey: model => modelRegistry.resolver(model, providerSessionId),
+			sessionId: providerSessionId,
+			initialState: {
+				model: primaryModel,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: (_requestedModel, context, options) => aiStream.streamSimple(mock.model, context, options),
+		});
+
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.maxRetries": 0,
+		});
+		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			providerSessionId,
+		});
+
+		await session.prompt("Continue work on listed accounts");
+		await session.waitForIdle();
+
+		expect([...requestedKeys].sort()).toEqual(["codex-access-A", "codex-access-B"]);
+		const last = lastAssistant(session);
+		expect(last.stopReason).toBe("error");
+		expect(last.errorMessage).toContain("code=model_not_found");
+	});
+
+	it.each([
+		["cyber-policy", CYBER_POLICY_FAILURE],
+		["content-filter", CONTENT_FILTER_FAILURE],
+		["stop-details-only", STOP_DETAILS_CONTENT_FILTER_FAILURE],
+		["mixed-429-quota-cyber-policy", MIXED_429_QUOTA_CYBER_POLICY_FAILURE],
+		["mixed-entitlement-cyber-policy", MIXED_ENTITLEMENT_CYBER_POLICY_FAILURE],
+		["mixed-entitlement-stop-details", MIXED_ENTITLEMENT_STOP_DETAILS_FAILURE],
+	])("fails closed without rotating advisor Codex accounts or falling back on %s refusals", async (label, failure) => {
+		const mainModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const advisorModel = getBundledModel("openai-codex", "gpt-5.6-sol");
+		const fallbackModel = getBundledModel("openai", "gpt-5.5");
+		if (!mainModel || !advisorModel || !fallbackModel) {
+			throw new Error("Expected bundled main, advisor, and fallback test models to exist");
+		}
+
+		registerMockApi(RETRY_CAP_MOCK_API_SOURCE);
+		authStorage.keys.setRuntime("openai", "openai-fallback-key");
+		await authStorage.credentials.set("openai-codex", [
+			{ type: "api_key", key: "advisor-codex-key-A" },
+			{ type: "api_key", key: "advisor-codex-key-B" },
+			{ type: "api_key", key: "advisor-codex-key-C" },
+		]);
+		const hasSiblingSpy = vi.spyOn(authStorage.limits, "hasSibling");
+		const rotateSpy = vi.spyOn(authStorage.limits, "rotate");
+		const markReachedSpy = vi.spyOn(authStorage.limits, "markReached");
+		const mainMock = createMockModel({ responses: [{ content: ["Primary complete"] }] });
+		const requestedAdvisorKeys: string[] = [];
+		const advisorMock = createMockModel({
+			id: advisorModel.id,
+			provider: advisorModel.provider,
+			handler: (_context, options) => {
+				const apiKey = typeof options?.apiKey === "string" ? options.apiKey : undefined;
+				if (!apiKey) throw new Error("Expected advisor streamSimple to pass a resolved string API key");
+				requestedAdvisorKeys.push(apiKey);
+				return requestedAdvisorKeys.length > 1
+					? { content: ["unexpected advisor retry"], stopReason: "stop" }
+					: failure;
+			},
+		});
+		const requestedAdvisorModels: string[] = [];
+		const advisorSelector = `${advisorModel.provider}/${advisorModel.id}`;
+		const fallbackSelector = `${fallbackModel.provider}/${fallbackModel.id}`;
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: {
+				model: mainModel,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: mainMock.stream,
+		});
+
+		const settings = Settings.isolated({
+			"advisor.syncBacklog": "1",
+			"compaction.enabled": false,
+			"retry.maxRetries": 2,
+			"retry.modelFallback": true,
+			"retry.fallbackChains": {
+				[advisorSelector]: [fallbackSelector],
+			},
+		});
+		settings.setModelRole("default", `${mainModel.provider}/${mainModel.id}`);
+		settings.setModelRole("advisor", advisorSelector);
+
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			advisorConfigs: [{ name: `${label}-advisor`, model: advisorSelector }],
+			advisorStreamFn: (requestedModel, context, options) => {
+				requestedAdvisorModels.push(`${requestedModel.provider}/${requestedModel.id}`);
+				return aiStream.streamSimple(advisorMock.model, context, options);
+			},
+		});
+
+		const fallbackEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>> = [];
+		session.subscribe(event => {
+			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+		});
+
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		await session.prompt("Complete one primary turn");
+		await session.waitForIdle();
+		expect(await session.waitForAdvisorCatchup(5_000, { waitThroughRecovery: true })).toBe(true);
+
+		expect(requestedAdvisorModels).toEqual([advisorSelector]);
+		expect(requestedAdvisorKeys).toHaveLength(1);
+		expect(hasSiblingSpy).not.toHaveBeenCalled();
+		expect(rotateSpy).not.toHaveBeenCalled();
+		expect(markReachedSpy).not.toHaveBeenCalled();
+		expect(authStorage.blocks.list(authStorage.credentials.list("openai-codex").map(row => row.id))).toEqual([]);
+		expect(fallbackEvents).toEqual([]);
+		expect(session.getAdvisorAgent()?.state.model).toMatchObject({
+			provider: advisorModel.provider,
+			id: advisorModel.id,
+		});
+	});
+
+	it("tries sibling Codex accounts before advisor model fallback on model-entitlement denials", async () => {
 		const mainModel = getBundledModel("anthropic", "claude-sonnet-4-5");
 		const advisorModel = getBundledModel("openai-codex", "gpt-5.6-sol");
 		const fallbackModel = getBundledModel("openai", "gpt-5.5");
@@ -2744,9 +3101,9 @@ describe("AgentSession retry delay cap", () => {
 				const apiKey = typeof options?.apiKey === "string" ? options.apiKey : undefined;
 				if (!apiKey) throw new Error("Expected advisor streamSimple to pass a resolved string API key");
 				requestedAdvisorKeys.push(apiKey);
-				if (new Set(requestedAdvisorKeys).size < 3) return CYBER_POLICY_FAILURE;
+				if (new Set(requestedAdvisorKeys).size < 3) return CODEX_MODEL_POLICY_FAILURE;
 				advisorRecovered.resolve();
-				return { content: ["Advisor recovered on cyber-approved account"], stopReason: "stop" };
+				return { content: ["Advisor recovered on entitled account"], stopReason: "stop" };
 			},
 		});
 		const requestedAdvisorModels: string[] = [];
@@ -2780,7 +3137,7 @@ describe("AgentSession retry delay cap", () => {
 			sessionManager: SessionManager.inMemory(),
 			settings,
 			modelRegistry,
-			advisorConfigs: [{ name: "cyber-policy", model: advisorSelector }],
+			advisorConfigs: [{ name: "model-policy", model: advisorSelector }],
 			advisorStreamFn: (requestedModel, context, options) => {
 				requestedAdvisorModels.push(`${requestedModel.provider}/${requestedModel.id}`);
 				return aiStream.streamSimple(advisorMock.model, context, options);
@@ -2810,6 +3167,67 @@ describe("AgentSession retry delay cap", () => {
 		});
 	});
 
+	it("stops advisor model-entitlement rotation once every Codex account the model lists has denied", async () => {
+		const mainModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const bundledAdvisorModel = getBundledModel("openai-codex", "gpt-5.6-sol");
+		if (!mainModel || !bundledAdvisorModel) {
+			throw new Error("Expected bundled main and advisor test models to exist");
+		}
+		const advisorModel = await storeCodexAccountsListedFor(bundledAdvisorModel);
+
+		registerMockApi(RETRY_CAP_MOCK_API_SOURCE);
+		const mainMock = createMockModel({ responses: [{ content: ["Primary complete"] }] });
+		const requestedAdvisorKeys: string[] = [];
+		const advisorMock = createMockModel({
+			id: advisorModel.id,
+			provider: advisorModel.provider,
+			handler: (_context, options) => {
+				const apiKey = typeof options?.apiKey === "string" ? options.apiKey : undefined;
+				if (!apiKey) throw new Error("Expected advisor streamSimple to pass a resolved string API key");
+				requestedAdvisorKeys.push(apiKey);
+				// Loop guard: rotation that keeps reporting a sibling would re-send the review forever.
+				return requestedAdvisorKeys.length >= 12
+					? { content: ["loop guard"], stopReason: "stop" }
+					: CODEX_MODEL_POLICY_FAILURE;
+			},
+		});
+		const advisorSelector = `${advisorModel.provider}/${advisorModel.id}`;
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: {
+				model: mainModel,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: mainMock.stream,
+		});
+
+		const settings = Settings.isolated({
+			"advisor.syncBacklog": "1",
+			"compaction.enabled": false,
+			"retry.maxRetries": 0,
+		});
+		settings.setModelRole("default", `${mainModel.provider}/${mainModel.id}`);
+		settings.setModelRole("advisor", advisorSelector);
+
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			advisorConfigs: [{ name: "model-policy-listed", model: advisorSelector }],
+			advisorStreamFn: (_requestedModel, context, options) =>
+				aiStream.streamSimple(advisorMock.model, context, options),
+		});
+
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		await session.prompt("Complete one primary turn");
+		await session.waitForIdle();
+		expect(await session.waitForAdvisorCatchup(5_000, { waitThroughRecovery: true })).toBe(true);
+
+		expect([...requestedAdvisorKeys].sort()).toEqual(["codex-access-A", "codex-access-B"]);
+	});
 	it("waits for the earliest sibling unblock instead of failing the delay cap", async () => {
 		// Regression: with every sibling credential momentarily blocked (e.g. a
 		// short post-401 or usage-probe block), a usage-limit 429 with a
@@ -2893,6 +3311,143 @@ describe("AgentSession retry delay cap", () => {
 		const last = lastAssistant(session);
 		expect(last.stopReason).toBe("stop");
 		expect(last.content).toContainEqual({ type: "text", text: "recovered after sibling unblock" });
+	});
+
+	// Shared by the three `retry.maxDelayMs: 0` cases below: two stored accounts
+	// for the primary model's provider, one of them held and blocked for
+	// `siblingBlockMs` by another session, a fallback chain to another provider's
+	// model, and a first request that fails with a usage-limit 429 asking for a
+	// wait of about 3 hours.
+	async function promptWithBlockedSibling({
+		siblingBlockMs,
+		maxRetries,
+	}: {
+		siblingBlockMs: number;
+		maxRetries: number;
+	}) {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const fallbackModel = getBundledModel("openai", "gpt-5.5");
+		if (!model || !fallbackModel) {
+			throw new Error("Expected bundled Anthropic and OpenAI test models to exist");
+		}
+		const primarySelector = `${model.provider}/${model.id}`;
+		const fallbackSelector = `${fallbackModel.provider}/${fallbackModel.id}`;
+
+		authStorage.keys.removeRuntime("anthropic");
+		await authStorage.credentials.set("anthropic", [
+			{ type: "api_key", key: "anthropic-key-1" },
+			{ type: "api_key", key: "anthropic-key-2" },
+		]);
+		authStorage.keys.setRuntime("openai", "openai-test-key");
+
+		// Another session holds one credential and parks it — the test session
+		// lands on the sibling.
+		await modelRegistry.getApiKeyForProvider("anthropic", "other-session");
+		const blocked = await authStorage.limits.markReached("anthropic", "other-session", {
+			retryAfterMs: siblingBlockMs,
+		});
+		expect(blocked.switched).toBe(true);
+
+		const rateLimitError =
+			'429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account\'s rate limit. Please try again later."}} retry-after-ms=11180000';
+		const mock = createMockModel();
+		const requestedModels: string[] = [];
+		const agent = new Agent({
+			getApiKey: model => modelRegistry.resolver(model, agent.sessionId),
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: (requestedModel, context, options) => {
+				requestedModels.push(`${requestedModel.provider}/${requestedModel.id}`);
+				mock.push(requestedModels.length === 1 ? { throw: rateLimitError } : { content: ["recovered"] });
+				return mock.stream(requestedModel, context, options);
+			},
+		});
+
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.maxDelayMs": 0,
+			"retry.maxRetries": maxRetries,
+			"retry.modelFallback": true,
+			"retry.fallbackChains": { default: [fallbackSelector] },
+		});
+		settings.setModelRole("default", primarySelector);
+
+		const activeSession = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+		});
+		session = activeSession;
+
+		mockSchedulerWaitWithClock();
+		const retryStartEvents: AutoRetryStartEvent[] = [];
+		const retryEndEvents: AutoRetryEndEvent[] = [];
+		const fallbackEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>> = [];
+		activeSession.subscribe(event => {
+			if (event.type === "auto_retry_start") retryStartEvents.push(event);
+			if (event.type === "auto_retry_end") retryEndEvents.push(event);
+			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
+		});
+
+		await activeSession.prompt("Trigger account rate limit while the sibling is blocked");
+		await activeSession.waitForIdle();
+
+		return {
+			session: activeSession,
+			primarySelector,
+			fallbackSelector,
+			requestedModels,
+			retryStartEvents,
+			retryEndEvents,
+			fallbackEvents,
+		};
+	}
+
+	it.each([
+		["2s", 2_000],
+		// Past the 5-minute default: with the cap off, no wait is too long.
+		["10 minutes", 10 * 60_000],
+	] as const)(
+		"waits for a sibling account blocked for %s instead of switching models when retry.maxDelayMs is 0",
+		async (_scenario, siblingBlockMs) => {
+			// Regression: `retry.maxDelayMs: 0` turns the delay cap off, but the
+			// sibling-wait check compared the wait with the 0 itself, so every
+			// wait lost to the fallback chain and the session switched models even
+			// when the sibling account was usable again seconds later. With the cap
+			// off, the sibling wait is taken however long it is, as it already is
+			// when no chain is configured.
+			const run = await promptWithBlockedSibling({ siblingBlockMs, maxRetries: 1 });
+
+			expect(run.requestedModels).toEqual([run.primarySelector, run.primarySelector]);
+			expect(run.fallbackEvents).toEqual([]);
+			expect(run.retryStartEvents).toHaveLength(1);
+			// The sibling block plus the 1s buffer, not the provider's 11180s window.
+			expect(run.retryStartEvents[0].delayMs).toBeGreaterThanOrEqual(siblingBlockMs - 1_000);
+			expect(run.retryStartEvents[0].delayMs).toBeLessThanOrEqual(siblingBlockMs + 1_000);
+			expect(run.retryEndEvents).toHaveLength(1);
+			expect(run.retryEndEvents[0]).toMatchObject({ success: true, attempt: 1 });
+			expect(lastAssistant(run.session).content).toContainEqual({ type: "text", text: "recovered" });
+		},
+	);
+
+	it("still walks the fallback chain when retry.maxDelayMs is 0 and the retry budget is spent", async () => {
+		// The sibling wait applies only while a retry is left. With
+		// `retry.maxRetries: 0` none is, and the chain's last-resort consult is the
+		// only recovery: skipping it for the sibling wait ended the turn with
+		// "Retry budget exhausted" instead of answering on the fallback model.
+		const run = await promptWithBlockedSibling({ siblingBlockMs: 2_000, maxRetries: 0 });
+
+		expect(run.requestedModels).toEqual([run.primarySelector, run.fallbackSelector]);
+		expect(run.fallbackEvents).toHaveLength(1);
+		expect(run.retryEndEvents).toHaveLength(1);
+		expect(run.retryEndEvents[0]).toMatchObject({ success: true });
+		expect(lastAssistant(run.session).content).toContainEqual({ type: "text", text: "recovered" });
 	});
 
 	it("still retries normally when the delay is under retry.maxDelayMs", async () => {
@@ -3144,6 +3699,7 @@ describe("AgentSession retry delay cap", () => {
 				provider: "openrouter",
 			});
 			authStorage.keys.setRuntime("openrouter", "openrouter-test-key");
+			publishMockRow(model, "openrouter-test-key");
 			const toolCall: ToolCall = {
 				type: "toolCall",
 				id: "grok-write-1",
@@ -3264,6 +3820,7 @@ describe("AgentSession retry delay cap", () => {
 			provider: "cursor",
 		});
 		authStorage.keys.setRuntime("cursor", "cursor-test-key");
+		publishMockRow(model, "cursor-test-key");
 		const toolCall = {
 			type: "toolCall" as const,
 			id: "cursor-shell-1",
@@ -3384,6 +3941,7 @@ describe("AgentSession retry delay cap", () => {
 			provider: "cursor",
 		});
 		authStorage.keys.setRuntime("cursor", "cursor-test-key");
+		publishMockRow(model, "cursor-test-key");
 		const toolCall: ToolCall = {
 			type: "toolCall",
 			id: "cursor-mcp-1",
@@ -3506,6 +4064,7 @@ describe("AgentSession retry delay cap", () => {
 			provider: "cursor",
 		});
 		authStorage.keys.setRuntime("cursor", "cursor-test-key");
+		publishMockRow(model, "cursor-test-key");
 		const toolCall: ToolCall = {
 			type: "toolCall",
 			id: "cursor-mcp-idle-1",
@@ -4468,5 +5027,175 @@ describe("AgentSession retry delay cap", () => {
 		const last = lastAssistant(session);
 		expect(last.stopReason).toBe("stop");
 		expect(last.content).toContainEqual({ type: "text", text: "recovered after default 502 retry budget" });
+	});
+
+	it("rotates immediately on the first Anthropic 429 rate_limit_error when a usable sibling credential exists, without sleeping or rotating on 529 or model-blocked siblings", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected bundled Anthropic test model to exist");
+		authStorage.keys.removeRuntime("anthropic");
+		await authStorage.credentials.set("anthropic", [
+			{ type: "api_key", key: "sk-ant-api03-turn-a" },
+			{ type: "api_key", key: "sk-ant-api03-turn-b" },
+		]);
+		const mock = createMockModel();
+		const seenApiKeys: string[] = [];
+		const sessionManager = SessionManager.inMemory();
+		const agent = new Agent({
+			getApiKey: requestModel =>
+				modelRegistry.getApiKeyForProvider(requestModel.provider, sessionManager.getSessionId()),
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: (requestedModel, context, options) => {
+				seenApiKeys.push(typeof options?.apiKey === "string" ? options.apiKey : "");
+				if (seenApiKeys.length === 1) {
+					mock.push({
+						throw: '429 {"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}',
+					});
+				} else {
+					mock.push({ content: ["switched to sibling on first 429"] });
+				}
+				return mock.stream(requestedModel, context, options);
+			},
+		});
+
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5_000,
+			"retry.maxDelayMs": 60_000,
+			"retry.maxRetries": 3,
+			"retry.modelFallback": false,
+		});
+		settings.setModelRole("default", `${model.provider}/${model.id}`);
+
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings,
+			modelRegistry,
+		});
+
+		const waitSpy = mockSchedulerWaitWithClock();
+		const retryStartEvents: AutoRetryStartEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") retryStartEvents.push(event);
+		});
+
+		await session.prompt("Test turn recovery 429 sibling switch");
+		await session.waitForIdle();
+
+		expect([...seenApiKeys].sort()).toEqual(["sk-ant-api03-turn-a", "sk-ant-api03-turn-b"]);
+		expect(retryStartEvents).toHaveLength(1);
+		expect(retryStartEvents[0]?.delayMs).toBe(0);
+		for (const call of waitSpy.mock.calls) {
+			expect(call[0]).toBeLessThan(1_000);
+		}
+		const last = lastAssistant(session);
+		expect(last.stopReason).toBe("stop");
+		expect(last.content).toContainEqual({ type: "text", text: "switched to sibling on first 429" });
+		await session.dispose();
+
+		// 529 with usable sibling -> does not rotate credential, keeps backoff
+		await authStorage.credentials.set("anthropic", [
+			{ type: "api_key", key: "sk-ant-api03-529-a" },
+			{ type: "api_key", key: "sk-ant-api03-529-b" },
+		]);
+		const seen529Keys: string[] = [];
+		const sm529 = SessionManager.inMemory();
+		const agent529 = new Agent({
+			getApiKey: requestModel => modelRegistry.getApiKeyForProvider(requestModel.provider, sm529.getSessionId()),
+			initialState: {
+				model,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: (requestedModel, context, options) => {
+				seen529Keys.push(typeof options?.apiKey === "string" ? options.apiKey : "");
+				if (seen529Keys.length === 1) {
+					mock.push({
+						throw: '529 {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}',
+					});
+				} else {
+					mock.push({ content: ["recovered on same key after 529"] });
+				}
+				return mock.stream(requestedModel, context, options);
+			},
+		});
+		session = new AgentSession({
+			agent: agent529,
+			sessionManager: sm529,
+			settings,
+			modelRegistry,
+		});
+		const retry529Events: AutoRetryStartEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") retry529Events.push(event);
+		});
+		await session.prompt("Test turn recovery 529 keeps key");
+		await session.waitForIdle();
+		expect(seen529Keys).toHaveLength(2);
+		expect(seen529Keys[0]).toBe(seen529Keys[1]);
+		expect(retry529Events).toHaveLength(1);
+		expect(retry529Events[0]?.delayMs).toBeGreaterThanOrEqual(2_000);
+		await session.dispose();
+
+		// 429 when the sibling is blocked for this model -> does not rotate, keeps backoff
+		const fableModel = getBundledModel("anthropic", "claude-fable-5") ?? model;
+		await authStorage.credentials.set("anthropic", [
+			{ type: "api_key", key: "sk-ant-api03-blk-a" },
+			{ type: "api_key", key: "sk-ant-api03-blk-b" },
+		]);
+		const storedAnthropic = authStorage.credentials.list("anthropic");
+		const siblingCredId = storedAnthropic[1]?.id;
+		await authStorage.limits.markReached("anthropic", "other-session", {
+			credentialId: siblingCredId,
+			modelId: fableModel.id,
+			retryAfterMs: 60_000,
+		});
+		const seenBlockedKeys: string[] = [];
+		const smBlocked = SessionManager.inMemory();
+		const agentBlocked = new Agent({
+			getApiKey: requestModel =>
+				modelRegistry.getApiKeyForProvider(requestModel.provider, smBlocked.getSessionId(), {
+					modelId: requestModel.id,
+				}),
+			initialState: {
+				model: fableModel,
+				systemPrompt: ["Test"],
+				tools: [],
+				messages: [],
+			},
+			streamFn: (requestedModel, context, options) => {
+				seenBlockedKeys.push(typeof options?.apiKey === "string" ? options.apiKey : "");
+				if (seenBlockedKeys.length === 1) {
+					mock.push({
+						throw: '429 {"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}',
+					});
+				} else {
+					mock.push({ content: ["recovered on same key when sibling blocked"] });
+				}
+				return mock.stream(requestedModel, context, options);
+			},
+		});
+		settings.setModelRole("default", `${fableModel.provider}/${fableModel.id}`);
+		session = new AgentSession({
+			agent: agentBlocked,
+			sessionManager: smBlocked,
+			settings,
+			modelRegistry,
+		});
+		const retryBlockedEvents: AutoRetryStartEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_start") retryBlockedEvents.push(event);
+		});
+		await session.prompt("Test turn recovery 429 blocked sibling");
+		await session.waitForIdle();
+		expect(seenBlockedKeys).toEqual(["sk-ant-api03-blk-a", "sk-ant-api03-blk-a"]);
+		expect(retryBlockedEvents).toHaveLength(1);
+		expect(retryBlockedEvents[0]?.delayMs).toBeGreaterThanOrEqual(2_000);
 	});
 });

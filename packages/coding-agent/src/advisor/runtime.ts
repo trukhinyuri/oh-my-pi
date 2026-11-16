@@ -88,9 +88,13 @@ export interface AdvisorRuntimeHost {
 	/** Surface a non-recovering advisor failure to the host UI without adding model-visible context. */
 	notifyFailure?(error: unknown): void;
 	/** Signal that the advisor paused on a quota/rate-limit after host-level
-	 *  recovery (credential switch, fallback chain) declined. Cleared only by
-	 *  an explicit reset (`/new`, config rebuild, session restart). */
+	 *  recovery (credential switch, fallback chain) declined. Cleared by an
+	 *  explicit reset (`/new`, config rebuild, session restart) or, when
+	 *  {@link quotaResumeAtMs} gave one, by the provider's reported reset. */
 	notifyQuotaExhausted?(): void;
+	/** Provider-reported time the paused advisor's models serve again, read when
+	 *  the quota pause latches; undefined when no reset is known. */
+	quotaResumeAtMs?(): number | undefined;
 	/** Stable identity for the live advisor model. Used to restore full transcript rendering after a model switch. */
 	getModelIdentity?(): string;
 	/** Called once the runtime finishes draining its review backlog (or
@@ -258,11 +262,16 @@ export interface AdvisorHeldUpdates {
 	readonly deltas: readonly PendingDelta[];
 }
 
+/** Completion of one dispatched boundary, not a lifetime "has reviewed" latch. */
+export interface AdvisorReview {
+	completed: boolean;
+}
+
 interface CatchupWaiter {
 	threshold: number;
 	/** Stay parked while a failed turn is retried or recovered via the host's fallback chain. */
 	waitThroughRecovery: boolean;
-	finish: (caughtUp: boolean) => void;
+	finish: (caughtUp: boolean, reason?: string) => void;
 	timer?: NodeJS.Timeout;
 }
 
@@ -313,6 +322,7 @@ export class AdvisorRuntime {
 	#superseded = false;
 	#iterationAbort: AbortController | undefined;
 	#backlog = 0;
+	#reviews: AdvisorReview[] = [];
 	#consecutiveFailures = 0;
 	#failureNotified = false;
 	/** Consecutive quarantined turns since the last success/reset (issue #6661). */
@@ -359,12 +369,15 @@ export class AdvisorRuntime {
 	#epoch = 0;
 	disposed = false;
 	/** Quota/usage-limit pause state. When `true`, the advisor stops processing
-	 *  turns and drops new deltas until a {@link reset} clears it (compaction,
-	 *  image drop, shake, session switch, rebuild, or restart). There is no
-	 *  timer-based auto-resume: provider quota windows (5h/7d) are far longer
-	 *  than any reasonable timer, and premature retries waste calls and
-	 *  re-trigger the same error. */
+	 *  turns and holds new deltas (the cursor does not advance) until a
+	 *  {@link reset} clears it (compaction, image drop, shake, session switch,
+	 *  rebuild, or restart) or the first primary boundary after
+	 *  {@link #quotaResumeAtMs}. There is no guessed timer: without a
+	 *  provider-reported reset the pause holds, since premature retries waste
+	 *  calls and re-trigger the same error. */
 	#quotaExhausted = false;
+	/** Provider-reported reset that ends the quota pause; undefined keeps it until {@link reset}. */
+	#quotaResumeAtMs: number | undefined;
 
 	constructor(
 		private readonly agent: AdvisorAgent,
@@ -402,6 +415,13 @@ export class AdvisorRuntime {
 	get halted(): boolean {
 		return this.#halted;
 	}
+	/** Why a scheduled review cannot dispatch, including a synchronous render failure. */
+	get reviewUnavailableReason(): string | undefined {
+		if (this.#quotaExhausted) return "quota exhausted";
+		if (this.#halted) return "reviewer halted";
+		if (this.#failing) return "reviewer failed";
+		return undefined;
+	}
 	/**
 	 * True once the runtime has completed at least one review and has no queued
 	 * or in-flight review work left, or has hard-stopped (halted/quota-paused/
@@ -431,8 +451,13 @@ export class AdvisorRuntime {
 	 * @param opts.dispatch - `false` when review cadence skips this boundary: the
 	 *   delta is still captured now, as the primary saw it, and held until the
 	 *   next dispatching boundary sends every held delta as one review.
+	 * @returns A completion receipt only when this boundary actually dispatched a review.
 	 */
-	onTurnEnd(messages?: AgentMessage[], opts?: { willContinue?: boolean; dispatch?: boolean }): void {
+	onTurnEnd(
+		messages?: AgentMessage[],
+		opts?: { willContinue?: boolean; dispatch?: boolean },
+	): AdvisorReview | undefined {
+		this.#resumeAfterQuotaReset();
 		if (this.disposed || this.#quotaExhausted || this.#halted) return;
 		const all = messages ?? this.host.snapshotMessages();
 		this.#latestMessages = all;
@@ -471,7 +496,7 @@ export class AdvisorRuntime {
 			this.#held.push({ ...rendered, rawMessages: rendered.rawMessages.map(message => ({ ...message })), turns: 1 });
 			return;
 		}
-		this.#dispatch(rendered ? { ...rendered, turns: 1 } : undefined);
+		return this.#dispatch(rendered ? { ...rendered, turns: 1 } : undefined);
 	}
 
 	/**
@@ -480,6 +505,7 @@ export class AdvisorRuntime {
 	 * cadence skipped is still reviewed before disposal.
 	 */
 	flushHeld(): void {
+		this.#resumeAfterQuotaReset();
 		if (this.disposed || this.#quotaExhausted || this.#halted) return;
 		this.#dispatch(undefined);
 	}
@@ -546,10 +572,12 @@ export class AdvisorRuntime {
 	}
 
 	/** Queue held deltas plus `latest` as ONE review: one backlog unit, however many updates it carries. */
-	#dispatch(latest: PendingDelta | undefined): void {
+	#dispatch(latest: PendingDelta | undefined): AdvisorReview | undefined {
 		const parts = latest ? [...this.#held, latest] : this.#held;
 		this.#held = [];
 		if (parts.length === 0) return;
+		const review: AdvisorReview = { completed: false };
+		this.#reviews.push(review);
 		const last = parts[parts.length - 1]!;
 		this.#pending.push(
 			parts.length === 1
@@ -566,6 +594,12 @@ export class AdvisorRuntime {
 		this.#backlog++;
 		this.#notifyWaiters();
 		void this.#drain();
+		return review;
+	}
+
+	#settleReviews(count: number, completed: boolean): void {
+		for (const review of this.#reviews.splice(0, count)) review.completed = completed;
+		this.#backlog = Math.max(0, this.#backlog - count);
 	}
 
 	/**
@@ -582,14 +616,37 @@ export class AdvisorRuntime {
 	 * retries or the host switches to a fallback model, and is released only by
 	 * catch-up, the deadline, the signal, or a terminal stop (halt, quota pause,
 	 * reset, session transition, dispose).
+	 *
+	 * `onUnchecked` observes the release reason when the review is incomplete,
+	 * even if the backlog threshold itself was met. It does not alter the gate.
 	 */
 	waitForCatchup(
 		maxMs: number | undefined,
 		threshold: number,
 		signal?: AbortSignal,
-		options?: { waitThroughRecovery?: boolean },
+		options?: { waitThroughRecovery?: boolean; onUnchecked?: (reason: string) => void; review?: AdvisorReview },
 	): Promise<boolean> {
 		const waitThroughRecovery = options?.waitThroughRecovery === true;
+		// Preserve the backlog gate's boolean semantics. A threshold may release
+		// successfully with work still pending, and dropped work can empty the
+		// backlog without completing a review. Report that distinction at release,
+		// before a retry/reset can change the state seen by the caller.
+		const report = (caughtUp: boolean, reason?: string): boolean => {
+			if (options?.onUnchecked) {
+				if (!reason) {
+					if (this.disposed) reason = "disposed";
+					else if (signal?.aborted) reason = "aborted";
+					else if (this.#quotaExhausted) reason = "quota exhausted";
+					else if (this.#failing || this.#halted) reason = "reviewer failed";
+					else if (this.#sessionTransitionPaused) reason = "session changed";
+					else if (this.#backlog > 0) reason = "review pending";
+					else if (options.review && !options.review.completed) reason = "review not completed";
+					else if (!caughtUp) reason = "review interrupted";
+				}
+				if (reason) options.onUnchecked(reason);
+			}
+			return caughtUp;
+		};
 		if (
 			this.disposed ||
 			signal?.aborted ||
@@ -604,9 +661,9 @@ export class AdvisorRuntime {
 			// primary would otherwise park for the full catch-up budget.
 			(this.#failing && !waitThroughRecovery)
 		)
-			return Promise.resolve(this.#backlog < threshold);
+			return Promise.resolve(report(this.#backlog < threshold));
 		const { promise, resolve } = Promise.withResolvers<boolean>();
-		const finish = (caughtUp: boolean): void => {
+		const finish = (caughtUp: boolean, reason?: string): void => {
 			const idx = this.#waiters.indexOf(waiter);
 			if (idx >= 0) this.#waiters.splice(idx, 1);
 			if (waiter.timer !== undefined) {
@@ -614,11 +671,11 @@ export class AdvisorRuntime {
 				waiter.timer = undefined;
 			}
 			signal?.removeEventListener("abort", abort);
-			resolve(caughtUp);
+			resolve(report(caughtUp, reason));
 		};
-		const abort = (): void => finish(false);
+		const abort = (): void => finish(false, "aborted");
 		const waiter: CatchupWaiter = { threshold, waitThroughRecovery, finish };
-		if (maxMs !== undefined) waiter.timer = setTimeout(abort, maxMs);
+		if (maxMs !== undefined) waiter.timer = setTimeout(() => finish(false, "timeout"), maxMs);
 		this.#waiters.push(waiter);
 		signal?.addEventListener("abort", abort, { once: true });
 		if (signal?.aborted) {
@@ -634,10 +691,11 @@ export class AdvisorRuntime {
 		this.#pending = [];
 		this.#held = [];
 		this.#backlog = 0;
+		this.#reviews = [];
 		this.#consecutiveFailures = 0;
 		this.#failureNotified = false;
 		this.#advisorRegexSecretValues.clear();
-		this.#wakeAllWaiters();
+		this.#wakeAllWaiters("disposed");
 		try {
 			this.agent.abort("advisor disposed");
 		} catch {}
@@ -679,9 +737,10 @@ export class AdvisorRuntime {
 		this.#clearAdvisorContextAtCurrentCursor();
 		if (clearBacklog) {
 			this.#backlog = 0;
+			this.#reviews = [];
 		}
 		if (wakeWaiters) {
-			this.#wakeAllWaiters();
+			this.#wakeAllWaiters("reset");
 		}
 	}
 
@@ -698,8 +757,9 @@ export class AdvisorRuntime {
 		this.#halted = true;
 		this.#pending = [];
 		this.#held = [];
-		this.#wakeAllWaiters();
+		this.#wakeAllWaiters("reviewer failed");
 		logger.warn("advisor halted after repeated failures; use /advisor or reload config to re-enable", {
+			model: this.host.getModelIdentity?.(),
 			droppedBacklogs: this.#droppedBacklogs,
 			err: String(error),
 		});
@@ -709,7 +769,7 @@ export class AdvisorRuntime {
 	pauseForSessionTransition(): Promise<void> {
 		if (!this.#sessionTransitionPaused) {
 			this.#sessionTransitionPaused = true;
-			this.#wakeAllWaiters();
+			this.#wakeAllWaiters("session changed");
 			this.#iterationAbort?.abort("advisor session transition");
 			try {
 				this.agent.abort("advisor session transition");
@@ -721,6 +781,19 @@ export class AdvisorRuntime {
 				() => {},
 			) ?? Promise.resolve()
 		);
+	}
+
+	/**
+	 * End a quota pause once the provider-reported reset has passed. The batch
+	 * requeued at the pause and every delta held since (the cursor stayed put)
+	 * are reviewed on the boundary that called this.
+	 */
+	#resumeAfterQuotaReset(): void {
+		if (!this.#quotaExhausted || this.#quotaResumeAtMs === undefined || this.disposed) return;
+		if (Date.now() < this.#quotaResumeAtMs) return;
+		logger.debug("advisor quota reset passed; resuming reviews", { model: this.host.getModelIdentity?.() });
+		this.#quotaExhausted = false;
+		this.#quotaResumeAtMs = undefined;
 	}
 
 	/** Continue queued work after a session transition rolls back or preserves the conversation. */
@@ -746,6 +819,7 @@ export class AdvisorRuntime {
 		this.#epoch++;
 		this.#sessionTransitionPaused = false;
 		this.#quotaExhausted = false;
+		this.#quotaResumeAtMs = undefined;
 		this.#halted = false;
 		// A re-primed advisor has not reviewed the (new) conversation yet — drop
 		// the latch so the eye stays open until the first post-reset review, and
@@ -774,12 +848,13 @@ export class AdvisorRuntime {
 		this.#pending = [];
 		this.#held = [];
 		this.#backlog = 0;
+		this.#reviews = [];
 		this.#consecutiveFailures = 0;
 		this.#failing = false;
 		this.#droppedBacklogs = 0;
 		this.#failureNotified = false;
 		this.#clearSeenContext();
-		this.#wakeAllWaiters();
+		this.#wakeAllWaiters("reset");
 	}
 
 	/**
@@ -1105,9 +1180,9 @@ export class AdvisorRuntime {
 		}
 	}
 
-	#wakeAllWaiters(): void {
+	#wakeAllWaiters(reason: string): void {
 		for (const w of Array.from(this.#waiters)) {
-			w.finish(false);
+			w.finish(false, reason);
 		}
 	}
 
@@ -1119,7 +1194,7 @@ export class AdvisorRuntime {
 	 */
 	#releaseFailureWaiters(): void {
 		for (const w of Array.from(this.#waiters)) {
-			if (!w.waitThroughRecovery) w.finish(false);
+			if (!w.waitThroughRecovery) w.finish(false, "reviewer failed");
 		}
 	}
 
@@ -1417,7 +1492,7 @@ export class AdvisorRuntime {
 				// A non-empty preview is always a usable fallback, so only an empty one
 				// forces the render to learn whether anything is deliverable.
 				if (this.disposed || (!batchText && renderBatch() === null)) {
-					this.#backlog = Math.max(0, this.#backlog - finalTurns);
+					this.#settleReviews(finalTurns, false);
 					this.#notifyWaiters();
 					continue;
 				}
@@ -1506,8 +1581,10 @@ export class AdvisorRuntime {
 					const rawErrorId = AIError.classify(err);
 					const terminalFailureId =
 						terminalFailure === undefined ? undefined : AIError.classifyMessage(terminalFailure);
-					const classifierRefusal =
-						(terminalFailure !== undefined && isClassifierRefusal(terminalFailure)) ||
+					const classifierRefusal = terminalFailure !== undefined && isClassifierRefusal(terminalFailure);
+					const contentBlocked =
+						(!AIError.is(terminalFailureId, AIError.Flag.AccountPolicy) &&
+							AIError.is(terminalFailureId, AIError.Flag.ContentBlocked)) ||
 						(!AIError.is(rawErrorId, AIError.Flag.AccountPolicy) &&
 							AIError.is(rawErrorId, AIError.Flag.ContentBlocked));
 					const contextOverflow =
@@ -1518,11 +1595,12 @@ export class AdvisorRuntime {
 					// retry — classify it before rollback so the batch is dropped after
 					// one attempt instead of burning the 3-attempt budget (#5468).
 					const terminalFailureRetriable =
-						terminalFailureId === undefined ||
-						AIError.retriable(terminalFailureId) ||
-						AIError.is(terminalFailureId, AIError.Flag.ContextOverflow);
+						!contentBlocked &&
+						(terminalFailureId === undefined ||
+							AIError.retriable(terminalFailureId) ||
+							AIError.is(terminalFailureId, AIError.Flag.ContextOverflow));
 					this.#rollbackFailedTurn(messageSnapshot);
-					logger.debug("advisor turn failed", { err: String(err) });
+					logger.debug("advisor turn failed", { model: this.host.getModelIdentity?.(), err: String(err) });
 					if (classifierRefusal) {
 						// Stripping only recovers when it changes what was sent: a batch
 						// without primary reasoning would be resent byte-for-byte and
@@ -1596,7 +1674,7 @@ export class AdvisorRuntime {
 						this.#notifyFailureOnce(err);
 						this.#notifyTurnAbandoned();
 						this.#clearSeenContext();
-						this.#backlog = Math.max(0, this.#backlog - finalTurns);
+						this.#settleReviews(finalTurns, false);
 						this.#notifyWaiters();
 						continue;
 					}
@@ -1651,13 +1729,24 @@ export class AdvisorRuntime {
 						});
 						continue;
 					}
-					if (AIError.isUsageLimit(err)) {
+					if (!contentBlocked && AIError.isUsageLimit(err)) {
 						// Host recovery (credential switch / fallback chain) declined:
 						// pause on the quota latch instead of burning retries — provider
 						// quota windows (5h/7d) outlast any retry budget. The batch is
 						// requeued and the backlog stays visible so reset() replays it.
-						logger.warn("advisor quota exhausted", { err: String(err) });
 						this.#quotaExhausted = true;
+						try {
+							this.#quotaResumeAtMs = this.host.quotaResumeAtMs?.();
+						} catch (resumeErr) {
+							this.#quotaResumeAtMs = undefined;
+							logger.debug("advisor quota resume lookup failed", { err: String(resumeErr) });
+						}
+						logger.warn("advisor quota exhausted", {
+							model: this.host.getModelIdentity?.(),
+							err: String(err),
+							resumeAt:
+								this.#quotaResumeAtMs === undefined ? undefined : new Date(this.#quotaResumeAtMs).toISOString(),
+						});
 						this.#consecutiveFailures = 0;
 						this.#failureNotified = false;
 						// Render before clearing: the requeued text must be obfuscated
@@ -1672,7 +1761,7 @@ export class AdvisorRuntime {
 							wip,
 							overflowRecovery: recoveringOverflow || undefined,
 						});
-						this.#wakeAllWaiters();
+						this.#wakeAllWaiters("quota exhausted");
 						try {
 							this.host.notifyQuotaExhausted?.();
 						} catch (notifyErr) {
@@ -1681,7 +1770,9 @@ export class AdvisorRuntime {
 						break;
 					}
 					if (!terminalFailureRetriable) {
-						logger.warn("advisor terminal failure is non-retriable; dropping bounded batch");
+						logger.warn("advisor terminal failure is non-retriable; dropping bounded batch", {
+							model: this.host.getModelIdentity?.(),
+						});
 						this.#notifyFailureOnce(err);
 						this.#notifyTurnAbandoned();
 						this.#consecutiveFailures = 0;
@@ -1697,7 +1788,9 @@ export class AdvisorRuntime {
 							// The bounded update cannot fit even with no advisor history. Drop
 							// only this batch after its one fresh-context retry; pending and later
 							// deltas remain eligible so one oversized update cannot disable the advisor.
-							logger.warn("advisor update overflowed a fresh context; dropping bounded batch");
+							logger.warn("advisor update overflowed a fresh context; dropping bounded batch", {
+								model: this.host.getModelIdentity?.(),
+							});
 							this.#notifyFailureOnce(err);
 							this.#notifyTurnAbandoned();
 							success = true;
@@ -1721,7 +1814,9 @@ export class AdvisorRuntime {
 					} else {
 						this.#consecutiveFailures++;
 						if (this.#consecutiveFailures >= 3) {
-							logger.warn("advisor failed consecutively 3 times; dropping backlog to prevent stall");
+							logger.warn("advisor failed consecutively 3 times; dropping backlog to prevent stall", {
+								model: this.host.getModelIdentity?.(),
+							});
 							this.#notifyFailureOnce(err);
 							this.#notifyTurnAbandoned();
 							this.#consecutiveFailures = 0;
@@ -1757,7 +1852,7 @@ export class AdvisorRuntime {
 				}
 
 				if (success && this.#epoch === epoch) {
-					this.#backlog = Math.max(0, this.#backlog - finalTurns);
+					this.#settleReviews(finalTurns, !this.#failing);
 					this.#notifyWaiters();
 				}
 			}
@@ -1781,16 +1876,14 @@ export class AdvisorRuntime {
 	}
 }
 
-/** Mirrors turn recovery's refusal classification without treating account eligibility as a model refusal. */
+/** Mirrors turn recovery's refusal classification without treating account eligibility or content-filter blocks as a model-fallback refusal. */
 export function isClassifierRefusal(message: AssistantMessage): boolean {
 	if (message.stopReason !== "error") return false;
 	const id = AIError.classifyMessage(message);
 	if (AIError.is(id, AIError.Flag.AccountPolicy)) return false;
 	const stopType = message.stopDetails?.type;
-	if (stopType === "refusal" || stopType === "sensitive") return true;
-	return AIError.is(id, AIError.Flag.ContentBlocked);
+	return stopType === "refusal" || stopType === "sensitive";
 }
-
 /**
  * The only malformed advisor turn shape: the prompt resolved but produced no
  * assistant response at all. Everything an assistant message carries — advice,

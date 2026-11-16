@@ -17,19 +17,33 @@ The package does not bundle or download a local GGUF LLM. LLM paths are host-bac
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi";
 
 const memory = new Mnemopi({ dbPath: "./mnemopi.db", bank: "project" });
-const id = memory.remember("The deployment target is stable-cluster.", {
+const id = await memory.remember("The deployment target is stable-cluster.", {
 	source: "notes",
 	importance: 0.8,
 	veracity: "true",
 });
 
-const results = memory.recall("deployment target", 5);
+const results = await memory.recall("deployment target", 5);
 console.log(id, results[0]?.content);
 
 memory.close();
 ```
 
 Lexical recall matches whole tokens, declared synonyms, underscore-separated identifier parts, and other forms of a word of at least four characters: the word plus `s`, `es`, `d`, `ed`, `ing`, `er`, `ers`, `ment` or `ments`, a final `e` replaced by `ing`/`ion`/`ions`, or a final `y` replaced by `ies`/`ied`. `backup` matches `backups`, `facts` matches `fact` and `caching` matches `cache`, but `1Password` does not match `pass` or `word`, and `redis` does not match `redistribution`.
+
+Await the `Mnemopi` facade's writes (`remember`, `update`, `forget`, `invalidate`, scratchpad writes/clear and their aliases), recall, and consolidation (`sleep`, `sleepAllSessions`, `consolidate`) before using their results. Per-database FIFO serialization prevents an interleaved retain from TTL-trimming rows during consolidation preparation. Cooperating processes acquire an abortable OS-backed advisory lease; this is exclusion, not a global chronological invocation order. Raw `BeamMemory`/SQLite users do not participate in that lease. Current text is checked before reusing prepared lexical features, and graph writes remain transactional.
+
+Content deduplication reuses an existing row when metadata is omitted or its serialized metadata matches. Different supplied metadata is a distinct retained record, so repeated transcript text cannot discard a newer cursor or overwrite another session's provenance. In Beam-backed graphs, gist/fact enrichment does not keep a deleted source identity alive; standalone gist-only graphs still work without Beam tables.
+
+`close()` rejects this owner's queued/preparing operations without cancelling a sibling's work. It defers physical connection close until its already-started operations settle. A successful write acknowledgement means the awaited write committed; closing a queued write does not acknowledge it. Normal lifecycle code drains owned extraction work before close. Bounded teardown calls `cancelPendingOperations()` before releasing its embedding lease, then closes handles after its own work settles; it never waits for another owner's queue.
+
+Recall cancellation travels through scoped/remote aliases to scoring and query embeddings. A cancelled continuation does not start inference after shared model initialization or publish a query cache entry. Shared initialization and already-started provider work are not forcibly stopped on behalf of one owner; sibling owners remain independent.
+
+The same owner signal is attached to Beam's background retention, batch, update, consolidation and startup-reconciliation embeddings. Cancellation is checked after shared initialization and before inference/cache publication or vector persistence; late fact extraction cannot publish into an owner's borrowed connection. Existing committed memory/enrichment remains intact. `flushExtractions()` after cancellation drains those tasks, but does not promise that cancelled vectors were persisted; a fresh owner's normal reconciliation rebuilds missing vectors. Standalone `BeamMemory` accepts an optional `ownerSignal`; omitting it preserves its existing standalone lifetime.
+
+No SQLite transaction is held across lexical preparation awaits. Use the synchronous lower-level `BeamMemory` primitives inside caller-owned SQLite transactions; do not put async facade calls in a synchronous transaction callback.
+
+Preparation temporarily retains the corpus texts and token sets until the operation's synchronous commit finishes. Large individual SQLite queries, explicit caller-owned transactions and very large consolidation batches can still block the event loop; yielding is not a hard per-operation latency guarantee.
 
 ## Configuration
 

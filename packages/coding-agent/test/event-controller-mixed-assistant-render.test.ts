@@ -280,7 +280,7 @@ describe("EventController mixed assistant text/tool rendering", () => {
 			messages: [streaming],
 			models: {},
 			injectedTtsrRules: [],
-			mode: "none",
+			modes: { base: { id: "none" }, overlays: {} },
 		});
 		expect(Bun.stripANSI(rebuilt.chatContainer.render(120).join("\n"))).toContain("GitHub Repo can1357/oh-my-pi");
 

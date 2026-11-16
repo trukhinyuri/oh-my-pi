@@ -138,6 +138,33 @@ describe("eval tool description", () => {
 		}
 	});
 
+	it("advertises eval.defaultTimeout as the deadline for a cell without timeout", () => {
+		expect(getEvalToolDescription({})).toContain("Cell deadline: 30 s when `timeout` is omitted;");
+		expect(getEvalToolDescription({ defaultTimeout: 120 })).toContain(
+			"Cell deadline: 120 s when `timeout` is omitted;",
+		);
+		expect(getEvalToolDescription({ defaultTimeout: 0 })).toContain("Cell deadline: none when `timeout` is omitted;");
+		// The configured default obeys the global ceiling like a supplied timeout.
+		expect(getEvalToolDescription({ defaultTimeout: 600, maxTimeout: 90 })).toContain(
+			"Cell deadline: 90 s when `timeout` is omitted;",
+		);
+
+		const timeoutDescription = (tool: EvalTool): string | undefined => {
+			const wire = toolWireSchema(tool as unknown as AiTool) as {
+				properties?: { timeout?: { description?: string } };
+			};
+			return wire.properties?.timeout?.description;
+		};
+		const stock = new EvalTool(makeSession({}));
+		expect(stock.description).toContain("Cell deadline: 30 s when `timeout` is omitted;");
+		expect(timeoutDescription(stock)).toContain("(default 30s)");
+		const custom = new EvalTool(makeSession({ settings: { "eval.defaultTimeout": 120 } }));
+		expect(custom.description).toContain("Cell deadline: 120 s when `timeout` is omitted;");
+		expect(timeoutDescription(custom)).toContain("(default 120s)");
+		const none = new EvalTool(makeSession({ settings: { "eval.defaultTimeout": 0 } }));
+		expect(timeoutDescription(none)).toContain("(default none)");
+	});
+
 	it("renders helper syntax only for available runtimes", () => {
 		const jsOnly = getEvalDocTopics({ py: false, js: true });
 		expect(jsOnly.helpers).toContain("%bun add");

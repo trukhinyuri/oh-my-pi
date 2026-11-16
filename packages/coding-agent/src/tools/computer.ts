@@ -21,6 +21,8 @@ import {
 	computerTurnInFlight,
 	registerComputerController,
 } from "./computer/supervisor";
+import type { BlockerRecord } from "./blocker";
+
 import type { ToolSession } from "./index";
 import { renderFunctionRun, renderStatusCallChain } from "./run-code";
 import { throwIfAborted } from "./tool-errors";
@@ -108,6 +110,7 @@ interface ComputerPreludeDetails {
 	capturePermission?: string;
 	inputPermission?: string;
 	axPermission?: string;
+	blocker?: BlockerRecord;
 }
 
 /** Creates the session-scoped controller used by the computer prelude. */
@@ -274,6 +277,7 @@ async function runComputer(
 		readOnly: snapshot.readOnly,
 		screenshots: run.screenshots,
 	};
+	if (run.details?.blocker) details.blocker = run.details.blocker;
 	if (run.returnValue !== undefined) details.value = run.returnValue;
 	populateCapabilityDetails(details, run.capabilities);
 

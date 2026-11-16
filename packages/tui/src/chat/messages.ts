@@ -29,6 +29,9 @@ export const PREWALK_PLAN_MESSAGE_TYPE = "prewalk-plan";
 /** Custom message type for the transient Vibe mode directive. */
 export const VIBE_MODE_CONTEXT_MESSAGE_TYPE = "vibe-mode-context";
 
+/** Custom message type for the transient Multitask mode directive. */
+export const MULTITASK_MODE_CONTEXT_MESSAGE_TYPE = "multitask-mode-context";
+
 /** Fallback type for extension-injected messages that omit a custom type. */
 export const DEFAULT_CUSTOM_MESSAGE_TYPE = "custom-message";
 
@@ -57,6 +60,13 @@ export interface BackgroundTanDispatchDetails {
 	sessionFile: string;
 }
 
+/** A further skill loaded by the same user message as {@link SkillPromptDetails.name}. */
+export interface AdditionalSkillPromptDetails {
+	name: string;
+	path: string;
+	lineCount: number;
+}
+
 export interface SkillPromptDetails {
 	name: string;
 	path: string;
@@ -66,6 +76,10 @@ export interface SkillPromptDetails {
 	 *  a plain user bubble. Absent on sessions recorded before chips existed. */
 	prompt?: string;
 	lineCount: number;
+	/** Further skills the same message invoked (`/skill:a /skill:b …`), in
+	 *  order. Their bodies follow the first skill's in the message content; the
+	 *  user's arguments ride on the first skill only. */
+	additional?: AdditionalSkillPromptDetails[];
 	/** Internal: compact label shown for a queued custom message. Optional —
 	 *  non-streaming skill prompts never set it. Stripped from persisted
 	 *  `details` by `SessionManager.appendCustomMessageEntry` via the

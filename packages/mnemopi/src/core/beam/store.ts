@@ -159,9 +159,13 @@ function invalidateCaches(beam: BeamMemoryState): void {
 	beam.caches.queryCache?.invalidate();
 }
 
-function findDuplicate(beam: BeamMemoryState, content: string): string | null {
-	using statement = beam.db.prepare("SELECT id FROM working_memory WHERE content = ? AND session_id = ? LIMIT 1");
-	const row = statement.get(content, beam.sessionId) as { id: string } | null;
+function findDuplicate(beam: BeamMemoryState, content: string, metadata: string | null): string | null {
+	// Explicit provenance is part of the retained record. Reusing another record
+	// would silently discard a transcript cursor or attribute it to another session.
+	using statement = beam.db.prepare(
+		"SELECT id FROM working_memory WHERE content = ? AND session_id = ? AND (? IS NULL OR metadata_json = ?) LIMIT 1",
+	);
+	const row = statement.get(content, beam.sessionId, metadata, metadata) as { id: string } | null;
 	return row?.id ?? null;
 }
 
@@ -313,7 +317,9 @@ function proactiveLinkIfEnabled(
  */
 async function runFactExtraction(beam: BeamMemoryState, memoryId: string, content: string): Promise<void> {
 	try {
+		beam.ownerSignal?.throwIfAborted();
 		const extracted = await extractFactCategoriesSafe(content);
+		beam.ownerSignal?.throwIfAborted();
 		withLoopPhase("mnemopi.extract", () => {
 			if (countExtractedFactCategories(extracted) === 0) return;
 			storeExtractedFactCategories(beam, extracted, 0, memoryId);
@@ -361,9 +367,11 @@ const EMBED_REBUILD_BATCH = 128;
  * longer comparable. On a mismatch we embed one probe text with the new model. Once
  * it answers we embed the whole corpus under the new model in memory. Only when every
  * batch comes back do we replace the stored vectors (the `memory_embeddings` table, the
- * `episodic_memory.binary_vector` column, and the sqlite-vec `vec_episodes` index) in one
- * transaction, so a rejected batch leaves the old vectors in place. The work runs as a
- * tracked background task on `beam.pendingExtractions`, so `flushExtractions()` drains it.
+ * `episodic_memory.binary_vector` column, and the sqlite-vec `vec_episodes` index), so a
+ * rejected batch leaves the old vectors in place. The replacement is written one batch per
+ * transaction with a yield between batches, and the stale rows go in a last transaction.
+ * The work runs as a tracked background task on `beam.pendingExtractions`, so
+ * `flushExtractions()` drains it, and it stops at the owner's signal (cancel or close).
  *
  * Runs once per store open; a fresh store (no embeddings) or an already-current
  * store is a no-op. The destructive wipe is skipped whenever it could not be
@@ -394,8 +402,12 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 		// Replace stored vectors only once the whole corpus embeds under the new model. A missing key,
 		// an unreachable endpoint, or a rejected batch keeps the stale vectors; the next open retries.
 		const migrate = async (): Promise<void> => {
+			// The owner's signal: a cancelled or closed owner must not start inference or write.
+			const signal = beam.ownerSignal;
 			try {
-				const probe = await embed(["mnemopi embedding probe"]);
+				signal?.throwIfAborted();
+				const probe = await embed(["mnemopi embedding probe"], signal);
+				signal?.throwIfAborted();
 				if (probe === null || probe.length !== 1) {
 					logger.warn("mnemopi: embedding provider did not answer; keeping stored embeddings", { to: active });
 					return;
@@ -417,7 +429,11 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 				const staged: StagedEmbedding[] = [];
 				for (let offset = 0; offset < toEmbed.length; offset += EMBED_REBUILD_BATCH) {
 					const chunk = toEmbed.slice(offset, offset + EMBED_REBUILD_BATCH);
-					const vectors = await embed(chunk.map(item => item.content));
+					const vectors = await embed(
+						chunk.map(item => item.content),
+						signal,
+					);
+					signal?.throwIfAborted();
 					if (vectors === null || vectors.length !== chunk.length) {
 						logger.warn("mnemopi: embedding rebuild incomplete; keeping stored embeddings", {
 							to: active,
@@ -436,22 +452,43 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 							});
 						}
 					});
+					// A provider that answers from memory resolves on microtasks alone; yield a
+					// macrotask per batch so input and rendering run while the corpus embeds.
+					if (!beam.db.inTransaction) await Bun.sleep(0);
 				}
 
-				transaction(beam.db, () => {
-					// Only stale-model rows go. A vector that a concurrent remember() or update() stamped
-					// under the active model survives. Each staged insert also revalidates its source text.
-					beam.db.query("DELETE FROM memory_embeddings WHERE model IS NOT ?").run(active);
-					beam.db.run("UPDATE episodic_memory SET binary_vector = NULL");
-					if (vecAvailable(beam.db)) {
-						try {
-							beam.db.run("DELETE FROM vec_episodes");
-						} catch {
-							// sqlite-vec cleanup is best-effort; rebuild correctness takes precedence.
+				// Every batch embedded: replace the stored vectors. The new vectors are written one
+				// batch per transaction with a macrotask yield between them, so a corpus-wide write
+				// (≈22 KB of JSON per 1024-dim vector) never holds the event loop for the whole bank.
+				// Recall scores only vectors stamped with the active model, so a half-written state
+				// ranks the written rows and ignores the stale ones; an interrupted write leaves stale
+				// rows behind and the next open migrates again. Each staged insert revalidates its
+				// source text, and a vector a concurrent remember() or update() stamped under the
+				// active model survives.
+				for (let offset = 0; offset < staged.length; offset += EMBED_REBUILD_BATCH) {
+					signal?.throwIfAborted();
+					const batch = staged.slice(offset, offset + EMBED_REBUILD_BATCH);
+					withLoopPhase("mnemopi.embed-persist", () =>
+						transaction(beam.db, () => insertLiveEmbeddings(beam.db, batch, active)),
+					);
+					if (!beam.db.inTransaction) await Bun.sleep(0);
+				}
+				signal?.throwIfAborted();
+				withLoopPhase("mnemopi.embed-persist", () =>
+					transaction(beam.db, () => {
+						// Only stale-model rows go: memories that were not re-embedded (superseded or
+						// edited meanwhile) and the binary/sqlite-vec projections of the old model.
+						beam.db.query("DELETE FROM memory_embeddings WHERE model IS NOT ?").run(active);
+						beam.db.run("UPDATE episodic_memory SET binary_vector = NULL");
+						if (vecAvailable(beam.db)) {
+							try {
+								beam.db.run("DELETE FROM vec_episodes");
+							} catch {
+								// sqlite-vec cleanup is best-effort; rebuild correctness takes precedence.
+							}
 						}
-					}
-					insertLiveEmbeddings(beam.db, staged, active);
-				});
+					}),
+				);
 				beam.caches.queryCache?.invalidate();
 
 				logger.info("mnemopi: embedding model changed, rebuilt", {
@@ -504,9 +541,10 @@ export function remember(beam: BeamMemoryState, content: string, options: StoreR
 	const authorType = options.authorType ?? options.author_type ?? beam.authorType;
 	const channelId = options.channelId ?? options.channel_id ?? beam.channelId;
 	const metadata = options.metadata ?? null;
+	const serializedMetadata = metadataJson(metadata);
 	const embedText = embeddingText(content, options);
 
-	const existingId = findDuplicate(beam, content);
+	const existingId = findDuplicate(beam, content, serializedMetadata);
 	if (existingId !== null) {
 		beam.db.run(
 			`
@@ -570,7 +608,7 @@ export function remember(beam: BeamMemoryState, content: string, options: StoreR
 			timestamp,
 			beam.sessionId,
 			importance,
-			metadataJson(metadata),
+			serializedMetadata,
 			validUntil,
 			scope,
 			authorId,

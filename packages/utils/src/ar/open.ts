@@ -58,7 +58,14 @@ function resolveSource(input: ArchiveSource): ResolvedArchiveSource {
  */
 export async function openArchive(input: ArchiveSource, options: OpenArchiveOptions = {}): Promise<ArchiveReader> {
 	const { source, format, archivePath } = resolveSource(input);
-	const limits = { ...DEFAULT_ARCHIVE_LIMITS, ...options.limits };
+	const envMaxMember = Number.parseInt(process.env.PI_ARCHIVE_MAX_MEMBER_BYTES ?? "", 10);
+	const envMaxInMem = Number.parseInt(process.env.PI_ARCHIVE_MAX_IN_MEMORY_BYTES ?? "", 10);
+	const limits = {
+		...DEFAULT_ARCHIVE_LIMITS,
+		...(Number.isFinite(envMaxMember) && envMaxMember > 0 ? { maxMemberSize: envMaxMember } : {}),
+		...(Number.isFinite(envMaxInMem) && envMaxInMem > 0 ? { maxInMemorySize: envMaxInMem } : {}),
+		...options.limits,
+	};
 	const readOptions: FormatReadOptions = { limits, archivePath };
 	const entries = await formatReaderFor(format)(source, readOptions);
 	return new ArchiveReader(format, entries, limits);

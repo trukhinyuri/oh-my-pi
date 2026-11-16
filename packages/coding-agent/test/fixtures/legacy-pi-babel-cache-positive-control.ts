@@ -2,13 +2,7 @@ import * as fs from "node:fs";
 import "@babel/traverse";
 
 const modules = Object.keys(require.cache)
-	.filter(modulePath => {
-		const normalizedPath = modulePath.replaceAll("\\", "/");
-		return (
-			normalizedPath.includes("/node_modules/@babel/traverse/") ||
-			normalizedPath.includes("/node_modules/@babel/types/")
-		);
-	})
+	.filter(modulePath => modulePath.replaceAll("\\", "/").includes("/node_modules/@babel/"))
 	.sort();
 const bytes = modules.reduce((total, modulePath) => total + fs.statSync(modulePath).size, 0);
 

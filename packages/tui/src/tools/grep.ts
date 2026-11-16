@@ -13,12 +13,11 @@ import type { NativeChild } from "../native/node";
 import { compactText, styledSpans } from "../native/spans";
 import { footnoteText, inlineErrorView, resultText } from "./native-view";
 import { ensureThemeSync, highlightCode, type Theme } from "../theme/theme";
-import type { OutputMeta } from "./output-meta";
-import type { TruncationResult } from "./streaming-output";
+import { formatOutputNotice, stripOutputNotice, type OutputMeta } from "./output-meta";
+import { capturedTextViewport, type TruncationResult } from "./streaming-output";
 import { fileHyperlink, renderStatusLine, renderTreeList } from "../render";
 import {
 	createCachedComponent,
-	fitHeaderedRows,
 	formatCount,
 	formatEmptyMessage,
 	formatErrorDetail,
@@ -39,6 +38,8 @@ import {
 	isGroupedHeader,
 	isMatchRow,
 } from "./grouped-file-output";
+import { wrapGroupedViewport } from "./grouped-file-output";
+import { wrapTextWithAnsi } from "../utils";
 
 /** Display metadata for grep tool results. */
 export interface GrepToolDetails {
@@ -130,6 +131,50 @@ function grepStatusIcon(uiTheme: Theme): string {
 	return uiTheme.fg("toolTitle", uiTheme.symbol("icon.search"));
 }
 
+/** Recovery comes from the envelope, never from words in the captured payload. */
+function grepOutputStatus(
+	details: GrepToolDetails | undefined,
+	args?: GrepRenderArgs,
+): {
+	labels: string[];
+	notices: string[];
+} {
+	const labels: string[] = [];
+	const notices: string[] = [];
+	const meta = details?.meta;
+	if (meta?.truncation || details?.truncation?.truncated) labels.push(meta?.pagedSource ? "line window" : "preview");
+	if (meta?.sourceCoverage && !meta.sourceCoverage.complete) {
+		labels.push(
+			meta.sourceCoverage.limits.some(limit => limit.kind === "file") ? "source page" : "source incomplete",
+		);
+	}
+	if (!meta?.sourceCoverage) {
+		if (details?.fileLimitReached !== undefined) {
+			labels.push("source page");
+			notices.push(`Source file page; use skip=${(args?.skip ?? 0) + details.fileLimitReached} for the next page`);
+		}
+		if (details?.perFileLimitReached !== undefined) {
+			labels.push("match limit");
+			notices.push(
+				`Source match limit (${details.perFileLimitReached}); narrow the path or pattern to recover omitted matches`,
+			);
+		}
+	}
+	if (meta?.limits?.columnTruncated || details?.linesTruncated) {
+		labels.push("line preview");
+		if (!meta?.limits?.columnTruncated)
+			notices.push("Source lines shortened; read the matching source lines for full text");
+	}
+	if (meta?.artifactError) labels.push("capture incomplete");
+	if (details?.truncated && labels.length === 0) {
+		labels.push("incomplete");
+		notices.push("Output incomplete; this historical result has no recovery metadata");
+	}
+	const notice = formatOutputNotice(meta).trim();
+	if (notice) notices.push(notice);
+	return { labels, notices };
+}
+
 /** Render grep calls and results in the transcript. */
 export const grepToolRenderer = {
 	inline: true,
@@ -181,11 +226,18 @@ export const grepToolRenderer = {
 		const hasDetailedData = details?.matchCount !== undefined || details?.fileCount !== undefined;
 
 		if (!hasDetailedData) {
-			const textContent = result.details?.displayContent ?? result.content?.find(c => c.type === "text")?.text;
+			const textContent =
+				result.details?.displayContent ??
+				stripOutputNotice(result.content?.find(c => c.type === "text")?.text ?? "", details?.meta);
 			if (!textContent || textContent === "No matches found") {
-				return new Text(formatEmptyMessage("No matches found", uiTheme), 0, 0);
+				return new Text(
+					[formatEmptyMessage("No matches found", uiTheme), ...grepOutputStatus(details, args).notices].join("\n"),
+					0,
+					0,
+				);
 			}
-			const lines = textContent.split("\n").filter(line => line.trim() !== "");
+			const viewport = capturedTextViewport(textContent);
+			const lines = viewport.text.split("\n").filter(line => line.trim() !== "");
 			const header = renderStatusLine(
 				{
 					iconOverride: grepStatusIcon(uiTheme),
@@ -210,16 +262,26 @@ export const grepToolRenderer = {
 						},
 						uiTheme,
 					);
-					return fitHeaderedRows(header, listLines, width);
+					const recovery = "Viewport preview; /copy opens result text";
+					const rows = wrapGroupedViewport(
+						listLines,
+						width,
+						options.expanded ? EXPANDED_TEXT_LIMIT : COLLAPSED_TEXT_LIMIT,
+						recovery,
+					);
+					if (viewport.hidden) rows.push(...wrapTextWithAnsi(recovery, width));
+					return [
+						...wrapTextWithAnsi(header, width),
+						...rows,
+						...grepOutputStatus(details, args).notices.flatMap(line => wrapTextWithAnsi(line, width)),
+					];
 				},
 			);
 		}
 
 		const matchCount = details?.matchCount ?? 0;
 		const fileCount = details?.fileCount ?? 0;
-		const truncation = details?.meta?.truncation;
-		const limits = details?.meta?.limits;
-		const truncated = Boolean(details?.truncated || truncation || limits?.columnTruncated);
+		const status = grepOutputStatus(details, args);
 
 		const missingPathsList = details?.missingPaths ?? [];
 		const missingNote =
@@ -229,7 +291,7 @@ export const grepToolRenderer = {
 		const binaryNote = details?.binaryMatches?.length
 			? uiTheme.fg("warning", `binary matches: ${formatCount("file", details.binaryMatches.length)}`)
 			: undefined;
-		const extraLines = compact([missingNote, binaryNote]);
+		const extraLines = [...compact([missingNote, binaryNote]), ...status.notices];
 
 		if (matchCount === 0) {
 			const header = renderStatusLine(
@@ -245,7 +307,11 @@ export const grepToolRenderer = {
 			return new Text([header, ...extraLines].join("\n"), 0, 0);
 		}
 
-		const textContent = result.details?.displayContent ?? result.content?.find(c => c.type === "text")?.text ?? "";
+		const viewport = capturedTextViewport(
+			result.details?.displayContent ??
+				stripOutputNotice(result.content?.find(c => c.type === "text")?.text ?? "", details?.meta),
+		);
+		const textContent = viewport.text;
 		const allLines = textContent.split("\n");
 		// Classify the whole output so nested directory headers resolve across blank-line
 		// groups. Display paths are cwd-relative (`searchPath` for results that predate
@@ -255,10 +321,11 @@ export const grepToolRenderer = {
 		const singleFileScope = hasScope && fileCount === 1 && !allLines.some(isGroupedHeader);
 		const meta = [formatCount("match", matchCount)];
 		if (!singleFileScope) meta.push(formatCount("file", fileCount));
-		if (truncated) meta.push(uiTheme.fg("warning", "truncated"));
+		// Output status (preview, source page, match limit, line preview) instead of a bare "truncated".
+		for (const label of status.labels) meta.push(uiTheme.fg("warning", label));
 		const header = renderStatusLine(
 			{
-				...(truncated ? { icon: "warning" as const } : { iconOverride: grepStatusIcon(uiTheme) }),
+				iconOverride: grepStatusIcon(uiTheme),
 				title: "Grep",
 				titleColor: "toolTitle",
 				description,
@@ -268,7 +335,7 @@ export const grepToolRenderer = {
 		);
 		const styleCodeFrame = createCodeFrameStyler(allLines, contexts, "toolOutput", uiTheme);
 		const styleLine = createGroupedRowStyler(allLines, contexts, uiTheme, {
-			linkTarget: groupedLinkTargets(contexts, textContent, details, rawDetails),
+			linkTarget: groupedLinkTargets(contexts, textContent, details, viewport.hidden ? details : rawDetails),
 			styleBody: index => styleCodeFrame(index) ?? uiTheme.fg("toolOutput", allLines[index]!),
 			linkLines: true,
 		});
@@ -287,16 +354,22 @@ export const grepToolRenderer = {
 			() => options.expanded,
 			width => {
 				const limit = options.expanded ? EXPANDED_TEXT_LIMIT : COLLAPSED_TEXT_LIMIT;
-				const { shown, summary } = fitGroupsToBudget(
-					options.expanded ? matchGroups : compactGroups,
-					Math.max(limit - extraLines.length, 0),
-					{ isUnit: isMatch, unit: "match", total: matchCount },
-				);
+				const { shown, summary } = fitGroupsToBudget(options.expanded ? matchGroups : compactGroups, limit, {
+					isUnit: isMatch,
+					unit: "match",
+				});
 				const matchLines = renderTreeList(
 					{ items: shown, trailingSummary: summary, renderItem: group => group.map(styleLine) },
 					uiTheme,
 				);
-				return fitHeaderedRows(header, [...matchLines, ...extraLines], width);
+				const recovery = "Viewport preview; /copy opens result text";
+				const body = wrapGroupedViewport(matchLines, width, limit, recovery);
+				if (summary || viewport.hidden) body.push(...wrapTextWithAnsi(recovery, width));
+				return [
+					...wrapTextWithAnsi(header, width),
+					...body,
+					...extraLines.flatMap(line => wrapTextWithAnsi(line, width)),
+				];
 			},
 		);
 	},
@@ -318,7 +391,12 @@ export const grepToolRenderer = {
 		if (result.isError || details?.error) {
 			return inlineErrorView(grepNativeHead(args), details?.error || resultText(result) || "Unknown error");
 		}
-		const textContent = details?.displayContent ?? resultText(result);
+		const viewport = capturedTextViewport(
+			details?.displayContent ?? stripOutputNotice(resultText(result), details?.meta),
+		);
+		const textContent = viewport.text;
+		const status = grepOutputStatus(details, args);
+		if (viewport.hidden) status.notices.push("Viewport preview; /copy opens result text");
 		const missing = details?.missingPaths ?? [];
 		const missingNote = missing.length > 0 ? `skipped missing: ${missing.join(", ")}` : undefined;
 		const binaryNote = details?.binaryMatches?.length
@@ -328,10 +406,10 @@ export const grepToolRenderer = {
 		const hasDetailedData = details?.matchCount !== undefined || details?.fileCount !== undefined;
 		const matchCount = details?.matchCount ?? 0;
 		if (
-			(!hasDetailedData && (!textContent || textContent === "No matches found")) ||
+			(!hasDetailedData && !viewport.hidden && (!textContent || textContent === "No matches found")) ||
 			(hasDetailedData && matchCount === 0)
 		) {
-			const foot = footnoteText(compact([missingNote, binaryNote]));
+			const foot = footnoteText(compact([missingNote, binaryNote, ...status.notices]));
 			return {
 				tool: grepNativeHead(args, compact([scope, "0 matches"])),
 				tone: "warning",
@@ -339,9 +417,6 @@ export const grepToolRenderer = {
 				body: foot ? [foot] : undefined,
 			};
 		}
-		const truncated = Boolean(
-			details?.truncated || details?.meta?.truncation || details?.meta?.limits?.columnTruncated,
-		);
 		const lines = textContent.split("\n");
 		const fileCount = details?.fileCount ?? 0;
 		const singleFileScope = Boolean(scope) && fileCount === 1 && !lines.some(isGroupedHeader);
@@ -353,11 +428,17 @@ export const grepToolRenderer = {
 		const head = grepNativeHead(args, compact([scope, counts]));
 		const hiddenFiles = options.expanded ? 0 : Math.max(0, fileCount - NATIVE_COLLAPSED_FILES);
 		const foot = footnoteText(
-			compact([hiddenFiles > 0 && formatCount("more file", hiddenFiles), missingNote, binaryNote]),
-			details?.meta,
+			compact([
+				hiddenFiles > 0 && formatCount("more file", hiddenFiles),
+				missingNote,
+				binaryNote,
+				...status.notices,
+			]),
 		);
 		return {
-			tool: truncated ? { ...head, badges: [{ text: "truncated", tone: "warning" }] } : head,
+			tool: status.labels.length
+				? { ...head, badges: status.labels.map(text => ({ text, tone: "warning" as const })) }
+				: head,
 			inline: true,
 			body: compact<NativeChild>([
 				...describeGroupedOutput(lines, {

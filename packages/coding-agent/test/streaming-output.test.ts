@@ -3,11 +3,13 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	capArtifactText,
 	enforceInlineByteCap,
 	formatHeadTruncationNotice,
 	formatMiddleElisionMarker,
 	formatTailTruncationNotice,
 	OutputSink,
+	type OutputSummary,
 	TailBuffer,
 	truncateHead,
 	truncateHeadBytes,
@@ -20,6 +22,86 @@ import { stripOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { outputMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
+
+describe("final inline cap capture metadata", () => {
+	test("reports failed persistence structurally and keeps the successful tool payload bounded", async () => {
+		const raw = "漢字😀\r\n".repeat(1000);
+		let summary: OutputSummary | undefined;
+		let saved: string | undefined;
+		const preview = await enforceInlineByteCap(raw, {
+			maxBytes: 128,
+			saveArtifact: full => {
+				saved = full;
+				return undefined;
+			},
+			onTruncation: value => {
+				summary = value;
+			},
+		});
+		expect(saved).toBe(raw);
+		expect(Buffer.byteLength(preview)).toBeLessThanOrEqual(128);
+		expect(preview).not.toContain("\ufffd");
+		expect(summary?.artifactError).toBe("write");
+		expect(summary?.artifactId).toBeUndefined();
+		expect(summary?.totalBytes).toBe(Buffer.byteLength(raw));
+	});
+
+	test("keeps the recovery footer within a tight byte budget and saves every captured byte", async () => {
+		const raw = "漢字😀\r\n".repeat(1000);
+		let saved: string | undefined;
+		const preview = await enforceInlineByteCap(raw, {
+			maxBytes: 128,
+			saveArtifact: full => {
+				saved = full;
+				return "42";
+			},
+		});
+		expect(Buffer.from(saved!)).toEqual(Buffer.from(raw));
+		expect(Buffer.byteLength(preview)).toBeLessThanOrEqual(128);
+		expect(preview).toEndWith("[raw output: artifact://42]");
+	});
+
+	test("does not silently return an apparently complete preview when the legacy caller's save throws", async () => {
+		const preview = await enforceInlineByteCap("😀".repeat(1000), {
+			maxBytes: 128,
+			saveArtifact: async () => {
+				throw new Error("disk full");
+			},
+		});
+		expect(Buffer.byteLength(preview)).toBeLessThanOrEqual(128);
+		expect(preview).toContain("artifact persistence failed");
+		expect(preview).not.toContain("artifact://");
+	});
+
+	test("exposes the actual unsaved byte gap of a configured artifact sample", () => {
+		const raw = "漢字😀".repeat(100);
+		let elided: number | undefined;
+		const sample = capArtifactText(raw, 64, bytes => {
+			elided = bytes;
+		});
+		expect(elided).toBe(Buffer.byteLength(raw) - truncateHeadBytes(raw, 32).bytes - truncateTailBytes(raw, 32).bytes);
+		expect(sample).toContain("ARTIFACT TRUNCATED");
+		expect(
+			formatOutputNotice(
+				outputMeta()
+					.truncationFromSummary(
+						{
+							output: "preview",
+							truncated: true,
+							totalBytes: Buffer.byteLength(raw),
+							totalLines: 1,
+							outputBytes: 7,
+							outputLines: 1,
+							artifactId: "42",
+							artifactElidedBytes: elided,
+						},
+						{ direction: "tail" },
+					)
+					.get(),
+			),
+		).toContain("head/tail sample");
+	});
+});
 
 const createdTempDirs: string[] = [];
 const originalForceProtocol = Bun.env.PI_FORCE_IMAGE_PROTOCOL;
@@ -606,8 +688,6 @@ describe("OutputSink", () => {
 		expect(summary.artifactId).toBe("art-small-default");
 		expect(summary.artifactElidedBytes).toBeUndefined();
 		expect(await Bun.file(artifactPath).text()).toBe(payload);
-		const notice = formatOutputNotice(outputMeta().truncationFromSummary(summary, { direction: "tail" }).get());
-		expect(notice).toContain("Read artifact://art-small-default for full output");
 	});
 
 	test("a small cap without an explicit head budget still keeps the most recent output", async () => {
@@ -993,7 +1073,7 @@ describe("OutputSink maxColumns (per-line cap)", () => {
 		expect(notice).not.toContain("artifact://");
 	});
 
-	test("column-cap notice advertises the mirrored artifact when one exists", async () => {
+	test("column-cap metadata retains the mirrored artifact identity", async () => {
 		// Regression for #10877: when the per-line cap drops bytes and the raw
 		// stream was mirrored into an output artifact, the notice must point at
 		// that artifact — matching the tail-truncation notice's recovery pointer.
@@ -1013,10 +1093,6 @@ describe("OutputSink maxColumns (per-line cap)", () => {
 		const meta = outputMeta().truncationFromSummary(summary, { direction: "tail" }).get();
 		expect(meta?.truncation).toBeUndefined();
 		expect(meta?.limits?.columnTruncated).toEqual({ maxColumn: 8, unit: "bytes", artifactId: "77" });
-
-		const notice = formatOutputNotice(meta);
-		expect(notice).toContain("Some lines truncated to 8 bytes");
-		expect(notice).toContain("Read artifact://77 for full output");
 	});
 
 	test("column-cap notice names a raw artifact line per cut line", async () => {

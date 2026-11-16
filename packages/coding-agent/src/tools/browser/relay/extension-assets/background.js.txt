@@ -1,5 +1,5 @@
 // packages/coding-agent/src/tools/browser/relay/protocol.ts
-var EXTENSION_RELOAD_PROTOCOL_VERSION = 1;
+var EXTENSION_RELOAD_PROTOCOL_VERSION = 2;
 var FOREIGN_FRAME_REFUSAL = /chrome-extension:\/\/ URL of different extension/i;
 var DOWNLOADS_PROTOCOL_VERSION = 1;
 
@@ -141,16 +141,27 @@ var REMOVE_TAB_RETRY_MS = 500;
 var ws = null;
 var reconnectDelay = RECONNECT_MIN_MS;
 var pingTimer = null;
+var reconnectTimer = null;
+var connectionTask = null;
+var settingsChanged = false;
+var socketSettings = null;
+var socketGeneration = 0;
 var relayInitiatedDetachTabs = new Set;
 var instanceId = null;
-async function ensureInstanceId() {
-  if (instanceId)
-    return instanceId;
-  const key = "relayInstanceId";
-  const stored = await chrome.storage.local.get({ [key]: "" });
-  const existing = stored[key];
-  instanceId = typeof existing === "string" && existing.length > 0 ? existing : crypto.randomUUID();
-  await chrome.storage.local.set({ [key]: instanceId });
+function ensureInstanceId() {
+  instanceId ??= (async () => {
+    const key = "relayInstanceId";
+    const stored = await chrome.storage.local.get({ [key]: "" });
+    const existing = stored[key];
+    if (typeof existing === "string" && existing.length > 0)
+      return existing;
+    const created = crypto.randomUUID();
+    await chrome.storage.local.set({ [key]: created });
+    return created;
+  })().catch((error) => {
+    instanceId = null;
+    throw error;
+  });
   return instanceId;
 }
 var browserSession = null;
@@ -247,11 +258,17 @@ async function restoreGroups() {
       await chrome.tabs.ungroup(ids).catch(() => {});
   }
 }
-function post(msg) {
-  if (ws?.readyState === WebSocket.OPEN)
-    ws.send(JSON.stringify(msg));
+function post(msg, socket = ws) {
+  if (socket && socket === ws && socket.readyState === WebSocket.OPEN)
+    socket.send(JSON.stringify(msg));
 }
 async function removeTab(tabId) {
+  try {
+    const allTabs = await chrome.tabs.query({});
+    if (allTabs.length <= 1) {
+      await chrome.tabs.create({ url: "about:blank", active: false });
+    }
+  } catch {}
   for (let attempt = 1;; attempt++) {
     try {
       await chrome.tabs.remove(tabId);
@@ -291,6 +308,7 @@ async function buildHello() {
     browserVersion: versionMatch?.[0] ?? "Chrome/unknown",
     discardedTabsProtocol: 1,
     ompVersion: typeof OMP_INSTALL_VERSION === "string" ? OMP_INSTALL_VERSION : undefined,
+    ompScriptSha256: typeof OMP_INSTALL_SCRIPT_SHA256 === "string" ? OMP_INSTALL_SCRIPT_SHA256 : undefined,
     reloadProtocol: EXTENSION_RELOAD_PROTOCOL_VERSION,
     downloadsProtocol: DOWNLOADS_PROTOCOL_VERSION,
     tabs: snapshots,
@@ -322,7 +340,7 @@ async function runRpc(msg, origin) {
       const snap = snapshot(tab);
       if (!snap)
         throw new Error("created tab has no id");
-      if (origin.readyState !== WebSocket.OPEN)
+      if (origin !== ws || origin.readyState !== WebSocket.OPEN)
         removeTab(snap.tabId).catch(() => {});
       return { tab: snap };
     }
@@ -330,8 +348,10 @@ async function runRpc(msg, origin) {
       await removeTab(msg.tabId);
       return {};
     case "activateTab": {
-      const tab = await chrome.tabs.get(msg.tabId);
-      await chrome.windows.update(tab.windowId, { focused: true });
+      if (msg.focusWindow === true) {
+        const tab = await chrome.tabs.get(msg.tabId);
+        await chrome.windows.update(tab.windowId, { focused: true });
+      }
       await chrome.tabs.update(msg.tabId, { active: true });
       return {};
     }
@@ -364,51 +384,101 @@ function handleRelayMessage(socket, raw) {
     return;
   }
   const answer = (reply) => {
-    if (socket.readyState === WebSocket.OPEN)
-      socket.send(JSON.stringify(reply));
+    post(reply, socket);
   };
   runRpc(msg, socket).then((result) => answer({ t: "rpcResult", id: msg.id, ok: true, result })).catch((err) => {
     answer({ t: "rpcResult", id: msg.id, ok: false, error: err instanceof Error ? err.message : String(err) });
   });
 }
 function scheduleReconnect() {
+  if (reconnectTimer !== null)
+    return;
   const delay = reconnectDelay;
   reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
-  setTimeout(() => void connect(), delay);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connect();
+  }, delay);
 }
-async function connect() {
-  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING))
-    return;
-  const settings = await loadSettings();
-  const url = `ws://127.0.0.1:${settings.port}/ext${settings.token ? `?token=${encodeURIComponent(settings.token)}` : ""}`;
-  const socket = new WebSocket(url);
-  ws = socket;
-  socket.onopen = () => {
-    reconnectDelay = RECONNECT_MIN_MS;
-    setBadge(true);
-    buildHello().then((hello) => post(hello));
-    clearInterval(pingTimer ?? undefined);
-    pingTimer = setInterval(() => post({ t: "ping" }), PING_INTERVAL_MS);
-  };
-  socket.onmessage = (event) => {
-    if (typeof event.data === "string")
-      handleRelayMessage(socket, event.data);
-  };
-  socket.onclose = () => {
-    if (ws !== socket)
-      return;
-    ws = null;
-    if (pingTimer !== null) {
-      clearInterval(pingTimer);
+function connect(refreshSettings = false) {
+  if (refreshSettings)
+    settingsChanged = true;
+  if (connectionTask)
+    return connectionTask;
+  if (!settingsChanged && ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+    return Promise.resolve();
+  }
+  clearTimeout(reconnectTimer ?? undefined);
+  reconnectTimer = null;
+  let setupFailed = false;
+  connectionTask = (async () => {
+    do {
+      settingsChanged = false;
+      const settings = await loadSettings();
+      if (settingsChanged)
+        continue;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) && socketSettings?.port === settings.port && socketSettings.token === settings.token)
+        return;
+      const previous = ws;
+      ws = null;
+      clearInterval(pingTimer ?? undefined);
       pingTimer = null;
-    }
-    setBadge(false);
-    restoreGroups();
+      previous?.close(1000, "settings-changed");
+      const url = `ws://127.0.0.1:${settings.port}/ext${settings.token ? `?token=${encodeURIComponent(settings.token)}` : ""}`;
+      const socket = new WebSocket(url);
+      const generation = ++socketGeneration;
+      let closeOrigin = "peer-or-transport";
+      ws = socket;
+      socketSettings = settings;
+      socket.onopen = () => {
+        if (ws !== socket)
+          return;
+        reconnectDelay = RECONNECT_MIN_MS;
+        console.info("OMP relay socket opened", { generation });
+        setBadge(true);
+        buildHello().then((hello) => post(hello, socket)).catch(() => {
+          if (ws !== socket)
+            return;
+          closeOrigin = "hello-failed";
+          socket.close(4001, "hello-failed");
+        });
+        clearInterval(pingTimer ?? undefined);
+        pingTimer = setInterval(() => post({ t: "ping" }, socket), PING_INTERVAL_MS);
+      };
+      socket.onmessage = (event) => {
+        if (ws === socket && typeof event.data === "string")
+          handleRelayMessage(socket, event.data);
+      };
+      socket.onclose = (event) => {
+        console.info("OMP relay socket closed", { generation, code: event.code, clean: event.wasClean, origin: event.reason === "settings-changed" ? "settings-changed" : closeOrigin });
+        if (ws !== socket)
+          return;
+        ws = null;
+        socketSettings = null;
+        clearInterval(pingTimer ?? undefined);
+        pingTimer = null;
+        setBadge(false);
+        enqueueGroupOp(restoreGroups);
+        scheduleReconnect();
+      };
+      socket.onerror = () => {
+        if (ws !== socket)
+          return;
+        closeOrigin = "socket-error";
+        socket.close();
+      };
+    } while (settingsChanged);
+  })().catch(() => {
+    setupFailed = true;
+    settingsChanged = true;
+    console.warn("OMP relay connection setup failed");
     scheduleReconnect();
-  };
-  socket.onerror = () => {
-    socket.close();
-  };
+  }).finally(() => {
+    connectionTask = null;
+    if (settingsChanged && !setupFailed)
+      connect();
+  });
+  return connectionTask;
 }
 var downloads = new DownloadPairing;
 chrome.downloads.onCreated.addListener((item) => downloads.created(item.id, item.finalUrl));
@@ -442,10 +512,11 @@ chrome.tabs.onUpdated.addListener((_tabId, _changeInfo, tab) => {
     post({ t: "tabUpdated", tab: snap });
 });
 chrome.tabs.onActivated.addListener(({ tabId }) => {
+  const socket = ws;
   chrome.tabs.get(tabId).then((tab) => {
     const snap = snapshot(tab);
     if (snap)
-      post({ t: "tabUpdated", tab: snap });
+      post({ t: "tabUpdated", tab: snap }, socket);
   }).catch(() => {});
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
@@ -456,11 +527,10 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === "omp-relay-keepalive")
     connect();
 });
-chrome.storage.onChanged.addListener((_changes, areaName) => {
-  if (areaName !== "local")
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== "local" || !(("port" in changes) || ("token" in changes)))
     return;
-  ws?.close();
-  connect();
+  connect(true);
 });
 chrome.action.onClicked.addListener(() => void chrome.runtime.openOptionsPage());
 chrome.runtime.onInstalled.addListener(() => void connect());

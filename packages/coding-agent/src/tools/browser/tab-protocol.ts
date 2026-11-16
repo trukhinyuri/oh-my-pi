@@ -1,4 +1,5 @@
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { BlockerRecord } from "../blocker";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 
 export type Transferable = Bun.Transferable;
@@ -148,11 +149,13 @@ export interface ReadyInfo {
 	title?: string;
 	viewport: { width: number; height: number; deviceScaleFactor?: number };
 	targetId: string;
+	blocker?: BlockerRecord;
 }
 
 export interface RunResultOk {
 	displays: Array<TextContent | ImageContent>;
 	returnValue: unknown;
+	blocker?: BlockerRecord;
 	screenshots: ScreenshotResult[];
 	/** The run finished but tab-scoped browser state was not restored; the tab must be recycled. */
 	recoverTab?: boolean;
@@ -164,6 +167,7 @@ export interface RunErrorPayload {
 	stack?: string;
 	isToolError: boolean;
 	isAbort: boolean;
+	blocker?: BlockerRecord;
 	/** The worker could not restore tab-scoped browser state and must be recycled. */
 	recoverTab?: boolean;
 	/** The run's own code reached for a page-only global ({@link isMissingPageGlobal}). */

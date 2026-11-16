@@ -28,6 +28,7 @@ import {
 	cfgMnemopiRecallContextTurns,
 	cfgMnemopiRecallLimit,
 	cfgMnemopiRecallMaxQueryChars,
+	cfgMnemopiRecallPreviewChars,
 	cfgMnemopiRetainEveryNTurns,
 	cfgMnemopiScoping,
 } from "./settings";
@@ -58,6 +59,7 @@ export interface MnemopiBackendConfig {
 	recallLimit: number;
 	recallContextTurns: number;
 	recallMaxQueryChars: number;
+	recallPreviewChars?: number;
 	injectionTokenLimit: number;
 	debug: boolean;
 	providerOptions: MnemopiProviderOptions;
@@ -104,6 +106,7 @@ export function loadMnemopiConfig(settings: Settings, agentDir: string): Mnemopi
 		recallLimit: Math.max(1, Math.floor(cfgMnemopiRecallLimit.get(settings))),
 		recallContextTurns: Math.max(1, Math.floor(cfgMnemopiRecallContextTurns.get(settings))),
 		recallMaxQueryChars: Math.max(256, Math.floor(cfgMnemopiRecallMaxQueryChars.get(settings))),
+		recallPreviewChars: cfgMnemopiRecallPreviewChars.get(settings),
 		injectionTokenLimit: Math.max(256, Math.floor(cfgMnemopiInjectionTokenLimit.get(settings))),
 		debug: cfgMnemopiDebug.get(settings),
 		providerOptions: {

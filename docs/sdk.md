@@ -195,7 +195,17 @@ If restore fails, `modelFallbackMessage` explains fallback.
 5. provider environment variables
 6. other stored API-key credential in `agent.db` / broker-backed storage
 
-Configured values are resolved asynchronously through the registry-installed resolver; catalog construction does not execute credential commands. `ModelRegistry.getProviderHeaders(provider)` and `resolveModelHeaders(model, signal?)` return promises. For direct provider requests, await the latter instead of reading config-backed values from `model.headers`. The AI client's `stream()` and `streamSimple()` materialize `model.resolveHeaders` automatically for each request attempt, including authentication retries.
+Configured values are resolved asynchronously through the registry-installed resolver. Registry construction, offline hydration and warm getters never execute unresolved credential commands. `ModelRegistry.getProviderHeaders(provider)` and `resolveModelHeaders(model, signal?)` return promises. For direct provider requests, await the latter instead of reading config-backed values from `model.headers`. The AI client's `stream()` and `streamSimple()` materialize `model.resolveHeaders` automatically for each request attempt, including authentication retries.
+
+For account-discovered models, obtain the model from `modelRegistry.find(...)` or `getAvailable()` and pass that object to `getApiKey(model)` or `resolver(model, sessionId)`. Publication captures the credential and endpoint authority; retries do not silently rebind a captured model to another account with the same model ID. Object spread and ordinary model-capacity projections preserve that capture. JSON/structured-cloned structural model shapes do not: reacquire a fresh model deliberately instead of passing them to credential resolution. `resolver(provider, { modelId })` is an explicit fresh acquisition at resolver construction time.
+
+Embedders constructing a `ModelRegistry` directly must await `hydrateCredentialScopedModelCaches()` before reading authenticated discovery caches. `createAgentSession()` performs that hydration and acquires current authority for an exact bundled catalog object supplied as `model` when its API and endpoint still match. It does not rebind stale captures or serialized model shapes.
+
+Network-permitted `refresh("online-if-uncached")` and `refresh("online")` may resolve a cold command-backed key before consulting its account-scoped catalog cache. Successful command outputs stay cached; `refreshCommandCredentials: true` explicitly invalidates them. Offline/cache-only passes do not execute unresolved commands. If a deferred `modelPattern` still cannot resolve after runtime discovery, `createAgentSession()` awaits one normal cache-aware pass, including native providers configured with only `baseUrl`/`apiKey`. Already-resolved warm selectors do not add that pass.
+
+Discovery attests the usable outputs of the winning credential pool, not unknown cache-only command outputs. A failed or empty member does not disable successful siblings or change session selection: sessions selecting that member remain keyless/refused, not silently reassigned. A later recovered output cannot authorize an already captured model; rediscover and deliberately acquire a fresh capture.
+
+Worker mirrors re-stamp the owner's published rows and carry request bindings as explicit RPC data. The owner validates model/endpoint and actual selected-credential bindings before returning a key. Obsolete captures reject with `ModelCatalogAuthorityError` (exported from the package root), including direct `getApiKey(model)` consumers; do not catch that error and substitute a static or environment key. Ordinary missing optional authentication still resolves `undefined`, and credential cooldown, rotation and session restrictions are unchanged. Before hydration, a bundled model's provisional publication binds on its first normal, session-scoped request. Owners without the authority capability in their mirror bootstrap reject model-bound requests rather than silently accepting ignored options.
 
 ## Event subscription model
 
@@ -272,6 +282,8 @@ Related APIs:
 - `abort()`
 
 `deliverAs: "aside"` (both APIs) delivers at the next agent step boundary without interrupting the current tool batch, instead of steering (which skips remaining tools) or waiting for the run to finish. The one exception is a running interruptible `wait` or `vibe_wait`, which an aside ends so the message is not delayed behind it. When the session is idle both start a turn instead (in plan mode the custom message is folded into context without a turn).
+
+For a host that keeps the session open after a turn or drains all pending work before disposing, call `session.enableWakesAfterTurn()` before prompting. The CLI enables this for interactive and RPC hosts, and for print mode only with `async.printWake`. `session.canWakeAfterTurn` also excludes plan mode and clients that defer agent-initiated turns. Without the declaration, timed `wait` calls hold short delays within the turn rather than scheduling a wake that disposal would lose. A declared host may drain scheduled timers through `while (session.hasPendingAsyncWork()) await session.settleAsyncWork()`; a drain retains the process until those timers and their wake turns settle. Closing the session cancels its pending timers.
 
 ## Idle maintenance
 

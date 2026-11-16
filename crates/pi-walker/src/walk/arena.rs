@@ -89,6 +89,18 @@ impl std::fmt::Debug for Arena {
 }
 
 impl Arena {
+	/// Storage consumed, including unused tails of earlier chunks.
+	#[cfg(test)]
+	pub(crate) fn used_bytes(&self) -> usize {
+		self
+			.chunks
+			.iter()
+			.take(self.chunks.len().saturating_sub(1))
+			.map(|chunk| chunk.cap)
+			.sum::<usize>()
+			+ self.used
+	}
+
 	/// Stores the concatenation of `parts`.
 	pub(crate) fn push(&mut self, parts: &[&[u8]]) -> Bytes {
 		let len: usize = parts.iter().map(|part| part.len()).sum();

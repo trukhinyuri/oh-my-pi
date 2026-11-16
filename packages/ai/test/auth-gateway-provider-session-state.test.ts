@@ -410,6 +410,10 @@ describe("auth-gateway provider session state", () => {
 			})),
 		);
 		const rows = store.listAuthCredentials("anthropic");
+		const accessTokens = rows.map(row => {
+			if (row.credential.type !== "oauth") throw new Error("expected OAuth test credential");
+			return row.credential.access;
+		});
 		const model = buildModel({
 			id: "claude-mythos-5-2",
 			name: "claude-mythos-5-2",
@@ -502,10 +506,7 @@ describe("auth-gateway provider session state", () => {
 			expect(response.status).toBe(200);
 			expect(body).toMatchObject({ content: [{ type: "text", text: "ok" }] });
 			expect(captured.map(request => [request.headers.authorization, request.body.model])).toEqual(
-				(retryAfterMs === undefined ? ["A", "B"] : ["A", "B", "A"]).map(suffix => [
-					`Bearer sk-ant-oat01-gateway-${suffix}`,
-					model.id,
-				]),
+				(retryAfterMs === undefined ? [0, 1] : [0, 1, 0]).map(index => [`Bearer ${accessTokens[index]}`, model.id]),
 			);
 			if (retryAfterMs !== undefined) {
 				expect(usageLimit).toHaveBeenCalledTimes(1);
@@ -513,7 +514,7 @@ describe("auth-gateway provider session state", () => {
 					retryAfterMs,
 					providerTimed: true,
 					modelId: model.id,
-					apiKey: "sk-ant-oat01-gateway-A",
+					apiKey: accessTokens[0],
 				});
 			} else {
 				expect(usageLimit).not.toHaveBeenCalled();

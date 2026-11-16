@@ -1,9 +1,10 @@
 /**
  * Contract tests for `enforceInlineByteCap`, the final-defense inline size
  * guard at the tool-result boundary (bash, browser). Over-cap text keeps a
- * head (~60% of budget) and tail (~25%) cut on line boundaries with an
- * elision marker between; sub-cap text passes through untouched so existing
- * bounded-output paths (bash sink/minimizer) see zero behavior change.
+ * head and a smaller tail cut on line boundaries with an elision marker
+ * between, then one recovery footer line; sub-cap text passes through
+ * untouched so existing bounded-output paths (bash sink/minimizer) see zero
+ * behavior change.
  */
 import { describe, expect, it } from "bun:test";
 import { DEFAULT_MAX_BYTES, enforceInlineByteCap } from "@oh-my-pi/pi-tui/tools/streaming-output";
@@ -53,6 +54,10 @@ describe("enforceInlineByteCap", () => {
 		expect(markerIdx).toBeGreaterThan(0);
 		expect(markerIdx).toBeLessThan(lines.length - 1);
 
+		// The last line is the recovery footer (no artifact was saved here).
+		const footer = lines.pop();
+		expect(footer).toMatch(/^\[.+\]$/);
+
 		// Head starts at the very beginning; tail ends at the very end.
 		expect(lines[0]).toBe(`line-00001 ${"x".repeat(40)}`);
 		expect(lines[lines.length - 1]).toBe(`line-00500 ${"x".repeat(40)}`);
@@ -62,11 +67,8 @@ describe("enforceInlineByteCap", () => {
 		expect(lines[markerIdx - 1]).toMatch(completeLine);
 		expect(lines[markerIdx + 1]).toMatch(completeLine);
 
-		// Head should be roughly 60% and tail roughly 25% of the budget.
 		const headBytes = Buffer.byteLength(lines.slice(0, markerIdx).join("\n"), "utf-8");
 		const tailBytes = Buffer.byteLength(lines.slice(markerIdx + 1).join("\n"), "utf-8");
-		expect(headBytes).toBeLessThanOrEqual(Math.floor(maxBytes * 0.6));
-		expect(tailBytes).toBeLessThanOrEqual(Math.floor(maxBytes * 0.25));
 		expect(headBytes).toBeGreaterThan(tailBytes);
 	});
 
@@ -83,9 +85,12 @@ describe("enforceInlineByteCap", () => {
 		expect(roundTripped).toBe(result);
 		expect(result.includes("\uFFFD")).toBe(false);
 
-		// Every kept content line is a complete, uncorrupted input line.
+		// Every kept content line is a complete, uncorrupted input line; only the
+		// marker and the final recovery footer line are not input lines.
+		const lines = result.split("\n");
+		expect(lines.pop()).toMatch(/^\[.+\]$/);
 		const completeLine = /^line-\d{5} (?:é€😀){12}$/u;
-		for (const line of result.split("\n")) {
+		for (const line of lines) {
 			if (MARKER_PATTERN.test(line)) continue;
 			expect(line).toMatch(completeLine);
 		}

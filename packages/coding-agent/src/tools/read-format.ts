@@ -34,6 +34,7 @@ import { formatBytes, shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type { TruncationMetaInput } from "./output-meta";
 import { toolResult } from "./tool-result";
+import { saveAllocatedArtifact } from "../session/artifacts";
 
 import { cfgReadRenderMarkdown } from "./settings";
 
@@ -88,10 +89,12 @@ function recordFullHashlineContext(
 	displayPath: string,
 	fullText: string,
 	sourceStartLine?: number,
+	sourceText?: string,
 ): HashlineHeaderContext | undefined {
 	if (!absolutePath || !path.isAbsolute(absolutePath)) return undefined;
 	// An excerpt must never replace the backing file's full edit snapshot.
-	const normalized = sourceStartLine === undefined ? normalizeToLF(fullText) : undefined;
+	const snapshotText = sourceText ?? (sourceStartLine === undefined ? fullText : undefined);
+	const normalized = snapshotText === undefined ? undefined : normalizeToLF(snapshotText);
 	const tag =
 		normalized === undefined
 			? getEditStore(session).recordSnapshotFile(absolutePath)
@@ -224,9 +227,16 @@ function recordInMemorySeenLines(
 	fullText: string,
 	seenLines: readonly number[] | undefined,
 	sourceStartLine?: number,
+	sourceText?: string,
 ): void {
 	if (!absolutePath || !path.isAbsolute(absolutePath) || !seenLines || seenLines.length === 0) return;
-	if (sourceStartLine !== undefined) {
+	if (sourceText !== undefined) {
+		getEditStore(session).recordSnapshot(
+			absolutePath,
+			normalizeToLF(sourceText),
+			seenLines.map(line => line + (sourceStartLine ?? 1) - 1),
+		);
+	} else if (sourceStartLine !== undefined) {
 		getEditStore(session).recordSnapshotFile(
 			absolutePath,
 			seenLines.map(line => line + sourceStartLine - 1),
@@ -312,12 +322,19 @@ export interface InMemoryTextOptions {
 	sourcePath?: string;
 	/** Excerpt provenance: input line 1 maps to this backing-file line. */
 	sourceStartLine?: number;
+	/** Full source text for an authoritative excerpt snapshot. */
+	sourceText?: string;
 	sourceUrl?: string;
 	sourceInternal?: string;
 	entityLabel: string;
 	ignoreResultLimits?: boolean;
 	raw?: boolean;
 	immutable?: boolean;
+	/**
+	 * The text has no backing a later read can return whole (a query result): when a line
+	 * is too large to show, persist the text as an artifact so the clipped bytes stay recoverable.
+	 */
+	persistClippedText?: boolean;
 }
 
 /**
@@ -449,6 +466,7 @@ export async function buildInMemoryTextResult(
 					formatPathRelativeToCwd(options.sourcePath, session.cwd),
 					text,
 					options.sourceStartLine,
+					options.sourceText,
 				)
 			: undefined;
 	let emittedHashlineHeader = false;
@@ -496,6 +514,7 @@ export async function buildInMemoryTextResult(
 
 	let outputText: string;
 	let truncationInfo: { result: TruncationResult; options: TruncationMetaInput } | undefined;
+	let artifactSaveFailed = false;
 
 	if (truncation.firstLineExceedsLimit) {
 		const firstLine = allLines ? (allLines[startLine] ?? "") : selectedRange.split("\n", 1)[0];
@@ -516,10 +535,27 @@ export async function buildInMemoryTextResult(
 			)}, exceeds ${formatBytes(DEFAULT_MAX_BYTES)} limit. Unable to display a valid UTF-8 snippet.]`;
 		}
 
-		details.truncation = toReadTruncationStats(truncation);
+		// The body previews one oversized line: describe that line and the bytes actually
+		// emitted, not the empty head `truncateHead` kept of the selected range.
+		const previewBytes = shouldAddHashLines ? 0 : snippet.bytes;
+		const partialLine: TruncationResult = {
+			...truncation,
+			totalBytes: firstLineBytes,
+			outputLines: previewBytes > 0 ? 1 : 0,
+			outputBytes: previewBytes,
+		};
+		let artifactId: string | undefined;
+		if (options.persistClippedText) {
+			try {
+				artifactId = await saveAllocatedArtifact(session.allocateOutputArtifact, "read", text);
+			} catch {
+				artifactSaveFailed = true;
+			}
+		}
+		details.truncation = toReadTruncationStats(partialLine);
 		truncationInfo = {
-			result: truncation,
-			options: { direction: "head", startLine: startLineDisplay, totalFileLines: totalLines },
+			result: partialLine,
+			options: { direction: "head", startLine: startLineDisplay, totalFileLines: totalLines, artifactId },
 		};
 	} else if (truncation.truncated) {
 		const outputLines = truncation.outputLines ?? countTextLines(truncation.content);
@@ -565,13 +601,23 @@ export async function buildInMemoryTextResult(
 		getEditStore(session).recordSeenLines(options.sourcePath, hashContext.tag, seenLines);
 	}
 	if (options.raw === true && options.sourcePath && options.immutable !== true && rawSeenLines) {
-		recordInMemorySeenLines(session, options.sourcePath, text, rawSeenLines, options.sourceStartLine);
+		recordInMemorySeenLines(
+			session,
+			options.sourcePath,
+			text,
+			rawSeenLines,
+			options.sourceStartLine,
+			options.sourceText,
+		);
 	}
 	resultBuilder.text(outputText);
 	if (truncationInfo) {
 		resultBuilder.truncation(truncationInfo.result, truncationInfo.options);
 	}
-	return resultBuilder.done();
+	const result = resultBuilder.done();
+	// Same contract as `boundedText`: a clip whose bytes could not be persisted says so.
+	if (artifactSaveFailed && result.details?.meta) result.details.meta.artifactError = "write";
+	return result;
 }
 
 /**
@@ -605,6 +651,7 @@ export async function buildInMemoryMultiRangeResult(
 					formatPathRelativeToCwd(options.sourcePath, session.cwd),
 					text,
 					options.sourceStartLine,
+					options.sourceText,
 				)
 			: undefined;
 	let emittedHashlineHeader = false;
@@ -690,6 +737,7 @@ export async function buildInMemoryMultiRangeResult(
 			text,
 			lineNumbersFromSpans(visibleSpans),
 			options.sourceStartLine,
+			options.sourceText,
 		);
 	}
 	resultBuilder.text(finalText);

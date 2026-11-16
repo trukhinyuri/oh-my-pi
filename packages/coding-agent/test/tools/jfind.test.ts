@@ -419,6 +419,8 @@ describe("jfind cascade", () => {
 			expect(result.details?.stats.failed).toBe(result.details?.stats.requests);
 			const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 			expect(text).toStartWith('find unavailable for "token refresh"');
+			expect(text).toContain("Ranked, non-exhaustive sample");
+			expect(text).toContain("use grep with the same pattern and paths");
 			expect(text).not.toContain("no hits");
 			expect(result.details?.lexicalFallback).toEqual([
 				{ rel: "auth.ts", line: 1, snippet: "export function refreshToken() { return 1; }" },

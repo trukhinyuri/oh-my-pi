@@ -842,6 +842,104 @@ describe("AgentSession model persistence", () => {
 		});
 	});
 
+	it("keeps a cut-off tool call with an unknown outcome in the model's context when switching sessions", async () => {
+		const defaultModel = getAnthropicModelOrThrow("claude-sonnet-4-5");
+		const created = await createSession({ initialModel: defaultModel, persist: true });
+		const targetFile = path.join(tempDir.path(), "switch-interrupted-tool-call.jsonl");
+		const timestamp = "2026-07-11T02:20:08.800Z";
+		// The previous process recorded its exit while `bash` was still running: no result follows the call.
+		await Bun.write(
+			targetFile,
+			`${[
+				{ type: "session", version: 3, id: "switch-target", timestamp, cwd: tempDir.path() },
+				{
+					type: "model_change",
+					id: "model",
+					parentId: null,
+					timestamp,
+					model: modelValue(defaultModel),
+				},
+				{
+					type: "message",
+					id: "user",
+					parentId: "model",
+					timestamp,
+					message: { role: "user", content: "run the sleep", timestamp: Date.parse(timestamp) },
+				},
+				{
+					type: "message",
+					id: "call",
+					parentId: "user",
+					timestamp,
+					message: {
+						role: "assistant",
+						content: [{ type: "toolCall", id: "call_sleep", name: "bash", arguments: { command: "sleep 600" } }],
+						api: defaultModel.api,
+						provider: defaultModel.provider,
+						model: defaultModel.id,
+						usage: {
+							input: 1,
+							output: 1,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 2,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+						stopReason: "toolUse",
+						timestamp: Date.parse(timestamp),
+					},
+				},
+				{
+					type: "custom",
+					id: "start",
+					parentId: "call",
+					timestamp,
+					customType: "tool_execution_start",
+					data: {
+						toolCallId: "call_sleep",
+						toolName: "bash",
+						args: { command: "sleep 600" },
+						startedAt: timestamp,
+					},
+				},
+				{
+					type: "custom",
+					id: "exit",
+					parentId: "start",
+					timestamp,
+					customType: "session_exit",
+					data: { reason: "sigterm", kind: "signal", recordedAt: timestamp },
+				},
+			]
+				.map(entry => JSON.stringify(entry))
+				.join("\n")}\n`,
+		);
+
+		await expect(created.session.switchSession(targetFile)).resolves.toBe(true);
+		let request: Context | undefined;
+		created.session.agent.streamFn = (_model, context) => {
+			request = context;
+			const stream = new AssistantMessageEventStream();
+			const message = createAssistantMessage("done");
+			stream.push({ type: "done", reason: "stop", message });
+			stream.end(message);
+			return stream;
+		};
+		await created.session.agent.continue();
+
+		// As after startup resume: the call stays, answered by an error result that says its outcome is unknown.
+		expect(request?.messages).toMatchObject([
+			{ role: "user" },
+			{ role: "assistant", content: [{ type: "toolCall", id: "call_sleep", name: "bash" }] },
+			{
+				role: "toolResult",
+				toolCallId: "call_sleep",
+				isError: true,
+				content: [{ type: "text", text: expect.stringContaining("its outcome is unknown") }],
+			},
+		]);
+	});
+
 	it("lists restorable temporary model before the default fallback", () => {
 		expect(
 			getRestorableSessionModels(

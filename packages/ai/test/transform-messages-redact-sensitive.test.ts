@@ -217,3 +217,70 @@ describe("transformMessages redact sensitive credentials", () => {
 		expect(transformed[0]).toMatchObject({ role: "user", content: `The example key is ${lookalike}.` });
 	});
 });
+
+describe("transformMessages redaction across requests", () => {
+	// Built at runtime so the fixture is token-shaped only where the test needs it.
+	const token = `ghp_${"Ab3".repeat(12)}`;
+
+	const history = (): Message[] => [
+		{ role: "user", content: `Token: ${token}`, timestamp: 1 },
+		{
+			role: "assistant",
+			content: [
+				{ type: "text", text: "running it" },
+				{ type: "toolCall", id: "call_x", name: "bash", arguments: { command: "env" } },
+			],
+			api: "openai-responses",
+			provider: "openai",
+			model: "gpt-test",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 2,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "call_x",
+			toolName: "bash",
+			content: [{ type: "text", text: "clean output" }],
+			isError: false,
+			timestamp: 3,
+		},
+	];
+
+	it("redacts reused history exactly as fresh history", () => {
+		const reused = history();
+		const first = transformMessages(reused, makeModel());
+		const second = transformMessages(reused, makeModel());
+
+		expect(second).toEqual(first);
+		expect(second).toEqual(transformMessages(history(), makeModel()));
+		expect(second[0]).toMatchObject({ role: "user", content: "Token: [github_token_redacted]" });
+	});
+
+	it("redacts again after a message or block text changes in place", () => {
+		const messages = history();
+		transformMessages(messages, makeModel());
+		const userMessage = messages[0];
+		const resultMessage = messages[2];
+		if (userMessage.role !== "user" || resultMessage.role !== "toolResult") throw new Error("Unexpected fixture");
+		const resultBlock = resultMessage.content[0];
+		if (resultBlock.type !== "text") throw new Error("Unexpected fixture");
+		userMessage.content = "Token: none";
+		resultBlock.text = `leaked ${token}`;
+
+		const transformed = transformMessages(messages, makeModel());
+
+		expect(transformed[0]).toMatchObject({ role: "user", content: "Token: none" });
+		expect(transformed[2]).toMatchObject({
+			role: "toolResult",
+			content: [{ type: "text", text: "leaked [github_token_redacted]" }],
+		});
+	});
+});

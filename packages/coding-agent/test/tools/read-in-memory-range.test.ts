@@ -77,7 +77,8 @@ describe("in-memory range reads keep the requested lines", () => {
 		expect(shownLines(output)).toEqual([4]);
 		expect(output).not.toContain("AAAA");
 		// The continuation moves past the requested start instead of re-reading it.
-		expect(output).toContain("[Showing lines 4-4 of 6 (50.0KB limit). Use :5 to continue]");
+		expect(output).toContain("Showing lines 4-4 of 6 (50.0KB limit)");
+		expect(output).toContain(":5 to continue");
 	});
 
 	it("drops a leading context line that alone exceeds the byte budget", async () => {
@@ -91,7 +92,6 @@ describe("in-memory range reads keep the requested lines", () => {
 
 	it("keeps the leading context line when the requested start still fits", async () => {
 		files["fits.txt"] = ["l1", "A".repeat(30_000), "wanted-3", "wanted-4", ""].join("\n");
-
 		expect(shownLines(await read("remote://host/fits.txt:3-4"))).toEqual([2, 3, 4]);
 	});
 
@@ -99,7 +99,17 @@ describe("in-memory range reads keep the requested lines", () => {
 		files["rows.txt"] = Array.from({ length: 200 }, (_, index) => `row-${index + 1} ${"x".repeat(1_000)}`).join("\n");
 
 		const output = await read("remote://host/rows.txt:1-200");
+		expect(output).toMatch(/\[Showing lines 1-\d+ of 200 \(50\.0KB limit\)\. (?:Read \S+|Use ):\d+ to continue\]/);
+	});
 
-		expect(output).toMatch(/\[Showing lines 1-\d+ of 200 \(50\.0KB limit\)\. Use :\d+ to continue\]/);
+	it("reports the bytes a partial first line actually shows", async () => {
+		const line = "é".repeat(30_000); // 60,000 bytes: over the 50 KB budget alone
+		files["wide-first.txt"] = ["l1", line, "l3", ""].join("\n");
+
+		const output = await read("remote://host/wide-first.txt:raw:2-2");
+		const shown = output.slice(0, output.indexOf("\n"));
+		expect(line.startsWith(shown)).toBe(true);
+		expect(Buffer.byteLength(shown, "utf-8")).toBe(50 * 1024);
+		expect(output).toContain("[Showing line 2 (partial, 50.0KB of 58.6KB) of 3]");
 	});
 });

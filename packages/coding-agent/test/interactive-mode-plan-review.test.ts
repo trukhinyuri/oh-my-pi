@@ -358,6 +358,7 @@ describe("InteractiveMode plan review rendering", () => {
 				{ id: "execute", label: "Approve and execute", disabled: false },
 				{ id: "compact", label: "Approve and compact context", disabled: false },
 				{ id: "keep", label: "Approve and keep context (~7.3k / 10k)", disabled: false },
+				{ id: "parallel", label: "Approve and build in parallel (Multitask)", disabled: false },
 				{ id: "refine", label: "Refine plan", disabled: false },
 				{ id: "save", label: "Save and quit", disabled: false },
 			],
@@ -1447,6 +1448,7 @@ describe("InteractiveMode plan review rendering", () => {
 				"Approve and execute",
 				"Approve and compact context",
 				"Approve and keep context (~7.3k / 10k)",
+				"Approve and build in parallel (Multitask)",
 				"Refine plan",
 				"Save and quit",
 			],
@@ -1522,6 +1524,7 @@ describe("InteractiveMode plan review rendering", () => {
 			"Approve and execute",
 			"Approve and compact context",
 			`Approve and keep context (~${compactNumber(tokens)} / ${compactNumber(executionModel.contextWindow)})`,
+			"Approve and build in parallel (Multitask)",
 			"Refine plan",
 			"Save and quit",
 		]);
@@ -1606,6 +1609,7 @@ describe("InteractiveMode plan review rendering", () => {
 				"Approve and execute",
 				"Approve and compact context",
 				"Approve and keep context",
+				"Approve and build in parallel (Multitask)",
 				"Refine plan",
 				"Save and quit",
 			],
@@ -2921,6 +2925,64 @@ describe("InteractiveMode plan review rendering", () => {
 			expect(ctx.getPendingPlanReview()?.reviewId).toBe(first?.reviewId);
 			expect(recorder.events.filter(event => event.type === "plan_review_resolved")).toEqual([]);
 			expect(ctx.resolvePlanReview(first!.reviewId, "refine", { feedback: "revise" })).toBe(true);
+		});
+	});
+
+	it("passes PlanReviewResult.images and Refine HookEditor images + autocomplete to startPendingSubmission", async () => {
+		const imageFromOverlay = { type: "image" as const, data: "b3ZlcmxheQ==", mimeType: "image/png" };
+		const imageFromRefine = { type: "image" as const, data: "cmVmaW5l", mimeType: "image/png" };
+		const planFilePath = "local://PLAN_IMAGES.md";
+		const resolvedPlanPath = resolveLocalUrlToPath(planFilePath, {
+			getArtifactsDir: () => session.sessionManager.getArtifactsDir(),
+			getSessionId: () => session.sessionManager.getSessionId(),
+		});
+		await Bun.write(resolvedPlanPath, "# Plan\n\n## Wave 1\nBody\n\n## Wave 2\nBody");
+		mode.planModeEnabled = true;
+		mode.planModePlanFilePath = planFilePath;
+
+		expect(typeof mode.getAutocompleteProvider).toBe("function");
+		expect(mode.getAutocompleteProvider()).toBeUndefined();
+		// 1) Annotation with image in PlanReviewOverlay -> Refine plan forwards { text, images } to startPendingSubmission
+		const startSpy = vi
+			.spyOn(mode, "startPendingSubmission")
+			.mockReturnValue({ text: "stub", cancelled: false, started: false });
+		mode.onInputCallback = vi.fn();
+		vi.spyOn(session, "getContextUsage").mockReturnValue(undefined);
+		vi.spyOn(mode, "showPlanReview").mockImplementationOnce(async (_plan, _title, _opts, dialogOptions) => {
+			dialogOptions?.onFeedbackChange?.(
+				"Refinement feedback on the plan:\n\n## Wave 1\n- [Image #1] adjust border\n",
+			);
+			dialogOptions?.onResult?.({ choice: "Refine plan", images: [imageFromOverlay] });
+			return "Refine plan";
+		});
+
+		await mode.handlePlanApproval({ planFilePath, planExists: true, title: "PLAN_IMAGES" });
+		expect(startSpy).toHaveBeenCalledWith({
+			text: expect.stringContaining("[Image #1] adjust border"),
+			images: [imageFromOverlay],
+		});
+
+		// 2) Picking "Refine plan" without prior annotations when initialized opens showHookEditorWithImages
+		//    with acceptImages: true and forwards { text, images } to startPendingSubmission
+		startSpy.mockClear();
+		mode.planModeEnabled = true;
+		mode.planModePlanFilePath = planFilePath;
+		mode.isInitialized = true;
+		vi.spyOn(mode, "showPlanReview").mockResolvedValueOnce("Refine plan");
+		const hookWithImagesSpy = vi
+			.spyOn(mode, "showHookEditorWithImages")
+			.mockResolvedValueOnce({ text: "/skill:plan tighten spacing [Image #1]", images: [imageFromRefine] });
+
+		await mode.handlePlanApproval({ planFilePath, planExists: true, title: "PLAN_IMAGES" });
+		expect(hookWithImagesSpy).toHaveBeenCalledWith(
+			"Refine plan",
+			undefined,
+			undefined,
+			expect.objectContaining({ promptStyle: true, acceptImages: true }),
+		);
+		expect(startSpy).toHaveBeenCalledWith({
+			text: "/skill:plan tighten spacing [Image #1]",
+			images: [imageFromRefine],
 		});
 	});
 });

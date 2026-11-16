@@ -9,7 +9,7 @@ import { Type } from "@oh-my-pi/omptype/typebox";
 import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import {
 	isPerCallContextMessage,
 	kCursorExecResolved,
@@ -28,6 +28,7 @@ import {
 	testSetSessionShutdownHandlerTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
+	ContextEvent,
 	Extension,
 	ExtensionError,
 	ExtensionUIContext,
@@ -5186,7 +5187,11 @@ describe("ExtensionRunner", () => {
 			const transformed = await runner.emitContext(messages);
 			let body: MessageCreateParams | undefined;
 			const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
-				body = JSON.parse(String(init?.body ?? "{}")) as MessageCreateParams;
+				const rawBody =
+					init?.body instanceof Uint8Array
+						? new TextDecoder().decode(Bun.gunzipSync(new Uint8Array(init.body)))
+						: String(init?.body ?? "{}");
+				body = JSON.parse(rawBody) as MessageCreateParams;
 				return new Response(
 					JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "captured" } }),
 					{ status: 400, headers: { "Content-Type": "application/json" } },
@@ -5354,6 +5359,356 @@ describe("ExtensionRunner", () => {
 				const transformed = await runner.emitContext(messages);
 				expect(transformed.some(message => isPerCallContextMessage(message))).toBe(false);
 			}
+		});
+	});
+
+	describe("context history copies", () => {
+		/** Stream bookkeeping a live assistant message and its blocks carry; `structuredClone` drops it. */
+		const bookkeeping = Symbol("stream bookkeeping");
+
+		const contextRunner = (
+			...handlers: Array<
+				(messages: AgentMessage[]) => AgentMessage[] | undefined | Promise<AgentMessage[] | undefined>
+			>
+		): ExtensionRunner => {
+			const extensionPath = path.join(extensionsDir, "context-transform.ts");
+			const extension: Extension = {
+				path: extensionPath,
+				resolvedPath: extensionPath,
+				handlers: new Map([
+					[
+						"context",
+						handlers.map(handler => async (...args: unknown[]) => {
+							// The runner passes the event first.
+							const event = args[0] as ContextEvent;
+							const messages = await handler(event.messages);
+							return messages ? { messages } : undefined;
+						}),
+					],
+				]),
+				tools: new Map(),
+				assistantThinkingRenderers: [],
+				assistantTextRenderers: [],
+				transcriptPresenters: [],
+				linkSchemes: [],
+				fileWriteFallbackHandlers: [],
+				fileDeleteFallbackHandlers: [],
+				messageRenderers: new Map(),
+				composerShapes: new Map(),
+				commands: new Map(),
+				flags: new Map(),
+				shortcuts: new Map(),
+			};
+			return new ExtensionRunner([extension], new ExtensionRuntime(), tempDir.path(), sessionManager, modelRegistry);
+		};
+
+		/**
+		 * Upstream f3861fa762 (#12392): a hook rewrite is per-call only when its bytes differ
+		 * from what the same runner saw for that history message on its previous pass; a first
+		 * sighting is not per-call. This runner leaves the first pass untouched, so the handler's
+		 * rewrite on every later pass is a change from it.
+		 */
+		const runnerAfterUntouchedPass = (
+			handler: (messages: AgentMessage[]) => AgentMessage[] | undefined | Promise<AgentMessage[] | undefined>,
+		): ExtensionRunner => {
+			let passes = 0;
+			return contextRunner(current => (passes++ === 0 ? undefined : handler(current)));
+		};
+
+		const history = (): AgentMessage[] => {
+			const block = { type: "text" as const, text: "live assistant", [bookkeeping]: 1 };
+			const toolCall = {
+				type: "toolCall" as const,
+				id: "call_1",
+				name: "search",
+				arguments: { nested: { items: ["a"] } },
+			};
+			const assistant = {
+				...createAssistantMessage("unused"),
+				content: [block, toolCall],
+				[bookkeeping]: "entry-1",
+			};
+			return [{ role: "user", content: "persisted user", timestamp: 1 }, assistant];
+		};
+
+		it("isolates a pending hook snapshot from owner edits and concurrent requests", async () => {
+			const text: TextContent = { type: "text", text: "original" };
+			const image: ImageContent = { type: "image", data: "original-image", mimeType: "image/png" };
+			const details = { nested: { items: ["original"] } };
+			const message: ToolResultMessage<typeof details> = {
+				role: "toolResult",
+				toolCallId: "call",
+				toolName: "read",
+				content: [text, image],
+				details,
+				isError: false,
+				timestamp: 1,
+			};
+			const messages: AgentMessage[] = [message];
+			const before = JSON.stringify(messages);
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			let snapshot: AgentMessage[] = [];
+			const runner = runnerAfterUntouchedPass(async current => {
+				snapshot = current;
+				entered.resolve();
+				await release.promise;
+				return current;
+			});
+			expect((await runner.emitContext(messages))[0]).toBe(message);
+			const pending = runner.emitContext(messages);
+			try {
+				await entered.promise;
+				text.text = "owner changed";
+				image.data = "owner-image";
+				details.nested.items.push("owner");
+				expect(JSON.stringify(snapshot)).toBe(before);
+				const concurrent = await contextRunner(() => undefined).emitContext(messages);
+				expect(concurrent[0]).toBe(message);
+				expect(JSON.stringify(concurrent)).toBe(JSON.stringify(messages));
+			} finally {
+				release.resolve();
+			}
+			const result = await pending;
+			expect(JSON.stringify(result)).toBe(before);
+			// The snapshot no longer matches the owner's edited history and differs from the bytes
+			// this runner saw on its previous pass, so it is sent as per-call context.
+			expect(result[0]).not.toBe(message);
+			expect(isPerCallContextMessage(result[0])).toBe(true);
+			const retried = await contextRunner(() => undefined).emitContext(messages);
+			expect(retried[0]).toBe(message);
+			expect(JSON.stringify(retried)).toBe(JSON.stringify(messages));
+		});
+
+		it("preserves cross-message aliases, cycles and builtin metadata within the isolated snapshot", async () => {
+			const shared = { items: ["original"] };
+			const cycle: { self?: object } = {};
+			cycle.self = cycle;
+			const buffer = new ArrayBuffer(8);
+			const sparse: (number | undefined)[] = [1];
+			sparse.length = 3;
+			sparse[2] = undefined;
+			const details = {
+				shared,
+				cycle,
+				map: new Map([[shared, shared]]),
+				date: new Date(123),
+				buffer,
+				bytes: new Uint8Array(buffer),
+				sparse,
+			};
+			const message: ToolResultMessage<typeof details> = {
+				role: "toolResult",
+				toolCallId: "call",
+				toolName: "read",
+				content: [{ type: "text", text: "original" }],
+				details,
+				isError: false,
+				timestamp: 1,
+			};
+			const messages: AgentMessage[] = [message, { ...message, toolCallId: "second" }];
+			const expected = structuredClone(details);
+			let observed = false;
+			await contextRunner(current => {
+				const first = current[0];
+				const second = current[1];
+				if (first.role !== "toolResult" || second.role !== "toolResult") throw new Error("Expected tool results");
+				// These are the in-process copies of the typed fixture above.
+				const copied = first.details as typeof details;
+				expect(copied).toEqual(expected);
+				expect<unknown>(copied).toBe(second.details);
+				expect(copied).not.toBe(details);
+				expect(copied.map.get(copied.shared)).toBe(copied.shared);
+				expect(copied.cycle.self).toBe(copied.cycle);
+				expect(copied.bytes.buffer).toBe(copied.buffer);
+				expect(1 in copied.sparse).toBe(false);
+				copied.shared.items.push("hook");
+				expect(shared.items).toEqual(["original"]);
+				observed = true;
+				// Consume the cyclic metadata here; provider messages must be serializable.
+				return [{ role: "user", content: "handled", timestamp: 2 }];
+			}).emitContext(messages);
+			expect(observed).toBe(true);
+		});
+
+		it("reads metadata accessors only once, matching native cloning", async () => {
+			let reads = 0;
+			const details = {
+				get value() {
+					return ++reads;
+				},
+			};
+			const message: ToolResultMessage<typeof details> = {
+				role: "toolResult",
+				toolCallId: "call",
+				toolName: "read",
+				content: [{ type: "text", text: "original" }],
+				details,
+				isError: false,
+				timestamp: 1,
+			};
+			let observed = false;
+			await contextRunner(current => {
+				if (current[0].role !== "toolResult") throw new Error("Expected tool result");
+				expect(current[0].details).toEqual({ value: 1 });
+				expect(reads).toBe(1);
+				observed = true;
+				return [{ role: "user", content: "handled", timestamp: 2 }];
+			}).emitContext([message]);
+			expect(observed).toBe(true);
+		});
+
+		it("keeps request rewrites local through provider conversion and the next retry", async () => {
+			const messages = history();
+			const original = messages[1];
+			if (original.role !== "assistant") throw new Error("Expected assistant fixture");
+			original.requestControls = { messageIndex: 1, effort: { topLevel: "high", tail: "high" } };
+			const before = JSON.stringify(messages);
+			let observed = false;
+			const runner = runnerAfterUntouchedPass(current => {
+				const message = current[1];
+				if (message.role !== "assistant") throw new Error("Expected assistant snapshot");
+				message.requestControls!.effort!.tail = "low";
+				const call = message.content.find(block => block.type === "toolCall");
+				if (!call || call.type !== "toolCall") throw new Error("Expected tool call");
+				call.arguments.requestOnly = { nested: ["value"] };
+				observed = true;
+				return current;
+			});
+			expect((await runner.emitContext(messages))[1]).toBe(original);
+			const transformed = await runner.emitContext(messages);
+			expect(observed).toBe(true);
+			const converted = convertToLlm(transformed);
+			expect(converted[1]).toMatchObject({
+				requestControls: { effort: { tail: "low" } },
+				content: expect.arrayContaining([
+					expect.objectContaining({
+						type: "toolCall",
+						arguments: expect.objectContaining({ requestOnly: { nested: ["value"] } }),
+					}),
+				]),
+			});
+			expect(isPerCallContextMessage(converted[1])).toBe(true);
+			expect(JSON.stringify(messages)).toBe(before);
+			const retried = await contextRunner(() => undefined).emitContext(messages);
+			expect(retried[1]).toBe(original);
+			expect(JSON.stringify(convertToLlm(retried))).not.toContain("requestOnly");
+			expect(original.requestControls.effort?.tail).toBe("high");
+		});
+
+		it("hands back untouched history as the original objects, bookkeeping symbols included", async () => {
+			const messages = history();
+			const transformed = await contextRunner(() => undefined).emitContext(messages);
+
+			expect(transformed).toHaveLength(2);
+			expect(transformed[0]).toBe(messages[0]);
+			expect(transformed[1]).toBe(messages[1]);
+			expect(transformed.some(message => isPerCallContextMessage(message))).toBe(false);
+		});
+
+		it("treats a copy whose only change is a symbol property as unchanged", async () => {
+			const messages = history();
+			const extensionMark = Symbol("extension mark");
+			const transformed = await contextRunner(current =>
+				current.map(message => ({ ...message, [extensionMark]: true })),
+			).emitContext(messages);
+
+			expect(transformed[0]).toBe(messages[0]);
+			expect(transformed[1]).toBe(messages[1]);
+			expect(transformed.some(message => isPerCallContextMessage(message))).toBe(false);
+		});
+
+		it("still marks a message whose content a handler changed as per-call context", async () => {
+			const messages = history();
+			const rewrite = (current: AgentMessage[]) =>
+				current.map(message =>
+					message.role === "user" ? { ...message, content: "rewritten for this call" } : message,
+				);
+			// A first sighting is a change from history, yet not per-call (f3861fa762).
+			const firstSighting = await contextRunner(rewrite).emitContext(messages);
+			expect(firstSighting[0]).not.toBe(messages[0]);
+			expect(isPerCallContextMessage(firstSighting[0])).toBe(false);
+
+			const runner = runnerAfterUntouchedPass(rewrite);
+			expect((await runner.emitContext(messages))[0]).toBe(messages[0]);
+			const transformed = await runner.emitContext(messages);
+
+			expect(transformed[0]).not.toBe(messages[0]);
+			expect(transformed[0]).toMatchObject({ role: "user", content: "rewritten for this call" });
+			expect(isPerCallContextMessage(transformed[0])).toBe(true);
+			expect(transformed[1]).toBe(messages[1]);
+			expect(isPerCallContextMessage(transformed[1])).toBe(false);
+		});
+
+		it("keeps history identity across chained handlers when the first adds a symbol and the next clones", async () => {
+			const messages = history();
+			const extensionMark = Symbol("extension mark");
+			const transformed = await contextRunner(
+				current => current.map(message => ({ ...message, [extensionMark]: true })),
+				current => structuredClone(current),
+			).emitContext(messages);
+
+			expect(transformed[0]).toBe(messages[0]);
+			expect(transformed[1]).toBe(messages[1]);
+			expect(transformed.some(message => isPerCallContextMessage(message))).toBe(false);
+		});
+
+		it("treats a sparse array hole and an explicit undefined at the same index as unchanged", async () => {
+			const sparse: Array<string | undefined> = ["a"];
+			sparse.length = 2;
+			const assistant = {
+				...createAssistantMessage("unused"),
+				content: [{ type: "toolCall" as const, id: "call_1", name: "search", arguments: { items: sparse } }],
+			};
+			const messages: AgentMessage[] = [assistant];
+
+			const transformed = await contextRunner(current => structuredClone(current)).emitContext(messages);
+
+			expect(transformed[0]).toBe(assistant);
+			expect(isPerCallContextMessage(transformed[0])).toBe(false);
+		});
+
+		it("marks a message per-call when a handler adds or removes a trailing undefined in a nested array", async () => {
+			const messages = history();
+			const addRunner = runnerAfterUntouchedPass(current =>
+				current.map(message =>
+					message.role === "assistant"
+						? {
+								...message,
+								content: message.content.map(block =>
+									block.type === "toolCall"
+										? { ...block, arguments: { nested: { items: ["a", undefined] } } }
+										: block,
+								),
+							}
+						: message,
+				),
+			);
+			expect((await addRunner.emitContext(messages))[1]).toBe(messages[1]);
+			const withTrailingUndefined = await addRunner.emitContext(messages);
+
+			expect(withTrailingUndefined[1]).not.toBe(messages[1]);
+			expect(isPerCallContextMessage(withTrailingUndefined[1])).toBe(true);
+			expect(JSON.stringify(withTrailingUndefined[1])).toContain('"items":["a",null]');
+
+			const trimRunner = runnerAfterUntouchedPass(current =>
+				current.map(message =>
+					message.role === "assistant"
+						? {
+								...message,
+								content: message.content.map(block =>
+									block.type === "toolCall" ? { ...block, arguments: { nested: { items: ["a"] } } } : block,
+								),
+							}
+						: message,
+				),
+			);
+			expect((await trimRunner.emitContext([withTrailingUndefined[1]!]))[0]).toBe(withTrailingUndefined[1]);
+			const trimmed = await trimRunner.emitContext([withTrailingUndefined[1]!]);
+
+			expect(trimmed[0]).not.toBe(withTrailingUndefined[1]);
+			expect(isPerCallContextMessage(trimmed[0])).toBe(true);
+			expect(JSON.stringify(trimmed[0])).toContain('"items":["a"]');
 		});
 	});
 });

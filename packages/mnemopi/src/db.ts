@@ -92,9 +92,13 @@ export function openDatabase(path: DatabasePath = dbPath(), options: OpenDatabas
 export function enablePragmas(db: Database, path?: DatabasePath, pageSize?: SqlitePageSize): void {
 	db.exec("PRAGMA foreign_keys=ON");
 	db.exec("PRAGMA busy_timeout=5000");
+	db.exec("PRAGMA temp_store=MEMORY");
+	db.exec("PRAGMA cache_size=-65536");
 	if (path !== ":memory:") {
 		applyPageSize(db, path ?? dbPath(), pageSize);
 		db.exec("PRAGMA journal_mode=WAL");
+		db.exec("PRAGMA mmap_size=268435456");
+		db.exec("PRAGMA synchronous=NORMAL");
 	}
 }
 

@@ -38,13 +38,19 @@ import {
 import { logger } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../config/model-registry";
 import {
+	getProviderInFlight,
+	incrementProviderInFlight,
+	resetProviderInFlightForTests,
+	useProviderInFlightSource,
+} from "../../routing/capacity";
+import {
 	AnthropicSlowModeController,
 	type AnthropicSlowModeHookOptions,
 	AnthropicSlowModeLanes,
 	anthropicSlowModeLanes,
 } from "../../session/anthropic-slow-mode";
 import type { MainThreadLink, WorkerThreadLink } from "../protocol";
-import { type RemoteObject, type RpcServe, registerRpcError, rpcSync } from "../rpc";
+import { type RemoteObject, RpcClosedError, type RpcServe, registerRpcError, rpcSync } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import {
 	AUTH_STORAGE_KIND,
@@ -72,12 +78,21 @@ import { trackWorkerSubscription, type WireCallback } from "./support";
 /** Worker function that builds, composes, and keeps its mirror of a main registry. */
 type MirrorHost = WireCallback<[registry: ModelRegistry]>;
 
+export interface RoutingInFlightGlobals {
+	readonly get: (provider: string) => number;
+	readonly acquire: (provider: string) => number;
+	readonly release: (id: number) => void;
+	readonly reset: () => void;
+}
+
 /** Boot globals of {@link authService}. */
 export interface AuthServiceGlobals {
 	/** Main thread's slow-mode lane registry (a {@link RemoteSlowModeLanes} on the worker). */
 	readonly slowModeLanes: AnthropicSlowModeLanes;
 	/** The worker hands main its mirror host at boot; {@link prewarmModelRegistryMirror} calls it. */
 	readonly attachMirrorHost: (host: MirrorHost) => void;
+	/** Main thread's process-wide router in-flight counter accessors (`rpcSync`). */
+	readonly routingInFlight: RoutingInFlightGlobals;
 }
 
 /** One `sessions.restrict` lease a worker holds, by the id it knows. */
@@ -91,9 +106,11 @@ interface HeldLease {
 /** Main-side auth state of one worker, released when it exits. */
 class PeerAuthState {
 	readonly leases = new Map<number, HeldLease>();
+	readonly inFlightReleases = new Map<number, () => void>();
 	readonly subscriptions = new Set<() => void>();
 	readonly mirrorHost = Promise.withResolvers<MirrorHost>();
 	#nextLease = 1;
+	#nextInFlight = 1;
 
 	constructor() {
 		// Rejected when the worker exits before attaching; only prewarm callers observe it.
@@ -106,10 +123,25 @@ class PeerAuthState {
 		return id;
 	}
 
+	acquireInFlight(provider: string): number {
+		const id = this.#nextInFlight++;
+		this.inFlightReleases.set(id, incrementProviderInFlight(provider));
+		return id;
+	}
+
+	releaseInFlight(id: number): void {
+		const release = this.inFlightReleases.get(id);
+		if (!release) return;
+		this.inFlightReleases.delete(id);
+		release();
+	}
+
 	release(): void {
 		for (const held of this.leases.values())
 			held.storage.sessions.unrestrict(held.provider, held.sessionId, held.lease);
 		this.leases.clear();
+		for (const release of this.inFlightReleases.values()) release();
+		this.inFlightReleases.clear();
 		// Each unsubscribe deletes its own (already visited) entry, which Set iteration tolerates.
 		for (const unsubscribe of this.subscriptions) unsubscribe();
 		this.mirrorHost.reject(new Error("Worker exited before its model registry mirror host attached"));
@@ -175,6 +207,8 @@ function providerAvailability(storage: AuthStorage, provider: string): ProviderA
 		source: storage.keys.source(provider),
 		keyless: storage.keys.keyless(provider),
 		oauth: storage.credentials.hasOAuth(provider),
+		discoveryBinding: storage.keys.discoveryBinding(provider),
+		discoveryPublication: storage.keys.discoveryPublication(provider),
 	};
 }
 
@@ -222,6 +256,10 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"keys.getWithCredential": (storage, provider, sessionId, options) =>
 			storage.keys.getWithCredential(provider, sessionId, options),
 		"keys.peek": (storage, provider, options) => storage.keys.peek(provider, options),
+		"keys.peekWithBinding": (storage, provider, options) => storage.keys.peekWithBinding(provider, options),
+		"keys.getWithBinding": (storage, provider, sessionId, options) =>
+			storage.keys.getWithBinding(provider, sessionId, options),
+		"keys.invalidateDiscovery": (storage, provider, options) => storage.keys.invalidateDiscovery(provider, options),
 		"keys.source": (storage, provider, options) => storage.keys.source(provider, options),
 		"keys.availability": (storage, providers) => authAvailability(storage, providers),
 		"keys.availabilityOf": (storage, provider) => providerAvailability(storage, provider),
@@ -231,7 +269,8 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"keys.setConfig": (storage, provider, config, options) => storage.keys.setConfig(provider, config, options),
 		"keys.removeConfig": (storage, provider) => storage.keys.removeConfig(provider),
 		"keys.clearConfig": storage => storage.keys.clearConfig(),
-		"keys.setResolver": (storage, resolver) => storage.keys.setResolver(resolver),
+		"keys.setResolver": (storage, resolver, invalidate, readResolvedCommand) =>
+			storage.keys.setResolver(resolver, invalidate, readResolvedCommand),
 		"keys.resolver": (storage, provider, options) => storage.keys.resolver(provider, options),
 
 		"oauth.login": (storage, provider, ctrl) => storage.oauth.login(provider, ctrl),
@@ -300,13 +339,15 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 			const { baseUrls, ...rest } = options;
 			return storage.health.check({ ...rest, baseUrlResolver: tableResolver(baseUrls) });
 		},
+		"health.availability": (storage, provider, options) => storage.health.availability(provider, options),
 
 		"limits.markReached": (storage, provider, sessionId, options) =>
 			storage.limits.markReached(provider, sessionId, options),
 		"limits.rotate": (storage, provider, sessionId, options) => storage.limits.rotate(provider, sessionId, options),
 		"limits.invalidateMatching": (storage, provider, apiKey, options) =>
 			storage.limits.invalidateMatching(provider, apiKey, options),
-
+		"limits.hasSibling": (storage, provider, sessionId, options) =>
+			storage.limits.hasSibling(provider, sessionId, options),
 		"resets.list": (storage, options) => {
 			if (!options) return storage.resets.list();
 			const { baseUrls, ...rest } = options;
@@ -362,10 +403,13 @@ function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, Model
 			return {
 				...registry.mirrorInputs(),
 				authStorage: registry.authStorage,
+				catalogAuthorityVersion: registry.catalogAuthorityVersion,
 				snapshot: toWireMirrorBatch(snapshot),
 			};
 		},
 		invalidateCommandConfigs: (registry, provider) => registry.invalidateCommandConfigs(provider),
+		getApiKeyWithCredentialForProvider: (registry, provider, sessionId, options) =>
+			registry.getApiKeyWithCredentialForProvider(provider, sessionId, options),
 		refresh: (registry, strategy, options) => registry.refresh(strategy, options),
 		refreshProvider: (registry, providerId, strategy, options) =>
 			registry.refreshProvider(providerId, strategy, options),
@@ -379,6 +423,9 @@ function serveModelRegistry(state: PeerAuthState): RpcServe<ModelRegistry, Model
 		awaitBackgroundRefresh: registry => registry.awaitBackgroundRefresh(),
 		refreshIfStale: registry => registry.refreshIfStale(),
 		awaitInitialBackgroundRefresh: (registry, signal) => registry.awaitInitialBackgroundRefresh(signal),
+		suppressSelector: (registry, selector, untilMs) => registry.suppressSelector(selector, untilMs),
+		clearSuppressedSelector: (registry, selector) => registry.clearSuppressedSelector(selector),
+		clearSuppressedSelectors: registry => registry.clearSuppressedSelectors(),
 	};
 }
 
@@ -394,7 +441,7 @@ function mirrorModelRegistry(remote: RemoteObject<ModelRegistryProtocol>): Model
 		ignoreLocalModelConfig: wire.ignoreLocalModelConfig,
 		cacheDbPath: wire.cacheDbPath,
 		settings: wire.settings,
-		owner: new RemoteModelRegistryOwner(remote),
+		owner: new RemoteModelRegistryOwner(remote, wire.catalogAuthorityVersion),
 	});
 	registry.applyMirrorBatch(fromWireMirrorBatch(wire.snapshot));
 	return registry;
@@ -439,9 +486,22 @@ function registerAuthErrors(): void {
 	registerRpcError("AuthBrokerStreamUnsupportedError", message => new AuthBrokerStreamUnsupportedError(message));
 }
 
-function isAuthServiceGlobals(
-	value: unknown,
-): value is { slowModeLanes: unknown; attachMirrorHost: (host: MirrorHost) => unknown } {
+function isRoutingInFlightGlobals(value: unknown): value is RoutingInFlightGlobals {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		typeof Reflect.get(value, "get") === "function" &&
+		typeof Reflect.get(value, "acquire") === "function" &&
+		typeof Reflect.get(value, "release") === "function" &&
+		typeof Reflect.get(value, "reset") === "function"
+	);
+}
+
+function isAuthServiceGlobals(value: unknown): value is {
+	slowModeLanes: unknown;
+	attachMirrorHost: (host: MirrorHost) => unknown;
+	routingInFlight?: unknown;
+} {
 	return (
 		typeof value === "object" &&
 		value !== null &&
@@ -481,7 +541,16 @@ export const authService: ThreadService = {
 
 	globals(peer: WorkerPeer): AuthServiceGlobals {
 		const state = peerState(peer.link);
-		return { slowModeLanes: anthropicSlowModeLanes, attachMirrorHost: host => state.mirrorHost.resolve(host) };
+		return {
+			slowModeLanes: anthropicSlowModeLanes,
+			attachMirrorHost: host => state.mirrorHost.resolve(host),
+			routingInFlight: {
+				get: rpcSync((provider: string) => getProviderInFlight(provider)),
+				acquire: rpcSync((provider: string) => state.acquireInFlight(provider)),
+				release: rpcSync((id: number) => state.releaseInFlight(id)),
+				reset: rpcSync(() => resetProviderInFlightForTests()),
+			},
+		};
 	},
 
 	onWorkerExit(peer: WorkerPeer): void {
@@ -511,6 +580,26 @@ export const authService: ThreadService = {
 		}
 		const lanes = globals.slowModeLanes;
 		anthropicSlowModeLanes.useLaneSource(key => lanes.lane(key));
+		if (isRoutingInFlightGlobals(globals.routingInFlight)) {
+			const routingInFlight = globals.routingInFlight;
+			useProviderInFlightSource({
+				get: provider => routingInFlight.get(provider),
+				increment: provider => {
+					const id = routingInFlight.acquire(provider);
+					let released = false;
+					return () => {
+						if (released) return;
+						released = true;
+						try {
+							routingInFlight.release(id);
+						} catch (error) {
+							if (!(error instanceof RpcClosedError)) throw error;
+						}
+					};
+				},
+				reset: () => routingInFlight.reset(),
+			});
+		}
 		const host: MirrorHost = registry => {
 			// Decoding `registry` built the mirror; composing the catalog now keeps first use cheap.
 			prewarmedMirrors.add(registry);

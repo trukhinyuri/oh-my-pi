@@ -1,0 +1,13 @@
+{
+	"name": "@oh-my-pi/council-mobile",
+	"version": "18.13.3",
+	"private": true,
+	"type": "module",
+	"description": "Android PWA for omp council, served by the daemon's LAN/tailnet gateway",
+	"license": "MIT",
+	"scripts": {
+		"build": "bun scripts/build.ts",
+		"test": "bun test",
+		"check:types": "bun check --no-script -p tsconfig.json"
+	}
+}

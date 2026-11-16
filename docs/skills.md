@@ -57,10 +57,11 @@ Supported frontmatter fields on the skill type:
 - `alwaysApply?: boolean`
 - `hide?: boolean`
 - `disableModelInvocation?: boolean` (Agent Skills equivalent of `hide`; normalized from kebab-case `disable-model-invocation`)
+- `triggers?: string | string[]` and `wraps?: { [toolName]: string | string[] }`: activation patterns (see [Activation hints](#activation-hints-triggers-and-wraps))
 - additional keys are preserved as unknown metadata by conventional scanners
 - `enabled: false` skips a skill in conventional scanners and Skillshare discovery
 
-`globs` and `alwaysApply` are metadata here, not automatic skill-invocation controls. Agent Plugins packages use stricter Agent Skills validation instead of the permissive scanner: required name/description, directory-name agreement, valid naming, and a closed frontmatter field set. OMP-specific fields such as `hide` and `enabled` are not accepted there.
+`globs` and `alwaysApply` are metadata here, not automatic skill-invocation controls. Agent Plugins packages use stricter Agent Skills validation instead of the permissive scanner: required name/description, directory-name agreement, valid naming, and a closed frontmatter field set. OMP-specific fields such as `hide`, `enabled`, `triggers` and `wraps` are not accepted there.
 
 Current runtime behavior:
 
@@ -71,6 +72,29 @@ Current runtime behavior:
    - `skills.customDirectories` scans via `scanSkillsFromDir` in `src/discovery/helpers.ts` (non-recursive)
 - the claude/codex/agents/opencode/claude-plugins providers can load skills without description
 - `agent-plugins` validates required `name` and `description` against the Agent Skills specification
+
+#### Activation hints: `triggers` and `wraps`
+
+Both keys hold regular expressions in the Rust [`regex` crate syntax](https://docs.rs/regex/latest/regex/#syntax), compiled by the native engine, which runs in time linear in the input for every pattern: a skill file cannot stall a prompt or a tool call with catastrophic backtracking. Look-around and backreferences are not supported; `\b`, `\w` and case folding are Unicode-aware. Write patterns in single-quoted YAML so backslashes reach the pattern unchanged (`'\s'`, not `"\s"`):
+
+```yaml
+triggers:
+  - '^\s*(investigate|research)\b'
+wraps:
+  bash: ['(^|[;&|]\s*)bwp\s']
+  eval: '\bbrowser\.open\('
+```
+
+- `triggers` match case-insensitively against the first 2000 characters of user-authored text, line by line: a typed prompt, a steer or follow-up delivered from the queue, a user-attributed custom prompt, or the arguments of a `/skill:` invocation (never the expanded skill body).
+- `wraps` match case-sensitively against the first 2000 characters of a tool call's input, line by line: `bash` → `command`, `eval` → `code`, any other tool → its string arguments joined by newlines. Tool names are kept exactly as written (`my-tool` stays `my-tool`).
+- Each list keeps at most 16 patterns of at most 256 characters. A malformed entry (not a string, a pattern that does not compile, an oversized one, a `wraps` value that is not a map) is reported as a skill warning and skipped; the skill still loads with its valid patterns. A skill that declares neither key behaves exactly as before.
+- Hidden skills (`hide` or `disable-model-invocation`) never activate.
+
+What the session does with them (`src/session/skill-activation.ts`):
+
+- `skills.triggers` (`off` | `hint` | `attach`, default `hint`): when a prompt or steer matches, `hint` adds one hidden `skill-trigger-hint` message listing up to three `skill://<name>` URLs to read before the first substantive tool call; `attach` adds each matched skill's body as a hidden autoload skill message instead; `off` ignores `triggers`. Matching happens in the same preparation step for direct prompts and for steers and follow-ups dequeued at a tool boundary. A skill is hinted once per context.
+- `skills.wrapNudge` (boolean, default `true`): after a matching tool call finishes, a one-line `<skill-nudge skill="<name>">` pointer to `skill://<name>` joins the call's passive context through the session's after-tool-call hook (delivered after the batch's tool results, also when the call failed). Each skill is nudged once per context. Tool objects are never wrapped and the call is never blocked or changed. Calls a tool makes on the model's behalf from inside `eval` are matched only through the outer `eval` code.
+- A skill counts as already in context, and is skipped by both, when the current messages hold a successful `read` (tool result not an error) of `skill://<name>`, `skill://<name>/SKILL.md` or its `SKILL.md` path (selectors ignored), or a skill prompt message for it (`/skill:` invocation, subagent autoload, `attach`). A shell command mentioning the skill does not count. The ledger is derived from the message array, so compaction or any other history rewrite resets it together with the hint and nudge records.
 
 ## Discovery pipeline
 
@@ -174,11 +198,13 @@ If `skills.enableSkillCommands` is true, interactive mode registers one slash co
 `/skill:<name> [args]` behavior:
 
 - recognizes the traditional leading form and a whitespace-delimited `/skill:<name>` token embedded in ordinary prose
-- for an embedded token, removes the token and passes the surrounding prose as arguments
+- expands a leading run of tokens into one message: the whitespace-separated `/skill:<name>` tokens at the very start of the draft (`/skill:a /skill:b /skill:c fix the parser`), every one of them, in order, deduplicated. The run ends at the first other word or at a token naming no registered skill (the TUI warns about it); everything from there on, including skill tokens inside code, quotes or later prose, is passed unchanged as arguments
+- for an embedded token (no leading run), expands only the first `/skill:<name>` token, removes it and passes the surrounding prose as arguments
+- with `skills.bareSlashAlias` (default true), also treats a bare `/<name>` token in the leading run as `/skill:<name>` when `<name>` is a registered skill and no builtin, extension, custom or file command or prompt template has that name; commands always win, and a bare name after the run or mid-prompt stays text
 - does not treat embedded tokens as invocations when the draft starts with another slash command or a local bash/Python execution sigil
 - reads the skill file directly from `filePath`
 - strips frontmatter
-- wraps the body with skill name, base directory, and optional user arguments, then injects it as a custom message
+- wraps the body with skill name, base directory, and optional user arguments, then injects it as a custom message; RPC `prompt` and ACP prompts resolve skills the same way (leading run, embedded token, bare aliases) and send one message for every skill a draft invokes, without the TUI warning
 - delivery mode follows the **submission keybinding**:
    - **Enter** → invokes the skill on the `steer` queue while streaming (matches free-text Enter, which also steers), or as a normal idle prompt when the agent is not streaming
    - **Ctrl+Q / Ctrl+Enter** (default `app.message.followUp` bindings) → invokes the skill on the `followUp` queue while streaming, or as a normal idle prompt when the agent is not streaming
@@ -187,7 +213,7 @@ There is no flag, mode-selector, or frontmatter knob to override delivery mode �
 
 Invoked skill content is identified by invocation kind, each with its own prompt template (in `src/prompts/skills/`, rendered by `buildSkillPromptMessage` in `src/extensibility/skills.ts`):
 
-- **User-invoked** (`user-invocation.md`, used by `/skill:<name>`): the message opens by announcing that the user invoked the skill, embeds the skill body, and appends the skill directory (`[Skill directory: <baseDir>]`) with instructions to resolve the skill's relative paths (scripts, templates) against it, plus optional `User: <args>`.
+- **User-invoked** (`user-invocation.md`, used by `/skill:<name>`): the message opens by announcing that the user invoked the skill, embeds the skill body, and appends the skill directory (`[Skill directory: <baseDir>]`) with instructions to resolve the skill's relative paths (scripts, templates) against it, plus optional `User: <args>`. Each further skill of the same message follows it, rendered with `user-invocation-additional.md`: announced as also invoked, with its body and skill directory and no arguments of its own. The transcript card shows the first skill's chip with `+N` for the others.
 - **Autoloaded** (`autoload.md`): a minimal provenance-only format — body followed by `Skill: <path>` and optional `User: <args>` — used when subagents auto-inject skills declared via the `autoloadSkills` agent frontmatter field; these hidden messages must not claim the user invoked them.
 
 ## `skill://` URL behavior

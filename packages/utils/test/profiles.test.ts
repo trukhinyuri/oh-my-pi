@@ -413,6 +413,98 @@ describe("dirs module import behavior", () => {
 		}
 	});
 
+	it("keeps a bun test process that names no agent dir out of ~/.omp/agent", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-utils-dirs-test-agent-"));
+		try {
+			const home = path.join(root, "home");
+			const tmp = path.join(root, "tmp");
+			const chosenAgentDir = path.join(root, "chosen-agent");
+			await Promise.all([fs.mkdir(home), fs.mkdir(tmp)]);
+			const dirsUrl = url.pathToFileURL(path.join(import.meta.dir, "..", "src", "dirs.ts")).href;
+			// One probe, loaded by a test file under `bun test` and run as a plain
+			// script the way a test spawns a CLI or probe process.
+			await Bun.write(
+				path.join(root, "probe.ts"),
+				[
+					`import { getAgentDir, getBlobsDir, getCustomSessionFilesDir } from ${JSON.stringify(dirsUrl)};`,
+					'await Bun.write(Bun.env.PROBE_OUT ?? "", JSON.stringify({',
+					"\tagentDir: getAgentDir(),",
+					"\tblobs: getBlobsDir(),",
+					"\tmarkers: getCustomSessionFilesDir(),",
+					"\texported: process.env.PI_CODING_AGENT_DIR ?? null,",
+					"}));",
+				].join("\n"),
+			);
+			await Bun.write(
+				path.join(root, "probe.test.ts"),
+				['import { test } from "bun:test";', 'import "./probe.ts";', 'test("probe", () => {});'].join("\n"),
+			);
+			const run = async (argv: string[], env: Record<string, string>) => {
+				const out = path.join(root, `out-${Snowflake.next()}.json`);
+				const childEnv: Record<string, string | undefined> = {
+					...process.env,
+					HOME: home,
+					// os.homedir() reads USERPROFILE on Windows; os.tmpdir() reads TMP/TEMP there.
+					USERPROFILE: home,
+					TMPDIR: tmp,
+					TMP: tmp,
+					TEMP: tmp,
+					PROBE_OUT: out,
+					...env,
+				};
+				for (const key of [
+					"PI_CONFIG_DIR",
+					"OMP_PROFILE",
+					"PI_PROFILE",
+					"XDG_DATA_HOME",
+					"XDG_STATE_HOME",
+					"XDG_CACHE_HOME",
+				]) {
+					delete childEnv[key];
+				}
+				if (!env.PI_CODING_AGENT_DIR) delete childEnv.PI_CODING_AGENT_DIR;
+				const proc = Bun.spawn([process.execPath, ...argv], {
+					cwd: root,
+					stdout: "pipe",
+					stderr: "pipe",
+					env: childEnv,
+				});
+				const [stdout, stderr, exitCode] = await Promise.all([
+					readStream(proc.stdout as ReadableStream<Uint8Array>),
+					readStream(proc.stderr as ReadableStream<Uint8Array>),
+					proc.exited,
+				]);
+				expect(exitCode, `${stdout}${stderr}`).toBe(0);
+				return JSON.parse(await Bun.file(out).text());
+			};
+			const resolved = (agentDir: string, exported: string | null) => ({
+				agentDir,
+				blobs: path.join(agentDir, "blobs"),
+				markers: path.join(agentDir, "custom-session-files"),
+				exported,
+			});
+			const uid = typeof process.getuid === "function" ? process.getuid() : os.userInfo().username;
+			const testAgentDir = path.join(tmp, `omp-test-agent-${uid}`);
+
+			// A scoped `bun test`: session markers and blobs land under the temp dir,
+			// and the exported variable carries it to the processes the tests spawn.
+			expect(await run(["test", "./probe.test.ts"], { PI_TEST_RUNTIME: "" })).toEqual(
+				resolved(testAgentDir, testAgentDir),
+			);
+			// An agent dir the test chose still wins.
+			expect(
+				await run(["test", "./probe.test.ts"], { PI_TEST_RUNTIME: "", PI_CODING_AGENT_DIR: chosenAgentDir }),
+			).toEqual(resolved(chosenAgentDir, chosenAgentDir));
+			// A process a test spawns without the variable keeps its HOME's agent dir,
+			// even with the PI_TEST_RUNTIME=1 that `bun run test` children inherit.
+			expect(await run(["./probe.ts"], { PI_TEST_RUNTIME: "1" })).toEqual(
+				resolved(path.join(home, ".omp", "agent"), null),
+			);
+		} finally {
+			await fs.rm(root, { recursive: true, force: true });
+		}
+	});
+
 	it("honors XDG dir keys from a profile .env applied after the resolver froze", async () => {
 		if (process.platform === "win32") return;
 		const root = await fs.mkdtemp(path.join(os.tmpdir(), "pi-utils-profile-env-xdg-"));

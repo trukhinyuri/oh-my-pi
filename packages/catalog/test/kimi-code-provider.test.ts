@@ -101,6 +101,30 @@ describe("Kimi Code provider catalog", () => {
 		}
 	});
 
+	it("preserves an explicit high default instead of replacing it with the K3 lineage default", async () => {
+		// The provider docs describe high for K3/K3.1, but live metadata may
+		// differ. Preserve either reported default rather than overriding it.
+		const ids = ["k3", "k3-256k", "k3.1-pro", "k3.1-pro-highspeed"];
+		const options = kimiCodeModelManagerOptions({
+			apiKey: "test-key",
+			fetch: async () =>
+				Response.json({
+					data: ids.map(id => ({
+						...LIVE_K3,
+						id,
+						think_efforts: { ...LIVE_K3.think_efforts, default_effort: "high" },
+					})),
+				}),
+		});
+		const specs = await options.fetchDynamicModels?.();
+		if (!specs) throw new Error("Kimi Code discovery did not return models");
+		applyGeneratedModelPolicies(specs);
+		for (const spec of specs) {
+			expect(spec.thinking?.defaultLevel).toBe(Effort.High);
+			expect(buildModel(spec).thinking?.defaultLevel).toBe(Effort.High);
+		}
+	});
+
 	it("does not invent an effort ladder for mandatory-thinking Highspeed without live controls", async () => {
 		const models = await discover([{ ...LIVE_K3, id: "kimi-for-coding-highspeed", think_efforts: undefined }]);
 		expect(models[0]?.reasoning).toBe(true);

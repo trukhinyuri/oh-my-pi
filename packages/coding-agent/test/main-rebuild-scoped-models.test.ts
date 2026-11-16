@@ -1,10 +1,13 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Api, AuthStorage, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resolveModelScope } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import { resolveModelRoleValue, resolveModelScope } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	buildSessionOptions,
@@ -16,8 +19,9 @@ import {
 } from "@oh-my-pi/pi-coding-agent/main";
 import { createSetupHost } from "@oh-my-pi/pi-coding-agent/modes/setup";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { AuthStorage as SessionAuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 function model(id: string): Model<Api> {
@@ -148,6 +152,116 @@ describe("rebuildScopedModelsAfterDiscovery", () => {
 
 		expect(session.setCalls).toBe(0);
 		expect(session.scopedModels.map(s => s.model.id)).toEqual(["a"]);
+	});
+
+	it("defers cold-cache discovery-provider selectors until discovery, then resolves them", async () => {
+		using dir = TempDir.createSync("@omp-scope-discovery-pending-");
+		const auth = await SessionAuthStorage.create(path.join(dir.path(), "auth.db"));
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			auth.keys.setRuntime("alibaba-token-plan", "token-plan-startup-validation-token");
+			const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"));
+			const template = registry.find("alibaba-token-plan", "qwen3.8-max");
+			expect(template).toBeDefined();
+			const discovered = buildModel({ ...template!, id: "deepseek-v4.1-flash-1017", name: "DeepSeek V4.1 Flash" });
+			const patterns = [
+				"alibaba-token-plan/qwen3.8-max",
+				"alibaba-token-plan/deepseek-v4.1-flash-1017",
+				"alibaba-token-plan/no-such-model",
+			];
+			const settings = Settings.isolated({
+				enabledModels: patterns,
+				modelRoles: { smol: "alibaba-token-plan/deepseek-v4.1-flash-1017:high" },
+			});
+			const unmatched = (selector: string) => `No models match pattern "${selector}"`;
+			const warnings = () => warn.mock.calls.map(call => call[0]);
+
+			// Cold cache: the static catalog has qwen3.8-max, discovery has not run yet.
+			expect(registry.isProviderDiscoveryPending("alibaba-token-plan")).toBe(true);
+			const session = new FakeSession(
+				toSessionScopedModels(await resolveModelScope(patterns, registry, undefined, settings), settings),
+			);
+			expect(session.scopedModels.map(s => s.model.id)).toEqual(["qwen3.8-max"]);
+			expect(resolveModelRoleValue("@smol", registry.getAvailable(), { settings }).model).toBeUndefined();
+			expect(warnings()).not.toContain(unmatched("alibaba-token-plan/deepseek-v4.1-flash-1017"));
+			expect(warnings()).not.toContain(unmatched("alibaba-token-plan/no-such-model"));
+
+			// Discovery publishes the provider catalog; the real background refresh picks it up offline.
+			// An authenticated endpoint's rows live under the identity its key attests and the
+			// provider's configuration inputs (none here); a legacy unscoped row is quarantined.
+			const bound = await auth.keys.peekWithBinding("alibaba-token-plan", { allowCommandExecution: false });
+			if (!bound) throw new Error("Expected the runtime key to attest alibaba-token-plan discovery");
+			const configIdentity = Bun.SHA256.hash(JSON.stringify([undefined, undefined, undefined]), "hex");
+			writeModelCache(
+				`${resolveModelCacheProviderId("alibaba-token-plan")}:auth:${bound.binding.cacheIdentity}:config:${configIdentity}`,
+				Date.now(),
+				[template!, discovered],
+				true,
+				"",
+				path.join(dir.path(), "models.db"),
+			);
+			registry.refreshInBackground("offline");
+			await rebuildScopedModelsAfterDiscovery(session, parseArgs([]), registry, settings);
+
+			expect(registry.isProviderDiscoveryPending("alibaba-token-plan")).toBe(false);
+			expect(session.scopedModels.map(s => s.model.id)).toEqual(["qwen3.8-max", "deepseek-v4.1-flash-1017"]);
+			expect(resolveModelRoleValue("@smol", registry.getAvailable(), { settings }).model?.id).toBe(
+				"deepseek-v4.1-flash-1017",
+			);
+			expect(warnings()).not.toContain(unmatched("alibaba-token-plan/deepseek-v4.1-flash-1017"));
+			// A selector discovery never supplied is reported once discovery settled.
+			expect(warnings().filter(message => message === unmatched("alibaba-token-plan/no-such-model"))).toHaveLength(
+				1,
+			);
+		} finally {
+			warn.mockRestore();
+			auth.close();
+		}
+	});
+
+	it("reports a pending-provider typo once a failed background refresh settles", async () => {
+		using dir = TempDir.createSync("@omp-scope-discovery-failed-");
+		const auth = await SessionAuthStorage.create(path.join(dir.path(), "auth.db"));
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			auth.keys.setRuntime("alibaba-token-plan", "token-plan-startup-validation-token");
+			const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"));
+			const patterns = ["alibaba-token-plan/qwen3.8-max", "alibaba-token-plan/genuine-typo"];
+			const settings = Settings.isolated({ enabledModels: patterns });
+			const typoWarning = 'No models match pattern "alibaba-token-plan/genuine-typo"';
+
+			const session = new FakeSession(
+				toSessionScopedModels(await resolveModelScope(patterns, registry, undefined, settings), settings),
+			);
+			// Scope resolution materializes the cold catalog: the provider is `idle`.
+			expect(registry.isProviderDiscoveryPending("alibaba-token-plan")).toBe(true);
+			expect(warn.mock.calls.map(call => call[0])).not.toContain(typoWarning);
+
+			// Discovery fails outright: the provider never leaves `idle`.
+			vi.spyOn(registry, "refresh").mockRejectedValue(new Error("discovery offline"));
+			registry.refreshInBackground();
+			await rebuildScopedModelsAfterDiscovery(session, parseArgs([]), registry, settings);
+
+			expect(registry.getProviderDiscoveryState("alibaba-token-plan")?.status).toBe("idle");
+			expect(registry.isProviderDiscoveryPending("alibaba-token-plan")).toBe(false);
+			expect(warn.mock.calls.filter(call => call[0] === typoWarning)).toHaveLength(1);
+		} finally {
+			warn.mockRestore();
+			auth.close();
+		}
+	});
+
+	it("still warns at once for unmatched selectors on providers without pending discovery", async () => {
+		const warn = vi.spyOn(logger, "warn");
+		try {
+			const registry = Object.assign(new FakeRegistry([model("a")]), {
+				isProviderDiscoveryPending: (provider: string) => provider === "pending",
+			});
+			await resolveModelScope(["prov/missing", "pending/missing"], registry, undefined, Settings.isolated());
+			expect(warn.mock.calls.map(call => call[0])).toEqual(['No models match pattern "prov/missing"']);
+		} finally {
+			warn.mockRestore();
+		}
 	});
 });
 

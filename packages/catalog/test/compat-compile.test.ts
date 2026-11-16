@@ -482,6 +482,16 @@ describe("provider catalog grammar", () => {
 		);
 	});
 
+	test("web-search accepts the mistral grounding value and rejects unknown ones", () => {
+		const compiled = compileCascade(src(provider("p", ['\tdefault-model "m"', '\tweb-search "mistral"'])));
+		expect(compiled.rules).toEqual([
+			{ source: "providers/p.kdl:1", providers: ["p"], catalog: { webSearch: "mistral" } },
+		]);
+		expect(() => compileCascade(src(provider("p", ['\tdefault-model "m"', '\tweb-search "mistral-large"'])))).toThrow(
+			/axis `web-search` rejects value `mistral-large`/,
+		);
+	});
+
 	test("runner seeds and per-kind APIs compile without entering the cascade", () => {
 		const model = (id: string, name: string, api?: string) =>
 			[

@@ -53,23 +53,30 @@ describe("browser handle enrichment — fill()", () => {
 	it("adds a fill() that clears the current value before typing", async () => {
 		const node = { value: "old", focused: false };
 		const stub = {
-			evaluate: async (fn: (el: unknown) => unknown) =>
-				fn({
-					get value() {
-						return node.value;
+			evaluate: async (fn: (el: unknown, ...args: unknown[]) => unknown, ...args: unknown[]) =>
+				fn(
+					{
+						get value() {
+							return node.value;
+						},
+						set value(v: string) {
+							node.value = v;
+						},
+						focus: () => {
+							node.focused = true;
+						},
+						matches: () => false,
 					},
-					set value(v: string) {
-						node.value = v;
-					},
-					focus: () => {
-						node.focused = true;
-					},
-					matches: () => false,
-				}),
+					...args,
+				),
 			frame: {
+				parentFrame: () => null,
 				page: () => ({
 					keyboard: {
 						type: async (text: string) => {
+							node.value += text;
+						},
+						sendCharacter: async (text: string) => {
 							node.value += text;
 						},
 					},
@@ -119,13 +126,18 @@ describe("browser handle enrichment — guarded actions", () => {
 		const frame = { page: () => page };
 		return {
 			boundingBox: async () => ({ x: 10, y: 10, width: 20, height: 20 }),
-			evaluate: async () => ({ ok: true, x: 20, y: 20 }),
+			// The click settles in one page evaluation: two samples of a still box and the actionability check.
+			evaluate: async () => ({
+				stable: true,
+				box: { x: 10, y: 10, width: 20, height: 20 },
+				result: { ok: true, x: 20, y: 20 },
+			}),
 			evaluateHandle: async () => ({
 				evaluate: async (fn: (state: unknown) => unknown) =>
 					fn({ detached: false, delivered: () => true, stop: () => {} }),
 				dispose: async () => {},
 			}),
-			frame,
+			frame: { ...frame, parentFrame: () => null },
 			type: async () => {},
 			dispose: async () => {},
 			...extra,
@@ -247,24 +259,31 @@ describe("browser handle enrichment — guarded actions", () => {
 	it("runs the guarded fill as a single op without re-entering the wrapped type()", async () => {
 		const node = { value: "old", focused: false };
 		const stub = {
-			evaluate: async (fn: (el: unknown) => unknown) =>
-				fn({
-					get value() {
-						return node.value;
+			evaluate: async (fn: (el: unknown, ...args: unknown[]) => unknown, ...args: unknown[]) =>
+				fn(
+					{
+						get value() {
+							return node.value;
+						},
+						set value(v: string) {
+							node.value = v;
+						},
+						focus: () => {
+							node.focused = true;
+						},
+						matches: () => false,
 					},
-					set value(v: string) {
-						node.value = v;
-					},
-					focus: () => {
-						node.focused = true;
-					},
-					matches: () => false,
-				}),
+					...args,
+				),
 			type: async () => {},
 			frame: {
+				parentFrame: () => null,
 				page: () => ({
 					keyboard: {
 						type: async (text: string) => {
+							node.value += text;
+						},
+						sendCharacter: async (text: string) => {
 							node.value += text;
 						},
 					},
@@ -307,13 +326,9 @@ describe("browser handle enrichment — guarded actions", () => {
 
 	it("does not dispatch through a handle retained after its browser run ended", async () => {
 		let clicks = 0;
-		const stub = {
-			click: async () => {
-				clicks++;
-			},
-			type: async () => {},
-			evaluate: async () => {},
-		} as unknown as ElementHandle;
+		const stub = clickableStub(async () => {
+			clicks++;
+		});
 		const guard: HandleOpGuard = (_label, fn) => fn(AbortSignal.abort(new Error("run ended")));
 
 		await expect(toActionableHandle(stub, guard).click()).rejects.toThrow("Operation aborted");

@@ -16,6 +16,7 @@ import { setProcessName } from "@oh-my-pi/pi-utils";
 import { type JsonLineReply, JsonLineServer } from "../subprocess/jsonl-server";
 import { MnemopiEmbedClient, spawnMnemopiEmbedWorker } from "./embed-client";
 import {
+	MNEMOPI_EMBED_CACHE_DIR_ENV,
 	MNEMOPI_EMBED_IDLE_MS,
 	MNEMOPI_EMBED_IDLE_MS_ENV,
 	MNEMOPI_EMBED_MODEL_ENV,
@@ -29,16 +30,18 @@ import {
 /** Run one `init`/`embed` on the onnxruntime child and reply to the requesting connection. */
 async function serveCall(
 	runtime: MnemopiEmbedClient,
+	model: string,
+	cacheDir: string,
 	request: MnemopiEmbedCall,
 	reply: JsonLineReply<MnemopiEmbedServerResponse>,
 ): Promise<void> {
 	if (request.type === "init") {
-		const error = await runtime.load(request.model, request.cacheDir);
+		const error = await runtime.load(model, cacheDir);
 		reply.send(error === undefined ? { type: "ready", id: request.id } : { type: "error", id: request.id, error });
 		return;
 	}
 	try {
-		const vectors = await runtime.embed(request.model, request.cacheDir, request.texts, request.batchSize);
+		const vectors = await runtime.embed(model, cacheDir, request.texts, request.batchSize);
 		reply.send({ type: "vectors", id: request.id, vectors });
 	} catch (error) {
 		reply.send({ type: "error", id: request.id, error: error instanceof Error ? error.message : String(error) });
@@ -49,8 +52,9 @@ async function serveCall(
 export async function startMnemopiEmbedServerFromEnvironment(): Promise<void> {
 	const endpoint = process.env[MNEMOPI_EMBED_SOCKET_ENV];
 	const model = process.env[MNEMOPI_EMBED_MODEL_ENV];
+	const cacheDir = process.env[MNEMOPI_EMBED_CACHE_DIR_ENV];
 	const tag = process.env[MNEMOPI_EMBED_TAG_ENV];
-	if (!endpoint || !model || !tag) throw new Error("mnemopi embed server environment is incomplete");
+	if (!endpoint || !model || !cacheDir || !tag) throw new Error("mnemopi embed server environment is incomplete");
 	setProcessName(`omp mnemopi embed ${model}`);
 	// Same correlation, timeout, and wedge reaping as an omp process, over the private child.
 	const runtime = new MnemopiEmbedClient(spawnMnemopiEmbedWorker);
@@ -69,7 +73,7 @@ export async function startMnemopiEmbedServerFromEnvironment(): Promise<void> {
 				return;
 			}
 			// Calls run concurrently, as they did in the per-process child.
-			void server.busy(() => serveCall(runtime, request, reply));
+			void server.busy(() => serveCall(runtime, model, cacheDir, request, reply));
 		},
 		onStop: () => runtime.terminate(),
 	});

@@ -94,9 +94,13 @@ export async function bundleDist(outDir: string = defaultOutDir): Promise<void> 
 	const start = Bun.nanoseconds();
 	await cleanBundleOutputs(outDir);
 	// The npm bundle ships no stats dashboard sources, so embed the dashboard
-	// archive the same way compiled binaries do (scripts/build-binary.ts). Reset
-	// afterwards to keep the checked-in placeholder empty.
-	await runCommand(["bun", "--cwd=../stats", "run", "gen:stats"]);
+	// archive the same way compiled binaries do (scripts/build-binary.ts) when
+	// building the release `dist/` directory. Custom output directories used by
+	// isolated test probes skip mutating the shared `packages/stats` tree.
+	const embedStats = path.resolve(outDir) === path.resolve(defaultOutDir);
+	if (embedStats) {
+		await runCommand(["bun", "--cwd=../stats", "run", "gen:stats"]);
+	}
 	// One payload for both consumers: inlined into dist/cli.js via `--define` for
 	// the bundled CLI entrypoint, and written to dist/docs-index.generated.txt so
 	// SDK consumers importing `@oh-my-pi/pi-coding-agent/*` (TypeScript source, no
@@ -130,7 +134,9 @@ export async function bundleDist(outDir: string = defaultOutDir): Promise<void> 
 		await ensureShebang(cliPath);
 		await Bun.write(path.join(outDir, "docs-index.generated.txt"), docsPayload.payload);
 	} finally {
-		await runCommand(["bun", "--cwd=../stats", "run", "gen:stats:reset"]);
+		if (embedStats) {
+			await runCommand(["bun", "--cwd=../stats", "run", "gen:stats:reset"]);
+		}
 	}
 	const stat = await fs.stat(cliPath);
 	const elapsedMs = (Bun.nanoseconds() - start) / 1_000_000;

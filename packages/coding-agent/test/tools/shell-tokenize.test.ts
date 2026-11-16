@@ -72,6 +72,22 @@ describe("extractLeadingCdTarget", () => {
 		expect(extractLeadingCdTarget("cd `pwd` && ls")).toBeNull();
 	});
 
+	// Taken literally, a glob target became a cwd that does not exist
+	// ("Working directory does not exist: …/a_*") and the command never ran.
+	it("leaves an unquoted glob or brace pattern to the shell", () => {
+		expect(extractLeadingCdTarget("cd a_* && ls")).toBeNull();
+		expect(extractLeadingCdTarget("cd dir? && ls")).toBeNull();
+		expect(extractLeadingCdTarget("cd [ab]x && ls")).toBeNull();
+		expect(extractLeadingCdTarget("cd src/{a,b} && ls")).toBeNull();
+		expect(extractLeadingCdTarget("cd a_*; ls")).toBeNull();
+	});
+
+	it("keeps quoted and escaped glob characters literal", () => {
+		expect(extractLeadingCdTarget("cd 'lit*' && ls")).toEqual({ path: "lit*", rest: "ls", separator: "&&" });
+		expect(extractLeadingCdTarget('cd "lit?" && ls')).toEqual({ path: "lit?", rest: "ls", separator: "&&" });
+		expect(extractLeadingCdTarget("cd \\*x && ls")).toEqual({ path: "*x", rest: "ls", separator: "&&" });
+	});
+
 	it("requires a top-level && or ; separator", () => {
 		expect(extractLeadingCdTarget("cd /foo || echo fail")).toBeNull();
 		expect(extractLeadingCdTarget("cd /tmp &echo")).toBeNull();

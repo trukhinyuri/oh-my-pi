@@ -853,7 +853,7 @@ describe("OpenCode provider discovery", () => {
 		});
 	});
 
-	test("routes both Go Argon IDs to native Gemini with supported thinking levels (#17031)", async () => {
+	test("routes Go Argon IDs to native Gemini with supported thinking levels (#17031)", async () => {
 		const ids = ["gemini-4-argon", "gemini-4-argon-contributor"] as const;
 		const baseUrl = "https://opencode.ai/inference/go/v1";
 		const descriptor = MODELS_DEV_PROVIDER_DESCRIPTORS.find(item => item.providerId === "opencode-go");

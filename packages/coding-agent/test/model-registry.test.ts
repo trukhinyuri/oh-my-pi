@@ -11,6 +11,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { factoryDroidRegistry, resolveFactoryDroidPolicy } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models/cache-provider-id";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import * as catalogModels from "@oh-my-pi/pi-catalog/models";
 import { calculateUsageCost, getBundledModels } from "@oh-my-pi/pi-catalog/models";
@@ -40,6 +41,7 @@ describe("ModelRegistry", () => {
 	// Mutation/refresh tests keep the per-test `authStorage`/`modelsJsonPath`
 	// created in `beforeEach`.
 	let sharedAuth: AuthStorage;
+	const hydratedAuths: AuthStorage[] = [];
 	let sharedDir: string;
 	let sharedBuiltin: ModelRegistry;
 	let bootOllamaBaseUrl: string | undefined;
@@ -109,6 +111,7 @@ describe("ModelRegistry", () => {
 	});
 
 	afterAll(() => {
+		for (const auth of hydratedAuths.splice(0)) auth.close();
 		sharedAuth.close();
 		removeSyncWithRetries(sharedDir);
 		if (bootOllamaBaseUrl === undefined) delete Bun.env.OLLAMA_BASE_URL;
@@ -167,6 +170,17 @@ describe("ModelRegistry", () => {
 
 	function writeModelsJson(providers: Record<string, ProviderConfig>) {
 		fs.writeFileSync(modelsJsonPath, JSON.stringify({ providers }));
+	}
+
+	/**
+	 * The namespace a credential-less startup reads for a native provider with no models config.
+	 * Legacy unscoped rows are quarantined (they may hold a private endpoint response); a row
+	 * written without an account binding lands under `:public-v1:` scoped to the provider's
+	 * configuration inputs (none here).
+	 */
+	function startupCacheId(providerId: string): string {
+		const config = Bun.SHA256.hash(JSON.stringify([undefined, undefined, undefined]), "hex");
+		return `${resolveModelCacheProviderId(providerId)}:public-v1:config:${config}`;
 	}
 
 	function getModelsForProvider(registry: ModelRegistry, provider: string) {
@@ -244,6 +258,31 @@ describe("ModelRegistry", () => {
 			sharedConfigPath(config, opts?.seedCache),
 			opts?.fetch ? { fetch: opts.fetch } : undefined,
 		);
+	}
+
+	/**
+	 * A read-only registry whose authenticated configured discovery cache sits where startup
+	 * reads it. Such rows are keyed by the identity the provider's key attests
+	 * (`<namespace>:auth:<cacheIdentity>`) and load through `hydrateCredentialScopedModelCaches()`,
+	 * as session startup awaits it; an unscoped row of an authenticated endpoint is quarantined
+	 * because it may hold another credential's private response. `seed` gets that suffix.
+	 * Attesting the key publishes a discovery binding, so each registry gets its own auth:
+	 * `sharedAuth` stays immutable for the other read-only registries.
+	 */
+	async function hydratedReadonlyRegistry(
+		config: Record<string, unknown>,
+		provider: string,
+		seed: (authScope: string, cacheDbPath: string) => void,
+	): Promise<ModelRegistry> {
+		const auth = await AuthStorage.create(":memory:");
+		hydratedAuths.push(auth);
+		const configPath = sharedConfigPath(config);
+		const registry = new ModelRegistry(auth, configPath);
+		const bound = await auth.keys.peekWithBinding(provider, { allowCommandExecution: false });
+		if (!bound) throw new Error(`Expected an attested discovery credential for ${provider}`);
+		seed(`:auth:${bound.binding.cacheIdentity}`, path.join(path.dirname(configPath), "models.db"));
+		await registry.hydrateCredentialScopedModelCaches();
+		return registry;
 	}
 
 	describe("model kind pools", () => {
@@ -331,7 +370,7 @@ describe("ModelRegistry", () => {
 				maxTokens: 4096,
 			});
 			writeModelCache(
-				"deepinfra",
+				startupCacheId("deepinfra"),
 				Date.now(),
 				[cachedChat],
 				true,
@@ -711,6 +750,9 @@ describe("ModelRegistry", () => {
 			await registry.refresh("offline");
 			await registry.refreshProvider("discovery-provider", "online");
 			const reopened = new ModelRegistry(authStorage, modelsJsonPath, { fetch });
+			// Authenticated configured discovery restores from its credential-bound cache
+			// namespace in the startup hydration pass, not the synchronous constructor.
+			await reopened.hydrateCredentialScopedModelCaches();
 			for (const current of [registry, reopened]) {
 				const discovered = current.find("discovery-provider", "discovered");
 				expect(discovered).toMatchObject({ id: "discovered", api: "openai-responses" });
@@ -2630,7 +2672,9 @@ describe("ModelRegistry", () => {
 			if (!bundled) throw new Error("the bundled catalog has no github-copilot model");
 
 			expect(registry.find("github-copilot", bundled.id)).toBeUndefined();
-			expect(await registry.getApiKey(bundled)).toBeUndefined();
+			// A model-scoped request is denied with a terminal error: `undefined` could let a
+			// caller fall back to a provider/env key for the disabled provider.
+			await expect(registry.getApiKey(bundled)).rejects.toThrow("The model provider is disabled");
 			expect(await registry.getApiKeyForProvider("github-copilot")).toBeUndefined();
 
 			const enabled = new ModelRegistry(authStorage, modelsJsonPath, { settings: Settings.isolated({}) });
@@ -3307,7 +3351,7 @@ describe("ModelRegistry", () => {
 				contextWindow: 222_222,
 				maxTokens: 8_888,
 			});
-		beforeAll(() => {
+		beforeAll(async () => {
 			sharedCatalogCache = readonlyRegistry(
 				{ providers: {} },
 				{
@@ -3316,7 +3360,7 @@ describe("ModelRegistry", () => {
 						const bundledModel = bundledModels[0];
 						if (!bundledModel) throw new Error("ZAI bundled catalog is empty");
 						writeModelCache(
-							"zai",
+							startupCacheId("zai"),
 							Date.now(),
 							[
 								{
@@ -3356,7 +3400,7 @@ describe("ModelRegistry", () => {
 						] as const) {
 							const bundledModels = getBundledModels(providerId);
 							writeModelCache(
-								providerId,
+								startupCacheId(providerId),
 								Date.now(),
 								bundledModels,
 								false,
@@ -3418,7 +3462,7 @@ describe("ModelRegistry", () => {
 				{
 					seedCache: dbPath => {
 						writeModelCache(
-							"ollama-cloud",
+							startupCacheId("ollama-cloud"),
 							Date.now(),
 							[
 								buildModel({
@@ -3465,7 +3509,7 @@ describe("ModelRegistry", () => {
 				{
 					seedCache: dbPath =>
 						writeModelCache(
-							"synthetic",
+							startupCacheId("synthetic"),
 							Date.now(),
 							[
 								buildModel({
@@ -3509,7 +3553,7 @@ describe("ModelRegistry", () => {
 						),
 				},
 			);
-			cachedDiscoverableRemoteCompaction = readonlyRegistry(
+			cachedDiscoverableRemoteCompaction = await hydratedReadonlyRegistry(
 				{
 					providers: {
 						"cached-compact-proxy": {
@@ -3527,30 +3571,29 @@ describe("ModelRegistry", () => {
 						},
 					},
 				},
-				{
-					seedCache: dbPath =>
-						writeModelCache(
-							"cached-compact-proxy:openai-models-list-context-v6",
-							Date.now(),
-							[
-								buildModel({
-									id: "cached-compact-model",
-									name: "Cached Compact Model",
-									api: "openai-responses",
-									provider: "cached-compact-proxy",
-									baseUrl: "https://compact-proxy.example.com/v1",
-									reasoning: true,
-									input: ["text"],
-									cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-									contextWindow: 128_000,
-									maxTokens: 16_384,
-								}),
-							],
-							true,
-							"",
-							dbPath,
-						),
-				},
+				"cached-compact-proxy",
+				(authScope, dbPath) =>
+					writeModelCache(
+						`cached-compact-proxy:openai-models-list-context-v6${authScope}`,
+						Date.now(),
+						[
+							buildModel({
+								id: "cached-compact-model",
+								name: "Cached Compact Model",
+								api: "openai-responses",
+								provider: "cached-compact-proxy",
+								baseUrl: "https://compact-proxy.example.com/v1",
+								reasoning: true,
+								input: ["text"],
+								cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+								contextWindow: 128_000,
+								maxTokens: 16_384,
+							}),
+						],
+						true,
+						"",
+						dbPath,
+					),
 			);
 			const litellmProxyConfig = () => ({
 				providers: {
@@ -3576,30 +3619,34 @@ describe("ModelRegistry", () => {
 					contextWindow: 128_000,
 					maxTokens: 16_384,
 				});
-			litellmStaleNamespaceCache = readonlyRegistry(litellmProxyConfig(), {
+			litellmStaleNamespaceCache = await hydratedReadonlyRegistry(
+				litellmProxyConfig(),
+				"litellm-proxy",
 				// Rows from rich-v6 may contain only the first /v2/model/info page;
 				// decisions-mode routing was already corrected in that namespace.
-				seedCache: dbPath =>
+				(authScope, dbPath) =>
 					writeModelCache(
-						"litellm-proxy:litellm-rich-v6",
+						`litellm-proxy:litellm-rich-v6${authScope}`,
 						Date.now(),
 						[litellmCachedModel("MiniMax-M3 (3x usage)")],
 						true,
 						"",
 						dbPath,
 					),
-			});
-			litellmCurrentNamespaceCache = readonlyRegistry(litellmProxyConfig(), {
-				seedCache: dbPath =>
+			);
+			litellmCurrentNamespaceCache = await hydratedReadonlyRegistry(
+				litellmProxyConfig(),
+				"litellm-proxy",
+				(authScope, dbPath) =>
 					writeModelCache(
-						"litellm-proxy:litellm-rich-v7",
+						`litellm-proxy:litellm-rich-v7${authScope}`,
 						Date.now(),
 						[litellmCachedModel("MiniMax-M3")],
 						true,
 						"",
 						dbPath,
 					),
-			});
+			);
 			openaiModelsListStaleNamespaceCache = readonlyRegistry(
 				{
 					providers: {
@@ -3711,7 +3758,7 @@ describe("ModelRegistry", () => {
 			const served = getBundledModels("google-antigravity").find(model => model.id === "claude-sonnet-4-6");
 			if (!served) throw new Error("Missing bundled Antigravity control model");
 			writeModelCache(
-				"google-antigravity",
+				startupCacheId("google-antigravity"),
 				Date.now(),
 				[served],
 				true,

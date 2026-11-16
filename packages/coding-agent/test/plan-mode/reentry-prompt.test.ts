@@ -63,3 +63,14 @@ describe("plan-mode-active tool availability", () => {
 		expect(withTask).toContain("(via `task`)");
 	});
 });
+
+describe("plan-mode external feasibility probes", () => {
+	it("includes the external feasibility probe constraints in both fresh and re-entry modes", () => {
+		for (const reentry of [false, true]) {
+			const rendered = render({ reentry });
+			expect(rendered).toContain("## External feasibility probes");
+			expect(rendered).toContain("unverified — confirm first");
+			expect(rendered).toContain("if blocked → alternative");
+		}
+	});
+});

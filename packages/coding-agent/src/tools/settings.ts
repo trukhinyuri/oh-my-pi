@@ -500,6 +500,18 @@ export const cfgGlobEnabled = register({
 	},
 });
 
+export const cfgGlobDefaultLimit = register({
+	id: "glob.defaultLimit",
+	type: "number",
+	default: 200,
+});
+
+export const cfgGlobMaxLimit = register({
+	id: "glob.maxLimit",
+	type: "number",
+	default: 200,
+});
+
 export const cfgGrepEnabled = register({
 	id: "grep.enabled",
 	type: "boolean",
@@ -549,6 +561,32 @@ export const cfgGrepContextAfter = register({
 			{ value: "10", label: "10 lines" },
 		],
 	},
+});
+
+export const cfgGrepFileLimit = register({
+	id: "grep.fileLimit",
+	type: "number",
+	default: 20,
+});
+
+export const cfgGrepPerFileMatches = register({
+	id: "grep.perFileMatches",
+	type: "number",
+	// omp-ng keeps 20 (upstream 10): rows past the preview spill to an artifact, never silently drop.
+	default: 20,
+});
+
+export const cfgGrepSingleFileMatches = register({
+	id: "grep.singleFileMatches",
+	type: "number",
+	// omp-ng keeps 200 (upstream 50) so a single-file search stays lossless for typical files.
+	default: 200,
+});
+
+export const cfgGrepTotalCap = register({
+	id: "grep.totalCap",
+	type: "number",
+	default: 2000,
 });
 
 export const cfgAstGrepEnabled = register({
@@ -1062,6 +1100,13 @@ export const cfgAsyncMaxJobs = register({
 	default: 100,
 });
 
+export const cfgAsyncInlineResultMaxChars = register({
+	id: "async.inlineResultMaxChars",
+	protocolDefault: ["rpc"],
+	type: "number",
+	default: 12000,
+});
+
 // Print mode is single-shot by default: it disposes after the last prompt, cancelling the
 // run's background jobs. Opting in keeps `-p` alive so each job's async-result wakes the same
 // session, as the TUI does, before exiting (issue #10363).
@@ -1072,9 +1117,9 @@ export const cfgAsyncPrintWake = register({
 	ui: {
 		tab: "tools",
 		group: "Execution",
-		label: "Wake Print Mode on Job Results",
+		label: "Wake Print Mode on Jobs and Timers",
 		description:
-			"In print mode (-p, --mode json), keep running after the last prompt while this run's background jobs are active, and start another turn in the same session with each job's result; exits once no job or result is pending. Off: print mode exits after its prompts and cancels running jobs",
+			"In print mode (-p, --mode json), keep running after the last prompt while this run's background jobs or wait timers are pending, and wake the same session with their results; exits once work and wake turns settle. Off: timed waits hold short delays inside the turn, and print mode cancels running jobs at exit",
 	},
 });
 

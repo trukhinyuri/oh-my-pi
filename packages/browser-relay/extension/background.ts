@@ -34,10 +34,16 @@ const REMOVE_TAB_RETRY_MS = 500;
  * after the files change, a Chrome restart re-reads manifest.json but keeps running the old service worker.
  */
 declare const OMP_INSTALL_VERSION: string | undefined;
+declare const OMP_INSTALL_SCRIPT_SHA256: string | undefined;
 
 let ws: WebSocket | null = null;
 let reconnectDelay = RECONNECT_MIN_MS;
 let pingTimer: NodeJS.Timeout | null = null;
+let reconnectTimer: NodeJS.Timeout | null = null;
+let connectionTask: Promise<void> | null = null;
+let settingsChanged = false;
+let socketSettings: RelaySettings | null = null;
+let socketGeneration = 0;
 const relayInitiatedDetachTabs = new Set<number>();
 
 /**
@@ -46,14 +52,20 @@ const relayInitiatedDetachTabs = new Set<number>();
  * several browsers can share one relay and a service-worker restart keeps the
  * browser's tab registry instead of replacing another browser's connection.
  */
-let instanceId: string | null = null;
-async function ensureInstanceId(): Promise<string> {
-	if (instanceId) return instanceId;
-	const key = "relayInstanceId";
-	const stored = await chrome.storage.local.get({ [key]: "" });
-	const existing = stored[key];
-	instanceId = typeof existing === "string" && existing.length > 0 ? existing : crypto.randomUUID();
-	await chrome.storage.local.set({ [key]: instanceId } as Record<string, string>);
+let instanceId: Promise<string> | null = null;
+function ensureInstanceId(): Promise<string> {
+	instanceId ??= (async () => {
+		const key = "relayInstanceId";
+		const stored = await chrome.storage.local.get({ [key]: "" });
+		const existing = stored[key];
+		if (typeof existing === "string" && existing.length > 0) return existing;
+		const created = crypto.randomUUID();
+		await chrome.storage.local.set({ [key]: created } as Record<string, string>);
+		return created;
+	})().catch(error => {
+		instanceId = null;
+		throw error;
+	});
 	return instanceId;
 }
 
@@ -174,12 +186,25 @@ async function restoreGroups(): Promise<void> {
 	}
 }
 
-function post(msg: ExtToRelayMessage): void {
-	if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+function post(msg: ExtToRelayMessage, socket = ws): void {
+	if (socket && socket === ws && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(msg));
 }
 
 /** Chrome can refuse a tab close for a moment (a tab being dragged, an unload in progress); try again before failing. */
 async function removeTab(tabId: number): Promise<void> {
+	// Closing the last tab closes the Chrome window, which ends the relay's connection to
+	// the profile. Open a spare blank tab first so the window always survives a close.
+	// This guard belongs here, in the source: rule_evolver used to patch the generated
+	// background.js, and `omp browser-relay install` regenerated that file from this one,
+	// so the fix was lost on every install (state/rule-evolution-status.json, 12-15.11).
+	try {
+		const allTabs = await chrome.tabs.query({});
+		if (allTabs.length <= 1) {
+			await chrome.tabs.create({ url: "about:blank", active: false });
+		}
+	} catch {
+		// A profile that refuses the probe still gets the close it asked for.
+	}
 	for (let attempt = 1; ; attempt++) {
 		try {
 			await chrome.tabs.remove(tabId);
@@ -224,6 +249,7 @@ async function buildHello(): Promise<ExtToRelayMessage> {
 		browserVersion: versionMatch?.[0] ?? "Chrome/unknown",
 		discardedTabsProtocol: 1, // Keep in sync with the relay protocol version.
 		ompVersion: typeof OMP_INSTALL_VERSION === "string" ? OMP_INSTALL_VERSION : undefined,
+		ompScriptSha256: typeof OMP_INSTALL_SCRIPT_SHA256 === "string" ? OMP_INSTALL_SCRIPT_SHA256 : undefined,
 		reloadProtocol: EXTENSION_RELOAD_PROTOCOL_VERSION,
 		downloadsProtocol: DOWNLOADS_PROTOCOL_VERSION,
 		tabs: snapshots,
@@ -262,15 +288,17 @@ async function runRpc(msg: Extract<RelayToExtMessage, { t: "rpc" }>, origin: Web
 			const snap = snapshot(tab);
 			if (!snap) throw new Error("created tab has no id");
 			// The relay failed this call when its socket closed, so nobody learns this tab's id to close it later.
-			if (origin.readyState !== WebSocket.OPEN) void removeTab(snap.tabId).catch(() => {});
+			if (origin !== ws || origin.readyState !== WebSocket.OPEN) void removeTab(snap.tabId).catch(() => {});
 			return { tab: snap };
 		}
 		case "removeTab":
 			await removeTab(msg.tabId);
 			return {};
 		case "activateTab": {
-			const tab = await chrome.tabs.get(msg.tabId);
-			await chrome.windows.update(tab.windowId, { focused: true });
+			if (msg.focusWindow === true) {
+				const tab = await chrome.tabs.get(msg.tabId);
+				await chrome.windows.update(tab.windowId, { focused: true });
+			}
 			await chrome.tabs.update(msg.tabId, { active: true });
 			return {};
 		}
@@ -305,7 +333,7 @@ function handleRelayMessage(socket: WebSocket, raw: string): void {
 	// Answer only on the socket the RPC came in on: RPC ids are local to that connection, and the relay already
 	// failed the call when it closed.
 	const answer = (reply: ExtToRelayMessage): void => {
-		if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(reply));
+		post(reply, socket);
 	};
 	void runRpc(msg, socket)
 		.then(result => answer({ t: "rpcResult", id: msg.id, ok: true, result }))
@@ -315,41 +343,89 @@ function handleRelayMessage(socket: WebSocket, raw: string): void {
 }
 
 function scheduleReconnect(): void {
+	if (reconnectTimer !== null) return;
 	const delay = reconnectDelay;
 	reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
-	setTimeout(() => void connect(), delay);
+	reconnectTimer = setTimeout(() => {
+		reconnectTimer = null;
+		void connect();
+	}, delay);
 }
 
-async function connect(): Promise<void> {
-	if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) return;
-	const settings = await loadSettings();
-	const url = `ws://127.0.0.1:${settings.port}/ext${settings.token ? `?token=${encodeURIComponent(settings.token)}` : ""}`;
-	const socket = new WebSocket(url);
-	ws = socket;
-	socket.onopen = () => {
-		reconnectDelay = RECONNECT_MIN_MS;
-		void setBadge(true);
-		void buildHello().then(hello => post(hello));
-		clearInterval(pingTimer ?? undefined);
-		pingTimer = setInterval(() => post({ t: "ping" }), PING_INTERVAL_MS);
-	};
-	socket.onmessage = event => {
-		if (typeof event.data === "string") handleRelayMessage(socket, event.data);
-	};
-	socket.onclose = () => {
-		if (ws !== socket) return;
-		ws = null;
-		if (pingTimer !== null) {
-			clearInterval(pingTimer);
+/** One settings read / socket creation at a time, including startup and alarm calls before storage resolves. */
+function connect(refreshSettings = false): Promise<void> {
+	if (refreshSettings) settingsChanged = true;
+	if (connectionTask) return connectionTask;
+	if (!settingsChanged && ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+		return Promise.resolve();
+	}
+	clearTimeout(reconnectTimer ?? undefined);
+	reconnectTimer = null;
+	let setupFailed = false;
+	connectionTask = (async () => {
+		do {
+			settingsChanged = false;
+			const settings = await loadSettings();
+			// An event during the read invalidates its snapshot; use the latest effective settings.
+			if (settingsChanged) continue;
+			if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) &&
+				socketSettings?.port === settings.port && socketSettings.token === settings.token) return;
+			const previous = ws;
+			ws = null; // retire before close: queued callbacks from this generation cannot touch the next one
+			clearInterval(pingTimer ?? undefined);
 			pingTimer = null;
-		}
-		void setBadge(false);
-		void restoreGroups();
+			previous?.close(1000, "settings-changed");
+			const url = `ws://127.0.0.1:${settings.port}/ext${settings.token ? `?token=${encodeURIComponent(settings.token)}` : ""}`;
+			const socket = new WebSocket(url);
+			const generation = ++socketGeneration;
+			let closeOrigin = "peer-or-transport";
+			ws = socket;
+			socketSettings = settings;
+			socket.onopen = () => {
+				if (ws !== socket) return;
+				reconnectDelay = RECONNECT_MIN_MS;
+				console.info("OMP relay socket opened", { generation });
+				void setBadge(true);
+				void buildHello().then(hello => post(hello, socket)).catch(() => {
+					if (ws !== socket) return;
+					closeOrigin = "hello-failed";
+					socket.close(4001, "hello-failed");
+				});
+				clearInterval(pingTimer ?? undefined);
+				pingTimer = setInterval(() => post({ t: "ping" }, socket), PING_INTERVAL_MS);
+			};
+			socket.onmessage = event => {
+				if (ws === socket && typeof event.data === "string") handleRelayMessage(socket, event.data);
+			};
+			socket.onclose = event => {
+				// No URL, token, page content or peer-controlled reason enters diagnostics.
+				console.info("OMP relay socket closed", { generation, code: event.code, clean: event.wasClean, origin: event.reason === "settings-changed" ? "settings-changed" : closeOrigin });
+				if (ws !== socket) return;
+				ws = null;
+				socketSettings = null;
+				clearInterval(pingTimer ?? undefined);
+				pingTimer = null;
+				void setBadge(false);
+				// Serialize with new grouping RPCs so an old disconnect cannot ungroup a later connection's tabs.
+				void enqueueGroupOp(restoreGroups);
+				scheduleReconnect();
+			};
+			socket.onerror = () => {
+				if (ws !== socket) return;
+				closeOrigin = "socket-error";
+				socket.close();
+			};
+		} while (settingsChanged);
+	})().catch(() => {
+		setupFailed = true;
+		settingsChanged = true; // retain a failed settings refresh for the bounded retry, even with an open socket
+		console.warn("OMP relay connection setup failed");
 		scheduleReconnect();
-	};
-	socket.onerror = () => {
-		socket.close();
-	};
+	}).finally(() => {
+		connectionTask = null;
+		if (settingsChanged && !setupFailed) void connect();
+	});
+	return connectionTask;
 }
 
 // ---- downloads ----------------------------------------------------------------
@@ -390,9 +466,10 @@ chrome.tabs.onUpdated.addListener((_tabId, _changeInfo, tab) => {
 });
 
 chrome.tabs.onActivated.addListener(({ tabId }) => {
+	const socket = ws;
 	void chrome.tabs.get(tabId).then(tab => {
 		const snap = snapshot(tab);
-		if (snap) post({ t: "tabUpdated", tab: snap });
+		if (snap) post({ t: "tabUpdated", tab: snap }, socket);
 	}).catch(() => {
 		// The tab may have closed before Chrome answered.
 	});
@@ -409,11 +486,9 @@ chrome.alarms.onAlarm.addListener(alarm => {
 	if (alarm.name === "omp-relay-keepalive") void connect();
 });
 
-chrome.storage.onChanged.addListener((_changes, areaName) => {
-	if (areaName !== "local") return;
-	// Settings changed: drop the current connection and re-dial with new ones.
-	ws?.close();
-	void connect();
+chrome.storage.onChanged.addListener((changes, areaName) => {
+	if (areaName !== "local" || !("port" in changes || "token" in changes)) return;
+	void connect(true);
 });
 
 chrome.action.onClicked.addListener(() => void chrome.runtime.openOptionsPage());

@@ -1,3 +1,4 @@
+import { currentLoopPhase } from "@oh-my-pi/pi-utils";
 import { describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -17,6 +18,7 @@ import type {
 	AgentTool,
 	AgentToolContext,
 	SpeculativePhysicalOutcome,
+	StreamFn,
 	ToolCallContext,
 } from "@oh-my-pi/pi-agent-core/types";
 import { ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD, SPECULATIVE_STREAM_SESSION } from "@oh-my-pi/pi-agent-core/types";
@@ -8679,5 +8681,345 @@ describe("speculative tool execution", () => {
 		expect(SpeculativeOperationCoordinator.take(message)).toBeUndefined();
 		cleanup.resolve();
 		await closing;
+	});
+});
+
+describe("agentLoop pre-output steering restart", () => {
+	interface GatedCall {
+		/** User texts of the request, in order. */
+		texts: string[];
+		/** Whether the request's provider signal aborted before it finished. */
+		aborted: boolean;
+		/** Streams one text block: the request now has output. */
+		emitText(text: string): void;
+		/** Completes the response with a final text block. */
+		finish(text: string): void;
+	}
+
+	function requestTexts(messages: readonly Message[]): string[] {
+		return messages.flatMap(message => {
+			if (message.role !== "user") return [];
+			return typeof message.content === "string"
+				? [message.content]
+				: message.content.flatMap(block => (block.type === "text" ? [block.text] : []));
+		});
+	}
+
+	/** Provider stub whose responses stay output-less until the test drives them. */
+	interface GatedProvider {
+		calls: GatedCall[];
+		streamFn: StreamFn;
+		waitForCalls(count: number): Promise<void>;
+	}
+
+	function createGatedProvider(options: { startEvent: boolean }): GatedProvider {
+		const calls: GatedCall[] = [];
+		const waiters: { count: number; resolve: () => void }[] = [];
+		const streamFn = (
+			model: AgentLoopConfig["model"],
+			context: Context,
+			streamOptions?: { signal?: AbortSignal },
+		) => {
+			const stream = new AssistantMessageEventStream();
+			const partial: AssistantMessage = {
+				...createAssistantMessage([]),
+				api: model.api,
+				provider: model.provider,
+				model: model.id,
+			};
+			let settled = false;
+			const pushText = (text: string, end: boolean): void => {
+				partial.content.push({ type: "text", text });
+				const contentIndex = partial.content.length - 1;
+				stream.push({ type: "text_start", contentIndex, partial });
+				stream.push({ type: "text_delta", contentIndex, delta: text, partial });
+				if (end) stream.push({ type: "text_end", contentIndex, content: text, partial });
+			};
+			const call: GatedCall = {
+				texts: requestTexts(context.messages),
+				aborted: false,
+				emitText: text => pushText(text, true),
+				finish: text => {
+					if (settled) return;
+					settled = true;
+					pushText(text, true);
+					stream.push({ type: "done", reason: "stop", message: partial });
+				},
+			};
+			streamOptions?.signal?.addEventListener(
+				"abort",
+				() => {
+					if (settled) return;
+					settled = true;
+					call.aborted = true;
+					stream.push({
+						type: "error",
+						reason: "aborted",
+						error: { ...partial, stopReason: "aborted", errorMessage: "Request was aborted" },
+					});
+				},
+				{ once: true },
+			);
+			if (options.startEvent) stream.push({ type: "start", partial });
+			calls.push(call);
+			for (let i = waiters.length - 1; i >= 0; i--) {
+				const waiter = waiters[i]!;
+				if (calls.length < waiter.count) continue;
+				waiters.splice(i, 1);
+				waiter.resolve();
+			}
+			return stream;
+		};
+		const waitForCalls = (count: number): Promise<void> => {
+			if (calls.length >= count) return Promise.resolve();
+			const { promise, resolve } = Promise.withResolvers<void>();
+			waiters.push({ count, resolve });
+			return promise;
+		};
+		return { calls, streamFn, waitForCalls };
+	}
+
+	/** Lets the restart watch evaluate a steer that was just queued. */
+	const settle = async (): Promise<void> => {
+		for (let i = 0; i < 3; i++) {
+			const { promise, resolve } = Promise.withResolvers<void>();
+			setImmediate(resolve);
+			await promise;
+		}
+	};
+
+	function createAgent(provider: GatedProvider, steeringRestart?: "off" | "pre-output") {
+		const mock = createMockModel({ responses: [] });
+		return new Agent({
+			streamFn: provider.streamFn,
+			initialState: { model: mock.model },
+			...(steeringRestart ? { steeringRestart } : {}),
+		});
+	}
+
+	for (const startEvent of [true, false]) {
+		it(`re-issues an output-less request with the user steer (start event ${startEvent ? "sent" : "not sent"})`, async () => {
+			const provider = createGatedProvider({ startEvent });
+			const agent = createAgent(provider, "pre-output");
+			// What an RPC/ACP consumer of the event stream sees: every start paired with an end.
+			const messageEvents: string[] = [];
+			const assistantEnds: AssistantMessage[] = [];
+			agent.subscribe(event => {
+				if (event.type !== "message_start" && event.type !== "message_end") return;
+				messageEvents.push(`${event.type}:${event.message.role}`);
+				if (event.type === "message_end" && event.message.role === "assistant") assistantEnds.push(event.message);
+			});
+			const running = agent.prompt("start");
+			await provider.waitForCalls(1);
+
+			agent.steer(createUserMessage("steer A"));
+			await provider.waitForCalls(2);
+			provider.calls[1]!.finish("answer");
+			await running;
+
+			expect(provider.calls.map(call => call.texts)).toEqual([["start"], ["start", "steer A"]]);
+			expect(provider.calls.map(call => call.aborted)).toEqual([true, false]);
+			// The cancelled request leaves nothing behind: no aborted assistant in state or events.
+			expect(agent.state.messages.map(message => message.role)).toEqual(["user", "user", "assistant"]);
+			expect(assistantEnds.map(message => message.stopReason)).toEqual(["stop"]);
+			expect(agent.state.error).toBeUndefined();
+			expect(messageEvents).toEqual([
+				"message_start:user",
+				"message_end:user",
+				"message_start:user",
+				"message_end:user",
+				"message_start:assistant",
+				"message_end:assistant",
+			]);
+		});
+	}
+
+	it("does not restart for an agent-attributed steer", async () => {
+		const provider = createGatedProvider({ startEvent: true });
+		const agent = createAgent(provider, "pre-output");
+		const running = agent.prompt("start");
+		await provider.waitForCalls(1);
+
+		agent.steer({ ...createUserMessage("agent notice"), attribution: "agent" });
+		await settle();
+		expect(provider.calls).toHaveLength(1);
+		provider.calls[0]!.finish("first");
+		await provider.waitForCalls(2);
+		provider.calls[1]!.finish("second");
+		await running;
+
+		expect(provider.calls.map(call => call.aborted)).toEqual([false, false]);
+		expect(provider.calls[1]!.texts).toEqual(["start", "agent notice"]);
+	});
+
+	it("does not restart once the response has output", async () => {
+		const provider = createGatedProvider({ startEvent: true });
+		const agent = createAgent(provider, "pre-output");
+		const running = agent.prompt("start");
+		await provider.waitForCalls(1);
+		provider.calls[0]!.emitText("partial ");
+		await settle();
+
+		agent.steer(createUserMessage("steer A"));
+		await settle();
+		expect(provider.calls).toHaveLength(1);
+		provider.calls[0]!.finish("done");
+		await provider.waitForCalls(2);
+		provider.calls[1]!.finish("second");
+		await running;
+
+		expect(provider.calls.map(call => call.aborted)).toEqual([false, false]);
+		expect(provider.calls[1]!.texts).toEqual(["start", "steer A"]);
+	});
+
+	it("restarts at most three times per run", async () => {
+		const provider = createGatedProvider({ startEvent: true });
+		const agent = createAgent(provider, "pre-output");
+		const running = agent.prompt("start");
+		for (let i = 1; i <= 3; i++) {
+			await provider.waitForCalls(i);
+			agent.steer(createUserMessage(`steer ${i}`));
+		}
+		await provider.waitForCalls(4);
+		agent.steer(createUserMessage("steer 4"));
+		await settle();
+		expect(provider.calls).toHaveLength(4);
+		provider.calls[3]!.finish("answer");
+		await provider.waitForCalls(5);
+		provider.calls[4]!.finish("final");
+		await running;
+
+		expect(provider.calls.map(call => call.aborted)).toEqual([true, true, true, false, false]);
+		expect(provider.calls[3]!.texts).toEqual(["start", "steer 1", "steer 2", "steer 3"]);
+		expect(provider.calls[4]!.texts).toEqual(["start", "steer 1", "steer 2", "steer 3", "steer 4"]);
+	});
+
+	it("leaves steering at the boundary when the setting is off", async () => {
+		const provider = createGatedProvider({ startEvent: true });
+		const agent = createAgent(provider);
+		expect(agent.getSteeringRestart()).toBe("off");
+		const running = agent.prompt("start");
+		await provider.waitForCalls(1);
+
+		agent.steer(createUserMessage("steer A"));
+		await settle();
+		expect(provider.calls).toHaveLength(1);
+		provider.calls[0]!.finish("first");
+		await provider.waitForCalls(2);
+		provider.calls[1]!.finish("second");
+		await running;
+
+		expect(provider.calls.map(call => call.aborted)).toEqual([false, false]);
+		expect(provider.calls[1]!.texts).toEqual(["start", "steer A"]);
+	});
+
+	describe("closes its steering watch", () => {
+		/** Loop hooks of a pre-output restart run that record every steering wait the run opens. */
+		function createWatchProbe() {
+			const signals: AbortSignal[] = [];
+			const hooks = {
+				steeringRestart: "pre-output",
+				hasSteeringMessages: () => ({ queued: false }),
+				getSteeringMessages: async () => [],
+				waitForSteeringMessages: (signal?: AbortSignal) => {
+					if (!signal) throw new Error("steering wait opened without a signal");
+					signals.push(signal);
+					const { promise, resolve } = Promise.withResolvers<void>();
+					signal.addEventListener("abort", () => resolve(), { once: true });
+					return promise;
+				},
+			} satisfies Partial<AgentLoopConfig>;
+			return { signals, hooks };
+		}
+
+		async function runToEnd(config: AgentLoopConfig, streamFn: StreamFn): Promise<void> {
+			const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
+			try {
+				for await (const _event of agentLoop([createUserMessage("hi")], context, config, undefined, streamFn)) {
+					// Drain every event.
+				}
+			} catch {
+				// A failed setup ends the run; only the watch's lifetime is under test.
+			}
+		}
+
+		it("after a completed request", async () => {
+			const mock = createMockModel({ responses: [{ content: ["done"] }] });
+			const probe = createWatchProbe();
+			await runToEnd({ model: mock.model, convertToLlm: identityConverter, ...probe.hooks }, mock.stream);
+
+			expect(mock.calls).toHaveLength(1);
+			expect(probe.signals).toHaveLength(1);
+			expect(probe.signals[0]!.aborted).toBe(true);
+		});
+
+		const failingSetups: [string, Partial<AgentLoopConfig>][] = [
+			[
+				"getApiKey rejects",
+				{
+					getApiKey: async () => {
+						throw new Error("credential unavailable");
+					},
+				},
+			],
+			[
+				"the API key resolver rejects",
+				{
+					getApiKey: () => async () => {
+						throw new Error("resolver failed");
+					},
+				},
+			],
+			[
+				"metadataResolver throws",
+				{
+					metadataResolver: () => {
+						throw new Error("metadata failed");
+					},
+				},
+			],
+			[
+				"getCwd throws",
+				{
+					getCwd: () => {
+						throw new Error("cwd failed");
+					},
+				},
+			],
+		];
+		for (const [name, failing] of failingSetups) {
+			it(`when ${name} before the request`, async () => {
+				const mock = createMockModel({ responses: [{ content: ["never sent"] }] });
+				const probe = createWatchProbe();
+				await runToEnd(
+					{ model: mock.model, convertToLlm: identityConverter, ...probe.hooks, ...failing },
+					mock.stream,
+				);
+
+				expect(mock.calls).toHaveLength(0);
+				expect(probe.signals.filter(signal => !signal.aborted)).toHaveLength(0);
+			});
+		}
+	});
+
+	it("labels message conversion under agent.prepare-request and pops it before beforeModelCall", async () => {
+		const mock = createMockModel({ responses: [{ content: ["done"] }] });
+		const phases: Array<string | undefined> = [];
+		const context: AgentContext = { systemPrompt: [""], messages: [], tools: [] };
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: messages => {
+				phases.push(currentLoopPhase());
+				return identityConverter(messages);
+			},
+			beforeModelCall: () => {
+				phases.push(currentLoopPhase());
+				return undefined;
+			},
+		};
+		for await (const _event of agentLoop([createUserMessage("go")], context, config, undefined, mock.stream)) {
+			// drain
+		}
+		expect(phases).toEqual(["agent.prepare-request", undefined]);
 	});
 });

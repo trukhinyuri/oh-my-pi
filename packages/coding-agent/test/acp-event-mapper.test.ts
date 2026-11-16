@@ -97,6 +97,12 @@ class ReplayTestSession {
 	getPlanModeState(): undefined {
 		return undefined;
 	}
+	getMultitaskModeState(): undefined {
+		return undefined;
+	}
+	getPsiModeState(): undefined {
+		return undefined;
+	}
 
 	setClientBridge(_bridge: unknown): void {}
 

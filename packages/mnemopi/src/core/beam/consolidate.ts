@@ -1,6 +1,7 @@
 import type { SQLQueryBindings } from "bun:sqlite";
 import { logger } from "@oh-my-pi/pi-utils";
 import { polyphonicRecallEnabled } from "../../config";
+import { transaction } from "../../db";
 import { generateId, stableMemoryId } from "../../util/ids";
 import { aaakEncode } from "../aaak";
 import { REGEX_EXTRACTION_MAX_INPUT_CHARS } from "../entities";
@@ -28,6 +29,7 @@ type ConsolidateOptions = {
 	validUntil?: string | null;
 	scope?: string;
 	veracity?: string | null;
+	afterCommit?: Array<() => void>;
 };
 
 const CONTAMINATED_VERACITY: Record<string, true> = {
@@ -545,11 +547,15 @@ export function consolidateToEpisodic(
 	);
 	extractAndStoreFacts(beam, summary, 0, memoryId);
 	ingestIntoEpisodicGraph(beam, memoryId, summary);
-	scheduleEmbedding(beam, [{ memoryId, content: summary }]);
-	emitEvent(beam, "MEMORY_CONSOLIDATED", memoryId, summary, source, importance, {
-		summary_of: [...sourceWmIds],
-		...metadata,
-	});
+	const publish = () => {
+		scheduleEmbedding(beam, [{ memoryId, content: summary }]);
+		emitEvent(beam, "MEMORY_CONSOLIDATED", memoryId, summary, source, importance, {
+			summary_of: [...sourceWmIds],
+			...metadata,
+		});
+	};
+	if (options.afterCommit) options.afterCommit.push(publish);
+	else publish();
 	return memoryId;
 }
 export function detectLanguage(_beam: BeamMemoryState, text: string): string {
@@ -1112,7 +1118,29 @@ function eligibleWorkingRows(beam: BeamMemoryState, sessionId: string): Row[] {
 	);
 }
 
-export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
+/** Only a real consolidation needs corpus-wide lexical preparation. No-op/dry runs stay cheap. */
+export async function withPreparedConsolidation<T>(
+	beam: BeamMemoryState,
+	allSessions: boolean,
+	dryRun: boolean,
+	commit: () => T,
+	signal?: AbortSignal,
+): Promise<T> {
+	signal?.throwIfAborted();
+	const graph = beam.episodicGraph;
+	if (dryRun || !(graph instanceof EpisodicGraph) || beam.db.inTransaction) return commit();
+	const ttl = beam.config?.workingMemoryTtlHours ?? 24;
+	const cutoff = cutoffIso(Math.floor(ttl / 2), 60 * 60 * 1000);
+	const scope = allSessions ? "" : " AND COALESCE(session_id, 'default') = ?";
+	using statement = beam.db.prepare(
+		`SELECT 1 FROM working_memory WHERE timestamp < ? AND consolidated_at IS NULL${scope} LIMIT 1`,
+	);
+	const eligible = allSessions ? statement.get(cutoff) : statement.get(cutoff, sourceSession(beam));
+	if (!eligible) return commit();
+	return graph.withPreparedMemoryLinks(commit, signal);
+}
+
+function sleepInTransaction(beam: BeamMemoryState, dryRun: boolean, afterCommit: Array<() => void>): SleepResult {
 	let rows = eligibleWorkingRows(beam, sourceSession(beam));
 	if (rows.length === 0)
 		return { dry_run: dryRun, status: "no_op", message: "No old working memories to consolidate" };
@@ -1174,6 +1202,7 @@ export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
 					validUntil,
 					veracity: aggregateEpisodicVeracity(chunk.items.map(item => rowValue(item, "veracity") ?? "unknown")),
 					metadata,
+					afterCommit,
 				});
 			}
 			consolidatedIds.push(...ids);
@@ -1203,6 +1232,15 @@ export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
 		consolidated_ids: consolidatedIds,
 		degradation,
 	};
+}
+
+export function sleep(beam: BeamMemoryState, dryRun = false): SleepResult {
+	const afterCommit: Array<() => void> = [];
+	// Claim and all enrichment writes commit together. Failed consolidation leaves
+	// no stranded claim and starts no embedding request for rolled-back episodes.
+	const result = transaction(beam.db, () => sleepInTransaction(beam, dryRun, afterCommit));
+	for (const publish of afterCommit) publish();
+	return result;
 }
 
 export function sleepAllSessions(beam: BeamMemoryState, dryRun = false): SleepResult {

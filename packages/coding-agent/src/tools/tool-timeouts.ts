@@ -38,6 +38,18 @@ export function clampTimeout(tool: ToolWithTimeout, rawTimeout?: number, maxTime
 	return Math.max(config.min, Math.min(config.max, capped));
 }
 
+/**
+ * Resolve an `eval` cell's deadline in seconds from its `timeout` argument and the `eval.defaultTimeout` setting.
+ *
+ * The setting stands in for a missing argument and follows the argument's rules: `0` disables the
+ * deadline (the result is `0`), and any other value stays within the tool's `min`/`max` and under a
+ * positive `maxTimeout` (`tools.maxTimeout`), like {@link clampTimeout}.
+ */
+export function resolveEvalTimeout(requested: number | undefined, defaultTimeout: number, maxTimeout?: number): number {
+	const timeout = requested ?? defaultTimeout;
+	return timeout === 0 ? 0 : clampTimeout("eval", timeout, maxTimeout);
+}
+
 /** Budgets for one `lsp` tool call, in seconds. */
 export interface LspTimeouts {
 	/** Wall-clock deadline for the whole call. */

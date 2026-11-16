@@ -96,6 +96,7 @@ function parseUiState(
 		maxInlineImages,
 		resizeScrollback,
 		completeScrollback,
+		pinBottom,
 		imeSafeCursor,
 		autocompleteMaxVisible,
 		spellingTypoDetection,
@@ -112,6 +113,7 @@ function parseUiState(
 			resizeScrollback !== "rebuild" &&
 			resizeScrollback !== "preserve") ||
 		(completeScrollback !== undefined && typeof completeScrollback !== "boolean") ||
+		(pinBottom !== undefined && typeof pinBottom !== "boolean") ||
 		typeof imeSafeCursor !== "boolean" ||
 		typeof autocompleteMaxVisible !== "number" ||
 		typeof spellingTypoDetection !== "boolean" ||
@@ -140,6 +142,7 @@ function parseUiState(
 			maxInlineImages,
 			resizeScrollback: resizeScrollback ?? "rebuild",
 			completeScrollback: completeScrollback ?? false,
+			pinBottom: pinBottom ?? false,
 			imeSafeCursor,
 			autocompleteMaxVisible,
 			spellingTypoDetection,

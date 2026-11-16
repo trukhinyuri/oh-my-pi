@@ -3,6 +3,10 @@ import { getHeadersFromError, getShouldRetryFromHeaders } from "../utils/retry-a
 import {
 	ALIYUN_MM_GATEWAY_PATTERN,
 	CODEX_HTTP_BODY_READ_ERROR_PATTERN,
+	classify,
+	Flag,
+	hasSafetyRefusalEvidence,
+	is,
 	isRetryableStreamEnvelopeError,
 	isTransientStreamDropError,
 	isTransientStreamParseError,
@@ -49,6 +53,13 @@ function isTransientTransportMessage(message: string): boolean {
  */
 export function isProviderRetryableError(error: unknown): boolean {
 	if (!(error instanceof Error)) return false;
+	const classified = classify(error);
+	if (
+		hasSafetyRefusalEvidence(error) ||
+		(is(classified, Flag.ContentBlocked) && !is(classified, Flag.AccountPolicy))
+	) {
+		return false;
+	}
 	if (isUsageLimit(error)) return false;
 	const verdict = getShouldRetryFromHeaders(getHeadersFromError(error));
 	if (verdict !== undefined) return verdict;

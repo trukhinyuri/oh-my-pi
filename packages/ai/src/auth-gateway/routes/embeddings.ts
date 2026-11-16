@@ -1,6 +1,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
-import { embed } from "../../embeddings";
+import { embed, isEmbeddingApi } from "../../embeddings";
 import { classifyGatewayError } from "../../error/gateway";
+import { ValidationError } from "../../error/validation";
 import * as embeddings from "../../providers/embeddings-server";
 import { deterministicUuid } from "../../utils/deterministic-id";
 import {
@@ -40,7 +41,7 @@ export async function handleEmbeddings(
 	if (!model) {
 		return codedErrorResponse(404, "invalid_request_error", `Unknown model: ${parsed.modelId}`);
 	}
-	if (model.api !== "openai-embeddings") {
+	if (!isEmbeddingApi(model.api)) {
 		return codedErrorResponse(400, "invalid_request_error", `Model ${parsed.modelId} does not support embeddings`);
 	}
 
@@ -77,6 +78,11 @@ export async function handleEmbeddings(
 		);
 	} catch (error) {
 		if (controller.signal.aborted) return aborted();
+		// Adapter validation is a client error: the wire schema admits values the
+		// adapter cannot serve (Mistral rejects token-id input and `user`).
+		if (error instanceof ValidationError) {
+			return codedErrorResponse(400, "invalid_request_error", error.message);
+		}
 		const classified = classifyGatewayError(error);
 		logger.warn("auth-gateway embeddings failed", {
 			format: "embeddings",

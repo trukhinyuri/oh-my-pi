@@ -7,6 +7,7 @@ import type { TextPrediction } from "@oh-my-pi/pi-coding-agent/predict/client";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { CHILD_RUNTIME_ENV } from "./helpers/child-runtime";
 
 function customEntry(id: string, parentId: string | null): SessionEntry {
 	return { type: "custom", id, parentId, timestamp: new Date().toISOString(), customType: "probe" };
@@ -160,6 +161,7 @@ async function startRpcServer(): Promise<RpcServer> {
 				XDG_CACHE_HOME: temp.join("cache"),
 				CI: "true",
 				PI_NO_TITLE: "1",
+				...CHILD_RUNTIME_ENV,
 			},
 			stdin: "pipe",
 			stdout: "pipe",

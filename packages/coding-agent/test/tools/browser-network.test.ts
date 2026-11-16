@@ -2,8 +2,11 @@ import { afterAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { callSessionTool, type JsStatusEvent } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { createBrowserPrelude } from "@oh-my-pi/pi-coding-agent/tools/browser";
 import { releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
@@ -14,6 +17,48 @@ const server = Bun.serve({
 	port: 0,
 	fetch(request) {
 		const { pathname } = new URL(request.url);
+		if (pathname === "/structural") {
+			const params = new URL(request.url).searchParams;
+			const marker = params.get("marker");
+			const body =
+				marker === "form"
+					? '<form id="challenge-form"></form>'
+					: marker === "script"
+						? '<script id="cf-chl-script"></script>'
+						: "<p>CAPTCHA; verify you are human; cf-chl-script; form#challenge-form</p>";
+			return new Response(`<!doctype html><title>Structural fixture</title>${body}`, {
+				status: Number(params.get("status")),
+				headers: { "content-type": "text/html", "retry-after": "7" },
+			});
+		}
+		if (pathname === "/subresource-page") {
+			return new Response("<!doctype html><title>Same-URL subresource fixture</title>", {
+				status: request.headers.get("sec-fetch-dest") === "document" ? 200 : 429,
+				headers: { "content-type": "text/html", "retry-after": "7" },
+			});
+		}
+		if (pathname === "/rate-limit") {
+			return new Response("<!doctype html><title>Limited</title>", {
+				status: 429,
+				headers: {
+					"content-type": "text/html",
+					"retry-after": "7",
+					"ratelimit-name": "throttle_authenticated_web",
+					"x-ratelimit-remaining": "0",
+				},
+			});
+		}
+		if (pathname === "/challenge") {
+			return new Response("<!doctype html><title>Challenge</title>", {
+				status: 403,
+				headers: { "content-type": "text/html", "cf-mitigated": "challenge" },
+			});
+		}
+		if (pathname === "/ordinary") {
+			return new Response("<!doctype html><p>HTTP 429 Too Many Requests; verify you are human; CAPTCHA</p>", {
+				headers: { "content-type": "text/html" },
+			});
+		}
 		if (pathname === "/api") {
 			return Response.json({ source: "fixture" }, { headers: { "access-control-allow-origin": "*" } });
 		}
@@ -36,8 +81,8 @@ const baseUrl = `http://127.0.0.1:${server.port}`;
 const crossHostUrl = `http://localhost:${server.port}`;
 const harPath = path.join(os.tmpdir(), `omp-browser-network-${process.pid}-${Date.now()}.har`);
 
-function createHost() {
-	const session: ToolSession = {
+function createSession(): ToolSession {
+	return {
 		cwd: process.cwd(),
 		hasUI: false,
 		getSessionFile: () => null,
@@ -52,6 +97,10 @@ function createHost() {
 			"tools.maxTimeout": 0,
 		}),
 	};
+}
+
+function createHost() {
+	const session = createSession();
 	const prelude = createBrowserPrelude(session);
 	return (parameters: unknown) => prelude.invoke(parameters, { session, toolCallId: "browser-network-test" });
 }
@@ -73,6 +122,123 @@ afterAll(async () => {
 });
 
 describe.skipIf(!CHROMIUM_AVAILABLE)("browser network helpers", () => {
+	test("preserves nested tool blockers in browser results, errors and matching eval status events", async () => {
+		const session = createSession();
+		// The registry erases each tool's parameter schema; callSessionTool validates it before execution.
+		const bash = new BashTool(session) as unknown as AgentTool;
+		session.getToolByName = name => (name === "bash" ? bash : undefined);
+		const prelude = createBrowserPrelude(session);
+		session.getEvalPreludes = () => [prelude];
+		const events: JsStatusEvent[] = [];
+		const name = "nested-blockers";
+		const invoke = (parameters: Record<string, unknown>) =>
+			callSessionTool(
+				"__prelude__",
+				{ name: "browser", parameters: { name, ...parameters } },
+				{
+					session,
+					emitStatus: event => events.push(event),
+				},
+			);
+		const fault = "printf 'HTTP/2 429\\r\\nretry-after: 7\\r\\n\\r\\n'; exit 22";
+		const secondFault = "printf 'HTTP/2 401\\r\\n\\r\\n'; exit 22";
+		const code = `await tool.bash(${JSON.stringify({ command: fault })});
+			await tool.bash(${JSON.stringify({ command: secondFault })});`;
+		await invoke({ action: "open", url: `${baseUrl}/ordinary` });
+		for (const fails of [false, true]) {
+			const result = await invoke({
+				action: "run",
+				code: `${code} ${fails ? 'throw new Error("after nested tool");' : 'return "handled";'}`,
+			}).catch(error => error);
+			if (fails) expect(result).toBeInstanceOf(Error);
+			const blocker = { kind: "rate_limit", status: 429, retryAfterMs: 7_000 };
+			expect(result).toMatchObject({ details: { blocker } });
+			expect(events.at(-1)).toMatchObject({ op: "browser", blocker });
+		}
+		const healthy = await invoke({ action: "run", code: "return await tab.title();" });
+		expect(healthy).toMatchObject({ details: expect.any(Object) });
+		expect(healthy).not.toHaveProperty("details.blocker");
+		await invoke({ action: "open", url: `${baseUrl}/challenge` });
+		const pageBlocked = await invoke({ action: "run", code: `${code} return "handled";` });
+		expect(pageBlocked).toMatchObject({ details: { blocker: { kind: "human_verification", status: 403 } } });
+	}, 60_000);
+
+	test.each([
+		[200, "form"],
+		[403, "form"],
+		[200, "script"],
+		[403, "script"],
+		[200, "text"],
+		[403, "text"],
+	] as const)("probes structural challenges with Network enabled: %s / %s", async (status, marker) => {
+		const invoke = createHost();
+		const result = await invoke({
+			action: "open",
+			name: `structural-${status}-${marker}`,
+			url: `${baseUrl}/structural?status=${status}&marker=${marker}`,
+		});
+		if (marker === "text") {
+			expect(result.details).not.toHaveProperty("blocker");
+		} else {
+			expect(result.details).toMatchObject({
+				blocker: { kind: "human_verification", status, retryAfterMs: 7_000 },
+			});
+		}
+	});
+
+	test("carries main-document status and retry headers through open, call and run results", async () => {
+		const invoke = createHost();
+		const opened = await invoke({ action: "open", name: "limited-document", url: `${baseUrl}/rate-limit` });
+		const expected = { kind: "rate_limit", status: 429, retryAfterMs: 7_000, scope: "account:web" };
+		expect(opened.details).toMatchObject({ blocker: expected });
+		const read = await invoke({
+			action: "call",
+			name: "limited-document",
+			chain: [{ method: "title", args: [] }],
+		});
+		expect(read.details).toMatchObject({ blocker: expected, value: "Limited" });
+		const failed = await invoke({
+			action: "run",
+			name: "limited-document",
+			code: 'throw new Error("test failure")',
+		}).catch(error => error);
+		expect(failed).toMatchObject({ message: "test failure", details: { blocker: expected } });
+		const recovered = await invoke({
+			action: "run",
+			name: "limited-document",
+			code: `await tab.goto(${JSON.stringify(`${baseUrl}/ordinary`)}); return await tab.text();`,
+		});
+		expect(recovered.details).not.toHaveProperty("blocker");
+		expect(valueOf(recovered)).toContain("verify you are human");
+	});
+
+	test("classifies a cf-mitigated main document without searching its text", async () => {
+		const invoke = createHost();
+		const result = await invoke({ action: "open", name: "challenge-document", url: `${baseUrl}/challenge` });
+		expect(result.details).toMatchObject({ blocker: { kind: "human_verification", status: 403 } });
+	});
+
+	test("ignores 429 subresources and iframe documents", async () => {
+		const invoke = createHost();
+		await invoke({ action: "open", name: "subresource-limit", url: `${baseUrl}/subresource-page` });
+		const result = await invoke({
+			action: "run",
+			name: "subresource-limit",
+			code: `return await tab.evaluate(async url => {
+				const status = (await fetch(url)).status;
+				const { promise, resolve } = Promise.withResolvers();
+				const frame = document.createElement("iframe");
+				frame.onload = resolve;
+				frame.src = url;
+				document.body.append(frame);
+				await promise;
+				return status;
+			}, ${JSON.stringify(`${baseUrl}/subresource-page`)});`,
+		});
+		expect(valueOf(result)).toBe(429);
+		expect(result.details).not.toHaveProperty("blocker");
+	});
+
 	test("persists cooperative routes across runs and removes them with unroute", async () => {
 		const invoke = createHost();
 		await invoke({ action: "open", name: "routes", url: `${baseUrl}/` });

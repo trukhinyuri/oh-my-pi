@@ -22,7 +22,11 @@ const cwd = process.cwd();
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
-const settings = await Settings.init({ inMemory: true, cwd });
+const settings = Settings.isolated({
+	"goal.requireChecks": false,
+	"goal.verifier": "off",
+	"goal.userAcceptance": "off",
+});
 cfgAsyncEnabled.set(settings, false);
 cfgGoalContinuationModes.set(settings, Bun.env.GOAL_RPC_CONTINUATION === "1" ? ["rpc"] : ["interactive"]);
 const slowTurnRelease = Promise.withResolvers<void>();
@@ -81,7 +85,16 @@ const turns: MockResponse[] =
 		? [
 				{ content: [{ type: "toolCall", id: "t1", name: "goal", arguments: { op: "get" } }] },
 				{ content: ["Step one done."] },
-				{ content: [{ type: "toolCall", id: "t2", name: "goal", arguments: { op: "complete" } }] },
+				{
+					content: [
+						{
+							type: "toolCall",
+							id: "t2",
+							name: "goal",
+							arguments: { op: "complete", evidence: "Scripted task finished." },
+						},
+					],
+				},
 				{ content: ["Goal complete."] },
 			]
 		: [];

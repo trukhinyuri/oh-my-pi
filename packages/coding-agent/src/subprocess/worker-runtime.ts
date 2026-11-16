@@ -1,5 +1,6 @@
 import * as fsp from "node:fs/promises";
 import { createRequire } from "node:module";
+import * as os from "node:os";
 import * as path from "node:path";
 import {
 	ensureRuntimeInstalled,
@@ -35,6 +36,13 @@ const ONNX_RUNTIME_CUDA_PROVIDER_FILES = [
 	"libonnxruntime_providers_tensorrt.so",
 ] as const;
 const LINUX_X64_ONNX_RUNTIME_CUDA_PROVIDER_DIR = path.join("bin", "napi-v6", "linux", "x64");
+const LINUX_ARM64_ONNX_RUNTIME_CUDA_PROVIDER_DIR = path.join("bin", "napi-v6", "linux", "arm64");
+const LINUX_ARM64_ORT_CUDA_BRIDGE_FILES = [
+	"libonnxruntime.so.1",
+	"libonnxruntime.so.1.31.1",
+	"libonnxruntime_providers_cuda.so",
+	"libonnxruntime_providers_shared.so",
+] as const;
 
 // ── Error serialization ─────────────────────────────────────────────
 
@@ -228,10 +236,57 @@ async function installOnnxRuntimeCudaProviders(packageDir: string, runtimeDir: s
  * Repairs the compiled Transformers side runtime when CUDA was requested and
  * Bun skipped `onnxruntime-node`'s NuGet sidecar install.
  */
+async function installLinuxArm64OnnxRuntimeCudaBridge(runtimeDir: string, device: string | undefined): Promise<void> {
+	const normalized = device?.trim().toLowerCase();
+	if (normalized === "wasm") return;
+	const ortCudaEnv = process.env.OMP_ORT_CUDA?.trim().toLowerCase();
+	if (ortCudaEnv === "0" || ortCudaEnv === "false" || ortCudaEnv === "cpu") return;
+
+	const patchLibDir = path.join(os.homedir(), ".omp", "local-patches", "ort-cuda-arm64", "lib");
+	try {
+		await fsp.access(path.join(patchLibDir, "libonnxruntime_providers_cuda.so"));
+	} catch {
+		return;
+	}
+
+	const nodeModules = path.join(runtimeDir, "node_modules");
+	const manifest = resolveRuntimeModule(nodeModules, `${ONNX_RUNTIME_NODE_PACKAGE}/package.json`);
+	if (!manifest) return;
+	const packageDir = path.dirname(manifest);
+	const binDir = path.join(packageDir, LINUX_ARM64_ONNX_RUNTIME_CUDA_PROVIDER_DIR);
+	await fsp.mkdir(binDir, { recursive: true });
+
+	const stockLib = path.join(binDir, "libonnxruntime.so.1");
+	const backupLib = path.join(binDir, "libonnxruntime.so.1.cpu-stock");
+	try {
+		await fsp.access(backupLib);
+	} catch {
+		try {
+			const stat = await fsp.stat(stockLib);
+			if (stat.size > 1_000_000) {
+				await fsp.link(stockLib, backupLib).catch(() => fsp.copyFile(stockLib, backupLib));
+			}
+		} catch {
+			// Ignore missing stock binary.
+		}
+	}
+
+	for (const file of LINUX_ARM64_ORT_CUDA_BRIDGE_FILES) {
+		const src = path.join(patchLibDir, file);
+		const dst = path.join(binDir, file);
+		await fsp.rm(dst, { force: true });
+		await fsp.link(src, dst).catch(() => fsp.copyFile(src, dst));
+	}
+}
+
 export async function ensureOnnxRuntimeCudaProviders(
 	runtimeDir: string,
 	device = process.env.PI_TINY_DEVICE,
 ): Promise<void> {
+	if (process.platform === "linux" && process.arch === "arm64") {
+		await installLinuxArm64OnnxRuntimeCudaBridge(runtimeDir, device);
+		return;
+	}
 	if (!shouldInstallOnnxRuntimeCudaProviders(device)) return;
 	const nodeModules = path.join(runtimeDir, "node_modules");
 	const manifest = resolveRuntimeModule(nodeModules, `${ONNX_RUNTIME_NODE_PACKAGE}/package.json`);

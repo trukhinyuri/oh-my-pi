@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { Message, Model } from "@oh-my-pi/pi-ai";
+import type { Message, Model, StopReason } from "@oh-my-pi/pi-ai";
 import type { DescribeContext } from "@oh-my-pi/pi-tui/native/node";
 import { CustomEditor } from "@oh-my-pi/pi-tui/prompt/custom-editor";
 import { getEditorTheme, initTheme } from "@oh-my-pi/pi-tui/theme";
@@ -15,6 +15,7 @@ import {
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	ComposerPredictionController,
+	composerPredictionDeadlineMs,
 	parseComposerPrediction,
 	parseComposerPredictions,
 } from "@oh-my-pi/pi-coding-agent/modes/controllers/composer-prediction-controller";
@@ -33,11 +34,13 @@ describe("parseComposerPrediction", () => {
 		expect(parseComposerPrediction('use "bun test" here')).toBe('use "bun test" here');
 	});
 
-	it("rejects skips, empty replies, and rambling", () => {
+	it("rejects skips, empty replies, and replies past the prompt's 240-character limit", () => {
 		expect(parseComposerPrediction("NO_PREDICTION")).toBeUndefined();
 		expect(parseComposerPrediction("NO_PREDICTION.")).toBeUndefined();
 		expect(parseComposerPrediction(' "" ')).toBeUndefined();
-		expect(parseComposerPrediction("word ".repeat(200))).toBeUndefined();
+		const atLimit = `${"x".repeat(232)}${"😀".repeat(8)}`;
+		expect(parseComposerPrediction(atLimit)).toBe(atLimit);
+		expect(parseComposerPrediction(`${atLimit}x`)).toBeUndefined();
 	});
 });
 
@@ -80,23 +83,51 @@ interface HarnessOptions {
 	draft?: string;
 	compacting?: boolean;
 	focusedAgentId?: string;
+	readOnlyGuest?: boolean;
 	/** What `ephemeralMaxTokensPreservesRequest()` reports for the session. */
 	capPreservesRequest?: boolean;
 	deadlineMs?: number;
 	meterProvider?: MeterProvider;
+	predictionsOnResume?: boolean;
+	/** How the conversation's last assistant turn ended; omitted, the history ends on the user's message. */
+	lastTurn?: StopReason;
 }
 
 const MODEL = { id: "claude-sonnet-4-5", provider: "anthropic", api: "anthropic-messages" } as Model;
+/** A complete usage record, so the journal indexes the prediction's entry as it does in a live session. */
+const USAGE = {
+	input: 10,
+	output: 5,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 15,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
 
 function userMessage(content: string, timestamp: number): Message {
 	return { role: "user", content, timestamp } as Message;
 }
 
+function assistantMessage(stopReason: StopReason, timestamp: number): AgentMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text: "Fixed it." }],
+		api: MODEL.api,
+		provider: MODEL.provider,
+		model: MODEL.id,
+		usage: { input: 10, output: 5 },
+		stopReason,
+		timestamp,
+	} as unknown as AgentMessage;
+}
+
 function harness(options: HarnessOptions = {}) {
 	const turns: PendingTurn[] = [];
+	const listeners = new Set<(event: { type: string }) => void>();
 	const sessionManager = SessionManager.inMemory();
 	const firstLeafId = sessionManager.appendMessage(userMessage("fix the bug", 1));
 	const messages: AgentMessage[] = [userMessage("fix the bug", 1)];
+	if (options.lastTurn) messages.push(assistantMessage(options.lastTurn, 2));
 	const session = {
 		model: MODEL,
 		// Provider-facing id, as after `/fresh` or with an SDK `providerSessionId`: not the journal's.
@@ -111,6 +142,10 @@ function harness(options: HarnessOptions = {}) {
 			turns.push({ options: turnOptions, resolve, reject, promise });
 			return promise;
 		},
+		subscribe(listener: (event: { type: string }) => void): () => void {
+			listeners.add(listener);
+			return () => listeners.delete(listener);
+		},
 	};
 	let renders = 0;
 	// The composer, wired to the controller the way interactive mode wires it.
@@ -120,9 +155,11 @@ function harness(options: HarnessOptions = {}) {
 		settings: Settings.isolated({
 			"composer.predictions": options.enabled ?? true,
 			"composer.predictionAlternatives": options.alternatives ?? false,
+			"composer.predictionsOnResume": options.predictionsOnResume ?? true,
 		}),
 		viewSession: session,
 		focusedAgentId: options.focusedAgentId,
+		collabGuest: options.readOnlyGuest === undefined ? undefined : { readOnly: options.readOnlyGuest },
 		editor,
 		ui: { requestRender: () => renders++ },
 	} as unknown as ConstructorParameters<typeof ComposerPredictionController>[0];
@@ -139,7 +176,7 @@ function harness(options: HarnessOptions = {}) {
 			api: MODEL.api,
 			provider: MODEL.provider,
 			model: MODEL.id,
-			usage: { input: 10, output: 5 },
+			usage: USAGE,
 			stopReason: "stop",
 		} as unknown as EphemeralTurnResult["assistantMessage"];
 		turn.options.onUsage?.(assistantMessage);
@@ -167,10 +204,21 @@ function harness(options: HarnessOptions = {}) {
 		paint: () => editor.render(80).join("\n"),
 		renders: () => renders,
 		usageEntries: () => sessionManager.getEntries().filter(entry => entry.type === "model_usage"),
+		sessionManager,
 		/** A new message lands on the journal and in the live history. */
 		advance: (content: string) => {
 			sessionManager.appendMessage(userMessage(content, 2));
 			messages.push(userMessage(content, 2));
+		},
+		/** Show a focused subagent's conversation (as the focus controller does), or the main one again. */
+		viewSubagent: (focused: boolean) => {
+			const mutable = ctx as unknown as { viewSession: unknown; focusedAgentId: string | undefined };
+			mutable.viewSession = focused ? { messages: [] } : session;
+			mutable.focusedAgentId = focused ? "0-Explore" : undefined;
+		},
+		/** An event on the main session itself, delivered whichever conversation is on screen. */
+		emit: (type: string) => {
+			for (const listener of listeners) listener({ type });
 		},
 	};
 }
@@ -197,19 +245,25 @@ describe("ComposerPredictionController", () => {
 
 		expect(single.controller.choices).toEqual(["run the tests ship it"]);
 		expect(alternatives.controller.choices).toEqual(["run the tests", "ship it"]);
+		expect(single.turns[0]!.options.promptText).toContain("if they usually reply in a few words");
+		expect(single.turns[0]!.options.promptText).toContain("One line, at most 240 characters.");
+		expect(alternatives.turns[0]!.options.promptText).toContain("One message per line, each at most 240 characters.");
 	});
 
-	it("does not request while disabled, drafted, compacting, or viewing a subagent", () => {
+	it("does not request while disabled, drafted, compacting, viewing a subagent, or on a read-only collab link", () => {
 		const blocked = [
 			harness({ enabled: false }),
 			harness({ draft: "my own message" }),
 			harness({ draft: "  " }),
 			harness({ compacting: true }),
 			harness({ focusedAgentId: "0-Explore" }),
+			harness({ readOnlyGuest: true }),
 		];
-		for (const { controller } of blocked) controller.request();
+		const writableGuest = harness({ readOnlyGuest: false });
+		for (const { controller } of [...blocked, writableGuest]) controller.request();
 
-		expect(blocked.map(h => h.turns.length)).toEqual([0, 0, 0, 0, 0]);
+		expect(blocked.map(h => h.turns.length)).toEqual([0, 0, 0, 0, 0, 0]);
+		expect(writableGuest.turns).toHaveLength(1);
 	});
 
 	it("sends the output cap only when it leaves the side request otherwise unchanged", () => {
@@ -249,7 +303,7 @@ describe("ComposerPredictionController", () => {
 			expect.objectContaining({
 				purpose: "composer-prediction",
 				parentId: firstLeafId,
-				usage: { input: 10, output: 5 },
+				usage: USAGE,
 			}),
 		]);
 	});
@@ -297,6 +351,83 @@ describe("ComposerPredictionController", () => {
 
 		messages.push(advisorCard(3));
 		expect(controller.choices).toEqual(["now run the tests"]);
+	});
+
+	it("keeps a shown prediction when the advisor card's journal entry lands after it", async () => {
+		// Live order (journal 11-11..11-15: 14 of 275 predictions retired this way): the turn ends,
+		// the prediction is offered, then the advisor card is journaled as a custom_message entry.
+		const { controller, messages, reply, sessionManager, paint } = harness({ lastTurn: "stop" });
+		controller.request();
+		await reply(0, "now run the tests");
+		expect(paint()).toContain("now run the tests");
+
+		sessionManager.appendCustomMessageEntry("advisor", "note", true);
+		messages.push({
+			role: "custom",
+			customType: "advisor",
+			content: "note",
+			display: true,
+			timestamp: 3,
+		} as AgentMessage);
+
+		expect(controller.choices).toEqual(["now run the tests"]);
+		expect(paint()).toContain("now run the tests");
+		// Any other custom message still moves the conversation on.
+		sessionManager.appendCustomMessageEntry("skill-prompt", "use the skill", true);
+		expect(controller.choices).toBeUndefined();
+	});
+
+	it("keeps the prediction through an idle compaction and offers it for the compacted history", async () => {
+		// Live order (journal 11-11..11-15: 84 of 275 predictions retired this way): the turn ends,
+		// the prediction is offered, the user steps away, idle maintenance compacts ~5 minutes later.
+		const { controller, turns, messages, reply, sessionManager, firstLeafId, paint } = harness({ lastTurn: "stop" });
+		controller.request();
+		await reply(0, "now run the tests");
+
+		controller.holdForCompaction();
+		sessionManager.appendCompaction("summary", undefined, firstLeafId, 1000);
+		sessionManager.appendMessage({
+			role: "custom",
+			customType: "eval-state-context",
+			content: "state",
+			display: false,
+			timestamp: 4,
+		} as unknown as Message);
+		messages.splice(0, messages.length, {
+			role: "compactionSummary",
+			summary: "summary",
+			tokensBefore: 1000,
+			timestamp: 4,
+		} as unknown as AgentMessage);
+		controller.compactionEnded();
+
+		expect(controller.choices).toEqual(["now run the tests"]);
+		expect(paint()).toContain("now run the tests");
+		expect(turns).toHaveLength(1);
+
+		// The compacted point is now the prediction's: the next message still retires it.
+		sessionManager.appendMessage(userMessage("go", 5));
+		messages.push(userMessage("go", 5));
+		expect(controller.choices).toBeUndefined();
+	});
+
+	it("does not carry a prediction through a compaction a turn interrupted or a hold it never had", async () => {
+		const interrupted = harness({ lastTurn: "stop" });
+		interrupted.controller.request();
+		await interrupted.reply(0, "now run the tests");
+		interrupted.controller.holdForCompaction();
+		interrupted.controller.cancel(); // agent_start while compacting
+		interrupted.sessionManager.appendCompaction("summary", undefined, interrupted.firstLeafId, 1000);
+		interrupted.controller.compactionEnded();
+		expect(interrupted.controller.choices).toBeUndefined();
+
+		// Without a hold (a threshold or overflow compaction cancels instead), the end changes nothing.
+		const unheld = harness({ lastTurn: "stop" });
+		unheld.controller.request();
+		await unheld.reply(0, "now run the tests");
+		unheld.sessionManager.appendCompaction("summary", undefined, unheld.firstLeafId, 1000);
+		unheld.controller.compactionEnded();
+		expect(unheld.controller.choices).toBeUndefined();
 	});
 
 	it("drops a reply that lands after cancel or a newer request", async () => {
@@ -613,5 +744,230 @@ describe("ComposerPredictionController metrics", () => {
 			]),
 		);
 		await metrics.shutdown();
+	});
+});
+
+describe("ComposerPredictionController catch-up", () => {
+	it("catches up only on an opened conversation whose last turn the user can follow up on", () => {
+		const finished = harness({ lastTurn: "stop" });
+		const blocked = [
+			harness(),
+			harness({ lastTurn: "aborted" }),
+			harness({ lastTurn: "stop", predictionsOnResume: false }),
+		];
+		for (const { controller } of [finished, ...blocked]) controller.catchUp();
+
+		expect(finished.turns).toHaveLength(1);
+		expect(blocked.map(h => h.turns.length)).toEqual([0, 0, 0]);
+	});
+
+	it("does not pay again on catch-up for a conversation point already predicted or in flight", async () => {
+		const { controller, turns, reply, viewSubagent } = harness({ lastTurn: "stop" });
+		controller.request();
+		controller.catchUp();
+		expect(turns).toHaveLength(1);
+		expect(turns[0]!.options.signal?.aborted).toBe(false);
+		await reply(0, "now run the tests");
+
+		// Viewing a subagent hides the prediction; returning to the conversation shows it again.
+		controller.hide();
+		viewSubagent(true);
+		controller.cancel();
+		expect(controller.choices).toBeUndefined();
+		viewSubagent(false);
+		controller.hide();
+		controller.catchUp();
+
+		expect(controller.choices).toEqual(["now run the tests"]);
+		expect(turns).toHaveLength(1);
+	});
+
+	it("retires the shown prediction when its own conversation starts a turn, so catch-up asks again", async () => {
+		const { controller, turns, reply, advance } = harness({ lastTurn: "stop" });
+		controller.request();
+		await reply(0, "now run the tests");
+
+		// The turn's prompt lands on the conversation, then `agent_start` cancels on the main view.
+		advance("ship it");
+		controller.cancel();
+		expect(controller.choices).toBeUndefined();
+		controller.catchUp();
+		// The conversation no longer ends on an assistant turn: nothing to catch up on.
+		expect(turns).toHaveLength(1);
+	});
+
+	it("keeps the prediction when the open session is reloaded from its journal", async () => {
+		const { controller, turns, messages, reply } = harness({ lastTurn: "stop" });
+		controller.request();
+		await reply(0, "now run the tests");
+
+		// `/resume` of the session already open rebuilds every message object from disk.
+		controller.hide();
+		messages.splice(0, messages.length, ...messages.map(message => structuredClone(message)));
+		controller.catchUp();
+
+		expect(controller.choices).toEqual(["now run the tests"]);
+		expect(turns).toHaveLength(1);
+	});
+
+	it("reuses a hidden prediction past journal bookkeeping but predicts again after a compaction", async () => {
+		const { controller, turns, reply, sessionManager, firstLeafId, advance } = harness({ lastTurn: "stop" });
+		controller.request();
+		await reply(0, "now run the tests");
+
+		// A label leaves the conversation as it was.
+		controller.hide();
+		sessionManager.appendLabelChange(firstLeafId, "checkpoint");
+		controller.catchUp();
+		expect(controller.choices).toEqual(["now run the tests"]);
+		expect(turns).toHaveLength(1);
+
+		// Compaction rewrites the history while the tail message object survives: the shown
+		// prediction is invalidated immediately, and catch-up requests a fresh one.
+		sessionManager.appendCompaction("summary", undefined, firstLeafId, 1000);
+		expect(controller.choices).toBeUndefined();
+		controller.catchUp();
+
+		expect(turns).toHaveLength(2);
+		expect(controller.choices).toBeUndefined();
+
+		// Switching to a history that cannot follow up still aborts the in-flight request.
+		advance("new topic");
+		controller.catchUp();
+		expect(turns[1]!.options.signal!.aborted).toBe(true);
+	});
+
+	it("does not re-request on catch-up after the model declined to predict", async () => {
+		const { controller, turns, reply } = harness({ lastTurn: "stop" });
+		controller.request();
+		await reply(0, "NO_PREDICTION");
+		controller.hide();
+		controller.catchUp();
+
+		expect(controller.choices).toBeUndefined();
+		expect(turns).toHaveLength(1);
+	});
+
+	it("keeps the main session's prediction across a subagent visit, whether it finishes during or after it", async () => {
+		for (const finishWhileAway of [true, false]) {
+			const { controller, turns, reply, viewSubagent } = harness({ lastTurn: "stop" });
+			controller.request();
+			const signal = turns[0]!.options.signal!;
+
+			// Focusing the subagent hides the view; its own turn start cancels on the subagent's behalf.
+			controller.hide();
+			viewSubagent(true);
+			controller.cancel();
+			if (finishWhileAway) await reply(0, "now run the tests");
+			expect(controller.choices).toBeUndefined();
+
+			viewSubagent(false);
+			controller.hide();
+			controller.catchUp();
+			if (!finishWhileAway) await reply(0, "now run the tests");
+
+			expect(signal.aborted).toBe(false);
+			expect(turns).toHaveLength(1);
+			expect(controller.choices).toEqual(["now run the tests"]);
+		}
+	});
+
+	it("stops a prediction kept across a subagent visit once its own session starts a turn or compaction", () => {
+		for (const type of ["agent_start", "auto_compaction_start"]) {
+			const { controller, turns, viewSubagent, emit } = harness({ lastTurn: "stop" });
+			controller.request();
+			controller.hide();
+			viewSubagent(true);
+			emit("message_update");
+			expect(turns[0]!.options.signal!.aborted).toBe(false);
+
+			emit(type);
+			expect(turns[0]!.options.signal!.aborted).toBe(true);
+		}
+	});
+
+	it("dispose stops a prediction kept for the main session while a subagent is on screen", () => {
+		const { controller, turns, viewSubagent } = harness({ lastTurn: "stop" });
+		controller.request();
+		viewSubagent(true);
+		controller.cancel();
+		expect(turns[0]!.options.signal!.aborted).toBe(false);
+
+		controller.dispose();
+		expect(turns[0]!.options.signal!.aborted).toBe(true);
+	});
+});
+
+describe("ComposerPredictionController catch-up metrics", () => {
+	it("resolves a prediction kept across a subagent visit once, and counts a skipped point without re-requesting", async () => {
+		const exporter = new InMemoryMetricExporter(AggregationTemporality.CUMULATIVE);
+		const reader = new PeriodicExportingMetricReader({ exporter, exportIntervalMillis: 3_600_000 });
+		const meterProvider = new MeterProvider({ readers: [reader] });
+		const counts = async (name: string, attribute: string): Promise<Record<string, number>> => {
+			await reader.forceFlush();
+			const metric = exporter
+				.getMetrics()
+				.at(-1)
+				?.scopeMetrics.flatMap(scope => scope.metrics)
+				.find(metric => metric.descriptor.name === name);
+			return Object.fromEntries(
+				((metric?.dataPoints ?? []) as DataPoint<number>[]).map(point => [
+					String(point.attributes[attribute]),
+					point.value,
+				]),
+			);
+		};
+
+		// Painted, hidden behind a subagent view (no second "shown"), painted again on return, then ignored.
+		const kept = harness({ lastTurn: "stop", meterProvider });
+		kept.controller.request();
+		await kept.reply(0, "now run the tests");
+		kept.paint();
+		kept.controller.hide();
+		expect(kept.paint()).not.toContain("now run the tests");
+		kept.viewSubagent(true);
+		kept.controller.cancel();
+		kept.viewSubagent(false);
+		kept.controller.hide();
+		kept.controller.catchUp();
+		kept.paint();
+		kept.controller.request();
+
+		// A reply that lands while the subagent is on screen settles hidden: offered, not shown.
+		const away = harness({ lastTurn: "stop", meterProvider });
+		away.controller.request();
+		away.controller.hide();
+		away.viewSubagent(true);
+		await away.reply(0, "now run the tests");
+		away.paint();
+
+		// The model declined: the point is settled, so catch-up pays nothing more.
+		const skipped = harness({ lastTurn: "stop", meterProvider });
+		skipped.controller.request();
+		await skipped.reply(0, "NO_PREDICTION");
+		skipped.controller.hide();
+		skipped.controller.catchUp();
+		expect(skipped.turns).toHaveLength(1);
+
+		expect(await counts("omp.composer.prediction.requests", "omp.composer.prediction.outcome")).toEqual({
+			offered: 2,
+			skipped: 1,
+		});
+		expect(await counts("omp.composer.prediction.shown", "omp.composer.prediction.model")).toEqual({
+			"anthropic/claude-sonnet-4-5": 1,
+		});
+		expect(await counts("omp.composer.prediction.resolved", "omp.composer.prediction.result")).toEqual({
+			ignored: 1,
+		});
+		await meterProvider.shutdown();
+	});
+});
+
+describe("composerPredictionDeadlineMs", () => {
+	it("bounds the configured timeout so a bad value neither aborts every request nor waits forever", () => {
+		expect(composerPredictionDeadlineMs(30)).toBe(30_000);
+		expect(composerPredictionDeadlineMs(0)).toBe(5_000);
+		expect(composerPredictionDeadlineMs(Number.NaN)).toBe(5_000);
+		expect(composerPredictionDeadlineMs(3600)).toBe(120_000);
 	});
 });

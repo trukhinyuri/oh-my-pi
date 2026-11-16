@@ -175,6 +175,9 @@ sleep 30
 					"-e",
 					'process.stdout.write("libc-fallback-ok")',
 				]),
+				// The command runs process.execPath as the Bun runtime too, so the
+				// caller hands it BUN_BE_BUN; the supervisor drops it otherwise.
+				OMP_PTREE_SUBREAPER_BUN_BE_BUN: "1",
 			},
 			stdin: "ignore",
 			stdout: "pipe",
@@ -191,8 +194,12 @@ sleep 30
 	});
 
 	it.skipIf(process.platform !== "linux")("does not leak supervisor-only environment into the command", async () => {
+		// A caller environment without BUN_BE_BUN, even when the test runtime
+		// itself inherited it (a compiled build serving as `bun`).
+		const { BUN_BE_BUN: _ambient, ...callerEnv } = Bun.env;
 		const result = await exec(["/bin/sh", "-c", `printf %s "\${BUN_BE_BUN-unset}"`], {
 			subreaper: true,
+			env: callerEnv,
 		});
 
 		expect(result.stdout).toBe("unset");

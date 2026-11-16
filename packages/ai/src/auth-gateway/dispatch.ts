@@ -174,6 +174,7 @@ async function refreshGatewayApiKeyAfterAuthError(
 		error,
 		modelId: model.id,
 		baseUrl: model.baseUrl,
+		accountIds: modelKeyOptions(model, signal).accountIds,
 		apiKey: oldKey,
 		signal,
 	});

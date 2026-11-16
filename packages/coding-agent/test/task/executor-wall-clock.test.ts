@@ -109,6 +109,7 @@ function createYieldingSession(usage: Record<string, unknown>): AgentSession {
 
 describe("runSubprocess wall clock (task.maxRuntimeMs)", () => {
 	afterEach(() => {
+		vi.useRealTimers();
 		vi.restoreAllMocks();
 		AgentRegistry.resetGlobalForTests();
 	});
@@ -194,6 +195,33 @@ describe("runSubprocess wall clock (task.maxRuntimeMs)", () => {
 
 		expect(result.aborted).toBe(false);
 		expect(result.abortReason).toBeUndefined();
+	});
+
+	it("aborts at a runtime limit beyond the 32-bit timer range only once it has fully elapsed", async () => {
+		vi.useFakeTimers();
+		// About 833 hours: a single setTimeout of this length overflows and fires in ~1 ms.
+		const maxRuntimeMs = 3_000_000_000;
+		const settings = Settings.isolated({ "task.maxRuntimeMs": maxRuntimeMs });
+		const handle = createHangingSession();
+		const prompted = Promise.withResolvers<void>();
+		const hangingPrompt = handle.session.prompt;
+		handle.session.prompt = async (text, options) => {
+			prompted.resolve();
+			return hangingPrompt.call(handle.session, text, options);
+		};
+		mockCreateAgentSession(handle.session);
+
+		const run = runSubprocess({ ...baseOptions, id: "subagent-long-limit", settings });
+		await prompted.promise;
+
+		vi.advanceTimersByTime(maxRuntimeMs - 1);
+		expect(handle.abortCalls()).toBe(0);
+
+		vi.advanceTimersByTime(1);
+		expect(handle.abortCalls()).toBe(1);
+		const result = await run;
+		expect(result.aborted).toBe(true);
+		expect(result.abortReason).toContain(`task.maxRuntimeMs=${maxRuntimeMs}`);
 	});
 
 	it("aborts before prompting when the timer fires during session setup", async () => {

@@ -732,11 +732,13 @@ impl Process {
 
 	/// Gracefully terminate this process and its descendants.
 	///
-	/// Sends `TERM_SIGNAL` to the optional process group, every live descendant,
-	/// and the root, then optionally waits up to `graceful_ms` for the tree to
-	/// exit before escalating to `KILL_SIGNAL`. Pass `graceful_ms < 0` to skip
-	/// the wait entirely (the polite signal is still emitted). Returns `true`
-	/// when the tree has exited by the end of the hard wave's wait window.
+	/// Sends `TERM_SIGNAL` to the root first and gives it up to
+	/// [`ROOT_TERM_HEAD_START`] (bounded by `graceful_ms`) to begin its own
+	/// shutdown, then to the optional process group and every descendant, and
+	/// optionally waits up to `graceful_ms` in total for the tree to exit before
+	/// escalating to `KILL_SIGNAL`. Pass `graceful_ms < 0` to skip every wait
+	/// (the polite signals are still emitted). Returns `true` when the tree has
+	/// exited by the end of the hard wave's wait window.
 	pub async fn terminate_tree(
 		&self,
 		group: bool,
@@ -842,30 +844,38 @@ impl Process {
 
 		let process_group = if group { self.group_id() } else { None };
 		let protected = host_protected_pids();
+		// Snapshot before the root is signalled: once it exits, its children are
+		// reparented and no longer reachable through the descendant walk.
+		let mut descendants = self.signalable_descendants(&protected);
+		let root_signalled = !protected.contains(&self.pid()) && self.inner.kill(TERM_SIGNAL);
 
-		// Polite wave: SIGTERM the group, every live descendant, then the root.
+		// Polite wave, root first. A supervisor that shuts its own workers down
+		// on SIGTERM must see the signal before they die under it: Chrome treats
+		// a GPU process that vanished before its own shutdown began as a crash,
+		// fails to relaunch it through the already-terminated zygote and aborts
+		// with "GPU process isn't usable. Goodbye." (SIGABRT core on every
+		// shared-browser stop that loses the race). A root that exits at once
+		// (`sh -c`) ends the head start immediately.
+		let started = std::time::Instant::now();
+		let has_tree = process_group.is_some() || !descendants.is_empty();
+		if root_signalled && has_tree && graceful_ms > 0 {
+			let head_start = ROOT_TERM_HEAD_START.min(Duration::from_millis(graceful_ms as u64));
+			wait_for_exit(self, &[], Some(head_start), ct.clone()).await?;
+		}
 		if let Some(pgid) = process_group {
 			let _ = kill_process_group(pgid, TERM_SIGNAL);
 		}
-		let mut descendants = self.signalable_descendants(&protected);
 		for child in &descendants {
 			let _ = child.inner.kill(TERM_SIGNAL);
 		}
-		if !protected.contains(&self.pid()) {
-			let _ = self.inner.kill(TERM_SIGNAL);
-		}
 
-		// Optional grace wait. A negative `graceful_ms` skips the wait entirely
-		// (we still emit the polite signal so cleanup handlers can run before
-		// KILL).
+		// Optional grace wait for the rest of `graceful_ms`. A negative
+		// `graceful_ms` skips the wait entirely (we still emit the polite signal
+		// so cleanup handlers can run before KILL).
 		if graceful_ms >= 0 {
-			let exited = wait_for_exit(
-				self,
-				&descendants,
-				Some(Duration::from_millis(graceful_ms as u64)),
-				ct.clone(),
-			)
-			.await?;
+			let remaining =
+				Duration::from_millis(graceful_ms as u64).saturating_sub(started.elapsed());
+			let exited = wait_for_exit(self, &descendants, Some(remaining), ct.clone()).await?;
 			if exited {
 				return Ok(true);
 			}
@@ -908,6 +918,10 @@ impl Process {
 fn host_protected_pids() -> HashSet<i32> {
 	i32::try_from(std::process::id()).into_iter().collect()
 }
+
+/// Longest time [`Process::terminate_tree`] lets the root, signalled first,
+/// start its own orderly shutdown before the rest of its tree is signalled.
+const ROOT_TERM_HEAD_START: Duration = Duration::from_millis(250);
 
 /// True when `pid` is itself protected or descends — within the enumerated
 /// `parents` map (pid -> recorded parent pid) — from a protected pid. Used to
@@ -1119,11 +1133,41 @@ impl TerminationTargets {
 	/// targets routinely exit between collection and signalling, and
 	/// the caller's policy is "best effort".
 	pub fn signal(&self, signal: i32) {
-		for &pgid in &self.pgids {
-			let _ = kill_process_group(pgid, signal);
+		// Snapshot before sending anything: a TERM trap can spawn cleanup
+		// children, which must receive the grace period rather than this
+		// same TERM wave.
+		let protected = host_protected_pids();
+		let mut processes = Vec::new();
+		let mut seen = HashSet::new();
+		let mut groups = self.pgids.clone();
+		for root in &self.processes {
+			if let Some(pgid) = root.group_id()
+				&& pgid == root.pid()
+				&& !groups.contains(&pgid)
+			{
+				groups.push(pgid);
+			}
+			for process in root
+				.signalable_descendants(&protected)
+				.into_iter()
+				.chain([root.clone()])
+			{
+				if !protected.contains(&process.pid()) && seen.insert(process.pid()) {
+					let group = process.group_id();
+					processes.push((process, group));
+				}
+			}
 		}
-		for process in &self.processes {
-			let _ = process.signal_tree(signal);
+		let signaled_groups: HashSet<i32> = groups
+			.into_iter()
+			.filter(|&pgid| kill_process_group(pgid, signal))
+			.collect();
+		for (process, group) in processes {
+			// A group member already received the signal. Sending it again through
+			// its pidfd can re-enter a shell trap and exhaust the cleanup budget.
+			if !group.is_some_and(|pgid| signaled_groups.contains(&pgid)) {
+				let _ = process.signal(signal);
+			}
 		}
 	}
 }
@@ -1352,6 +1396,59 @@ mod tests {
 		targets.add_process(pinned);
 		targets.add_pid(self_pid);
 		assert_eq!(targets.processes.len(), 1, "duplicate pids must be deduped");
+	}
+
+	/// A root that shuts its own workers down on SIGTERM must receive the
+	/// signal before they do. Signalling the whole group at once let Chrome see
+	/// its GPU process die before its own shutdown began; relaunching it through
+	/// the zygote, already terminated by the same wave, failed and the browser
+	/// aborted ("GPU process isn't usable. Goodbye."). The root needs ~100 ms to
+	/// finish its handler, well inside the head start, while the child reacts
+	/// within 20 ms, so the log order shows which one was signalled first.
+	#[cfg(unix)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn terminate_tree_signals_root_before_its_group() {
+		use std::{os::unix::process::CommandExt, process::Command};
+
+		let dir = std::env::temp_dir().join(format!("pi-shell-root-first-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).expect("temp dir");
+		let log = dir.join("order.log");
+		let ready = dir.join("ready");
+		let script = format!(
+			"sh -c 'trap \"echo child >> {log}; exit 0\" TERM; while :; do sleep 0.02; done' & trap \
+			 'trap \"\" TERM; sleep 0.1; echo root >> {log}; wait; exit 0' TERM; : > {ready}; while \
+			 :; do sleep 0.02; done",
+			log = log.display(),
+			ready = ready.display(),
+		);
+		let mut child = Command::new("sh")
+			.args(["-c", &script])
+			.process_group(0)
+			.spawn()
+			.expect("spawn tree");
+		for _ in 0..200 {
+			if ready.exists() {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		assert!(ready.exists(), "tree did not start");
+		let root = Process::from_pid(i32::try_from(child.id()).unwrap()).expect("pin root");
+
+		let exited = root
+			.terminate_tree(true, 2_000, 1_000, CancelToken::default())
+			.await
+			.expect("terminate");
+		let _ = child.wait();
+		let order = std::fs::read_to_string(&log).unwrap_or_default();
+		let _ = std::fs::remove_dir_all(&dir);
+
+		assert!(exited, "the tree exits within the grace period");
+		assert_eq!(
+			order.lines().collect::<Vec<_>>(),
+			["root", "child"],
+			"the root must handle SIGTERM before its workers are signalled",
+		);
 	}
 
 	/// `wait_for_exit` on a lone process resolves when it exits, reports a

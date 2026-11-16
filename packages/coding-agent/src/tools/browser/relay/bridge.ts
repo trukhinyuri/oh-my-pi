@@ -149,6 +149,7 @@ interface ExtInstance {
 		browserVersion: string;
 		discardedTabsProtocol?: number;
 		ompVersion?: string;
+		ompScriptSha256?: string;
 		reloadProtocol?: number;
 		downloadsProtocol?: number;
 	} | null;
@@ -205,10 +206,19 @@ class TabState {
 	/** Whether `chrome.debugger` is currently attached to this tab. */
 	attached = false;
 	/**
-	 * Why Chrome refused omp this tab (its attach error, or the user cancelling the debugger bar); while set the
-	 * tab is not adoptable. Cleared on navigation.
+	 * Why Chrome refused omp this tab; hidden until navigation or a successful foreign-frame retry.
 	 */
 	refusal: string | undefined;
+	frameRetryDelayMs = 0;
+	frameRetryTimer: NodeJS.Timeout | undefined;
+	/**
+	 * Chrome detached omp from this tab while a client claimed it. omp then releases a tab whose re-attach Chrome
+	 * refuses and tells the agent to open it again, so a foreign-frame retry goes on after every client has left,
+	 * until {@link frameRetryUnattendedUntil}.
+	 */
+	frameRetryUnattended = false;
+	/** `Date.now()` from which no retry starts while no client is connected; set when Chrome detaches omp from the tab. */
+	frameRetryUnattendedUntil = 0;
 	/** Whether targets for this tab were announced to discovering connections. */
 	announced = false;
 	attaching: Promise<boolean> | null = null;
@@ -280,7 +290,50 @@ class TabState {
 /** URLs `chrome.debugger` cannot attach to; hidden from downstream discovery entirely. */
 const INELIGIBLE_URL = /^(chrome|devtools|edge|view-source|chrome-extension|chrome-untrusted|chrome-search):/i;
 
+/** Deadline for a command Chrome answers at once (an input, a DOM read, a session change). */
 const RPC_TIMEOUT_MS = 20_000;
+/**
+ * Deadline for a command whose answer waits on the page itself: a promise it settles, a navigation it
+ * commits, a frame it draws, an accessibility tree it builds, or a runtime it enables on a busy renderer.
+ * omp's own clients give up at `BROWSER_PAGE_PROTOCOL_TIMEOUT_MS`, as on a launched Chrome; the relay waits
+ * a little longer so their error, not the relay's, reaches the call.
+ */
+export const PAGE_BOUND_RPC_TIMEOUT_MS = BROWSER_PAGE_PROTOCOL_TIMEOUT_MS + 5_000;
+/** Methods whose answer waits on the page; see {@link relayCommandTimeoutMs}. */
+const PAGE_BOUND_METHODS: Record<string, true> = {
+	"Runtime.evaluate": true,
+	"Runtime.callFunctionOn": true,
+	"Runtime.awaitPromise": true,
+	"Runtime.enable": true,
+	"Page.navigate": true,
+	"Page.captureScreenshot": true,
+	"Accessibility.getFullAXTree": true,
+};
+
+/**
+ * The relay's deadline for one forwarded CDP command: {@link PAGE_BOUND_RPC_TIMEOUT_MS} when its answer
+ * waits on the page (a page-bound method, or any command that awaits a promise), else {@link RPC_TIMEOUT_MS}.
+ */
+export function relayCommandTimeoutMs(method: string, params?: Record<string, unknown>): number {
+	if (params?.awaitPromise === false) return RPC_TIMEOUT_MS;
+	return params?.awaitPromise === true || PAGE_BOUND_METHODS[method] === true
+		? PAGE_BOUND_RPC_TIMEOUT_MS
+		: RPC_TIMEOUT_MS;
+}
+
+/**
+ * Relay-private parameter that lets `Target.activateTarget` really raise the tab. Agent traffic never sets it:
+ * raising a tab raises its window and takes the user's focus (`chrome.windows.update({ focused: true })`), so a
+ * plain activate — and puppeteer's `page.bringToFront()`, which sends `Page.bringToFront` — answers success
+ * and leaves the user's window where it is.
+ */
+export const RELAY_SHOW_TO_USER_PARAM = "ompShowToUser";
+/**
+ * Relay-private parameter alongside {@link RELAY_SHOW_TO_USER_PARAM} that also focuses the tab's Chrome window
+ * (`chrome.windows.update({ focused: true })`). Absent or `false`, `activateTab` switches the active tab inside its
+ * window without raising or stealing focus from the user's terminal.
+ */
+export const RELAY_FOCUS_WINDOW_PARAM = "ompFocusWindow";
 /** How long after its timeout a late RPC result is still undone; a wedged extension must not grow the map forever. */
 const LATE_RPC_KEEP_MS = 60_000;
 const CDP_ERROR_METHOD_NOT_FOUND = -32601;
@@ -296,13 +349,6 @@ const DETACHED_COMMAND_ERROR = /Detached while handling command/;
 const CHROME_DETACH_REPORT_MS = 1_000;
 /** {@link RelayBridge.#rpc}'s failure when the extension sent no answer within the deadline. */
 class RpcTimeoutError extends Error {}
-/**
- * Deadline for a command whose answer waits on the page itself (a promise it settles, a navigation it commits),
- * where {@link RPC_TIMEOUT_MS} is for one Chrome answers at once. omp's own clients give up at
- * `BROWSER_PAGE_PROTOCOL_TIMEOUT_MS`, as on a launched Chrome; the relay waits a little longer so their error, not the
- * relay's, reaches the call.
- */
-const PAGE_BOUND_RPC_TIMEOUT_MS = BROWSER_PAGE_PROTOCOL_TIMEOUT_MS + 5_000;
 /** A window a tab opens this long after omp's input reached it is still taken to be that input's doing. */
 const POPUP_AFTER_INPUT_MS = 1_000;
 /** How long the user's app is held in front after omp's input opened a window; Chrome activates within milliseconds. */
@@ -332,6 +378,17 @@ export interface FrontApp {
 	/** Puts the app back in front each time the app that took the front takes it again within `durationMs`, until the user picks an app; resolves how many times. */
 	keepInFront(durationMs: number): Promise<number>;
 }
+/**
+ * No frame-close events arrive after Chrome detaches the debugger; probe with capped backoff while clients exist, or
+ * with none for a tab Chrome detached from a client that drove it ({@link TabState.frameRetryUnattended}).
+ */
+const FRAME_RETRY_INITIAL_MS = 250;
+const FRAME_RETRY_MAX_MS = 5_000;
+/**
+ * How long after Chrome detached omp from a driven tab its retries may start with no client connected. The refusal
+ * stays after that, and the next client resumes the retries.
+ */
+const FRAME_RETRY_UNATTENDED_MAX_MS = 10 * 60_000;
 
 /**
  * Multiplexing CDP bridge between downstream puppeteer connections and the
@@ -352,7 +409,10 @@ export class RelayBridge {
 	#socketExtensionId = new Map<RelaySocket, string>();
 	/** Rewrites the files of the extension with this id to this omp's; resolves whether it did (see {@link RelayBridgeExtensionUpdater}). */
 	#updateExtension: RelayBridgeExtensionUpdater | null;
-	/** Per instance, the extension versions the relay already reloaded it from: never twice from the same one. */
+	#extensionScriptSha256: string | undefined;
+	#cdpAdmissions = 0;
+	#updateFenced = false;
+	/** Per instance, the version/payload identities already reloaded: never twice from the same one. */
 	#updateTried = new Map<string, Set<string>>();
 	/** Instance whose hello ran last: answers browser-wide requests and owns created tabs. */
 	#lastHelloInstance: string | null = null;
@@ -400,11 +460,52 @@ export class RelayBridge {
 			group?: { title: string; color: string } | null;
 			/** Enables extension self-update; absent, the relay never rewrites or reloads an extension. */
 			updateExtension?: RelayBridgeExtensionUpdater;
+			extensionScriptSha256?: string;
 		} = {},
 	) {
 		this.#log = opts.log ?? (() => {});
 		this.#group = opts.group ?? null;
 		this.#updateExtension = opts.updateExtension ?? null;
+		this.#extensionScriptSha256 = opts.extensionScriptSha256;
+	}
+
+	/** Reserve before the HTTP upgrade; an accepted-but-not-open socket counts as a client. */
+	fenceForUpdate(): void {
+		this.#updateFenced = true;
+	}
+
+	reserveCdpAdmission(): boolean {
+		if (this.#updateFenced) return false;
+		for (const inst of this.#instances.values()) if (inst.updating) return false;
+		this.#cdpAdmissions++;
+		return true;
+	}
+
+	releaseCdpAdmission(): void {
+		if (this.#cdpAdmissions > 0) this.#cdpAdmissions--;
+		// onopen registers the connection in this same turn; failed upgrades instead leave the relay idle.
+		queueMicrotask(() => {
+			if (!this.#updateFenced && this.#cdpAdmissions === 0 && this.#conns.size === 0)
+				void this.#updateIdleExtensions();
+		});
+	}
+
+	/** Synchronous predicate: the server fences admission and exits in the same event-loop turn. */
+	get idleForUpdate(): boolean {
+		if (
+			this.#conns.size ||
+			this.#cdpAdmissions ||
+			this.#pendingRpc.size ||
+			this.#lateRpc.size ||
+			this.#closeOnHello.size ||
+			this.#switchTransitions.size ||
+			this.#groupDraining ||
+			this.#groupQueue.length
+		)
+			return false;
+		for (const inst of this.#instances.values()) if (inst.updating) return false;
+		for (const tab of this.#tabs.values()) if (tab.attached || tab.attaching || tab.detaching) return false;
+		return true;
 	}
 
 	/** True once an extension has completed its hello handshake, and the relay is not rewriting its files. */
@@ -492,20 +593,20 @@ export class RelayBridge {
 	versionInfo(wsUrl: string): Record<string, string | number> {
 		const info = this.#lastHello()?.info;
 		let hasCompatibleExtension = false;
+		let loadedScriptMatches = true;
 		// The oldest connected extension's installing omp, so a current browser cannot hide a stale one.
 		// A stamp of unknown age yields to any other, so it cannot hide one either.
 		let oldestExtensionOmp: string | undefined;
 		for (const instance of this.#instances.values()) {
+			if (instance.socket && instance.info && instance.info.ompScriptSha256 !== this.#extensionScriptSha256)
+				loadedScriptMatches = false;
 			if (!instance.socket || instance.info?.discardedTabsProtocol !== DISCARDED_TABS_PROTOCOL_VERSION) continue;
 			// Its files are being rewritten; it says which version it runs once it is back.
 			if (instance.updating) continue;
 			hasCompatibleExtension = true;
 			const ompVersion = instance.info.ompVersion ?? "";
-			if (
-				oldestExtensionOmp === undefined ||
-				isOlderOmpVersion(ompVersion, oldestExtensionOmp) ||
-				(oldestExtensionOmp !== "" && !isOmpVersion(oldestExtensionOmp))
-			) {
+			if (!isOmpVersion(ompVersion)) continue;
+			if (oldestExtensionOmp === undefined || isOlderOmpVersion(ompVersion, oldestExtensionOmp)) {
 				oldestExtensionOmp = ompVersion;
 			}
 		}
@@ -522,6 +623,9 @@ export class RelayBridge {
 			ompExtensionDiscardedTabsProtocol: String(hasCompatibleExtension ? DISCARDED_TABS_PROTOCOL_VERSION : 0),
 			ompRelayCdpClients: this.#conns.size,
 			ompExtensionVersion: oldestExtensionOmp ?? "",
+			ompRelayExtensionScriptSha256: this.#extensionScriptSha256 ?? "",
+			ompExtensionScriptSha256:
+				hasCompatibleExtension && loadedScriptMatches ? (this.#extensionScriptSha256 ?? "") : "",
 		};
 	}
 
@@ -578,6 +682,7 @@ export class RelayBridge {
 		// debugger state: the attachment died with the service worker.
 		for (const tab of this.#tabs.values()) {
 			if (tab.instanceId !== instanceId) continue;
+			this.#cancelFrameRetry(tab);
 			tab.attached = false;
 			tab.attaching = null;
 			this.#resetRuntime(tab);
@@ -700,6 +805,10 @@ export class RelayBridge {
 			browserVersion: msg.browserVersion,
 			discardedTabsProtocol: msg.discardedTabsProtocol,
 			ompVersion: typeof msg.ompVersion === "string" ? msg.ompVersion : undefined,
+			ompScriptSha256:
+				typeof msg.ompScriptSha256 === "string" && /^[a-f0-9]{64}$/.test(msg.ompScriptSha256)
+					? msg.ompScriptSha256
+					: undefined,
 			reloadProtocol: msg.reloadProtocol,
 			downloadsProtocol: msg.downloadsProtocol,
 		};
@@ -768,6 +877,7 @@ export class RelayBridge {
 			// A tab the hello brings that no client was told about, such as one a browser opened before its
 			// extension connected, is announced now: no later change has to happen for Puppeteer to see it.
 			if (!tab.announced && this.#eligible(tab)) this.#announceTab(tab);
+			this.#scheduleFrameRetry(tab);
 		}
 		this.#syncGrouping();
 		this.#log("extension connected", {
@@ -782,15 +892,29 @@ export class RelayBridge {
 	// ---- extension self-update ------------------------------------------------
 
 	/**
-	 * The older omp version this extension runs, when the relay may replace it: the extension reloads on request,
-	 * its script carries an omp version older than this relay's, its socket named its Chrome id, and the relay has
-	 * not already reloaded it from that version (a reload that brings the same version back must not loop).
+	 * The outdated version/payload identity this relay may replace. Same-release local rebuilds compare the loaded
+	 * script digest; newer releases never downgrade. Reload capability, the Chrome extension id and the existing
+	 * per-identity retry guard are required (a reload returning the same payload must not loop).
 	 */
 	#outdatedReloadable(inst: ExtInstance): string | null {
 		const ompVersion = inst.info?.ompVersion ?? "";
-		if (inst.info?.reloadProtocol !== EXTENSION_RELOAD_PROTOCOL_VERSION || !inst.extensionId) return null;
-		if (!isOmpVersion(ompVersion) || !isOlderOmpVersion(ompVersion, VERSION)) return null;
-		return this.#updateTried.get(inst.instanceId)?.has(ompVersion) ? null : ompVersion;
+		const reloadProtocol = inst.info?.reloadProtocol;
+		if (
+			typeof reloadProtocol !== "number" ||
+			reloadProtocol < 1 ||
+			reloadProtocol > EXTENSION_RELOAD_PROTOCOL_VERSION ||
+			!inst.extensionId
+		) {
+			return null;
+		}
+		if (!isOmpVersion(ompVersion)) return null;
+		const sameReleaseChanged =
+			ompVersion === VERSION &&
+			this.#extensionScriptSha256 !== undefined &&
+			inst.info?.ompScriptSha256 !== this.#extensionScriptSha256;
+		if (!isOlderOmpVersion(ompVersion, VERSION) && !sameReleaseChanged) return null;
+		const identity = `${ompVersion}:${inst.info?.ompScriptSha256 ?? "unstamped"}`;
+		return this.#updateTried.get(inst.instanceId)?.has(identity) ? null : identity;
 	}
 
 	/**
@@ -802,7 +926,7 @@ export class RelayBridge {
 	 */
 	#reloadBlocker(inst: ExtInstance): string | null {
 		if (!inst.socket) return "disconnected";
-		if (this.#conns.size > 0) return "CDP clients connected";
+		if (this.#conns.size > 0 || this.#cdpAdmissions > 0) return "CDP clients connected";
 		for (const tab of this.#tabs.values()) {
 			if (tab.instanceId === inst.instanceId && (tab.attached || tab.attaching || tab.detaching)) {
 				return "tabs attached";
@@ -818,7 +942,7 @@ export class RelayBridge {
 		return null;
 	}
 
-	/** Rewrite an outdated extension's files to this omp's and ask it to reload, when that costs nothing. */
+	/** Publish or verify the expected worker and request reload only after client/cleanup blockers clear. */
 	#maybeUpdateExtension(inst: ExtInstance): void {
 		const updateExtension = this.#updateExtension;
 		if (!updateExtension || inst.updating) return;
@@ -886,6 +1010,7 @@ export class RelayBridge {
 	cdpConnected(socket: RelaySocket, claim?: string): number {
 		const conn = new CdpConnection(++this.#connSeq, socket);
 		this.#conns.set(conn.id, conn);
+		for (const tab of this.#tabs.values()) this.#scheduleFrameRetry(tab);
 		this.#log("cdp client connected", { conn: conn.id });
 		const parsed = claim ? parseTargetId(claim) : null;
 		const tab = parsed ? this.#tabs.get(parsed.key) : undefined;
@@ -925,7 +1050,12 @@ export class RelayBridge {
 		// Drop the debugger (and its infobar) from tabs nobody drives anymore.
 		for (const tabKey of touched) this.#detachIfUnheld(tabKey);
 		this.#log("cdp client closed", { conn: connId });
-		if (this.#conns.size === 0) void this.#updateIdleExtensions();
+		if (this.#conns.size === 0) {
+			for (const tab of this.#tabs.values()) {
+				if (!tab.frameRetryUnattended) this.#cancelFrameRetry(tab);
+			}
+			void this.#updateIdleExtensions();
+		}
 	}
 
 	cdpMessage(connId: number, raw: string): void {
@@ -1119,7 +1249,8 @@ export class RelayBridge {
 
 	/**
 	 * Run one command on the tab's debugger attachment. One whose answer waits on the page itself (a promise it
-	 * settles, a navigation it commits) gets {@link PAGE_BOUND_RPC_TIMEOUT_MS}; any other gets {@link RPC_TIMEOUT_MS}.
+	 * settles, a navigation it commits, a frame it draws, an AX tree it builds, or a runtime it enables) gets
+	 * {@link PAGE_BOUND_RPC_TIMEOUT_MS}; any other gets {@link RPC_TIMEOUT_MS}.
 	 */
 	async #send(
 		tab: TabState,
@@ -1128,9 +1259,7 @@ export class RelayBridge {
 		params?: Record<string, unknown>,
 		sessionId?: string,
 	): Promise<unknown> {
-		const pageBound =
-			params?.awaitPromise === true || method === "Runtime.awaitPromise" || method === "Page.navigate";
-		const timeoutMs = pageBound ? PAGE_BOUND_RPC_TIMEOUT_MS : RPC_TIMEOUT_MS;
+		const timeoutMs = relayCommandTimeoutMs(method, params);
 		try {
 			return await this.#rpc({ op: "send", tabId: tab.tabId, sessionId, method, params }, inst, timeoutMs);
 		} catch (err) {
@@ -1176,6 +1305,25 @@ export class RelayBridge {
 	): Promise<boolean> {
 		// Guard rail: a page session must never take the whole browser down.
 		if (msg.method === "Browser.close") {
+			this.#reply(conn, msg, {});
+			return true;
+		}
+		// Focus guard: forwarded, `Page.bringToFront` raises the tab's window and takes the user's keyboard
+		// and mouse. Agent code calling puppeteer's `page.bringToFront()` gets success and no change of focus.
+		if (msg.method === "Page.bringToFront") {
+			if (msg.params?.[RELAY_SHOW_TO_USER_PARAM] === true) {
+				const shownTab = this.#tabs.get(tabKey);
+				if (shownTab) {
+					await this.#rpc(
+						{
+							op: "activateTab",
+							tabId: shownTab.tabId,
+							focusWindow: msg.params?.[RELAY_FOCUS_WINDOW_PARAM] === true,
+						},
+						this.#instanceFor(shownTab),
+					);
+				}
+			}
 			this.#reply(conn, msg, {});
 			return true;
 		}
@@ -1503,7 +1651,18 @@ export class RelayBridge {
 				const parsed = typeof msg.params?.targetId === "string" ? parseTargetId(msg.params.targetId) : null;
 				const activatedTab = parsed ? this.#tabs.get(parsed.key) : undefined;
 				if (parsed && activatedTab) {
-					await this.#rpc({ op: "activateTab", tabId: activatedTab.tabId }, this.#instanceFor(activatedTab));
+					// Raising the tab raises its window and takes the user's focus: only a caller that says so
+					// on the user's behalf (see RELAY_SHOW_TO_USER_PARAM) gets that; agent traffic gets success.
+					if (msg.params?.[RELAY_SHOW_TO_USER_PARAM] === true) {
+						await this.#rpc(
+							{
+								op: "activateTab",
+								tabId: activatedTab.tabId,
+								focusWindow: msg.params?.[RELAY_FOCUS_WINDOW_PARAM] === true,
+							},
+							this.#instanceFor(activatedTab),
+						);
+					}
 				} else if (near) {
 					// Raw, a page session's activate failed; don't turn an unknown id into success there.
 					this.#replyError(conn, msg, `No target with id ${String(msg.params?.targetId)}`);
@@ -1674,9 +1833,18 @@ export class RelayBridge {
 		this.#resetRuntime(tab);
 		// Only the user pressing Cancel on Chrome's debugging bar is a refusal. Chrome also detaches when
 		// another extension's frame (a password manager's inline menu) starts loading in the tab: that tab
-		// stays adoptable and is announced again at once; an attach Chrome refuses still bans it (#ensureAttached).
+		// stays adoptable; a refused foreign-frame attach retries in the background, past the last client when
+		// one drove the tab, since omp releases that tab and tells the agent to open it again.
 		const cancelledByUser = reason === "canceled_by_user";
-		if (cancelledByUser) tab.refusal = "the user cancelled Chrome's debugging bar";
+		tab.frameRetryUnattended = !cancelledByUser && !tab.closing && this.#claimed(tabKey);
+		tab.frameRetryUnattendedUntil = Date.now() + FRAME_RETRY_UNATTENDED_MAX_MS;
+		if (cancelledByUser) {
+			tab.refusal = "the user cancelled Chrome's debugging bar";
+			tab.frameRetryDelayMs = 0;
+			this.#cancelFrameRetry(tab);
+			tab.attachGeneration++;
+			tab.cancelAttach?.();
+		}
 		// A user cancel releases the tab's omp-group membership; any other detach keeps it.
 		this.#syncTabGrouping(tab);
 		// Relay-private event, ahead of the sessions' detach: a client driving the tab learns that Chrome
@@ -1699,6 +1867,7 @@ export class RelayBridge {
 	#onTabRemoved(tabKey: string): void {
 		const tab = this.#tabs.get(tabKey);
 		if (!tab) return;
+		this.#cancelFrameRetry(tab);
 		this.#retractTab(tab);
 		this.#tabs.delete(tabKey);
 		for (const conn of this.#conns.values()) conn.claims.delete(tabKey);
@@ -1714,7 +1883,12 @@ export class RelayBridge {
 			tab = new TabState(instanceId, inst.code, snap.tabId, snap);
 			this.#tabs.set(key, tab);
 		} else {
-			if (tab.url !== snap.url) tab.refusal = undefined;
+			if (tab.url !== snap.url) {
+				tab.refusal = undefined;
+				tab.frameRetryDelayMs = 0;
+				tab.frameRetryUnattended = false;
+				this.#cancelFrameRetry(tab);
+			}
 			// The user dragging a tab out of the omp group is an opt-out; the
 			// relay never fights the user over grouping.
 			if (tab.grouped && tab.ompGroupId !== undefined && snap.groupId !== tab.ompGroupId) {
@@ -1722,6 +1896,7 @@ export class RelayBridge {
 				tab.groupOptOut = true;
 			}
 			tab.update(snap);
+			if (tab.discarded) this.#cancelFrameRetry(tab);
 			if (tab.discarded && tab.attaching && !tab.attachCancelled) {
 				tab.attachGeneration++;
 				tab.attachCancelled = true;
@@ -1735,6 +1910,7 @@ export class RelayBridge {
 			}
 		}
 		if (opts.silent) return;
+		this.#scheduleFrameRetry(tab);
 		const eligible = this.#eligible(tab);
 		this.#syncTabGrouping(tab);
 		if (eligible && !tab.announced && !tab.discarded) {
@@ -1778,8 +1954,7 @@ export class RelayBridge {
 		if (!hasAutoAttach) return;
 		void this.#ensureAttached(tab, { retryAfterDiscard: true }).then(ok => {
 			if (!ok) {
-				// A refused attach bars the tab until its URL changes. Withdraw the announcement too, or the URL change
-				// finds the tab already announced and neither announces nor attaches it again.
+				// Withdraw refused targets so recovery can announce them again.
 				if (tab.refusal && tab.announced && this.#tabs.get(tab.tabKey) === tab) this.#retractTab(tab);
 				return;
 			}
@@ -2122,25 +2297,84 @@ export class RelayBridge {
 		});
 	}
 
-	async #ensureAttached(tab: TabState, opts: { retryAfterDiscard?: boolean } = {}): Promise<boolean> {
+	#cancelFrameRetry(tab: TabState): void {
+		clearTimeout(tab.frameRetryTimer);
+		tab.frameRetryTimer = undefined;
+	}
+
+	/** Whether a retry may start with no client connected; past the tab's deadline this ends its unattended retries. */
+	#unattendedRetryAllowed(tab: TabState): boolean {
+		if (!tab.frameRetryUnattended) return false;
+		if (Date.now() < tab.frameRetryUnattendedUntil) return true;
+		tab.frameRetryUnattended = false;
+		this.#log("unattended frame retries stopped", { tabKey: tab.tabKey, url: tab.url });
+		return false;
+	}
+
+	#scheduleFrameRetry(tab: TabState): void {
+		if (
+			!tab.frameRetryDelayMs ||
+			tab.frameRetryTimer ||
+			tab.attaching ||
+			tab.discarded ||
+			tab.closing ||
+			this.#tabs.get(tab.tabKey) !== tab ||
+			!this.#eligible(tab, true)
+		)
+			return;
+		let delayMs = tab.frameRetryDelayMs;
+		if (this.#conns.size === 0) {
+			if (!this.#unattendedRetryAllowed(tab)) return;
+			// The last unattended retry comes due at the deadline at the latest, where #ensureAttached ends them.
+			delayMs = Math.min(delayMs, tab.frameRetryUnattendedUntil - Date.now());
+		}
+		tab.frameRetryTimer = setTimeout(() => {
+			tab.frameRetryTimer = undefined;
+			void this.#ensureAttached(tab, { retryFrame: true }).then(ok => {
+				if (!ok || tab.closing || tab.discarded || this.#tabs.get(tab.tabKey) !== tab) return;
+				if (!tab.announced) this.#announceTab(tab);
+				// Discovery-only clients need the target, not an idle debugger attachment.
+				for (const conn of this.#conns.values()) {
+					if (conn.autoAttach) return;
+				}
+				this.#detachIfUnheld(tab.tabKey);
+			});
+		}, delayMs);
+		tab.frameRetryTimer.unref?.();
+	}
+
+	async #ensureAttached(
+		tab: TabState,
+		opts: { retryAfterDiscard?: boolean; retryFrame?: boolean } = {},
+	): Promise<boolean> {
 		if (tab.discarded) return false;
 		// The extension emits the detach echo before resolving the RPC. Awaiting
 		// prevents a replacement attach racing either operation.
 		while (tab.detaching) await tab.detaching;
 		if (tab.discarded) return false;
 		if (tab.attached) return true;
-		if (!this.#eligible(tab)) return false;
+		if (!this.#eligible(tab, opts.retryFrame)) return false;
 		const inst = this.#instances.get(tab.instanceId);
 		if (!inst?.socket) return false;
 		if (tab.attaching) {
 			if (tab.attachCancelled && opts.retryAfterDiscard) tab.retryAttachAfterDiscard = true;
 			return await tab.attaching;
 		}
+		// However long the attempts before it took, no retry starts past the deadline while no client is connected.
+		if (opts.retryFrame && this.#conns.size === 0 && !this.#unattendedRetryAllowed(tab)) return false;
 		const generation = tab.attachGeneration;
 		const cancelled = Promise.withResolvers<boolean>();
 		const request = this.#rpc({ op: "attach", tabId: tab.tabId }, inst)
 			.then(() => {
 				tab.attached = true;
+				if (generation !== tab.attachGeneration) {
+					this.#detachIfUnheld(tab.tabKey);
+					return false;
+				}
+				tab.refusal = undefined;
+				tab.frameRetryDelayMs = 0;
+				tab.frameRetryUnattended = false;
+				this.#cancelFrameRetry(tab);
 				tab.reattachedAfterDetach = true;
 				if (tab.discarded) this.#detachIfUnheld(tab.tabKey);
 				return !tab.discarded;
@@ -2149,7 +2383,16 @@ export class RelayBridge {
 				const error = err instanceof Error ? err.message : String(err);
 				this.#log("attach failed", { tabKey: tab.tabKey, url: tab.url, error });
 				if (!(err instanceof ExtensionReplacedError) && generation === tab.attachGeneration) {
-					tab.refusal = error || "Chrome refused the attach";
+					const foreignFrame = FOREIGN_FRAME_REFUSAL.test(error);
+					tab.refusal = foreignFrame
+						? `${error}. Another extension's frame (such as a password manager's autofill menu) is open. Close that menu; the relay will retry automatically without navigating the tab.`
+						: error || "Chrome refused the attach";
+					tab.frameRetryDelayMs = foreignFrame
+						? Math.min(
+								tab.frameRetryDelayMs ? tab.frameRetryDelayMs * 2 : FRAME_RETRY_INITIAL_MS,
+								FRAME_RETRY_MAX_MS,
+							)
+						: 0;
 				}
 				return false;
 			})
@@ -2164,6 +2407,7 @@ export class RelayBridge {
 				if (retry && !tab.discarded) this.#attachForAutoAttach(tab);
 				// Every client left while Chrome attached: nobody can take a session on the tab, so release it.
 				if (this.#conns.size === 0) this.#detachIfUnheld(tab.tabKey);
+				this.#scheduleFrameRetry(tab);
 			});
 		// Stop waiting for discarded tabs without dropping the extension RPC's late result.
 		const attempt = Promise.race([request, cancelled.promise]);
@@ -2172,8 +2416,8 @@ export class RelayBridge {
 		return await attempt;
 	}
 
-	#eligible(tab: TabState): boolean {
-		if (tab.refusal) return false;
+	#eligible(tab: TabState, retryFrame = false): boolean {
+		if (tab.refusal && !(retryFrame && tab.frameRetryDelayMs)) return false;
 		const instance = this.#instances.get(tab.instanceId);
 		if (!instance?.socket || instance.info?.discardedTabsProtocol !== DISCARDED_TABS_PROTOCOL_VERSION) return false;
 		if (!tab.url) return true;

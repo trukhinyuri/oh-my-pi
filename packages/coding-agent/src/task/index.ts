@@ -25,6 +25,8 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import type { Usage } from "@oh-my-pi/pi-ai";
 import { $env, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
+import { writeArtifact } from "../session/artifacts";
+import { cfgProvidersMaxInFlightRequests } from "../session/settings";
 import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { Settings } from "../config/settings";
@@ -50,10 +52,24 @@ import { AsyncJobError, type AsyncJobManagerApi } from "../async";
 import { hasResolvableTranscript } from "../internal-urls/registry-helpers";
 import { AgentRegistry, isResumable } from "../registry/agent-registry";
 import { type DiscoveryResult, discoverAgents } from "./discovery";
+import {
+	appendUpstreamDependencyContext,
+	type DynamicCriticalChainState,
+	DynamicDagSchedulerGate,
+	evaluateUpstreamDependencies,
+	formatFeverChartParentAlert,
+	recomputeDynamicCriticalChain,
+	resolveAdaptiveMaxDagWaves,
+	type TaskDagPlan,
+	type UpstreamDependencyRecord,
+	validateTaskBatchDag,
+} from "./dag-scheduler";
 import { createEvalCustomTools, describeEvalTools, evalToolsEnabled } from "./eval-tools";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "./model-approval";
+import { prepareIsolationContext } from "./isolation-runner";
 import { generateTaskName } from "./name-generator";
 import { AgentOutputManager } from "./output-manager";
+import { providerFanOutLimit } from "./account-capacity";
 import { mapWithConcurrencyLimitAllSettled, Semaphore } from "./parallel";
 import { renderStepsBrief } from "./steps";
 import { renderResult, renderCall as renderTaskCall } from "@oh-my-pi/pi-tui/tools/task";
@@ -62,6 +78,7 @@ import {
 	invalidModelSelectorReason,
 	normalizeModelSelector,
 	renderSubagentUserPrompt,
+	type EffectiveSubagentPolicy,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
 	StructuredSubagentError,
@@ -74,6 +91,7 @@ import type { SubagentToolResult } from "./executor";
 import { appendToolResult, createTaskWidgetInputs } from "./widget-inputs";
 
 import { cfgAsyncEnabled } from "../tools/settings";
+import { cfgMultitaskAutoIsolate } from "../multitask-mode/settings";
 import {
 	cfgTaskBatch,
 	cfgTaskDisabledAgents,
@@ -82,13 +100,68 @@ import {
 	cfgTaskIsolationApply,
 	cfgTaskIsolationEnabled,
 	cfgTaskMaxConcurrency,
+	cfgTaskPerAccountConcurrency,
 	cfgTaskMaxRecursionDepth,
 	cfgTaskMaxRuntimeMs,
+	cfgTaskRecursivePromptCompiler,
+	cfgTaskRecursiveStepGate,
+	cfgTaskUpstreamOutputMaxChars,
+	cfgTaskUpstreamDependencyMaxChars,
+	cfgTaskScalableRsi,
 	cfgTaskSpeculativeLaunch,
 	cfgTaskSteps,
 	cfgTaskStructured,
 	perCallModelEnabled,
 } from "./settings";
+
+async function snapshotUpstream(
+	session: ToolSession,
+	records: readonly UpstreamDependencyRecord[],
+): Promise<UpstreamDependencyRecord[]> {
+	if (
+		cfgTaskUpstreamOutputMaxChars.get(session.settings) <= 0 &&
+		cfgTaskUpstreamDependencyMaxChars.get(session.settings) <= 0
+	)
+		return [...records];
+	return Promise.all(
+		records.map(async record => {
+			try {
+				const artifact = await session.sessionManager?.allocateArtifactPath?.("upstream");
+				if (artifact?.path && artifact.id) {
+					const output =
+						record.result?.structuredOutput !== undefined
+							? JSON.stringify(record.result.structuredOutput)
+							: record.result?.output || record.errorText || "(no output)";
+					await writeArtifact(artifact.path, output);
+					return { ...record, continuation: `artifact://${artifact.id}` };
+				}
+			} catch (error) {
+				logger.warn("Failed to persist upstream output; delivering inline", { error: String(error) });
+			}
+			return { ...record, noSafeContinuation: true };
+		}),
+	);
+}
+
+const READ_ONLY_SUBAGENT_NAMES = new Set([
+	"scout",
+	"explore",
+	"reviewer",
+	"security-reviewer",
+	"seance",
+	"checker",
+	"verifier",
+	"verifier-deep",
+	"judge",
+	"red-critic",
+	"adversary",
+	"agi-critic",
+	"recon",
+	"researcher",
+	"architect",
+	"blue-team",
+	"purple-team",
+]);
 
 function createUsageTotals(): Usage {
 	return {
@@ -135,6 +208,38 @@ export { discoverCommands, expandCommand, getCommand } from "./commands";
 export { discoverAgents, getAgent } from "./discovery";
 export { AgentOutputManager } from "./output-manager";
 export * from "./read-only-policy";
+export * from "./dag-scheduler";
+export * from "./psi-foresight-engine";
+export {
+	applyKullBetaCalibration,
+	computeFixedPriorShrinkagePosterior,
+	computePearlBackdoorDeconfoundedEffect,
+	evaluateDieboldMarianoAndWilcoxon,
+	evaluateMurphyBrierDecomposition,
+	evaluateSampleCrpsAndWinkler,
+	type PsiBenchmarkModelId,
+	type PsiBenchmarkModelReport,
+	type PsiBenchmarkScenario,
+	type PsiCrpsAndWinklerResult,
+	type PsiDieboldMarianoWilcoxonResult,
+	type PsiFixedPriorShrinkagePosterior,
+	type PsiMurphyBrierDecomposition,
+	type PsiPearlBackdoorReport,
+	type PsiPearlBackdoorStratum,
+	type PsiRealWorldBenchmarkReport,
+	renderPsiBenchmarkReportTerminal,
+	runPsiRealWorldBenchmarkSuite,
+} from "./psi-foresight-engine";
+export {
+	clearHarnessFetchedContentRegistry,
+	clearPythonSolverCache,
+	evaluateConformalAndBernsteinBound,
+	getHpcSolverBridgeStats,
+	registerHarnessFetchedContent,
+	setCachedPythonSolverResult,
+	shutdownHpcSolverBridge,
+	verifyWithPythonSolverAsync,
+} from "./epistemic-kernel";
 export type { AgentDefinition, SubagentEventPayload, SubagentLifecyclePayload, SubagentProgressPayload } from "./types";
 export type { AgentProgress, SingleResult, TaskParams, TaskToolDetails } from "@oh-my-pi/pi-tui/tools/task";
 export * from "./result-summary";
@@ -266,6 +371,52 @@ function validateEffort(effort: TaskEffort | undefined, label: string): string |
 	return `${label} has an invalid \`effort\` value ${JSON.stringify(effort)}. Use "lo", "med", or "hi".`;
 }
 
+/** Thinking-level spellings models emit for the coarse per-spawn effort. */
+const TASK_EFFORT_SYNONYMS: Readonly<Record<string, TaskEffort>> = {
+	minimal: "lo",
+	low: "lo",
+	lo: "lo",
+	medium: "med",
+	med: "med",
+	high: "hi",
+	xhigh: "hi",
+	max: "hi",
+	hi: "hi",
+};
+
+function normalizeEffortEntry<T extends { effort?: TaskEffort }>(entry: T, effortEnabled: boolean): T {
+	if (entry === null || typeof entry !== "object" || !Object.hasOwn(entry, "effort")) return entry;
+	if (!effortEnabled) {
+		const rest = { ...entry };
+		delete rest.effort;
+		return rest;
+	}
+	const raw: unknown = entry.effort;
+	const mapped = typeof raw === "string" ? TASK_EFFORT_SYNONYMS[raw.trim().toLowerCase()] : undefined;
+	return mapped === undefined || mapped === raw ? entry : { ...entry, effort: mapped };
+}
+
+/**
+ * `effort` is honored only while `task.enableEffort` is on (`#effortParams`). With it off the field
+ * is dropped before validation, so a stale transcript or a model-invented value (often a thinking
+ * level such as `"high"`) never rejects the whole call; with it on, thinking-level spellings map to
+ * the coarse `lo`/`med`/`hi` selector and anything else still fails validation.
+ */
+function normalizeEffortParams(params: TaskParams, effortEnabled: boolean): TaskParams {
+	if (params === null || typeof params !== "object") return params;
+	let next = normalizeEffortEntry(params, effortEnabled);
+	if (Array.isArray(params.tasks)) {
+		let changed = false;
+		const tasks = params.tasks.map(item => {
+			const fixed = normalizeEffortEntry(item, effortEnabled);
+			if (fixed !== item) changed = true;
+			return fixed;
+		});
+		if (changed) next = { ...next, tasks };
+	}
+	return next;
+}
+
 /**
  * Check a spawn's work: a non-empty `task`, or non-empty `steps`. The wire schema
  * advertises only the one `task.steps` selects, which names the missing field;
@@ -389,6 +540,8 @@ function resolveSpawnItems(params: TaskParams): TaskItem[] {
 	if ("isolated" in params) item.isolated = params.isolated;
 	if ("sourceSession" in params) item.sourceSession = params.sourceSession;
 	if ("model" in params) item.model = params.model;
+	if (params.dependsOn !== undefined && params.dependsOn.length > 0) item.dependsOn = params.dependsOn;
+	if ("host" in params) item.host = params.host;
 	return [item];
 }
 
@@ -414,10 +567,17 @@ function spawnParamsFor(params: TaskParams, item: TaskItem, defaultAgent: string
 	if ("effort" in item) spawn.effort = item.effort;
 	if ("sourceSession" in item) spawn.sourceSession = item.sourceSession;
 	if ("model" in item) spawn.model = item.model;
+	if (item.dependsOn !== undefined && item.dependsOn.length > 0) spawn.dependsOn = item.dependsOn;
+	if (item.dependsOnMode !== undefined) spawn.dependsOnMode = item.dependsOnMode;
 	if (item.isolated !== undefined) {
 		spawn.isolated = item.isolated;
 	} else if ("isolated" in params) {
 		spawn.isolated = params.isolated;
+	}
+	if (item.host !== undefined) {
+		spawn.host = item.host;
+	} else if ("host" in params) {
+		spawn.host = params.host;
 	}
 	return spawn;
 }
@@ -472,8 +632,12 @@ function planSpawns(
 	defaultAgent: string,
 	seanceAdvertised: boolean,
 	settings: Settings,
+	effortEnabled: boolean,
 ): SpawnPlan | string {
-	const params = normalizeTaskModelPlaceholders(repairTaskParams(rawParams as TaskParams));
+	const params = normalizeEffortParams(
+		normalizeTaskModelPlaceholders(repairTaskParams(rawParams as TaskParams)),
+		effortEnabled,
+	);
 	const error =
 		validateShapeParams(batchEnabled, params) ??
 		validateSpawnParams(params, batchEnabled, stepsEnabled, defaultAgent, settings) ??
@@ -492,6 +656,8 @@ interface SyncSpawnRef {
 	index: number;
 	run?: SpawnRun;
 	preAllocatedId?: string;
+	contextOverride?: string;
+	effortOverride?: "lo" | "med" | "hi";
 }
 
 /** Merged view of a sync spawn set's payloads: joined text plus flattened results/usage/paths. */
@@ -676,6 +842,51 @@ export async function refreshAgentDiscovery(cwd: string, extensionRoots?: Effect
 	}
 }
 
+function buildDagSummary(
+	dagPlan: TaskDagPlan,
+	feverState: DynamicCriticalChainState,
+): NonNullable<TaskToolDetails["dagSummary"]> {
+	const criticalIndices =
+		dagPlan.criticalChainIndices.length > 0
+			? dagPlan.criticalChainIndices
+			: dagPlan.taskNames
+					.map((_, idx) => idx)
+					.filter(idx => feverState.liveIsCriticalByIndex[idx] ?? dagPlan.isCritical[idx]);
+	const criticalPathNames = criticalIndices.map(idx => dagPlan.taskNames[idx] ?? `#${idx + 1}`);
+	return {
+		totalWaves: dagPlan.waves.length,
+		criticalPathNames,
+		criticalPathLength: dagPlan.criticalPathLength,
+		feverZone: feverState.feverZone,
+		bufferConsumptionIndex: feverState.bufferConsumptionIndex,
+		criticalChainProgress: feverState.criticalChainProgress,
+	};
+}
+
+function stampDagMetadata<T extends AgentProgress | SingleResult>(
+	target: T,
+	index: number,
+	item: TaskItem | undefined,
+	dagPlan: TaskDagPlan,
+	feverState?: DynamicCriticalChainState,
+): T {
+	if (!dagPlan.hasDependencies && dagPlan.waves.length <= 1) {
+		return target;
+	}
+	const itemName = item?.name?.trim() || dagPlan.taskNames[index] || target.id;
+	const criticalNames = dagPlan.criticalChainIndices.map(idx => dagPlan.taskNames[idx] ?? `#${idx + 1}`);
+	const isCrit =
+		feverState?.liveIsCriticalByIndex[index] ?? dagPlan.isCritical[index] ?? criticalNames.includes(itemName);
+	target.waveIndex = dagPlan.waveByIndex[index] ?? 0;
+	target.totalWaves = dagPlan.waves.length;
+	target.isCritical = isCrit;
+	target.totalFloat = feverState?.liveFloatByIndex[index] ?? dagPlan.totalFloat[index] ?? 0;
+	if (item?.dependsOn && item.dependsOn.length > 0) {
+		target.dependsOn = [...item.dependsOn];
+	}
+	return target;
+}
+
 /** A spawn's `assignment`, labelling and displaying the run: its `task`, or every step as one brief. */
 function spawnAssignment(item: TaskItem): string {
 	return item.steps ? renderStepsBrief(item.steps) : (item.task ?? "").trim();
@@ -793,10 +1004,8 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	#spawnSemaphore: Semaphore | undefined;
 	/** Whether a spawn result already carried the job-lifecycle reference. */
 	#lifecycleShown = false;
-	readonly #permit: SpawnPermit = {
-		acquire: signal => this.#getSpawnSemaphore().acquire(signal),
-		release: () => this.#releaseSpawnSemaphore(),
-	};
+	/** Per-provider fan-out semaphores (capacity of each subagent model's provider pool). */
+	readonly #providerSpawnSemaphores = new Map<string, Semaphore>();
 	/** Streamed calls' speculative launches, keyed by tool-call id until dispatch adopts or discards them. */
 	readonly #launchSessions = new Map<string, TaskLaunchSession>();
 	readonly #launcher: TaskLauncher = {
@@ -808,6 +1017,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				this.#defaultAgent(),
 				this.#seanceSchemaFields() !== undefined,
 				this.session.settings,
+				cfgTaskEnableEffort.get(this.session.settings),
 			);
 			return typeof plan === "string" ? undefined : plan.spawns;
 		},
@@ -993,7 +1203,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		detached: boolean;
 	}): SpawnRun {
 		return new SpawnRun(
-			this.#permit,
+			this.#spawnPermit(spawn.params),
 			run =>
 				this.#runSpawn(
 					spawn.toolCallId,
@@ -1016,6 +1226,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * mode mirror dispatch exactly; refuses (undefined) whenever dispatch would
 	 * reject the item, so a refusal halts further speculation for the call.
 	 */
+	#isMultitaskAutoIsolateActive(): boolean {
+		return (
+			this.session.getMultitaskModeState?.()?.enabled === true &&
+			!this.session.getPlanModeState?.()?.enabled &&
+			cfgTaskIsolationEnabled.get(this.session.settings) &&
+			cfgMultitaskAutoIsolate.get(this.session.settings)
+		);
+	}
+
 	async #startSpeculative(
 		toolCallId: string,
 		spawn: TaskParams,
@@ -1023,17 +1242,84 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		signal: AbortSignal,
 	): Promise<SpawnRun | undefined> {
 		if (spawn.tools?.length && this.session.getPlanModeState?.()?.enabled === true) return undefined;
-		let blocking: boolean;
+		if (spawn.dependsOn && spawn.dependsOn.length > 0) return undefined;
+		let preflight: EffectiveSubagentPolicy;
 		try {
-			blocking = (await this.#resolveSpawnPreflight(spawn)).effectiveAgent.blocking === true;
+			preflight = await this.#resolveSpawnPreflight(spawn, index);
 		} catch {
 			return undefined;
 		}
+		if (
+			this.#isMultitaskAutoIsolateActive() &&
+			!READ_ONLY_SUBAGENT_NAMES.has(preflight.agentName) &&
+			!isReadOnlyAgent(preflight.effectiveAgent) &&
+			spawn.isolated === undefined
+		) {
+			return undefined;
+		}
+		const blocking = preflight.effectiveAgent.blocking === true;
 		const detached =
 			cfgAsyncEnabled.get(this.session.settings) && this.session.asyncJobManager !== undefined && !blocking;
 		const agentId = await this.#outputManager().allocate(spawn.name?.trim() || generateTaskName());
 		if (signal.aborted) return undefined;
 		return this.#launch({ toolCallId, params: spawn, index, agentId, detached });
+	}
+
+	/**
+	 * Permit for one spawn: the session-wide `task.maxConcurrency` slot plus a
+	 * slot of the spawn model's provider pool (capacity-aware fan-out), taken
+	 * provider first so a saturated provider never holds session slots that
+	 * another provider's subagents could use.
+	 */
+	#spawnPermit(params: TaskParams): SpawnPermit {
+		let providerSemaphore: Semaphore | undefined;
+		return {
+			acquire: async signal => {
+				providerSemaphore = this.#getProviderSpawnSemaphore(this.#spawnProvider(params));
+				if (providerSemaphore) await providerSemaphore.acquire(signal);
+				try {
+					await this.#getSpawnSemaphore().acquire(signal);
+				} catch (error) {
+					providerSemaphore?.release();
+					providerSemaphore = undefined;
+					throw error;
+				}
+			},
+			release: () => {
+				this.#releaseSpawnSemaphore();
+				providerSemaphore?.release();
+				providerSemaphore = undefined;
+			},
+		};
+	}
+
+	/** Provider a spawn's model runs on: an explicit `provider/model` per-call model, else the session's. */
+	#spawnProvider(params: TaskParams): string | undefined {
+		const model = typeof params.model === "string" ? params.model.trim() : undefined;
+		const slash = model?.indexOf("/") ?? -1;
+		if (model && slash > 0) {
+			const provider = model.slice(0, slash);
+			if (this.session.modelRegistry?.authStorage?.credentials.list(provider).length) return provider;
+		}
+		return this.session.getActiveModel?.()?.provider;
+	}
+
+	#getProviderSpawnSemaphore(provider: string | undefined): Semaphore | undefined {
+		if (!provider) return undefined;
+		const limit = providerFanOutLimit({
+			authStorage: this.session.modelRegistry?.authStorage,
+			provider,
+			perAccountConcurrency: cfgTaskPerAccountConcurrency.get(this.session.settings),
+			providerLimit: cfgProvidersMaxInFlightRequests.get(this.session.settings)?.[provider],
+		});
+		const max = limit === undefined ? 0 : limit;
+		let semaphore = this.#providerSpawnSemaphores.get(provider);
+		if (semaphore) semaphore.resize(max);
+		else {
+			semaphore = new Semaphore(max);
+			this.#providerSpawnSemaphores.set(provider, semaphore);
+		}
+		return semaphore;
 	}
 
 	#getSpawnSemaphore(): Semaphore {
@@ -1056,7 +1342,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 	 * normalized task params rather than smuggling internal policy over the
 	 * task wire contract.
 	 */
-	#resolveSpawnPreflight(params: TaskParams) {
+	#resolveSpawnPreflight(params: TaskParams, index?: number) {
 		return resolveEffectiveSubagentPolicy({
 			session: this.session,
 			invocationKind: "task",
@@ -1065,9 +1351,11 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			agent: params.agent,
 			sourceSession: params.sourceSession,
 			...spawnModelFields(params),
+			...(index !== undefined ? { index } : {}),
 			...this.#resultParams(params),
 			...this.#effortParams(params),
 			...("isolated" in params ? { isolation: { requested: params.isolated } } : {}),
+			...("host" in params && params.host !== undefined ? { host: String(params.host) } : {}),
 			blockedAgent: this.#blockedAgent,
 			enableLsp: (this.session.enableLsp ?? true) && cfgTaskEnableLsp.get(this.session.settings),
 			enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),
@@ -1127,13 +1415,20 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			defaultAgent,
 			this.#seanceSchemaFields() !== undefined,
 			this.session.settings,
+			cfgTaskEnableEffort.get(this.session.settings),
 		);
 		if (typeof plan === "string") {
 			return createTaskModeError(plan);
 		}
+
 		const { params } = plan;
 		const spawnItems = plan.items;
 		const normalizedSpawnParams = spawnItems.map(item => spawnParamsFor(params, item, defaultAgent));
+		const effectiveMaxWaves = resolveAdaptiveMaxDagWaves(spawnItems, cfgTaskScalableRsi.get(this.session.settings));
+		const dagPlan = validateTaskBatchDag(spawnItems, effectiveMaxWaves);
+		if (typeof dagPlan === "string") {
+			return createTaskModeError(dagPlan);
+		}
 		const evalToolNames = spawnItems.flatMap(item => item.tools ?? []);
 		if (evalToolNames.length > 0) {
 			if (this.session.getPlanModeState?.()?.enabled === true) {
@@ -1151,9 +1446,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// Resolve every item before choosing an execution path. No executor or
 		// job manager may observe a batch unless every effective policy is valid.
 		const preflights = await Promise.all(
-			normalizedSpawnParams.map(async spawn => {
+			normalizedSpawnParams.map(async (spawn, index) => {
 				try {
-					return { policy: await this.#resolveSpawnPreflight(spawn) };
+					return { policy: await this.#resolveSpawnPreflight(spawn, index) };
 				} catch (error) {
 					return { error: error instanceof StructuredSubagentError ? error.message : String(error) };
 				}
@@ -1176,6 +1471,32 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			);
 		}
 		const policies = preflights.map(preflight => preflight.policy!);
+		if (this.#isMultitaskAutoIsolateActive() && normalizedSpawnParams.length > 1) {
+			const mutatingIndices: number[] = [];
+			for (let i = 0; i < normalizedSpawnParams.length; i++) {
+				const policy = policies[i]!;
+				if (!READ_ONLY_SUBAGENT_NAMES.has(policy.agentName) && !isReadOnlyAgent(policy.effectiveAgent)) {
+					mutatingIndices.push(i);
+				}
+			}
+			if (mutatingIndices.length >= 2) {
+				let repoAvailable = false;
+				try {
+					await prepareIsolationContext(this.session.cwd);
+					repoAvailable = true;
+				} catch {}
+				if (repoAvailable) {
+					for (const i of mutatingIndices) {
+						const spawn = normalizedSpawnParams[i]!;
+						if (!("isolated" in spawn) || spawn.isolated === undefined) {
+							spawn.isolated = true;
+							spawnItems[i]!.isolated = true;
+							policies[i] = await this.#resolveSpawnPreflight(spawn, i);
+						}
+					}
+				}
+			}
+		}
 		const itemBlocking = policies.map(policy => policy.effectiveAgent.blocking === true);
 
 		// Execution mode is per item: an item whose agent type declares
@@ -1185,12 +1506,14 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		const asyncEnabled = cfgAsyncEnabled.get(this.session.settings);
 		const manager = asyncEnabled ? this.session.asyncJobManager : undefined;
 		const asyncItems = manager ? spawnItems.filter((_, index) => !itemBlocking[index]) : [];
+		const hasMixedBlockingDag = dagPlan.hasDependencies && asyncItems.length < spawnItems.length;
 		// Runs started while the call streamed. An item runs detached iff it
 		// becomes a background job here; a run launched under the other mode
 		// (settings flipped mid-stream) cannot be re-homed and starts over.
 		const adopted = launchSession ? await launchSession.adopt(normalizedSpawnParams) : new Map<number, SpawnRun>();
 		for (const [index, run] of adopted) {
-			if (run.identity.detached === (manager !== undefined && !itemBlocking[index])) continue;
+			if (run.identity.detached === (manager !== undefined && !itemBlocking[index] && !hasMixedBlockingDag))
+				continue;
 			run.discard("task execution mode changed after speculative launch");
 			adopted.delete(index);
 		}
@@ -1200,7 +1523,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		);
 		const ircEnabled = isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0);
 
-		if (!manager || asyncItems.length === 0) {
+		if (!manager || asyncItems.length === 0 || hasMixedBlockingDag) {
 			// Sync fallback: async execution disabled, orphaned host that never
 			// wired a job manager, or every item's agent type declares
 			// `blocking: true`.
@@ -1227,6 +1550,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				defaultAgent,
 				signal,
 				onUpdate,
+				dagPlan,
 			);
 			if (!advisory) return result;
 			let appended = false;
@@ -1297,23 +1621,31 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				index,
 				blocking: itemBlocking[index],
 				run,
-				progress: {
+				progress: stampDagMetadata(
+					{
+						index,
+						id: agentId,
+						agent: agentType,
+						agentSource,
+						modelRole: policy.modelRole,
+						status: "pending",
+						task: renderSubagentUserPrompt(
+							assignment,
+							!item.steps && cfgTaskRecursivePromptCompiler.get(this.session.settings),
+						),
+						assignment,
+						recentTools: [],
+						recentOutput: [],
+						toolCount: 0,
+						requests: 0,
+						tokens: 0,
+						cost: 0,
+						durationMs: 0,
+					},
 					index,
-					id: agentId,
-					agent: agentType,
-					agentSource,
-					modelRole: policy.modelRole,
-					status: "pending",
-					task: renderSubagentUserPrompt(assignment),
-					assignment,
-					recentTools: [],
-					recentOutput: [],
-					toolCount: 0,
-					requests: 0,
-					tokens: 0,
-					cost: 0,
-					durationMs: 0,
-				},
+					item,
+					dagPlan,
+				),
 			});
 		}
 		const asyncSpawns = spawns.filter(spawn => !spawn.blocking);
@@ -1334,40 +1666,177 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		// oxlint-disable-next-line prefer-const -- read by buildAsyncDetails before assignment
 		let syncOutputPaths: string[] | undefined;
 		let syncProjectAgentsDir: string | null = null;
-		const buildAsyncDetails = (): TaskToolDetails => ({
-			projectAgentsDir: syncProjectAgentsDir,
-			results: [...syncResults],
-			totalDurationMs: Date.now() - callStartedAt,
-			usage: syncUsage,
-			outputPaths: syncOutputPaths,
-			progress: spawns.map(spawn => ({ ...spawn.progress })),
-			async: {
-				state: settledCount < asyncSpawns.length ? "running" : failedCount > 0 ? "failed" : "completed",
-				jobId: primaryJobId,
-				type: "task",
-			},
-		});
+		const dagGate = dagPlan.hasDependencies
+			? new DynamicDagSchedulerGate(dagPlan, () => cfgTaskMaxConcurrency.get(this.session.settings))
+			: undefined;
+		const settledMap = new Map<number, UpstreamDependencyRecord>();
+		const settledResolvers = new Map<number, (record: UpstreamDependencyRecord) => void>();
+		const settledByIndex = new Map<number, Promise<UpstreamDependencyRecord>>();
+		const buildAsyncDetails = (): TaskToolDetails => {
+			const liveFeverState = dagPlan.hasDependencies
+				? recomputeDynamicCriticalChain(dagPlan, settledMap)
+				: undefined;
+			return {
+				projectAgentsDir: syncProjectAgentsDir,
+				results: syncResults.map(res =>
+					stampDagMetadata({ ...res }, res.index, spawnItems[res.index], dagPlan, liveFeverState),
+				),
+				totalDurationMs: Date.now() - callStartedAt,
+				usage: syncUsage,
+				outputPaths: syncOutputPaths,
+				progress: spawns.map(spawn =>
+					stampDagMetadata({ ...spawn.progress }, spawn.index, spawn.item, dagPlan, liveFeverState),
+				),
+				async: {
+					state: settledCount < asyncSpawns.length ? "running" : failedCount > 0 ? "failed" : "completed",
+					jobId: primaryJobId,
+					type: "task",
+				},
+				...(liveFeverState ? { dagSummary: buildDagSummary(dagPlan, liveFeverState) } : {}),
+			};
+		};
+		if (dagPlan.hasDependencies) {
+			for (const spawn of spawns) {
+				const { promise, resolve } = Promise.withResolvers<UpstreamDependencyRecord>();
+				settledResolvers.set(spawn.index, resolve);
+				settledByIndex.set(spawn.index, promise);
+			}
+		}
+		const waitForSignalAbort = (sig: AbortSignal): Promise<"aborted"> => {
+			if (sig.aborted) return Promise.resolve("aborted");
+			const { promise, resolve } = Promise.withResolvers<"aborted">();
+			sig.addEventListener("abort", () => resolve("aborted"), { once: true });
+			return promise;
+		};
 
 		const started: Array<{ agentId: string; jobId: string }> = [];
 		const failedSchedules: string[] = [];
-		for (const spawn of asyncSpawns) {
+		const prioritizedAsyncSpawns = dagPlan.hasDependencies
+			? [...asyncSpawns].sort(
+					(a, b) => dagPlan.priorityOrder.indexOf(a.index) - dagPlan.priorityOrder.indexOf(b.index),
+				)
+			: asyncSpawns;
+		for (const spawn of prioritizedAsyncSpawns) {
+			const baseSpawnParams = spawnParamsFor(params, spawn.item, defaultAgent);
+			const depIndices = dagPlan.depsByIndex[spawn.index] ?? [];
+			const waitForDependencies = dagPlan.hasDependencies
+				? async (
+						runSignal: AbortSignal,
+					): Promise<{
+						skipReason?: string;
+						enrichedContext?: string;
+						autoSurgeEffort?: "hi";
+						gateAcquired?: boolean;
+					}> => {
+						let activeRecords: UpstreamDependencyRecord[] = [];
+						let prunedOptionalRecords: UpstreamDependencyRecord[] = [];
+						if (depIndices.length > 0) {
+							const raced = await Promise.race([
+								Promise.all(depIndices.map(depIdx => settledByIndex.get(depIdx)!)),
+								waitForSignalAbort(runSignal),
+							]);
+							if (raced === "aborted") {
+								return {};
+							}
+							const itemName = spawn.item.name?.trim() || spawn.agentId;
+							const optionalDeps = dagPlan.optionalDepsByIndex[spawn.index] ?? [];
+							const upstreamWithOptional = raced.map((u, k) => ({
+								...u,
+								optional: optionalDeps.includes(depIndices[k]!),
+							}));
+							const evalOutcome = evaluateUpstreamDependencies(itemName, upstreamWithOptional);
+							if (evalOutcome.skipReason) {
+								return {
+									skipReason: evalOutcome.skipReason,
+								};
+							}
+							activeRecords = evalOutcome.activeRecords;
+							prunedOptionalRecords = evalOutcome.prunedOptionalRecords;
+						}
+						let feverState = recomputeDynamicCriticalChain(dagPlan, settledMap);
+						let autoSurgeEffort: "hi" | undefined;
+						let gateAcquired = false;
+						if (!spawn.run && dagGate) {
+							const grant = await dagGate.acquire(spawn.index, runSignal);
+							if (grant === "aborted") {
+								return {};
+							}
+							feverState = grant.state;
+							autoSurgeEffort = grant.autoSurgeEffort;
+							gateAcquired = true;
+						}
+						if (depIndices.length === 0 && !autoSurgeEffort) {
+							return { gateAcquired };
+						}
+						return {
+							enrichedContext: appendUpstreamDependencyContext(
+								baseSpawnParams.context,
+								await snapshotUpstream(this.session, activeRecords),
+								baseSpawnParams.agent,
+								{
+									waveIndex: dagPlan.waveByIndex[spawn.index] ?? 0,
+									totalWaves: dagPlan.waves.length,
+									taskIndex: spawn.index,
+									isCritical: dagPlan.isCritical[spawn.index] ?? true,
+									totalFloat: dagPlan.totalFloat[spawn.index] ?? 0,
+									feverState,
+									prunedOptionalRecords,
+									autoSurged: autoSurgeEffort === "hi",
+									recursiveStepGateEnabled: cfgTaskRecursiveStepGate.get(this.session.settings),
+								},
+								{
+									output: cfgTaskUpstreamOutputMaxChars.get(this.session.settings),
+									dependency: cfgTaskUpstreamDependencyMaxChars.get(this.session.settings),
+								},
+							),
+							autoSurgeEffort,
+							gateAcquired,
+						};
+					}
+				: undefined;
 			try {
 				const jobId = this.#registerSpawnJob({
 					manager,
 					toolCallId,
-					spawnParams: spawnParamsFor(params, spawn.item, defaultAgent),
+					spawnParams: baseSpawnParams,
 					agentId: spawn.agentId,
 					run: spawn.run,
 					progress: spawn.progress,
 					ircEnabled,
 					buildDetails: buildAsyncDetails,
 					onUpdate,
-					onSettled: failed => {
+					waitForDependencies,
+					onSettled: (failed, result, errorText, gateAcquired): string | undefined => {
 						settledCount += 1;
 						if (failed) failedCount += 1;
+						const record: UpstreamDependencyRecord = {
+							name: spawn.item.name?.trim() || spawn.agentId,
+							agentId: spawn.agentId,
+							result,
+							failed,
+							errorText,
+						};
+						settledMap.set(spawn.index, record);
+						const liveFever = recomputeDynamicCriticalChain(dagPlan, settledMap);
+						stampDagMetadata(spawn.progress, spawn.index, spawn.item, dagPlan, liveFever);
+						if (result) {
+							stampDagMetadata(result, spawn.index, spawn.item, dagPlan, liveFever);
+						}
+						settledResolvers.get(spawn.index)?.(record);
+						if (gateAcquired) {
+							dagGate?.release(spawn.index, record);
+						} else {
+							dagGate?.recordSettled(spawn.index, record);
+						}
+						if (dagGate && settledCount === asyncSpawns.length) {
+							return formatFeverChartParentAlert(dagPlan, dagGate.currentState(), {
+								recursiveStepGateEnabled: cfgTaskRecursiveStepGate.get(this.session.settings),
+							});
+						}
+						return undefined;
 					},
 				});
-				if (started.length === 0) primaryJobId = jobId;
+				if (spawn.index === asyncSpawns[0]?.index || started.length === 0) primaryJobId = jobId;
 				started.push({ agentId: spawn.agentId, jobId });
 			} catch (error) {
 				const message = error instanceof Error ? error.message : String(error);
@@ -1377,6 +1846,15 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				spawn.progress.status = "failed";
 				settledCount += 1;
 				failedCount += 1;
+				const record: UpstreamDependencyRecord = {
+					name: spawn.item.name?.trim() || spawn.agentId,
+					agentId: spawn.agentId,
+					failed: true,
+					errorText: message,
+				};
+				settledMap.set(spawn.index, record);
+				dagGate?.recordSettled(spawn.index, record);
+				settledResolvers.get(spawn.index)?.(record);
 			}
 		}
 
@@ -1509,6 +1987,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			} else {
 				spawn.progress.status = payloads[position] ? "failed" : "aborted";
 			}
+			const resultFailed = !result || Boolean(result.aborted) || result.exitCode !== 0 || result.error !== undefined;
+			const record: UpstreamDependencyRecord = {
+				name: spawn.item.name?.trim() || spawn.agentId,
+				agentId: spawn.agentId,
+				result,
+				failed: resultFailed,
+				errorText: result?.error,
+			};
+			settledMap.set(spawn.index, record);
+			dagGate?.recordSettled(spawn.index, record);
+			settledResolvers.get(spawn.index)?.(record);
 		}
 
 		const spawnedSummary = started.length > 0 ? renderSpawnFeedback(true) : scheduleFailureSummary.trim();
@@ -1539,20 +2028,33 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		ircEnabled: boolean;
 		buildDetails: () => TaskToolDetails;
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>;
-		onSettled?: (failed: boolean) => void;
+		waitForDependencies?: (signal: AbortSignal) => Promise<{
+			skipReason?: string;
+			enrichedContext?: string;
+			autoSurgeEffort?: "hi";
+			gateAcquired?: boolean;
+		}>;
+		onSettled?: (
+			failed: boolean,
+			result?: SingleResult,
+			errorText?: string,
+			gateAcquired?: boolean,
+		) => string | undefined;
 	}): string {
 		const {
 			manager,
 			toolCallId,
-			spawnParams,
+			spawnParams: initialSpawnParams,
 			agentId,
 			run,
 			progress,
 			ircEnabled,
 			buildDetails,
 			onUpdate,
+			waitForDependencies,
 			onSettled,
 		} = options;
+		let spawnParams = initialSpawnParams;
 		// A queued job launches (or adopts) its run when it starts; until then
 		// its widget has no tool tap to read.
 		let spawnRun: SpawnRun | undefined = run;
@@ -1578,6 +2080,37 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			agentId,
 			async ({ jobId, signal: runSignal, reportProgress, markRunning }) => {
 				const startedAt = Date.now();
+				let gateAcquired = false;
+				if (waitForDependencies) {
+					if (runSignal.aborted) {
+						progress.status = "aborted";
+						onSettled?.(true, undefined, "Aborted before execution", false);
+						throw new Error("Aborted before execution");
+					}
+					const depOutcome = await waitForDependencies(runSignal);
+					gateAcquired = depOutcome.gateAcquired === true;
+					if (runSignal.aborted) {
+						progress.status = "aborted";
+						onSettled?.(true, undefined, "Aborted before execution", gateAcquired);
+						throw new Error("Aborted before execution");
+					}
+					if (depOutcome.skipReason) {
+						progress.status = "failed";
+						progress.durationMs = Math.max(0, Date.now() - startedAt);
+						onSettled?.(true, undefined, depOutcome.skipReason, gateAcquired);
+						await reportProgress(
+							`Background task ${agentId} failed.`,
+							buildDetails() as unknown as Record<string, unknown>,
+						);
+						throw new TaskJobError(depOutcome.skipReason);
+					}
+					if (depOutcome.enrichedContext !== undefined) {
+						spawnParams = { ...spawnParams, context: depOutcome.enrichedContext };
+					}
+					if (depOutcome.autoSurgeEffort !== undefined && spawnParams.effort === undefined) {
+						spawnParams = { ...spawnParams, effort: depOutcome.autoSurgeEffort };
+					}
+				}
 				const forwardSyncProgress: AgentToolUpdateCallback<TaskToolDetails> = async update => {
 					const nextProgress = update.details?.progress?.[0];
 					if (nextProgress) {
@@ -1652,7 +2185,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				);
 				if (!permitHeld || runSignal.aborted) {
 					progress.status = "aborted";
-					onSettled?.(true);
+					onSettled?.(true, undefined, "Aborted before execution", gateAcquired);
 					throw new Error("Aborted before execution");
 				}
 				try {
@@ -1702,12 +2235,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 						delete progress.resolvedThinkingLevel;
 						delete progress.resolvedModelIsFallback;
 					}
-					onSettled?.(resultFailed);
+					const parentFeverAlert = onSettled?.(resultFailed, singleResult, finalText, gateAcquired);
 					const statusText = resultFailed
 						? `Background task ${agentId} failed.`
 						: `Background task ${agentId} complete.`;
 					await reportProgress(statusText, buildDetails() as unknown as Record<string, unknown>);
-					const deliveryText = `${finalText}${await buildFollowUpHint(singleResult?.aborted === true)}`;
+					const alertSuffix = parentFeverAlert ? `\n\n${parentFeverAlert}` : "";
+					const deliveryText = `${finalText}${alertSuffix}${await buildFollowUpHint(singleResult?.aborted === true)}`;
 					const structured = singleResult?.structuredOutput;
 					if (resultFailed) {
 						// Mark the job itself failed; the failed agent stays interrogable.
@@ -1720,12 +2254,13 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					}
 					progress.status = "failed";
 					progress.durationMs = Math.max(0, Date.now() - startedAt);
-					onSettled?.(true);
+					const message = error instanceof Error ? error.message : String(error);
+					const parentFeverAlert = onSettled?.(true, undefined, message, gateAcquired);
 					const statusText = `Background task ${agentId} failed.`;
 					await reportProgress(statusText, buildDetails() as unknown as Record<string, unknown>);
-					const message = error instanceof Error ? error.message : String(error);
+					const alertSuffix = parentFeverAlert ? `\n\n${parentFeverAlert}` : "";
 					const hint = AgentRegistry.global().get(agentId) ? await buildFollowUpHint(false) : "";
-					throw new TaskJobError(`${message}${hint}`);
+					throw new TaskJobError(`${message}${alertSuffix}${hint}`);
 				}
 			},
 			{
@@ -1761,6 +2296,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		defaultAgent: string,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TaskToolDetails>,
+		dag?: TaskDagPlan,
 	): Promise<AgentToolResult<TaskToolDetails>> {
 		if (spawns.length === 1) {
 			const spawn = spawns[0]!;
@@ -1779,7 +2315,9 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 
 		const startTime = Date.now();
 		const latestProgress = new Map<number, AgentProgress>();
+		const settledMap = new Map<number, UpstreamDependencyRecord>();
 		const emitCombined = () => {
+			const liveFeverState = dag?.hasDependencies ? recomputeDynamicCriticalChain(dag, settledMap) : undefined;
 			onUpdate?.({
 				content: [{ type: "text", text: `Running ${spawns.length} agents...` }],
 				details: {
@@ -1788,35 +2326,180 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 					totalDurationMs: Date.now() - startTime,
 					progress: Array.from(latestProgress.entries())
 						.sort((a, b) => a[0] - b[0])
-						.map(([, progress]) => progress),
+						.map(([idx, progress]) =>
+							dag ? stampDagMetadata({ ...progress }, idx, spawns[idx]?.item, dag, liveFeverState) : progress,
+						),
+					...(dag && liveFeverState ? { dagSummary: buildDagSummary(dag, liveFeverState) } : {}),
 				},
 			});
 		};
 
-		const payloads = await this.#runSyncSpawns({
-			toolCallId,
-			params,
-			defaultAgent,
-			signal,
-			spawns,
-			onItemProgress: onUpdate
-				? (index, progress) => {
-						latestProgress.set(index, { ...progress, index });
-						emitCombined();
+		let payloads: (AgentToolResult<TaskToolDetails> | undefined)[];
+		let finalFeverAlert: string | undefined;
+		let finalFeverState: DynamicCriticalChainState | undefined;
+		if (dag?.hasDependencies) {
+			payloads = Array.from<AgentToolResult<TaskToolDetails> | undefined>({ length: spawns.length });
+			const settledSignals = spawns.map(() => Promise.withResolvers<void>());
+			const gate = new DynamicDagSchedulerGate(dag, () => cfgTaskMaxConcurrency.get(this.session.settings));
+			// Waves remain metadata, not barriers: an unrelated slow root must not hold a ready child.
+			const runs = dag.priorityOrder.map(async idx => {
+				let admitted = false;
+				const spawn = spawns[idx]!;
+				const label = spawn.item.name?.trim() || `#${idx + 1}`;
+				try {
+					const depIndices = dag.depsByIndex[idx] ?? [];
+					await Promise.all(depIndices.map(depIdx => settledSignals[depIdx]!.promise));
+					if (signal?.aborted) {
+						spawn.run?.discard("task call aborted before dependencies settled");
+						return;
 					}
-				: undefined,
-		});
+					const optionalDeps = dag.optionalDepsByIndex[idx] ?? [];
+					const upstreamRecords = depIndices.map(depIdx => ({
+						...settledMap.get(depIdx)!,
+						optional: optionalDeps.includes(depIdx),
+					}));
+					const evalOutcome = evaluateUpstreamDependencies(label, upstreamRecords);
+					if (evalOutcome.skipReason) {
+						const skipText = evalOutcome.skipReason;
+						spawn.run?.discard(skipText);
+						const skippedResult: SingleResult = {
+							index: idx,
+							id: spawn.preAllocatedId ?? label,
+							agent: spawn.item.agent?.trim() || defaultAgent,
+							agentSource: "bundled",
+							task: (spawn.item.task ?? "").trim(),
+							assignment: (spawn.item.task ?? "").trim(),
+							exitCode: 1,
+							output: "",
+							stderr: skipText,
+							truncated: false,
+							durationMs: 0,
+							tokens: 0,
+							requests: 0,
+							error: skipText,
+						};
+						payloads[idx] = {
+							content: [{ type: "text", text: skipText }],
+							isError: true,
+							details: { projectAgentsDir: null, results: [skippedResult], totalDurationMs: 0 },
+						};
+						return;
+					}
+					// An adopted speculative run already executes under its spawn permit:
+					// as in the async path, it bypasses DAG admission and only records settlement.
+					let feverState: DynamicCriticalChainState;
+					let autoSurge = false;
+					if (spawn.run) {
+						feverState = recomputeDynamicCriticalChain(dag, settledMap);
+					} else {
+						const grant = await gate.acquire(idx, signal);
+						if (grant === "aborted") return;
+						admitted = true;
+						feverState = grant.state;
+						autoSurge = grant.autoSurgeEffort === "hi";
+					}
+					let runnable = spawn;
+					if (depIndices.length > 0) {
+						const enrichedContext = appendUpstreamDependencyContext(
+							params.context,
+							await snapshotUpstream(this.session, evalOutcome.activeRecords),
+							spawn.item.agent ?? defaultAgent,
+							{
+								waveIndex: dag.waveByIndex[idx] ?? 0,
+								totalWaves: dag.waves.length,
+								taskIndex: idx,
+								isCritical: dag.isCritical[idx] ?? true,
+								totalFloat: dag.totalFloat[idx] ?? 0,
+								feverState,
+								prunedOptionalRecords: evalOutcome.prunedOptionalRecords,
+								autoSurged: autoSurge,
+								recursiveStepGateEnabled: cfgTaskRecursiveStepGate.get(this.session.settings),
+							},
+							{
+								output: cfgTaskUpstreamOutputMaxChars.get(this.session.settings),
+								dependency: cfgTaskUpstreamDependencyMaxChars.get(this.session.settings),
+							},
+						);
+						runnable = {
+							...spawn,
+							contextOverride: enrichedContext,
+							...(autoSurge && spawn.item.effort === undefined ? { effortOverride: "hi" as const } : {}),
+						};
+					}
+					[payloads[idx]] = await this.#runSyncSpawns({
+						toolCallId,
+						params,
+						defaultAgent,
+						signal,
+						spawns: [runnable],
+						onItemProgress: onUpdate
+							? (index, progress) => {
+									latestProgress.set(index, { ...progress, index });
+									emitCombined();
+								}
+							: undefined,
+					});
+				} finally {
+					const payload = payloads[idx];
+					const result = payload?.details?.results?.[0];
+					const record: UpstreamDependencyRecord = {
+						name: label,
+						agentId: result?.id ?? spawn.preAllocatedId ?? label,
+						result,
+						failed:
+							!payload ||
+							payload.isError === true ||
+							!result ||
+							result.exitCode !== 0 ||
+							result.aborted === true ||
+							result.error !== undefined,
+						errorText: result?.error,
+					};
+					settledMap.set(idx, record);
+					if (admitted) gate.release(idx, record);
+					else gate.recordSettled(idx, record);
+					settledSignals[idx]!.resolve();
+				}
+			});
+			// An exceptional preparation failure must not detach already-launched siblings.
+			const settledRuns = await Promise.allSettled(runs);
+			for (const run of settledRuns) if (run.status === "rejected") throw run.reason;
+			finalFeverState = recomputeDynamicCriticalChain(dag, settledMap);
+			finalFeverAlert = formatFeverChartParentAlert(dag, finalFeverState, {
+				recursiveStepGateEnabled: cfgTaskRecursiveStepGate.get(this.session.settings),
+			});
+		} else {
+			payloads = await this.#runSyncSpawns({
+				toolCallId,
+				params,
+				defaultAgent,
+				signal,
+				spawns,
+				onItemProgress: onUpdate
+					? (index, progress) => {
+							latestProgress.set(index, { ...progress, index });
+							emitCombined();
+						}
+					: undefined,
+			});
+		}
 
 		const merged = mergeSyncPayloads(spawns, payloads);
+		const stampedResults =
+			dag && finalFeverState
+				? merged.results.map(res => stampDagMetadata(res, res.index, spawns[res.index]?.item, dag, finalFeverState))
+				: merged.results;
+		const contentParts = finalFeverAlert ? [...merged.contentParts, finalFeverAlert] : merged.contentParts;
 		return {
-			content: [{ type: "text", text: merged.contentParts.join("\n\n") }],
+			content: [{ type: "text", text: contentParts.join("\n\n") }],
 			...(merged.isError ? { isError: true } : {}),
 			details: {
 				projectAgentsDir: merged.projectAgentsDir,
-				results: merged.results,
+				results: stampedResults,
 				totalDurationMs: Date.now() - startTime,
 				usage: merged.usage,
 				outputPaths: merged.outputPaths,
+				...(dag && finalFeverState ? { dagSummary: buildDagSummary(dag, finalFeverState) } : {}),
 			},
 		};
 	}
@@ -1842,11 +2525,17 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			spawns,
 			spawns.length,
 			async (spawn, _position, workerSignal) => {
+				const baseItem =
+					spawn.effortOverride !== undefined ? { ...spawn.item, effort: spawn.effortOverride } : spawn.item;
 				const run =
 					spawn.run ??
 					this.#launch({
 						toolCallId,
-						params: spawnParamsFor(params, spawn.item, defaultAgent),
+						params: spawnParamsFor(
+							spawn.contextOverride !== undefined ? { ...params, context: spawn.contextOverride } : params,
+							baseItem,
+							defaultAgent,
+						),
 						index: spawn.index,
 						agentId: spawn.preAllocatedId,
 						detached: false,
@@ -1945,6 +2634,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 				invokedAt: launchTiming?.invokedAt,
 				acquiredAt: launchTiming?.acquiredAt,
 				...("isolated" in params ? { isolation: { requested: params.isolated } } : {}),
+				...("host" in params && params.host !== undefined ? { host: String(params.host) } : {}),
 				blockedAgent: this.#blockedAgent,
 				enableLsp: (this.session.enableLsp ?? true) && cfgTaskEnableLsp.get(this.session.settings),
 				enableIrc: isIrcEnabled(this.session.settings, this.session.taskDepth ?? 0),

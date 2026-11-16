@@ -4,6 +4,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Model, ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { updateModelPresetExecution } from "@oh-my-pi/pi-coding-agent/config/model-preset-execution";
 import {
 	expandDefaultRetryFallbackChains,
 	findRetryFallbackCandidates,
@@ -503,6 +504,87 @@ describe("retry fallback kind-role validation", () => {
 		validateRetryFallbackChains(settings, registry, warning => warnings.push(warning), {
 			isDiscoveryPending: provider => provider === "litellm",
 		});
+
+		expect(warnings).toEqual([]);
+	});
+
+	it("checks a kind role's chain against that role's own AA specialist admission", () => {
+		const runners = ["exa", "parallel", "hosted", "duckduckgo", "perplexity"].map(id => {
+			const model = getBundledModel("web", id);
+			if (!model) throw new Error(`Expected bundled search runner web/${id}`);
+			return model;
+		});
+		const searchRegistry = {
+			getAll: () => runners,
+			find: (provider: string, id: string) => runners.find(model => model.provider === provider && model.id === id),
+			hasProvider: (provider: string) => provider === "web",
+			getProviderModels: (provider: string) => runners.filter(model => model.provider === provider),
+		};
+		const admitted = ["web/parallel", "web/hosted", "web/duckduckgo"];
+		// The global AA contract admits a search runner for `web`, never for `default`.
+		const settings = Settings.isolated({
+			modelRoles: { web: "web/exa" },
+			modelAAEligibility: {
+				version: 1,
+				minimumExclusive: 50,
+				snapshot: {
+					id: "fixture-kind-role-chain",
+					fetchedAt: 1,
+					sourceUrl: "https://artificialanalysis.ai/models",
+					rawSha256: "d".repeat(64),
+					rawArtifact: "fixture/kind-role-chain.json",
+					methodology: "fixture",
+					referenceLabel: "fixture reference profile",
+				},
+				models: {},
+				specialists: ["web/exa", ...admitted].map(selector => ({
+					selector,
+					kind: "search" as const,
+					roles: ["web"],
+				})),
+			},
+			"retry.fallbackChains": { web: [...admitted, "web/perplexity"] },
+		});
+		const warnings: string[] = [];
+
+		validateRetryFallbackChains(settings, searchRegistry, warning => warnings.push(warning));
+
+		// Only the runner the contract does not admit for `web` is reported.
+		expect(warnings).toHaveLength(1);
+		expect(warnings[0]).toContain("web/perplexity");
+	});
+
+	it("does not misreport a chain whose role the active preset execution disables or marks unavailable", () => {
+		const realImage = getBundledModel("google-antigravity", "gemini-3-pro-image");
+		const realSpeech = getBundledModel("local", "kokoro");
+		if (!realImage || !realSpeech) throw new Error("Expected bundled image and speech test models");
+		const kindModels = [chatModel, realImage, realSpeech];
+		const kindRegistry = {
+			getAll: () => kindModels,
+			find: (provider: string, id: string) =>
+				kindModels.find(model => model.provider === provider && model.id === id),
+			hasProvider: (provider: string) => kindModels.some(model => model.provider === provider),
+			getProviderModels: (provider: string) => kindModels.filter(model => model.provider === provider),
+		};
+		const settings = Settings.isolated({});
+		updateModelPresetExecution(settings, {
+			policy: {
+				allowedModels: [
+					`${chatModel.provider}/${chatModel.id}`,
+					`${realImage.provider}/${realImage.id}`,
+					`${realSpeech.provider}/${realSpeech.id}`,
+				],
+			},
+			blockedRoles: ["image"],
+			unavailableRoles: { speech: "no local runtime" },
+			fallbackChains: {
+				image: [`${realImage.provider}/${realImage.id}`],
+				speech: [`${realSpeech.provider}/${realSpeech.id}`],
+			},
+		});
+		const warnings: string[] = [];
+
+		validateRetryFallbackChains(settings, kindRegistry, warning => warnings.push(warning));
 
 		expect(warnings).toEqual([]);
 	});

@@ -1,6 +1,6 @@
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
-import type { ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
+import type { ImageContent, Model, ServiceTier, UsageReport } from "@oh-my-pi/pi-ai";
 import type { OAuthProvider } from "@oh-my-pi/pi-ai/oauth/types";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { Component, OverlayHandle } from "@oh-my-pi/pi-tui";
@@ -34,6 +34,11 @@ import {
 	modelPresetSavedMessage,
 	saveModelPreset,
 } from "../../config/model-presets";
+import {
+	admitManualPresetModel,
+	getModelPresetExecutionScope,
+	unwrapModelPresetRegistry,
+} from "../../config/model-preset-execution";
 import { resolveAdvisorRoleSelection, resolveModelRoleValue } from "../../config/model-resolver";
 import { formatModelSelectorValue } from "@oh-my-pi/pi-tui/overlays/model-selector";
 import { getRoleInfo } from "../../config/model-roles";
@@ -57,6 +62,7 @@ import type {
 	SessionPickHandler,
 } from "../../modes/types";
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
+import type { AgentViewSession } from "../../session/agent-session-handle";
 import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome } from "../../session/auth-storage";
 import {
 	createForeignSessionStore,
@@ -187,6 +193,51 @@ interface OpenMenu {
 	handle?: OverlayHandle;
 	/** Shows `component` as a new overlay and focuses it; also raises a covered menu. */
 	mount?: () => OverlayHandle;
+}
+
+/**
+ * Copy/open capabilities pinned to this session's canonical artifact manager.
+ * IDs never become caller-supplied paths, and resumed sessions resolve disk
+ * artifacts through getArtifactPath rather than relying on the memory cache.
+ */
+export function createCopyArtifactAccess(
+	sessionManager: Pick<SessionManager, "getArtifactPath" | "getArtifactContent">,
+	open: (path: string) => void = openPath,
+): {
+	readArtifact: (id: string) => Promise<string>;
+	onOpenArtifact: (id: string) => Promise<void>;
+} {
+	const requireId = (id: string) => {
+		if (!/^\d+$/.test(id)) throw new Error("Invalid artifact id");
+	};
+	return {
+		readArtifact: async id => {
+			requireId(id);
+			const path = await sessionManager.getArtifactPath(id);
+			if (path) {
+				const file = Bun.file(path);
+				const stat = await file.stat();
+				if (!stat.isFile()) throw new Error(`Artifact ${id} is not a file`);
+				// Same materialization ceiling as internal artifact resolution. Large
+				// captures remain openable without loading them into the TUI.
+				if (stat.size > 8 * 1024 * 1024)
+					throw new Error(
+						`Artifact ${id} is too large for clipboard materialization; open the captured output instead`,
+					);
+				return Buffer.from(await file.arrayBuffer()).toString("utf8");
+			}
+			const content = sessionManager.getArtifactContent(id);
+			if (content === null) throw new Error(`Artifact ${id} not found in this session`);
+			return content;
+		},
+		onOpenArtifact: async id => {
+			requireId(id);
+			const path = await sessionManager.getArtifactPath(id);
+			if (!path || !(await Bun.file(path).exists()))
+				throw new Error(`Artifact ${id} has no saved file in this session`);
+			open(path);
+		},
+	};
 }
 
 /** Return input to the current editor-slot owner after a fullscreen overlay closes. */
@@ -801,6 +852,23 @@ export class SelectorController {
 		await switchAfterCompaction(outcome);
 	}
 
+	/** Browse scope for the model menus: an explicit `--models`/`enabledModels` scope, without the preset-policy filter. */
+	#browseScopedModels(): ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }> {
+		const disabled = cfgDisabledProviders.get(this.ctx.settings);
+		return this.ctx.session.rawScopedModels.filter(scoped => !disabled.includes(scoped.model.provider));
+	}
+
+	/**
+	 * Tier label for a model the menus list. The menus browse past the preset policy, and the session's
+	 * `effectiveServiceTier` doubles as its admission check, so a model the policy does not admit yet shows none.
+	 */
+	#browseServiceTier(session: Pick<AgentViewSession, "settings" | "effectiveServiceTier">) {
+		return (model: Model): ServiceTier | undefined => {
+			const scope = getModelPresetExecutionScope(session.settings);
+			return scope?.active && !scope.allowsInventoryModel(model) ? undefined : session.effectiveServiceTier(model);
+		};
+	}
+
 	/**
 	 * Compact session-only model picker (alt+p / `/switch`): a floating
 	 * bottom-anchored overlay over the transcript. The current model is
@@ -847,12 +915,18 @@ export class SelectorController {
 		const isCurrent = () => this.#openMenus.get(menuKind) === menu;
 		const picker = new ModelPickerComponent(
 			this.ctx.ui,
-			createModelBrowserSource(this.ctx.settings, model => viewed.effectiveServiceTier(model)),
-			this.ctx.session.modelRegistry,
-			this.ctx.session.scopedModels,
+			createModelBrowserSource(this.ctx.settings, this.#browseServiceTier(viewed)),
+			unwrapModelPresetRegistry(this.ctx.session.modelRegistry),
+			this.#browseScopedModels(),
 			{
 				onPick: async (model, selector, { overContext }) => {
 					if (!isCurrent()) return;
+					// A focused agent keeps its own captured policy; a worker-homed one mirrors none, so the root's counts too.
+					admitManualPresetModel(
+						this.ctx.settings,
+						model,
+						selectOnly ? [this.ctx.settings] : [viewed.settings, this.ctx.settings],
+					);
 					if (selectOnly) {
 						done();
 						try {
@@ -887,8 +961,9 @@ export class SelectorController {
 						this.ctx.showError(error instanceof Error ? error.message : String(error));
 					}
 				},
-				onPickTask: (_model, selector) => {
+				onPickTask: (model, selector) => {
 					if (!isCurrent() || selectOnly) return;
+					admitManualPresetModel(this.ctx.settings, model);
 					// Session-only: layer the Task override onto the runtime settings
 					// layer so it is never persisted, mirroring the session-model pick.
 					cfgTaskAgentModelOverrides.override(this.ctx.settings, {
@@ -946,11 +1021,12 @@ export class SelectorController {
 		};
 		const hub = new ModelHubComponent(
 			this.ctx.ui,
-			createModelBrowserSource(this.ctx.settings, model => this.ctx.session.effectiveServiceTier(model)),
-			this.ctx.session.modelRegistry,
-			this.ctx.session.scopedModels,
+			createModelBrowserSource(this.ctx.settings, this.#browseServiceTier(this.ctx.session)),
+			unwrapModelPresetRegistry(this.ctx.session.modelRegistry),
+			this.#browseScopedModels(),
 			{
 				onAssign: async (model, role, thinkingLevel, selector, scope?: ModelRoleSelectionScope) => {
+					admitManualPresetModel(this.ctx.settings, model);
 					const releaseDefaultMutation = role === "default" ? await this.#acquireDefaultRoleMutation() : undefined;
 					const configuredStorage = cfgModelRoleStorage.get(this.ctx.settings);
 					const targetScope = configuredStorage === "project" ? (scope ?? "project") : "global";
@@ -1140,7 +1216,8 @@ export class SelectorController {
 				},
 				onCatalogRefreshed: async () => {
 					await this.ctx.session.refreshScopedModels();
-					return this.ctx.session.scopedModels;
+					// Keep browsing past the preset policy after a refresh, like the hub's opening scope.
+					return this.#browseScopedModels();
 				},
 				onCycleOrderChange: order => {
 					try {
@@ -1218,6 +1295,8 @@ export class SelectorController {
 				currentSelector: this.ctx.session.model
 					? `${this.ctx.session.model.provider}/${this.ctx.session.model.id}`
 					: undefined,
+				// Unassigned roles auto-select under the session's preset policy, not from the browsed catalog.
+				autoCandidates: () => this.ctx.session.modelRegistry.getAvailable("all"),
 			},
 		);
 		const menu = this.#claimMenu("model-hub");
@@ -1581,14 +1660,20 @@ export class SelectorController {
 			expandThinkingBlocks: () => this.ctx.expandThinkingBlocks,
 			linkTargets: getAssistantMessageLinkTargets(this.ctx),
 			requestRender: () => this.ctx.ui.requestRender(),
-			onPick: (content, label) => {
-				done();
-				if (!content.trim()) {
+			...createCopyArtifactAccess(this.ctx.sessionManager),
+			onArtifactError: message => this.ctx.showError(message),
+			onPick: (content, label, source) => {
+				if (!source.block?.artifactId && !content.trim()) {
 					this.ctx.showStatus("Nothing to copy in that item");
 					return;
 				}
-				void copyToClipboard(content);
-				this.ctx.showStatus(`Copied ${label} to clipboard`);
+				void copyToClipboard(content).then(
+					() => {
+						done();
+						this.ctx.showStatus(`Copied ${label} to clipboard`);
+					},
+					error => this.ctx.showError(`Copy failed: ${error instanceof Error ? error.message : String(error)}`),
+				);
 			},
 			onOpen: (href, label) => {
 				done();
@@ -2157,6 +2242,7 @@ export class SelectorController {
 		}
 		if (continuation) this.ctx.showWarning(formatSessionContinuationNotice(continuation));
 		if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
+		this.ctx.eventController.composerPrediction.catchUp();
 		return true;
 	}
 

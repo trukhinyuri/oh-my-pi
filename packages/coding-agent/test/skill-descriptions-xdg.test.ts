@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as agentCore from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { resolvedApiKeyBearer } from "@oh-my-pi/pi-ai/auth-retry";
 import { __resetProfileSnapshotForTests, getAgentDir, Snowflake, setAgentDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../src/config/model-registry";
 import { resolveRoleChain, resolveRoleSelection } from "../src/config/model-resolver";
@@ -164,6 +165,34 @@ describe("skill description failure caching and shutdown", () => {
 		return compressor;
 	}
 
+	it("renders full normalized author descriptions without consulting the cache or compressor", async () => {
+		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
+		const entry = { ...skill(), description: `  ${description}\n  trigger: ultracode, workflowz, веер ` };
+		const compress = vi.fn(async () => compressed);
+		const modelKey = vi.fn(() => "test/fast");
+		const catalog = new SkillDescriptionCatalog({ store, compress: { modelKey, compress }, fullDescriptions: true });
+		const expected = entry.description.replace(/\s+/g, " ").trim();
+		expect(catalog.snapshot([entry])[0].description).toBe(expected);
+		expect(catalog.render([entry])[0].description).toBe(expected);
+		expect(catalog.render([entry])[0].description).not.toContain("…");
+		await catalog.waitForPending();
+		expect(modelKey).not.toHaveBeenCalled();
+		expect(compress).not.toHaveBeenCalled();
+		expect(storedDescriptions(store.path)).toEqual([]);
+	});
+
+	it("keeps preview and compression behavior when full descriptions are disabled", async () => {
+		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
+		const entry = skill();
+		const compress = vi.fn(async () => compressed);
+		const catalog = new SkillDescriptionCatalog({ store, compress: fast(compress), fullDescriptions: false });
+		expect(catalog.snapshot([entry])[0].description).toBe(previewSkillDescription(entry.description));
+		expect(catalog.render([entry])[0].description).toBe(previewSkillDescription(entry.description));
+		await catalog.waitForPending();
+		expect(compress).toHaveBeenCalledTimes(1);
+		expect(new SkillDescriptionCatalog({ store }).render([entry])[0].description).toBe(compressed);
+	});
+
 	it.each([
 		["more than 160 characters", "x".repeat(161)],
 		["multiple lines", "Use for migrations.\nCheck rollout safety."],
@@ -272,6 +301,136 @@ describe("skill description failure caching and shutdown", () => {
 		second.render([entry]);
 		await second.waitForPending();
 		expect(compressor.compress).toHaveBeenCalledTimes(2);
+		expect(storedDescriptions(store.path)).toEqual([]);
+	});
+
+	const LIMITED = "kimi-code/kimi-for-coding";
+	const FALLBACK = "anthropic/claude-haiku-4-5";
+
+	/**
+	 * `smol` is a subscription model whose provider reports usage (its stored account is a credential-layer pool),
+	 * `fallback` the next model in the smol chain. Every request to the subscription model hits the usage limit and
+	 * does what the request driver does then: step (c) of the auth-retry policy reports the failed bearer, and with
+	 * no sibling account the credential layer blocks the account (60 s when the reply names no reset).
+	 */
+	async function usageLimitedCompressor(
+		fallback?: string,
+	): Promise<{ compressor: SkillDescriptionCompressor; asked: string[] }> {
+		const authStorage = createInMemoryAuthStorage();
+		authStorages.push(authStorage);
+		await authStorage.credentials.set("kimi-code", [
+			{
+				type: "oauth",
+				access: "kimi-access",
+				refresh: "kimi-refresh",
+				expires: Date.now() + 3_600_000,
+				accountId: "kimi-account",
+			},
+		]);
+		authStorage.usage.setProvider("kimi-code", { id: "kimi-code", fetchUsage: async () => null });
+		if (fallback) authStorage.keys.setRuntime("anthropic", "test-key");
+		const settings = Settings.isolated({
+			modelRoles: { smol: LIMITED },
+			"retry.fallbackChains": { smol: fallback ? [fallback] : [] },
+		});
+		const registry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings });
+		const asked: string[] = [];
+		vi.spyOn(agentCore, "instrumentedCompleteSimple").mockImplementation(async (model, _context, options) => {
+			const key = `${model.provider}/${model.id}`;
+			asked.push(key);
+			if (key !== LIMITED) return createAssistantMessage(compressed);
+			const resolver = options?.apiKey;
+			if (typeof resolver !== "function") throw new Error("expected a key resolver");
+			const bearer = resolvedApiKeyBearer(await resolver({ lastChance: false, error: undefined }));
+			const error = Object.assign(new Error("429 You've reached your 5-hour usage limit"), { status: 429 });
+			await resolver({ lastChance: true, error, previousKey: bearer });
+			return { ...createAssistantMessage(""), stopReason: "error", errorMessage: error.message };
+		});
+		return { compressor: createSkillDescriptionCompressor(registry, settings), asked };
+	}
+
+	it("asks the next smol model once a usage limit blocks the fast model's account, not the same model per skill", async () => {
+		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
+		const { compressor, asked } = await usageLimitedCompressor(FALLBACK);
+		const skills = Array.from({ length: 3 }, (_, index) => skill(`migrations-${index}`));
+		const first = new SkillDescriptionCatalog({ store, compress: compressor });
+		first.render(skills.slice(0, 1));
+		await first.waitForPending();
+		expect(asked).toEqual([LIMITED]);
+
+		const second = new SkillDescriptionCatalog({ store, compress: compressor });
+		second.render(skills);
+		await second.waitForPending();
+		expect(asked).toEqual([LIMITED, FALLBACK, FALLBACK, FALLBACK]);
+		expect(storedDescriptions(store.path)).toEqual([compressed, compressed, compressed]);
+	});
+
+	it("sends nothing while the only fast model's account is blocked and asks it again once the block expires", async () => {
+		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
+		const { compressor, asked } = await usageLimitedCompressor();
+		const entry = skill();
+		const first = new SkillDescriptionCatalog({ store, compress: compressor });
+		first.render([entry]);
+		await first.waitForPending();
+		expect(asked).toEqual([LIMITED]);
+
+		const second = new SkillDescriptionCatalog({ store, compress: compressor });
+		expect(second.render([entry])[0].description).toBe(previewSkillDescription(entry.description));
+		await second.waitForPending();
+		expect(asked).toEqual([LIMITED]);
+		expect(storedDescriptions(store.path)).toEqual([]);
+
+		const now = Date.now();
+		vi.spyOn(Date, "now").mockReturnValue(now + 61_000);
+		const third = new SkillDescriptionCatalog({ store, compress: compressor });
+		third.render([entry]);
+		await third.waitForPending();
+		expect(asked).toEqual([LIMITED, LIMITED]);
+	});
+
+	it("does not fall back to later smol models when retry.modelFallback is false", async () => {
+		using store = SkillDescriptionStore.open(path.join(tempDir, "cache.db"));
+		const authStorage = createInMemoryAuthStorage();
+		authStorages.push(authStorage);
+		await authStorage.credentials.set("kimi-code", [
+			{
+				type: "oauth",
+				access: "kimi-access",
+				refresh: "kimi-refresh",
+				expires: Date.now() + 3_600_000,
+				accountId: "kimi-account",
+			},
+		]);
+		authStorage.usage.setProvider("kimi-code", { id: "kimi-code", fetchUsage: async () => null });
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const settings = Settings.isolated({
+			modelRoles: { smol: LIMITED },
+			"retry.fallbackChains": { smol: [FALLBACK] },
+			"retry.modelFallback": false,
+		});
+		const registry = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { settings });
+		const asked: string[] = [];
+		vi.spyOn(agentCore, "instrumentedCompleteSimple").mockImplementation(async (model, _context, options) => {
+			const key = `${model.provider}/${model.id}`;
+			asked.push(key);
+			const resolver = options?.apiKey;
+			if (typeof resolver !== "function") throw new Error("expected a key resolver");
+			const bearer = resolvedApiKeyBearer(await resolver({ lastChance: false, error: undefined }));
+			const error = Object.assign(new Error("429 You've reached your 5-hour usage limit"), { status: 429 });
+			await resolver({ lastChance: true, error, previousKey: bearer });
+			return { ...createAssistantMessage(""), stopReason: "error", errorMessage: error.message };
+		});
+		const compressor = createSkillDescriptionCompressor(registry, settings);
+		const entry = skill();
+		const first = new SkillDescriptionCatalog({ store, compress: compressor });
+		first.render([entry]);
+		await first.waitForPending();
+		expect(asked).toEqual([LIMITED]);
+
+		const second = new SkillDescriptionCatalog({ store, compress: compressor });
+		second.render([entry]);
+		await second.waitForPending();
+		expect(asked).toEqual([LIMITED]);
 		expect(storedDescriptions(store.path)).toEqual([]);
 	});
 
@@ -438,19 +597,19 @@ describe("skill description compressor model selection", () => {
 		return { registry, settings, authStorage, compressor: createSkillDescriptionCompressor(registry, settings) };
 	}
 
-	it("does not materialize unrelated catalogs for the first exact role selection", () => {
+	it("does not materialize unrelated catalogs for the first exact role selection", async () => {
 		const { registry, compressor } = fixture({ default: "anthropic/claude-opus-4-5" });
 		const all = spyOn(registry, "getAvailable").mockImplementation(() => {
 			throw new Error("Unrelated catalogs must stay lazy");
 		});
 		const scoped = spyOn(registry, "getAvailableForProviders");
-		expect(compressor.modelKey()).toBe("anthropic/claude-opus-4-5");
-		expect(compressor.modelKey()).toBe("anthropic/claude-opus-4-5");
+		expect(await compressor.modelKey()).toBe("anthropic/claude-opus-4-5");
+		expect(await compressor.modelKey()).toBe("anthropic/claude-opus-4-5");
 		expect(scoped).toHaveBeenCalledWith(new Set(["anthropic"]));
 		expect(all).not.toHaveBeenCalled();
 	});
 
-	it("keeps complete selector and fallback precedence when a scoped exact match misses", () => {
+	it("keeps complete selector and fallback precedence when a scoped exact match misses", async () => {
 		const { registry, settings, compressor } = fixture({});
 		registry.registerProvider("skill-custom", {
 			baseUrl: "https://example.invalid/v1",
@@ -480,25 +639,25 @@ describe("skill description compressor model selection", () => {
 			const expected =
 				resolveRoleChain("smol", settings, available)[0]?.model ??
 				resolveRoleSelection(["tiny"], settings, available)?.model;
-			expect(compressor.modelKey()).toBe(expected ? `${expected.provider}/${expected.id}` : undefined);
+			expect(await compressor.modelKey()).toBe(expected ? `${expected.provider}/${expected.id}` : undefined);
 		}
 		settings.setModelRole("smol", "anthropic/claude-opus-4-5:high");
-		expect(compressor.modelKey()).toBe("skill-custom/anthropic/claude-opus-4-5:high");
+		expect(await compressor.modelKey()).toBe("skill-custom/anthropic/claude-opus-4-5:high");
 	});
 
-	it("observes live role, disabled-provider and runtime catalog changes after a scoped lookup", () => {
+	it("observes live role, disabled-provider and runtime catalog changes after a scoped lookup", async () => {
 		const { registry, settings, compressor } = fixture({ smol: "anthropic/claude-haiku-4-5" });
-		expect(compressor.modelKey()).toBe("anthropic/claude-haiku-4-5");
+		expect(await compressor.modelKey()).toBe("anthropic/claude-haiku-4-5");
 		settings.setModelRole("smol", "anthropic/claude-opus-4-5");
-		expect(compressor.modelKey()).toBe("anthropic/claude-opus-4-5");
+		expect(await compressor.modelKey()).toBe("anthropic/claude-opus-4-5");
 		cfgDisabledProviders.set(settings, ["anthropic"]);
 		const available = registry.getAvailable();
 		const expected =
 			resolveRoleChain("smol", settings, available)[0]?.model ??
 			resolveRoleSelection(["tiny"], settings, available)?.model;
-		expect(compressor.modelKey()).toBe(expected ? `${expected.provider}/${expected.id}` : undefined);
+		expect(await compressor.modelKey()).toBe(expected ? `${expected.provider}/${expected.id}` : undefined);
 		cfgDisabledProviders.set(settings, []);
-		expect(compressor.modelKey()).toBe("anthropic/claude-opus-4-5");
+		expect(await compressor.modelKey()).toBe("anthropic/claude-opus-4-5");
 
 		settings.setModelRole("smol", "skill-runtime/first");
 		const register = (id: string) =>
@@ -519,19 +678,24 @@ describe("skill description compressor model selection", () => {
 				],
 			});
 		register("first");
-		expect(compressor.modelKey()).toBe("skill-runtime/first");
+		expect(await compressor.modelKey()).toBe("skill-runtime/first");
 		register("second");
 		settings.setModelRole("smol", "skill-runtime/second");
-		expect(compressor.modelKey()).toBe("skill-runtime/second");
+		expect(await compressor.modelKey()).toBe("skill-runtime/second");
 	});
 
-	it("uses the configured default for an unset smol role instead of the built-in smol chain", () => {
-		expect(fixture({ default: "anthropic/claude-opus-4-5" }).compressor.modelKey()).toBe("anthropic/claude-opus-4-5");
+	it("uses the configured default for an unset smol role instead of the built-in smol chain", async () => {
+		expect(await fixture({ default: "anthropic/claude-opus-4-5" }).compressor.modelKey()).toBe(
+			"anthropic/claude-opus-4-5",
+		);
 	});
 
-	it("prefers a configured smol role over the configured default", () => {
+	it("prefers a configured smol role over the configured default", async () => {
 		expect(
-			fixture({ default: "anthropic/claude-opus-4-5", smol: "anthropic/claude-haiku-4-5" }).compressor.modelKey(),
+			await fixture({
+				default: "anthropic/claude-opus-4-5",
+				smol: "anthropic/claude-haiku-4-5",
+			}).compressor.modelKey(),
 		).toBe("anthropic/claude-haiku-4-5");
 	});
 });

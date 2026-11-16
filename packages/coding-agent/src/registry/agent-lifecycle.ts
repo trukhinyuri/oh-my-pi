@@ -23,7 +23,7 @@
  */
 
 import * as fs from "node:fs/promises";
-import { logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
+import { logger, MAX_TIMER_DELAY_MS, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
 import { trackLateCleanup } from "../utils/late-cleanup";
@@ -771,19 +771,32 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	#armTimer(id: string, adopted: AdoptedAgent): void {
 		if (adopted.idleTtlMs <= 0) return;
 		clearTimeout(adopted.timer);
-		const timer = setTimeout(() => {
-			adopted.timer = undefined;
-			// A session still owing turns to IRC messages (held by a run publishing
-			// its result, or queued) would drop them when parked. Try again once the
-			// TTL passes anew.
-			if (adopted.ref.session?.ircWakesPending) {
-				this.#armTimer(id, adopted);
-				return;
-			}
-			void this.park(id);
-		}, adopted.idleTtlMs);
-		timer.unref?.();
-		adopted.timer = timer;
+		// setTimeout overflows past MAX_TIMER_DELAY_MS (about 596 hours) and fires in ~1 ms:
+		// wait in slices of at most that size until the whole TTL has passed. `adopted.timer`
+		// always holds the pending slice, so clearing it disarms the TTL.
+		let remainingMs = adopted.idleTtlMs;
+		const armSlice = (): void => {
+			const sliceMs = Math.min(remainingMs, MAX_TIMER_DELAY_MS);
+			remainingMs -= sliceMs;
+			const timer = setTimeout(() => {
+				if (remainingMs > 0) {
+					armSlice();
+					return;
+				}
+				adopted.timer = undefined;
+				// A session still owing turns to IRC messages (held by a run publishing
+				// its result, or queued) would drop them when parked. Try again once the
+				// TTL passes anew.
+				if (adopted.ref.session?.ircWakesPending) {
+					this.#armTimer(id, adopted);
+					return;
+				}
+				void this.park(id);
+			}, sliceMs);
+			timer.unref?.();
+			adopted.timer = timer;
+		};
+		armSlice();
 	}
 
 	#onRegistryEvent(event: RegistryEvent): void {

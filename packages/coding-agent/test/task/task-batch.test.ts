@@ -892,6 +892,40 @@ describe("task.batch spawning", () => {
 		expect(efforts).toEqual([undefined, undefined, "hi"]);
 	});
 
+	it("accepts thinking-level effort spellings instead of rejecting the batch", async () => {
+		mockDiscovery();
+		const efforts: Array<string | undefined> = [];
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			efforts.push(options.effort);
+			return makeResult(options.id ?? "?");
+		});
+		const run = async (settings: Record<string, unknown>, effort: string, single = false) => {
+			const tool = await TaskTool.create(createSession({ settings: { "async.enabled": false, ...settings } }));
+			const params = (single
+				? { name: "Solo", task: "Reply OK.", effort }
+				: { context: "Shared.", tasks: [{ name: "Solo", task: "Reply OK.", effort }] }) as unknown as TaskParams;
+			const result = await tool.execute("tc-effort-alias", params);
+			return result.content.map(part => ("text" in part ? part.text : "")).join("\n");
+		};
+
+		// Effort disabled: a model-invented "high" is dropped (both batch and single-spawn), not a validation error.
+		expect(await run({ "task.batch": true }, "high")).not.toContain("invalid `effort`");
+		expect(await run({ "task.batch": false }, "high", true)).not.toContain("invalid `effort`");
+		// Effort enabled: thinking-level spellings map onto lo/med/hi in both batch and single-spawn shapes.
+		await run({ "task.batch": true, "task.enableEffort": true }, "xhigh");
+		await run({ "task.batch": true, "task.enableEffort": true }, "medium");
+		await run({ "task.batch": true, "task.enableEffort": true }, "minimal");
+		await run({ "task.batch": false, "task.enableEffort": true }, " max ", true);
+		await run({ "task.batch": false, "task.enableEffort": true }, "low", true);
+		expect(efforts).toEqual([undefined, undefined, "hi", "med", "lo", "hi", "lo"]);
+		// Effort enabled: an unknown value still fails validation before any spawn.
+		expect(await run({ "task.batch": true, "task.enableEffort": true }, "banana")).toContain("invalid `effort`");
+		expect(await run({ "task.batch": false, "task.enableEffort": true }, "banana", true)).toContain(
+			"invalid `effort`",
+		);
+		expect(efforts).toHaveLength(7);
+	});
+
 	it("keeps a long result inline when no readable output artifact exists", async () => {
 		mockDiscovery();
 		const fullOutput = `REPORT:${"x".repeat(6_000)}:END`;

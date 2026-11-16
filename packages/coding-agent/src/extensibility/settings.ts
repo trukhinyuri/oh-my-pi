@@ -28,6 +28,31 @@ export const cfgSkillsRegistryUrl = register({
 // Skills
 export const cfgSkillsEnabled = register({ id: "skills.enabled", type: "boolean", default: true });
 
+export const cfgSkillsFullDescriptions = register({
+	id: "skills.fullDescriptions",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tasks",
+		group: "Commands & Skills",
+		label: "Full Skill Descriptions",
+		description: "Use full author descriptions in model prompts instead of compressed routing hints",
+	},
+});
+
+export const cfgSkillsBareSlashAlias = register({
+	id: "skills.bareSlashAlias",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Commands & Skills",
+		label: "Bare Skill Aliases",
+		description:
+			"Treat a leading /<name> as /skill:<name> when <name> is a skill and no slash command has that name (needs Skill Commands)",
+	},
+});
+
 export const cfgSkillsEnableSkillCommands = register({
 	id: "skills.enableSkillCommands",
 	type: "boolean",
@@ -37,6 +62,33 @@ export const cfgSkillsEnableSkillCommands = register({
 		group: "Commands & Skills",
 		label: "Skill Commands",
 		description: "Register skills as /skill:name commands",
+	},
+});
+
+export const cfgSkillsTriggers = register({
+	id: "skills.triggers",
+	type: "enum",
+	values: ["off", "hint", "attach"] as const,
+	default: "hint",
+	ui: {
+		tab: "tasks",
+		group: "Commands & Skills",
+		label: "Skill Triggers",
+		description:
+			"When a prompt or steer matches an unread skill's frontmatter `triggers`: hint names it, attach loads its body, off ignores triggers",
+	},
+});
+
+export const cfgSkillsWrapNudge = register({
+	id: "skills.wrapNudge",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Commands & Skills",
+		label: "Skill Tool Nudges",
+		description:
+			"Once per context, point to an unread skill when a tool call matches its frontmatter `wraps` patterns",
 	},
 });
 
@@ -101,6 +153,7 @@ export const cfgSkills = combine({
 	ignoredSkills: cfgSkillsIgnoredSkills,
 	manualSkills: cfgSkillsManualSkills,
 	includeSkills: cfgSkillsIncludeSkills,
+	bareSlashAlias: cfgSkillsBareSlashAlias,
 });
 
 /** Skill discovery options ({@link cfgSkills}); omitted fields fall back to the setting defaults. */

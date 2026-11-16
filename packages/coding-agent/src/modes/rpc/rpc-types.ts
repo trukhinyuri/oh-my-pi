@@ -71,6 +71,7 @@ export type RpcCommand =
 			op: RpcGoalOp;
 			objective?: string;
 			token_budget?: number;
+			checks?: string[];
 	  }
 	| { id?: string; type: "set_ask_dialog"; enabled: boolean }
 	| { id?: string; type: "get_available_commands" }

@@ -482,6 +482,16 @@ export function truncateHead(content: string, options: TruncationOptions = {}): 
 }
 
 /**
+ * A rendering window over captured text, not a source/capture limit. Keep the
+ * original text in the owning result for copy/open; never render an unbounded
+ * capture merely because the card is expanded.
+ */
+export function capturedTextViewport(content: string): { text: string; hidden: boolean } {
+	const window = truncateHead(content);
+	return { text: window.content, hidden: window.truncated === true };
+}
+
+/**
  * Truncate content from the tail (keep last N lines/bytes).
  * May return a partial first line if the last line exceeds the byte limit.
  *
@@ -723,6 +733,8 @@ export interface InlineByteCapOptions {
 	 * elided bytes stay recoverable.
 	 */
 	saveArtifact?: (full: string) => string | undefined | Promise<string | undefined>;
+	/** Report structured preview/capture metadata before returning clipped text. */
+	onTruncation?: (summary: OutputSummary) => void;
 }
 
 /** Drop the partial last line of a head window (keep it if there is no newline at all). */
@@ -742,10 +754,8 @@ function trimTailToLineBoundary(text: string): string {
  * Final-defense inline size guard for tool results.
  *
  * No-op when `text` fits within `maxBytes` (the common path). Otherwise keeps
- * ~60% of the budget from the head and ~25% from the tail — cut on line
- * boundaries, never splitting a multi-byte UTF-8 sequence — with an elision
- * marker between. The remaining ~15% is slack for the marker and the optional
- * `[raw output: artifact://<id>]` footer, so the result stays under `maxBytes`.
+ * head/tail windows on line and UTF-8 boundaries. Reserve the actual marker
+ * and recovery/failure suffix before budgeting either window.
  */
 export async function enforceInlineByteCap(text: string, options: InlineByteCapOptions): Promise<string> {
 	const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
@@ -753,17 +763,44 @@ export async function enforceInlineByteCap(text: string, options: InlineByteCapO
 	const totalBytes = Buffer.byteLength(text, "utf-8");
 	if (totalBytes <= maxBytes) return text;
 
-	const head = trimHeadToLineBoundary(truncateHeadBytes(text, Math.floor(maxBytes * 0.6)).text);
-	const tail = trimTailToLineBoundary(truncateTailBytes(text, Math.floor(maxBytes * 0.25)).text);
+	let artifactId: string | undefined;
+	let artifactError: OutputArtifactError | undefined;
+	try {
+		artifactId = await options.saveArtifact?.(text);
+		if (!artifactId) artifactError = "write";
+	} catch {
+		artifactError = "write";
+	}
+
+	const suffix = artifactId
+		? `\n[raw output: artifact://${artifactId}]`
+		: options.onTruncation
+			? ""
+			: "\n[Full captured output was not saved: artifact persistence failed]";
+	const markerBudget = Buffer.byteLength(`\n[…${totalBytes}B elided…]\n`);
+	const bodyBudget = Math.max(0, maxBytes - markerBudget - Buffer.byteLength(suffix));
+	const headBudget = Math.floor(bodyBudget * 0.7);
+	const head = trimHeadToLineBoundary(truncateHeadBytes(text, headBudget).text);
+	const tail = trimTailToLineBoundary(truncateTailBytes(text, bodyBudget - headBudget).text);
 	const elidedBytes = Math.max(0, totalBytes - Buffer.byteLength(head, "utf-8") - Buffer.byteLength(tail, "utf-8"));
 	const marker = `[…${elidedBytes}B elided…]`;
-	let composed = `${head}\n${marker}\n${tail}`;
-
-	const artifactId = await options.saveArtifact?.(text);
-	if (artifactId) {
-		const sep = composed.endsWith(NL) ? "" : NL;
-		composed += `${sep}[raw output: artifact://${artifactId}]`;
+	let composed = `${head}\n${marker}\n${tail}${suffix}`;
+	if (Buffer.byteLength(composed) > maxBytes) {
+		// A pathological tiny budget cannot hold an envelope at all. Prefer
+		// an explicit partial marker; structured recovery still reaches callers.
+		composed = truncateHeadBytes("[partial output]", maxBytes).text;
 	}
+	options.onTruncation?.({
+		output: composed,
+		truncated: true,
+		totalLines: countNewlines(text) + 1,
+		totalBytes,
+		outputLines: countNewlines(composed) + 1,
+		outputBytes: Buffer.byteLength(composed),
+		elidedBytes,
+		artifactId,
+		artifactError,
+	});
 	return composed;
 }
 
@@ -920,6 +957,55 @@ export class TailBuffer {
 }
 
 // =============================================================================
+// Artifact file cap — shared by OutputSink and already-built artifact text
+// =============================================================================
+
+/**
+ * Head window of a capped artifact file: `artifactHeadBytes` when given,
+ * otherwise {@link ARTIFACT_DEFAULT_HEAD_BYTES} but at most half the cap, so a
+ * small cap still keeps the most recent output. Clamped to `[0, artifactMaxBytes]`.
+ */
+function resolveArtifactHeadBudget(artifactMaxBytes: number, artifactHeadBytes?: number): number {
+	const requested = artifactHeadBytes ?? Math.min(ARTIFACT_DEFAULT_HEAD_BYTES, Math.floor(artifactMaxBytes / 2));
+	return Math.max(0, Math.min(requested, artifactMaxBytes));
+}
+
+/** Notice a capped artifact file carries between its kept head and tail. */
+function formatArtifactTruncationNotice(
+	headBytes: number,
+	tailBytes: number,
+	totalBytes: number,
+	elidedBytes: number,
+): string {
+	return (
+		`[ARTIFACT TRUNCATED: kept first ${formatBytes(headBytes)} + last ${formatBytes(tailBytes)} ` +
+		`of ${formatBytes(totalBytes)}; ${formatBytes(elidedBytes)} elided from the middle]`
+	);
+}
+
+/**
+ * Cap artifact text that is already in memory the way {@link OutputSink} caps a
+ * streamed artifact file: keep the head window and the most recent tail within
+ * `artifactMaxBytes`, joined by one `[ARTIFACT TRUNCATED: …]` notice. Returns
+ * `text` unchanged when it fits or when `artifactMaxBytes` is `0` (unbounded).
+ */
+export function capArtifactText(text: string, artifactMaxBytes: number, onElision?: (bytes: number) => void): string {
+	const maxBytes = Math.max(0, artifactMaxBytes);
+	if (maxBytes === 0) return text;
+	const totalBytes = Buffer.byteLength(text, "utf-8");
+	if (totalBytes <= maxBytes) return text;
+	const headBudget = resolveArtifactHeadBudget(maxBytes);
+	const head = truncateHeadBytes(text, headBudget);
+	const tail = truncateTailBytes(text, maxBytes - headBudget);
+	const elidedBytes = totalBytes - head.bytes - tail.bytes;
+	onElision?.(elidedBytes);
+	const notice = formatArtifactTruncationNotice(head.bytes, tail.bytes, totalBytes, elidedBytes);
+	const headSep = head.bytes > 0 ? "\n" : "";
+	const tailSep = tail.bytes > 0 && !tail.text.startsWith("\n") ? "\n" : "";
+	return `${head.text}${headSep}${notice}${tailSep}${tail.text}`;
+}
+
+// =============================================================================
 // OutputSink — line-buffered output with file spill support
 // =============================================================================
 
@@ -1015,11 +1101,7 @@ export class OutputSink {
 		this.#onChunk = onChunk;
 		this.#chunkThrottleMs = chunkThrottleMs;
 		this.#artifactMaxBytes = Math.max(0, artifactMaxBytes);
-		// The default head yields to the rolling tail on small caps: it takes at
-		// most half, so the most recent output is always kept.
-		const headBytesRequested =
-			artifactHeadBytes ?? Math.min(ARTIFACT_DEFAULT_HEAD_BYTES, Math.floor(this.#artifactMaxBytes / 2));
-		this.#artifactHeadBudget = Math.max(0, Math.min(headBytesRequested, this.#artifactMaxBytes));
+		this.#artifactHeadBudget = resolveArtifactHeadBudget(this.#artifactMaxBytes, artifactHeadBytes);
 		this.#artifactTailBudget = Math.max(0, this.#artifactMaxBytes - this.#artifactHeadBudget);
 		this.#artifactTailSlack = Math.min(this.#artifactTailBudget, ARTIFACT_TAIL_MAX_SLACK_BYTES);
 	}
@@ -1566,10 +1648,8 @@ export class OutputSink {
 			const totalCapped = headWritten + this.#artifactTailIncomingBytes;
 			const headSep = headWritten > 0 ? "\n" : "";
 			const tailSep = tailBytes > 0 && !this.#artifactTailRing.startsWith("\n") ? "\n" : "";
-			const notice =
-				`${headSep}[ARTIFACT TRUNCATED: kept first ${formatBytes(headWritten)} + last ${formatBytes(tailBytes)} ` +
-				`of ${formatBytes(totalCapped)}; ${formatBytes(droppedBytes)} elided from the middle]${tailSep}`;
-			this.#writeArtifact(notice, "flush");
+			const notice = formatArtifactTruncationNotice(headWritten, tailBytes, totalCapped, droppedBytes);
+			this.#writeArtifact(`${headSep}${notice}${tailSep}`, "flush");
 		}
 		if (tailBytes > 0) {
 			this.#writeArtifact(this.#artifactTailRing, "flush");

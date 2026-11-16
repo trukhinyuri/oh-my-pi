@@ -866,6 +866,65 @@ describe("bash services via proc://", () => {
 		}
 	}, 25_000);
 
+	it("becomes ready on a log pattern that starts with a PCRE-style inline flag group", async () => {
+		using temp = TempDir.createSync("@omp-proc-service-inline-flags-");
+		const cwd = path.join(temp.path(), "project");
+		const runtimeDir = path.join(temp.path(), "runtime");
+		await fs.mkdir(cwd);
+		const client = await createDaemonBrokerClient(cwd, { runtimeDir, idleGraceMs: 5_000 });
+		const spy = vi.spyOn(daemonClient, "daemonClientForProject").mockResolvedValue(client);
+		const oldTitle = process.title;
+		const broker = startBroker(cwd, runtimeDir);
+		try {
+			// The output only matches case-insensitively, so `(?i)` has to become the `i` flag.
+			const started = await new BashTool(toolSession(cwd)).execute("service", {
+				command: "printf 'Serving HTTP on 127.0.0.1 port 8765\\n'; sleep 30",
+				name: "inline-flag-service",
+				ready: { log: "(?i)serving http", timeout: 5 },
+				pty: false,
+			});
+			expect(started.details?.service).toMatchObject({
+				name: "inline-flag-service",
+				state: "ready",
+				ready: true,
+				timedOut: false,
+			});
+		} finally {
+			await client.request({ op: "stop", name: "inline-flag-service", timeoutMs: 1_000 }).catch(() => undefined);
+			await client.request({ op: "shutdown" }).catch(() => undefined);
+			client.close();
+			await broker;
+			setProcessName(oldTitle);
+			spy.mockRestore();
+		}
+	}, 20_000);
+
+	it("still rejects an inline flag group that has no RegExp flag equivalent", async () => {
+		const client = {
+			projectDir: process.cwd(),
+			onCompletion: () => () => {},
+			close() {},
+			async request(operation: DaemonOperation): Promise<DaemonRpcResult> {
+				throw new Error(`Unexpected broker op ${operation.op}`);
+			},
+		} as unknown as DaemonBrokerClient;
+		const spy = vi.spyOn(daemonClient, "daemonClientForProject").mockResolvedValue(client);
+		try {
+			// Silently dropping `x` would compile a different pattern than the one written.
+			expect(
+				await rejectionMessage(
+					new BashTool(toolSession(process.cwd())).execute("extended-flag", {
+						command: "true",
+						name: "extended-flag",
+						ready: { log: "(?x) serving \\s http", timeout: 5 },
+					}),
+				),
+			).toContain("Invalid readiness regex");
+		} finally {
+			spy.mockRestore();
+		}
+	});
+
 	it("ends the readiness wait on a queued steer only after the broker launched the service", async () => {
 		using temp = TempDir.createSync("@omp-proc-service-steer-");
 		const cwd = path.join(temp.path(), "project");

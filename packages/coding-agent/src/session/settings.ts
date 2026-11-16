@@ -31,10 +31,20 @@ import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
 import { AUTO_THINKING, getConfiguredThinkingLevelMetadata, getThinkingLevelMetadata } from "@oh-my-pi/pi-tui/thinking";
 
+const IS_TEST_RUNTIME = Boolean(process.env.NODE_ENV === "test" || process.env.BUN_ENV === "test");
 const EMPTY_NUMBER_RECORD: Record<string, number> = {};
 const EMPTY_STRING_ARRAYS_RECORD: Record<string, string[]> = {};
 const EMPTY_STRING_RECORD: Record<string, string> = {};
+// Upstream behaviour: no built-in fallback chains. Chains are user configuration
+// (`retry.fallbackChains`, or a preset's own execution chains).
+const DEFAULT_RETRY_FALLBACK_CHAINS: Record<string, string[]> = EMPTY_STRING_ARRAYS_RECORD;
 const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["wait"];
+/** Maximum search snippet length; zero preserves complete search output. */
+export const cfgWebSearchSnippetMaxChars = register({
+	id: "webSearch.snippetMaxChars",
+	type: "number",
+	default: 240,
+});
 
 /** Scope of the resume picker's current-folder list. */
 export const cfgSessionWorktreeScope = register({
@@ -955,7 +965,7 @@ export const cfgRetryUsageReservePolicy = register({
 export const cfgRetryFallbackChains = register({
 	id: "retry.fallbackChains",
 	type: "record",
-	default: EMPTY_STRING_ARRAYS_RECORD,
+	default: DEFAULT_RETRY_FALLBACK_CHAINS,
 	ui: {
 		tab: "model",
 		group: "Retry & Fallback",
@@ -1156,7 +1166,7 @@ export const cfgProvidersTinyModelDtype = register({
 export const cfgProvidersAutoThinkingMaxEffort = register({
 	id: "providers.autoThinkingMaxEffort",
 	type: "enum",
-	values: ["xhigh", "max"] as const,
+	values: ["high", "xhigh", "max"] as const,
 	default: "xhigh",
 	ui: {
 		tab: "model",
@@ -1168,6 +1178,27 @@ export const cfgProvidersAutoThinkingMaxEffort = register({
 		options: [
 			{ value: "xhigh", label: "xhigh", description: "Classifier stops at xhigh (default)" },
 			{ value: "max", label: "max", description: "Classifier may resolve max where the model supports it" },
+		],
+	},
+});
+
+export const cfgProvidersAutoThinkingMinEffort = register({
+	id: "providers.autoThinkingMinEffort",
+	type: "enum",
+	values: ["low", "medium", "high", "xhigh"] as const,
+	default: "low",
+	ui: {
+		tab: "model",
+		group: "Thinking",
+		label: "Auto Thinking Floor",
+		description:
+			"Lowest effort the `auto` classifier may resolve. `low` leaves the classifier free to pick the cheapest tier; a higher floor lifts every auto result (classifier answer, continuation shortcut, and fallback level) to that tier, never above the ceiling or what the model supports.",
+		condition: "autoThinkingActive",
+		options: [
+			{ value: "low", label: "low", description: "No floor beyond low (default)" },
+			{ value: "medium", label: "medium", description: "Auto never resolves below medium" },
+			{ value: "high", label: "high", description: "Auto never resolves below high" },
+			{ value: "xhigh", label: "xhigh", description: "Auto always resolves xhigh where the model supports it" },
 		],
 	},
 });

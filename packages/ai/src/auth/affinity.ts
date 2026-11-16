@@ -1,16 +1,28 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { getEnvApiKey } from "../env-api-key";
-import type { AuthCredential, OAuthCredential, SessionRestrictionLease, SessionsApi } from "./types";
+import * as AIError from "../error";
+import {
+	type AuthCredential,
+	type OAuthCredential,
+	SESSION_RESTRICTION_ALL,
+	SESSION_RESTRICTION_EXCLUDE_PREFIX,
+	type SessionRestrictionLease,
+	type SessionsApi,
+} from "./types";
 import type { AuthCredentialStore } from "./store";
 import type { CredentialPool } from "./pool";
 import type { KeyOverrides } from "./cascade";
+import { type CredentialLoad, SESSION_STICKY_ROW_TTL_SEC } from "./load";
 import { resolveCredentialIdentityKey } from "./sqlite-credential-store";
 
 /** Prefix for persisted session-to-credential affinity. */
 export const SESSION_STICKY_CACHE_PREFIX = "session:sticky:";
-/** Persisted sticky rows live this long past their last use. */
-const SESSION_STICKY_TTL_SEC = 30 * 24 * 60 * 60;
+/**
+ * Persisted sticky rows live this long past their last use. `CredentialLoad`
+ * reads a row's last use back from its `expires_at`, so both share one constant.
+ */
+const SESSION_STICKY_TTL_SEC = SESSION_STICKY_ROW_TTL_SEC;
 /**
  * Same-credential re-records rewrite the persisted row at most this often. The
  * in-memory sticky stays exact; only the copy other processes resume from lags.
@@ -40,8 +52,84 @@ export type SessionCredential = {
 	explicit?: true;
 };
 
-/** One installed restriction: the allowed OAuth identity keys and the lease that lifts it. */
-type SessionRestriction = { readonly allowed: ReadonlySet<string>; readonly lease: SessionRestrictionLease };
+/**
+ * One {@link SessionsApi.restrict} entry, parsed. `kind` is `"all"` for the
+ * {@link SESSION_RESTRICTION_ALL} wildcard (`key` is `"*"`), `"exclude"` for a
+ * `!`-prefixed identity key, otherwise `"allow"`.
+ */
+export type SessionRestrictionEntry = { readonly kind: "allow" | "exclude" | "all"; readonly key: string };
+
+/**
+ * A parsed {@link SessionsApi.restrict} list. `allowed` is the listed identity
+ * keys, or `undefined` when the list named every account (a `*` entry, or
+ * exclusions only): then every OAuth account stored for the provider
+ * qualifies. `excluded` always wins.
+ */
+export type SessionRestrictionEntries = {
+	readonly allowed: ReadonlySet<string> | undefined;
+	readonly excluded: ReadonlySet<string>;
+};
+
+/**
+ * Parse one {@link SessionsApi.restrict} entry: `*` names every account,
+ * `!<key>` excludes, anything else allows. Throws
+ * {@link AIError.ConfigurationError} on an empty key, a bare `!`, a doubled
+ * `!!`, `!*`, or surrounding whitespace (including right after `!`), so a typo
+ * fails the restriction instead of widening it.
+ */
+export function parseSessionRestrictionEntry(entry: string): SessionRestrictionEntry {
+	const exclude = entry.startsWith(SESSION_RESTRICTION_EXCLUDE_PREFIX);
+	const key = exclude ? entry.slice(SESSION_RESTRICTION_EXCLUDE_PREFIX.length) : entry;
+	if (key.length === 0) {
+		throw new AIError.ConfigurationError(
+			exclude
+				? `an exclusion needs an identity key after "${SESSION_RESTRICTION_EXCLUDE_PREFIX}"`
+				: "an identity key must be non-empty",
+		);
+	}
+	if (key.startsWith(SESSION_RESTRICTION_EXCLUDE_PREFIX)) {
+		throw new AIError.ConfigurationError(
+			`${JSON.stringify(entry)} doubles the "${SESSION_RESTRICTION_EXCLUDE_PREFIX}" prefix`,
+		);
+	}
+	if (key.trim() !== key) {
+		throw new AIError.ConfigurationError(`${JSON.stringify(entry)} has surrounding whitespace`);
+	}
+	if (key === SESSION_RESTRICTION_ALL) {
+		if (exclude) {
+			throw new AIError.ConfigurationError(`cannot exclude the "${SESSION_RESTRICTION_ALL}" wildcard`);
+		}
+		return { kind: "all", key };
+	}
+	return { kind: exclude ? "exclude" : "allow", key };
+}
+
+/**
+ * Parse a whole {@link SessionsApi.restrict} list (see
+ * {@link parseSessionRestrictionEntry}); also throws when a key is both listed
+ * and excluded. A `*` entry or an exclusion-only list yields `allowed:
+ * undefined` (every account); identity keys listed beside `*` are redundant
+ * and accepted. An empty list parses to an empty `allowed` set: deny-all.
+ */
+export function parseSessionRestrictionEntries(entries: readonly string[]): SessionRestrictionEntries {
+	const allowed = new Set<string>();
+	const excluded = new Set<string>();
+	let all = false;
+	for (const entry of entries) {
+		const { kind, key } = parseSessionRestrictionEntry(entry);
+		if (kind === "all") all = true;
+		else (kind === "exclude" ? excluded : allowed).add(key);
+	}
+	for (const key of excluded) {
+		if (allowed.has(key)) {
+			throw new AIError.ConfigurationError(`${JSON.stringify(key)} is both listed and excluded`);
+		}
+	}
+	return { allowed: all || (allowed.size === 0 && excluded.size > 0) ? undefined : allowed, excluded };
+}
+
+/** One installed restriction (see {@link SessionRestrictionEntries}) and the lease that lifts it. */
+type SessionRestriction = SessionRestrictionEntries & { readonly lease: SessionRestrictionLease };
 
 /**
  * Provider → session id → installed restriction. Owned by `AuthStorage` so
@@ -60,24 +148,29 @@ export class SessionAffinity implements SessionsApi {
 	#pool: CredentialPool;
 	#overrides: KeyOverrides;
 	#restrictions: SessionRestrictions;
+	#load: CredentialLoad | undefined;
 
 	constructor(
 		store: AuthCredentialStore,
 		pool: CredentialPool,
 		overrides: KeyOverrides,
 		restrictions: SessionRestrictions,
+		load?: CredentialLoad,
 	) {
 		this.#store = store;
 		this.#pool = pool;
 		this.#overrides = overrides;
 		this.#restrictions = restrictions;
+		this.#load = load;
 	}
 
 	restrict(provider: string, sessionId: string, identityKeys: readonly string[]): SessionRestrictionLease {
 		if (!provider || !sessionId) throw new Error("sessions.restrict requires a provider and a session id");
+		// Parse before touching the map: a malformed list leaves any earlier restriction in place.
+		const entries = parseSessionRestrictionEntries(identityKeys);
 		const lease = Symbol("sessions.restrict");
 		const sessions = this.#restrictions.get(provider) ?? new Map<string, SessionRestriction>();
-		sessions.set(sessionId, { allowed: new Set(identityKeys), lease });
+		sessions.set(sessionId, { ...entries, lease });
 		this.#restrictions.set(provider, sessions);
 		return lease;
 	}
@@ -96,14 +189,16 @@ export class SessionAffinity implements SessionsApi {
 
 	/**
 	 * True when `credential` may serve `sessionId`: always for an unrestricted
-	 * session, otherwise only an OAuth credential whose identity key is allowed.
+	 * session, otherwise only an OAuth credential whose identity key is not
+	 * excluded and is allowed (every key is, for an exclusion-only list).
 	 */
 	allows(provider: string, sessionId: string | undefined, credential: AuthCredential): boolean {
-		const allowed = sessionId === undefined ? undefined : this.#restrictions.get(provider)?.get(sessionId)?.allowed;
-		if (allowed === undefined) return true;
+		const restriction = sessionId === undefined ? undefined : this.#restrictions.get(provider)?.get(sessionId);
+		if (restriction === undefined) return true;
 		if (credential.type !== "oauth") return false;
 		const identityKey = resolveCredentialIdentityKey(provider, credential);
-		return identityKey !== null && allowed.has(identityKey);
+		if (identityKey === null || restriction.excluded.has(identityKey)) return false;
+		return restriction.allowed === undefined || restriction.allowed.has(identityKey);
 	}
 
 	/** Whether the stored row at `index` may serve `sessionId` (see {@link allows}). */
@@ -131,6 +226,7 @@ export class SessionAffinity implements SessionsApi {
 
 	/** Drop every pin for a provider, both in memory and in the persisted cache. */
 	clearProvider(provider: string): void {
+		this.#load?.clearProvider(provider);
 		this.#sessionLastCredential.delete(provider);
 		this.#persistedSticky.delete(provider);
 		const prefix = `${SESSION_STICKY_CACHE_PREFIX}${provider}:`;
@@ -143,6 +239,7 @@ export class SessionAffinity implements SessionsApi {
 
 	/** Drop only this in-memory session pin after OAuth selection falls through. */
 	forget(provider: string, sessionId: string): void {
+		this.#load?.release(provider, sessionId);
 		this.#sessionLastCredential.get(provider)?.delete(sessionId);
 	}
 
@@ -182,6 +279,7 @@ export class SessionAffinity implements SessionsApi {
 			...(isExplicit ? { explicit: true as const } : {}),
 		};
 		sessionMap.set(sessionId, sessionCredential);
+		this.#load?.note(provider, sessionId, credentialId, nowMs);
 
 		if (credentialId === undefined) return;
 		const cacheKey = `${SESSION_STICKY_CACHE_PREFIX}${provider}:${sessionId}`;
@@ -288,6 +386,7 @@ export class SessionAffinity implements SessionsApi {
 	/** Clears the last credential used by a session for a provider. */
 	clear(provider: string, sessionId: string | undefined): void {
 		if (!sessionId) return;
+		this.#load?.release(provider, sessionId);
 		const sessionMap = this.#sessionLastCredential.get(provider);
 		if (sessionMap) {
 			sessionMap.delete(sessionId);
@@ -373,6 +472,12 @@ export class SessionAffinity implements SessionsApi {
 	 * through the target session id without retaining a live dependency on the
 	 * source session. `include` limits the copy to the providers it accepts,
 	 * given whether the source's affinity is an explicit user pin.
+	 *
+	 * With load balancing on, only explicit pins are copied: an automatic pin
+	 * would start every parallel subagent on the parent's account, so the
+	 * target is placed on the least-loaded account instead (its own prompt
+	 * cache starts there either way; a subagent's prefix differs from its
+	 * parent's).
 	 */
 	inherit(
 		sourceSessionId: string,
@@ -385,6 +490,7 @@ export class SessionAffinity implements SessionsApi {
 			const credential = this.get(provider, sourceSessionId);
 			if (!credential || !this.#permits(provider, targetSessionId, credential.index)) continue;
 			if (include && !include(provider, credential.explicit === true)) continue;
+			if (credential.explicit !== true && this.#load?.enabled) continue;
 			this.record(
 				provider,
 				targetSessionId,

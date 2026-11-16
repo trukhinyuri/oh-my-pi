@@ -207,6 +207,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"titleSource",
 		"thinkingLevel",
 		"perCallThinkingLevel",
+		"thinkingLevelCeiling",
 		"configured",
 		"serviceTier",
 		"purpose",

@@ -19,6 +19,7 @@ import {
 import type { AgentProgress, SingleResult, StructuredSubagentSchemaMode } from "@oh-my-pi/pi-tui/tools/task";
 import type { NestedRepoPatch } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "../tools";
+import { type BlockerRecord, inspectToolBlocker } from "../tools/blocker";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import type { JsStatusEvent } from "./js/shared/types";
 
@@ -36,6 +37,7 @@ const agentArgsSchema = type({
 	"apply?": "boolean",
 	"merge?": "boolean",
 	"tools?": "string[]",
+	"host?": "string",
 	"+": "delete",
 });
 
@@ -50,6 +52,7 @@ interface EvalAgentArgs {
 	apply?: boolean;
 	merge?: boolean;
 	tools?: string[];
+	host?: string;
 }
 
 export interface EvalAgentBridgeOptions {
@@ -86,6 +89,7 @@ export interface EvalAgentResult {
 		nestedPatchPaths?: string[];
 		changesApplied?: boolean | null;
 		isolationSummary?: string;
+		blocker?: BlockerRecord;
 	};
 }
 
@@ -118,18 +122,25 @@ function buildSubagentFailureMessage(agentName: string, result: SingleResult): s
 
 async function buildEvalAgentResult(execution: StructuredSubagentResult): Promise<EvalAgentResult> {
 	const { result, policy, mergeSummary, changesApplied, artifactsDir } = execution;
+	const blocker = inspectToolBlocker({
+		toolName: "task",
+		isError: result.exitCode !== 0 || !!result.error,
+		text: result.error || result.stderr || result.output,
+		details: result,
+	});
 	if (result.exitCode !== 0 || result.error || result.aborted) {
 		const failureMessage = buildSubagentFailureMessage(policy.agentName, result)
 			.replace(/<\/?system-notification>/g, "")
 			.trim();
 		const recoveryHint = policy.isIsolated ? await buildStructuredSubagentRecoveryHint(result, artifactsDir) : "";
-		throw new ToolError(`${failureMessage}${recoveryHint}`);
+		throw Object.assign(new ToolError(`${failureMessage}${recoveryHint}`), blocker ? { details: { blocker } } : {});
 	}
 	if (policy.isIsolated && changesApplied === false) {
 		const summary = mergeSummary.replace(/<\/?system-notification>/g, "").trim();
 		const recoveryHint = await buildStructuredSubagentRecoveryHint(result, artifactsDir);
-		throw new ToolError(
-			`agent() isolated apply failed for ${result.id}${summary ? `: ${summary}` : ""}${recoveryHint}`,
+		throw Object.assign(
+			new ToolError(`agent() isolated apply failed for ${result.id}${summary ? `: ${summary}` : ""}${recoveryHint}`),
+			blocker ? { details: { blocker } } : {},
 		);
 	}
 
@@ -137,8 +148,11 @@ async function buildEvalAgentResult(execution: StructuredSubagentResult): Promis
 	const structured = structuredOutput?.source !== undefined && structuredOutput.source !== "none";
 	if (structured && mergeSummary.includes("<system-notification>")) {
 		const recoveryHint = await buildStructuredSubagentRecoveryHint(result, artifactsDir);
-		throw new ToolError(
-			`agent() isolated nested patch apply failed for ${result.id}: ${mergeSummary.replace(/<\/?system-notification>/g, "").trim()}${recoveryHint}`,
+		throw Object.assign(
+			new ToolError(
+				`agent() isolated nested patch apply failed for ${result.id}: ${mergeSummary.replace(/<\/?system-notification>/g, "").trim()}${recoveryHint}`,
+			),
+			blocker ? { details: { blocker } } : {},
 		);
 	}
 
@@ -157,6 +171,7 @@ async function buildEvalAgentResult(execution: StructuredSubagentResult): Promis
 		details: {
 			agent: result.agent,
 			id: result.id,
+			...(blocker ? { blocker } : {}),
 			...(model !== undefined ? { model } : {}),
 			structured,
 			...(schemaSource !== undefined ? { schemaSource } : {}),
@@ -208,6 +223,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 			...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
 			...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
 			...(isolation ? { isolation } : {}),
+			...(parsed.host !== undefined ? { host: parsed.host } : {}),
 			...(customTools ? { customTools } : {}),
 		});
 		const manager = options.session.asyncJobManager;
@@ -233,6 +249,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 						...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
 						identity: { id, label: parsed.label },
 						...(isolation ? { isolation } : {}),
+						...(parsed.host !== undefined ? { host: parsed.host } : {}),
 						...(customTools ? { customTools } : {}),
 						retainArtifacts: true,
 						keepAlive: true,
@@ -246,9 +263,22 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 					await reportProgress(result.text, {
 						progress: latestProgress ? [latestProgress] : [],
 						evalResult: result,
+						...(result.details.blocker ? { blocker: result.details.blocker } : {}),
 					});
 					return result.text;
 				} catch (error) {
+					const blocker = inspectToolBlocker({
+						toolName: "task",
+						isError: true,
+						error,
+						details: error instanceof StructuredSubagentError ? error.result : undefined,
+					});
+					if (blocker) {
+						await reportProgress(error instanceof Error ? error.message : String(error), {
+							progress: latestProgress ? [latestProgress] : [],
+							blocker,
+						});
+					}
 					if (error instanceof StructuredSubagentError) throw new ToolError(error.message);
 					throw error;
 				}

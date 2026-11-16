@@ -4,6 +4,12 @@
  * Tools populate details.meta using the fluent OutputMetaBuilder.
  * The tool wrapper automatically formats and appends notices at message boundary.
  */
+import * as path from "node:path";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { splitPathAndSel } from "@oh-my-pi/pi-tui/tools/read";
+import { isUserTurnInitiator } from "@oh-my-pi/pi-tui/chat/messages";
+import { extractPartialScopeWaivers } from "@oh-my-pi/pi-tui/chat/partial-scope";
+import { parseSel, resolveTailSelector } from "./read-selector";
 import type {
 	AgentTool,
 	AgentToolContext,
@@ -29,6 +35,7 @@ import {
 	type TruncationMeta,
 } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { renderError } from "./tool-errors";
+import { runWithToolArtifactCaptures } from "../session/artifacts";
 import {
 	cfgToolsArtifactHeadBytes,
 	cfgToolsArtifactMaxBytes,
@@ -53,7 +60,7 @@ export interface LimitsInput {
 	columnLines?: { first: number; last: number };
 	/** Target the `:raw:<first>-<last>` recovery selector is appended to. */
 	columnSelectorBase?: string;
-	/** Bytes a `:raw` read of the first cut line returns when that line is larger, so the hint names the cap. */
+	/** Bytes a `:raw` read of the first cut line returns when that line is larger. */
 	columnRawByteCap?: number;
 }
 
@@ -101,6 +108,15 @@ export interface TruncationTextOptions {
 export class OutputMetaBuilder {
 	#meta: OutputMeta = {};
 
+	artifactError(error: NonNullable<OutputMeta["artifactError"]>): this {
+		this.#meta.artifactError = error;
+		return this;
+	}
+
+	sourceCoverage(coverage: NonNullable<OutputMeta["sourceCoverage"]>): this {
+		this.#meta.sourceCoverage = coverage;
+		return this;
+	}
 	/** Add truncation info from TruncationResult. No-op if not truncated. */
 	truncation(result: TruncationResult, options: TruncationMetaInput): this {
 		if (!result.truncated) return this;
@@ -141,9 +157,8 @@ export class OutputMetaBuilder {
 			// Reconstruct head/tail line ranges. The kept output spans the first
 			// `headLines` lines and the last `tailLines` lines of the source; lines
 			// in the middle (count == elidedLines) are dropped.
-			const keptLines = Math.max(0, outputLines - 1); // -1 for marker line
-			const headLines = result.headLines ?? Math.ceil(keptLines / 2);
-			const tailLines = result.tailLines ?? keptLines - headLines;
+			const headLines = result.headLines;
+			const tailLines = result.tailLines;
 			this.#meta.truncation = {
 				direction: "middle",
 				truncatedBy: "middle",
@@ -151,8 +166,13 @@ export class OutputMetaBuilder {
 				totalBytes: result.totalBytes,
 				outputLines,
 				outputBytes,
-				...(effectiveTotalLines > 1 && !result.partialByteWindows
+				...(effectiveTotalLines > 1 &&
+				!result.partialByteWindows &&
+				!result.lastLinePartial &&
+				headLines !== undefined &&
+				tailLines !== undefined
 					? {
+							rangesExact: true as const,
 							headRange: headLines > 0 ? { start: 1, end: headLines } : undefined,
 							tailRange:
 								tailLines > 0
@@ -186,7 +206,9 @@ export class OutputMetaBuilder {
 			outputLines,
 			outputBytes,
 			maxBytes,
-			shownRange: { start: shownStart, end: shownEnd },
+			rangesExact: !result.partialByteWindows && !result.lastLinePartial ? true : undefined,
+			shownRange:
+				!result.partialByteWindows && !result.lastLinePartial ? { start: shownStart, end: shownEnd } : undefined,
 			artifactId,
 			nextOffset:
 				direction === "head"
@@ -214,12 +236,11 @@ export class OutputMetaBuilder {
 		}
 		if (!summary.truncated) return this;
 
-		const { direction, startLine = 1, totalFileLines } = options;
+		const { direction, totalFileLines } = options;
 		const totalLines = totalFileLines ?? summary.totalLines;
 		const artifactId = summary.artifactError ? undefined : summary.artifactId;
 		// A capped artifact holds only a head/tail sample; the notice must say so.
 		const artifactElidedBytes = artifactId ? summary.artifactElidedBytes : undefined;
-
 		// Middle elision: the sink retained head + tail with an elision marker; the marker's line splits them.
 		if (summary.elidedBytes != null && summary.elidedBytes > 0) {
 			const elidedLines = summary.elidedLines ?? Math.max(0, totalLines - summary.outputLines);
@@ -251,24 +272,12 @@ export class OutputMetaBuilder {
 			};
 			return this;
 		}
-
 		const truncatedBy: "lines" | "bytes" =
 			summary.outputBytes < summary.totalBytes
 				? "bytes"
 				: summary.outputLines < summary.totalLines
 					? "lines"
 					: "bytes";
-
-		let shownStart: number;
-		let shownEnd: number;
-
-		if (direction === "tail") {
-			shownStart = totalLines - summary.outputLines + 1;
-			shownEnd = totalLines;
-		} else {
-			shownStart = startLine;
-			shownEnd = startLine + summary.outputLines - 1;
-		}
 
 		this.#meta.truncation = {
 			direction,
@@ -277,10 +286,8 @@ export class OutputMetaBuilder {
 			totalBytes: summary.totalBytes,
 			outputLines: summary.outputLines,
 			outputBytes: summary.outputBytes,
-			shownRange: { start: shownStart, end: shownEnd },
 			artifactId,
 			...(artifactElidedBytes ? { artifactElidedBytes } : {}),
-			nextOffset: direction === "head" ? shownEnd + 1 : undefined,
 		};
 
 		return this;
@@ -419,6 +426,12 @@ export class OutputMetaBuilder {
 		return this;
 	}
 
+	/** Record the bash minimizer's rewrite. No-op when the output was not minimized. */
+	minimized(value: MinimizedMeta | undefined): this {
+		if (value) this.#meta.minimized = value;
+		return this;
+	}
+
 	/** Add source path info. */
 	sourcePath(value: string): this {
 		this.#meta.source = { type: "path", value };
@@ -447,12 +460,6 @@ export class OutputMetaBuilder {
 	diagnostics(summary: string, messages: string[]): this {
 		if (messages.length === 0) return this;
 		this.#meta.diagnostics = { summary, messages };
-		return this;
-	}
-
-	/** Record the bash minimizer's rewrite. No-op when the output was not minimized. */
-	minimized(value: MinimizedMeta | undefined): this {
-		if (value) this.#meta.minimized = value;
 		return this;
 	}
 
@@ -584,12 +591,11 @@ async function spillLargeResultToArtifact(
 	context: AgentToolContext | undefined,
 ): Promise<AgentToolResult> {
 	const sessionManager = context?.sessionManager;
-	if (!sessionManager) return result;
 	const { threshold, tailBytes, tailLines, headBytes } = getSpillConfig(context?.settings);
 
-	// Skip if tool already saved an artifact
 	const existingMeta: OutputMeta | undefined = result.details?.meta;
 	if (existingMeta?.truncation?.artifactId) return result;
+	if (existingMeta?.artifactError && existingMeta.truncation) return result;
 
 	// A bounded page its source re-reads with `:N-M` is already recoverable. Spilling it
 	// would middle-elide a page that already names its exact continuation, or duplicate
@@ -626,12 +632,16 @@ async function spillLargeResultToArtifact(
 	// `enforceInlineByteCap`: always truncate past the threshold, and only
 	// attach the `artifact://` recovery link when the save actually succeeded.
 	let artifactId: string | undefined;
-	// A failed stream capture only left a preview here. Saving that preview
-	// would invent a misleading full-output recovery link, not recover the log.
-	if (!existingMeta?.artifactError) {
+	let artifactError = existingMeta?.artifactError;
+	// A failed stream capture or unbacked producer preview only left a partial view here.
+	// Saving that preview would invent a misleading full-output recovery link.
+	const isPartialProducerPreview = Boolean(existingMeta?.truncation && !existingMeta.source);
+	if (!existingMeta?.artifactError && !isPartialProducerPreview) {
 		try {
+			if (!sessionManager) throw new Error("Session artifact storage unavailable");
 			artifactId = await sessionManager.saveArtifact(fullText, toolName);
 		} catch (error) {
+			artifactError = "write";
 			logger.warn("Failed to spill large tool result to artifact", {
 				tool: toolName,
 				error: error instanceof Error ? error.message : String(error),
@@ -669,9 +679,8 @@ async function spillLargeResultToArtifact(
 	if (truncated.truncatedBy === "middle") {
 		const elidedLines = truncated.elidedLines ?? Math.max(0, truncated.totalLines - outputLines);
 		const elidedBytes = truncated.elidedBytes ?? Math.max(0, truncated.totalBytes - outputBytes);
-		const keptLines = Math.max(0, outputLines - 1); // -1 for marker line
-		const headLines = truncated.headLines ?? Math.ceil(keptLines / 2);
-		const tailLineCount = truncated.tailLines ?? keptLines - headLines;
+		const headLines = truncated.headLines;
+		const tailLineCount = truncated.tailLines;
 		truncationMeta = {
 			direction: "middle",
 			truncatedBy: "middle",
@@ -680,8 +689,13 @@ async function spillLargeResultToArtifact(
 			outputLines,
 			outputBytes,
 			maxBytes: headBytes + tailBytes,
-			...(truncated.totalLines > 1 && !truncated.partialByteWindows
+			...(truncated.totalLines > 1 &&
+			!truncated.partialByteWindows &&
+			!truncated.lastLinePartial &&
+			headLines !== undefined &&
+			tailLineCount !== undefined
 				? {
+						rangesExact: true as const,
 						headRange: headLines > 0 ? { start: 1, end: headLines } : undefined,
 						tailRange:
 							tailLineCount > 0
@@ -704,13 +718,35 @@ async function spillLargeResultToArtifact(
 			outputLines,
 			outputBytes,
 			maxBytes: tailBytes,
-			shownRange: { start: shownStart, end: truncated.totalLines },
+			rangesExact: !truncated.partialByteWindows && !truncated.lastLinePartial ? true : undefined,
+			shownRange:
+				!truncated.partialByteWindows && !truncated.lastLinePartial
+					? { start: shownStart, end: truncated.totalLines }
+					: undefined,
 			artifactId,
 			nextOffset: existingMeta?.truncation?.nextOffset,
 		};
 	}
+	if (isPartialProducerPreview && existingMeta?.truncation) {
+		// Further bound an upstream preview without misrepresenting that preview
+		// as the original capture, or minting source-line anchors from its rows.
+		truncationMeta = {
+			...truncationMeta,
+			totalBytes: existingMeta.truncation.totalBytes,
+			totalLines: existingMeta.truncation.totalLines,
+			rangesExact: undefined,
+			shownRange: undefined,
+			headRange: undefined,
+			tailRange: undefined,
+			nextOffset: undefined,
+		};
+	}
 
-	const newMeta: OutputMeta = { ...existingMeta, truncation: truncationMeta };
+	const newMeta: OutputMeta = {
+		...existingMeta,
+		truncation: truncationMeta,
+		...(artifactError ? { artifactError } : {}),
+	};
 	const newDetails = { ...result.details, meta: newMeta };
 
 	// Prune the raw payload only MCP results duplicate into `details.rawContent`.
@@ -722,7 +758,10 @@ async function spillLargeResultToArtifact(
 	// `resource.text` are captured verbatim by the artifact, and image data
 	// survives on the result content (and eval's `images`). Resource URI/MIME/blob
 	// metadata has no other home, so it is retained.
+	// Do not erase MCP payloads on a failed preservation attempt. The bounded
+	// content still reports failure; rawContent remains available for recovery.
 	if (
+		artifactId !== undefined &&
 		typeof newDetails.serverName === "string" &&
 		typeof newDetails.mcpToolName === "string" &&
 		Array.isArray(newDetails.rawContent)
@@ -754,6 +793,195 @@ async function spillLargeResultToArtifact(
 	return { ...result, content: newContent, details: newDetails };
 }
 
+export interface PendingOutputCoverage {
+	toolCallId: string;
+	source: string;
+	/** Only explicit read selectors establish a mechanical terminal obligation.
+	 * Truncated command/search output remains advisory unless explicitly read. */
+	required: boolean;
+	/** Undefined means the native metadata cannot locate the omitted span. */
+	missing: Array<{ start: number; end: number }> | undefined;
+}
+
+/**
+ * Reconstruct unresolved partial-output obligations from the current input's
+ * native transcript. No second queue or model-authored "verified" receipt.
+ * A scoped rationale acknowledges an omission; it does not prove relevance.
+ */
+export function pendingOutputCoverage(
+	messages: readonly AgentMessage[],
+	cwd: string,
+	terminalText = "",
+	terminalYieldPayload?: unknown,
+): PendingOutputCoverage[] {
+	type Range = { start: number; end: number };
+	type Debt = PendingOutputCoverage;
+	const debts: Debt[] = [];
+	const calls = new Map<string, Record<string, unknown>>();
+	const canonical = (source: string): string =>
+		/^[a-z][a-z0-9+.-]*:\/\//i.test(source) ? source : path.resolve(cwd, source);
+	const subtract = (ranges: Range[], covered: Range[]): Range[] => {
+		for (const cut of covered) {
+			ranges = ranges.flatMap(range => {
+				if (cut.end < range.start || cut.start > range.end) return [range];
+				const rest: Range[] = [];
+				if (range.start < cut.start) rest.push({ start: range.start, end: cut.start - 1 });
+				if (range.end > cut.end) rest.push({ start: cut.end + 1, end: range.end });
+				return rest;
+			});
+		}
+		return ranges;
+	};
+	const waive = (text: string, allowInline = false): void => {
+		for (const { toolCallId } of extractPartialScopeWaivers(text, { allowInline })) {
+			for (let i = debts.length - 1; i >= 0; i--) {
+				if (debts[i].toolCallId === toolCallId) debts.splice(i, 1);
+			}
+		}
+	};
+	const waiveJsonStrings = (value: unknown): void => {
+		if (typeof value === "string") {
+			waive(value, true);
+			return;
+		}
+		if (Array.isArray(value)) {
+			for (const item of value) waiveJsonStrings(item);
+			return;
+		}
+		if (isRecord(value)) {
+			for (const entry of Object.values(value)) waiveJsonStrings(entry);
+		}
+	};
+	for (const message of messages) {
+		// User steer/resume owns the scope. Synthetic continuation cannot reset it.
+		if (
+			(message.role === "user" && !message.synthetic && message.attribution !== "agent") ||
+			(message.role === "custom" && isUserTurnInitiator(message))
+		) {
+			debts.length = 0;
+			calls.clear();
+		}
+		if (message.role === "assistant") {
+			for (const block of message.content) {
+				if (block.type === "toolCall" && isRecord(block.arguments)) calls.set(block.id, block.arguments);
+				if (block.type === "text") waive(block.text);
+				if (block.type === "thinking") waive(block.thinking);
+			}
+		}
+		if (message.role !== "toolResult" || message.isError || !isRecord(message.details)) continue;
+		const details = message.details;
+		if (message.toolName === "yield") {
+			const submitted = calls.get(message.toolCallId);
+			if (submitted) waiveJsonStrings(submitted);
+		}
+		const meta = (isRecord(details.meta) ? details.meta : {}) as OutputMeta;
+		const truncation = meta.truncation;
+		const limits = meta.limits;
+		const args = calls.get(message.toolCallId);
+		const readPath = message.toolName === "read" && typeof args?.path === "string" ? args.path : undefined;
+		const split = readPath ? splitPathAndSel(readPath) : undefined;
+		const artifactId = truncation?.artifactId ?? limits?.columnTruncated?.artifactId;
+		const source = artifactId
+			? `artifact://${artifactId}`
+			: (meta.source?.value ??
+				limits?.columnTruncated?.selectorBase ??
+				(typeof details.resolvedPath === "string" ? details.resolvedPath : split?.path));
+		const key = source ? canonical(source) : `tool:${message.toolCallId}`;
+		const total = truncation?.totalLines ?? (typeof details.totalLines === "number" ? details.totalLines : undefined);
+		let requested: Range[] | undefined;
+		let required = false;
+		if (split) {
+			try {
+				const parsed = parseSel(split.sel);
+				required = parsed.kind === "lines" || parsed.kind === "tail" || parsed.kind === "raw";
+			} catch {
+				// The native read already rejected malformed selectors.
+			}
+		}
+		if (split && (!artifactId || canonical(split.path) === key)) {
+			try {
+				const parsed = parseSel(split.sel);
+				const resolved =
+					parsed.kind === "tail" && total !== undefined ? resolveTailSelector(parsed, total) : parsed;
+				if (resolved.kind === "lines") {
+					requested = resolved.ranges.map(range => ({
+						start: range.startLine,
+						end: Math.min(range.endLine ?? total ?? Infinity, total ?? Infinity),
+					}));
+				} else if ((resolved.kind === "none" || resolved.kind === "raw") && total !== undefined) {
+					requested = [{ start: 1, end: total }];
+				}
+			} catch {
+				// An unsupported selector provides no coverage certificate.
+			}
+		} else if (total !== undefined) {
+			requested = [{ start: 1, end: total }];
+		}
+		const partial = !!(
+			truncation ||
+			meta.artifactError ||
+			limits?.columnTruncated ||
+			limits?.matchLimit ||
+			limits?.resultLimit ||
+			limits?.headLimit
+		);
+		let shown: Range[] = [];
+		if (truncation) {
+			if (truncation.rangesExact === true && !truncation.partialLine) {
+				shown = [truncation.shownRange, truncation.headRange, truncation.tailRange].filter(
+					(range): range is Range => range !== undefined,
+				);
+			}
+		} else if (isRecord(details.displayContent) && Array.isArray(details.displayContent.lineNumbers)) {
+			shown = details.displayContent.lineNumbers
+				.filter((line): line is number => typeof line === "number")
+				.map(line => ({ start: line, end: line }));
+		} else if (readPath && !partial && details.raw === true && requested) {
+			// Raw reads are exact, but count actual returned lines, not requested bounds.
+			const text = message.content
+				.filter(block => block.type === "text")
+				.map(block => block.text)
+				.join("\n");
+			const count = text ? text.replace(/\n$/, "").split("\n").length : 0;
+			if (requested.length === 1) shown = [{ start: requested[0].start, end: requested[0].start + count - 1 }];
+		}
+		if (limits?.columnTruncated) {
+			const lines = limits.columnTruncated.lines;
+			shown = lines ? subtract(shown, [{ start: lines.first, end: lines.last }]) : [];
+		}
+		// Only actual read output closes earlier debt. Merely repeating a search
+		// or command with a differently truncated preview does not read its artifact.
+		if (readPath) {
+			const readKeys = new Set([key, canonical(split!.path)]);
+			for (const debt of debts) {
+				if (!readKeys.has(debt.source)) continue;
+				if (debt.missing) debt.missing = subtract(debt.missing, shown);
+				else if (!partial && total !== undefined && subtract([{ start: 1, end: total }], shown).length === 0) {
+					debt.missing = [];
+				}
+			}
+		}
+		if (partial) {
+			const opaque = meta.artifactError || limits?.matchLimit || limits?.resultLimit || limits?.headLimit;
+			const missing = !opaque && requested ? subtract(requested, shown) : undefined;
+			if (missing === undefined || missing.length > 0)
+				debts.push({ toolCallId: message.toolCallId, source: key, missing, required });
+			// A captured-output artifact cannot discharge search/source omissions.
+		}
+		if (meta.sourceCoverage?.complete === false) {
+			debts.push({
+				toolCallId: message.toolCallId,
+				source: `tool:${message.toolCallId}:source`,
+				missing: undefined,
+				required: false,
+			});
+		}
+	}
+	waive(terminalText);
+	if (terminalYieldPayload !== undefined) waiveJsonStrings(terminalYieldPayload);
+	return debts.filter(debt => debt.missing === undefined || debt.missing.length > 0);
+}
+
 // =============================================================================
 // Tool wrapper
 // =============================================================================
@@ -768,55 +996,10 @@ export async function postProcessToolResult(
 	return meta ? { ...processed, content: appendOutputNotice(processed.content, meta) } : processed;
 }
 
-async function wrappedExecute(
-	this: AgentTool & { [kUnwrappedExecute]: AgentToolExecFn },
-	toolCallId: string,
-	params: any,
-	signal?: AbortSignal,
-	onUpdate?: AgentToolUpdateCallback,
-	context?: AgentToolContext,
-): Promise<AgentToolResult> {
-	const originalExecute = this[kUnwrappedExecute];
-
-	let own: AgentToolResult;
-	let result: AgentToolResult;
-	try {
-		own = await originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
-
-		// Spill large results to artifact, truncate to tail
-		result = await spillLargeResultToArtifact(own, this.name, context);
-
-		// Append notices from meta
-		const meta: OutputMeta | undefined = result.details?.meta;
-		if (meta) {
-			result = {
-				...result,
-				content: appendOutputNotice(result.content, meta),
-			};
-		}
-	} catch (e) {
-		// Re-throw with formatted message so agent-loop sets isError flag
-		throw new Error(renderError(e));
-	}
-	// The Spotlight experiment shapes what the agent's own calls return; calls a tool or script makes stay whole.
-	const shape = context?.spotlightShape;
-	if (shape && isAgentCall(this, toolCallId, context)) {
-		result = await shape({
-			tool: this.name,
-			toolCallId,
-			args: params,
-			own,
-			result,
-			signal,
-		});
-	}
-	return result;
-}
-
 /**
- * Whether call `toolCallId` of `tool` is one the agent made: the loop's batch lists it under this tool's name. Calls
- * dispatched under another tool's call (an `xd://` device behind `write`) or outside the loop (eval's tool bridge, an
- * advisor) are not.
+ * Whether this invocation is the model's own top-level tool call, rather than a tool
+ * dispatched under another tool's call (an `xd://` device behind `write`) or outside
+ * the loop (eval's tool bridge, an advisor).
  */
 function isAgentCall(tool: AgentTool, toolCallId: string, context: AgentToolContext): boolean {
 	const calls = context.toolCall?.toolCalls;
@@ -827,10 +1010,48 @@ function isAgentCall(tool: AgentTool, toolCallId: string, context: AgentToolCont
 	return false;
 }
 
+async function wrappedExecute(
+	this: AgentTool & { [kUnwrappedExecute]: AgentToolExecFn },
+	toolCallId: string,
+	params: any,
+	signal?: AbortSignal,
+	onUpdate?: AgentToolUpdateCallback,
+	context?: AgentToolContext,
+): Promise<AgentToolResult> {
+	const originalExecute = this[kUnwrappedExecute];
+
+	try {
+		// Captures the allocator issues during this invocation (including the spill
+		// below) are bound to it, not merely to its reusable call id.
+		return await runWithToolArtifactCaptures(toolCallId, async () => {
+			const own = await originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+			const result = await postProcessToolResult(own, this.name, context);
+			if (context?.spotlightShape && isAgentCall(this, toolCallId, context)) {
+				return await context.spotlightShape({
+					tool: this.name,
+					toolCallId,
+					args: params,
+					own,
+					result,
+					signal,
+				});
+			}
+			return result;
+		});
+	} catch (e) {
+		// The agent loop records the thrown value itself: the transcript keeps its `details`, and post-tool
+		// blocker recognition reads its class and protocol metadata (status, headers, cause). Only a ToolError
+		// that renders differently from its message is replaced: by its rendering, with the original as `cause`.
+		const rendered = renderError(e);
+		if (!(e instanceof Error) || rendered === e.message) throw e;
+		throw Object.assign(new Error(rendered, { cause: e }), "details" in e ? { details: e.details } : {});
+	}
+}
+
 /**
  * Wrap a tool to:
  * 1. Automatically append output notices based on details.meta
- * 2. Handle ToolError rendering
+ * 2. Render a thrown ToolError for the model without losing the thrown error
  */
 export function wrapToolWithMetaNotice<T extends AgentTool<any, any, any>>(tool: T): T {
 	if (kUnwrappedExecute in tool) {

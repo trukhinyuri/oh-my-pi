@@ -1,12 +1,13 @@
 import type { Database } from "bun:sqlite";
 import type { Api, ApiKey, Model } from "@oh-my-pi/pi-ai";
-import { popLoopPhase, pushLoopPhase, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { popLoopPhase, pushLoopPhase, Serial, withFileLock, withLoopPhase } from "@oh-my-pi/pi-utils";
 
 import { dbPath as configuredDbPath } from "../config";
 import { closeQuietly } from "../db";
 import type { MemoryInput, Metadata } from "../types";
 import { AnnotationStore } from "./annotations";
 import { BankManager } from "./banks";
+import { withPreparedConsolidation } from "./beam/consolidate";
 import { BeamMemory, initBeam } from "./beam/index";
 import { reconcileEmbeddingModel } from "./beam/store";
 import type { RecallEnhancedOptions, RecallOptions, RecallResult, SleepResult } from "./beam/types";
@@ -407,6 +408,8 @@ function defaultFor(bank: string | null | undefined = null): Mnemopi {
 	return defaultInstance;
 }
 
+const memoryOperations = new Map<string | Database, { serial: Serial; pending: number }>();
+
 export class Mnemopi {
 	readonly sessionId: string;
 	readonly bank: string;
@@ -419,7 +422,10 @@ export class Mnemopi {
 	readonly db: Database;
 	readonly runtimeOptions?: ResolvedMnemopiRuntimeOptions;
 	#ownsDb: boolean;
+	#operationKey: string | Database;
 	#closed = false;
+	#pendingOperations = 0;
+	#closeSignal = new AbortController();
 
 	constructor(options: MnemopiOptions = {}) {
 		pushLoopPhase("mnemopi.open");
@@ -436,6 +442,7 @@ export class Mnemopi {
 			this.beam = new BeamMemory({
 				sessionId: this.sessionId,
 				dbPath: options.db === undefined ? this.dbPath : ":memory:",
+				ownerSignal: this.#closeSignal.signal,
 				authorId: this.authorId,
 				authorType: this.authorType,
 				channelId: this.channelId,
@@ -458,6 +465,10 @@ export class Mnemopi {
 			}
 			this.conn = this.beam.db;
 			this.db = this.beam.db;
+			// SQLite resolves filesystem aliases; Bun's filename retains the caller's
+			// spelling. Owners opened through a symlink must share the same queue/lease.
+			const databases = this.db.query("PRAGMA database_list").all() as Array<{ name: string; file: string }>;
+			this.#operationKey = databases.find(database => database.name === "main")?.file || this.db;
 			// Wipe-and-rebuild stale embeddings when the configured model changed since
 			// the vectors were written. Runs inside the runtime scope so
 			// `currentEmbeddingModel()` reflects this instance's configured model.
@@ -476,23 +487,49 @@ export class Mnemopi {
 		withLoopPhase("mnemopi.close", () => {
 			if (this.#closed) return;
 			this.#closed = true;
-			if (this.#ownsDb) this.beam.close();
+			this.#closeSignal.abort(new Error("Mnemopi closed"));
+			// Preparation has not written claims or graph rows. Let it observe cancellation
+			// before closing its connection; queued operations reject without executing.
+			if (this.#ownsDb && this.#pendingOperations === 0) this.beam.close();
 		});
+	}
+
+	/** Stop this owner's queued/preparing work without waiting for another owner's queue. */
+	cancelPendingOperations(): void {
+		this.#closeSignal.abort(new Error("Mnemopi disposing"));
 	}
 
 	async flushExtractions(): Promise<void> {
 		await this.beam.flushExtractions();
 	}
 
-	remember(memory: string | RememberInput, options: RememberFacadeOptions = {}): string {
-		return this.#withRuntimeOptions("mnemopi.retain", () => {
+	remember(memory: string | RememberInput, options: RememberFacadeOptions = {}): Promise<string> {
+		return this.#operation("mnemopi.retain", async () => {
 			const content = typeof memory === "string" ? memory : memory.content;
-			return this.beam.remember(content, toRememberOptions(memory, options));
+			const commit = () =>
+				this.#withRuntimeOptions("mnemopi.retain", () =>
+					this.beam.remember(content, toRememberOptions(memory, options)),
+				);
+			const linking =
+				process.env.MNEMOPI_PROACTIVE_LINKING === undefined
+					? this.beam.config.proactiveLinking
+					: process.env.MNEMOPI_PROACTIVE_LINKING === "1";
+			return linking && this.beam.episodicGraph instanceof EpisodicGraph
+				? this.beam.episodicGraph.withPreparedMemoryLinks(commit, this.#closeSignal.signal, "mnemopi.retain")
+				: commit();
 		});
 	}
 
 	recall(query: string, topK = 5, options: RecallFacadeOptions = {}): Promise<RecallResult[]> {
-		return this.#withRuntimeOptions("mnemopi.recall", () => this.beam.recall(query, topK, toRecallOptions(options)));
+		return this.#operation(
+			"mnemopi.recall",
+			signal =>
+				this.beam.recall(query, topK, {
+					...toRecallOptions(options),
+					signal,
+				}),
+			options.signal,
+		);
 	}
 
 	recallEnhanced(
@@ -500,12 +537,16 @@ export class Mnemopi {
 		topK = 5,
 		options: RecallFacadeOptions & RecallEnhancedOptions = {},
 	): Promise<RecallResult[]> {
-		return this.#withRuntimeOptions("mnemopi.recall", () =>
-			this.beam.recallEnhanced(query, topK, {
-				...toRecallOptions(options),
-				useCache: options.useCache,
-				includeFacts: options.includeFacts,
-			}),
+		return this.#operation(
+			"mnemopi.recall",
+			signal =>
+				this.beam.recallEnhanced(query, topK, {
+					...toRecallOptions(options),
+					useCache: options.useCache,
+					includeFacts: options.includeFacts,
+					signal,
+				}),
+			options.signal,
 		);
 	}
 
@@ -518,7 +559,7 @@ export class Mnemopi {
 		authorType: string | null = null,
 		channelId: string | null = null,
 	): MemoryFacadeStats {
-		return withLoopPhase("mnemopi.stats", () => {
+		return this.#withRuntimeOptions("mnemopi.stats", () => {
 			const working = withMnemopiRuntimeOptions(this.runtimeOptions, () =>
 				this.beam.getWorkingStats(authorId, authorType, channelId),
 			);
@@ -556,43 +597,63 @@ export class Mnemopi {
 		return this.#withRuntimeOptions("mnemopi.read", () => this.beam.get(memoryId));
 	}
 
-	forget(memoryId: string): boolean {
-		return this.#withRuntimeOptions("mnemopi.edit", () => this.beam.forgetWorking(memoryId));
+	forget(memoryId: string): Promise<boolean> {
+		return this.#operation("mnemopi.edit", () => this.beam.forgetWorking(memoryId));
 	}
 
-	update(memoryId: string, content: string | null = null, importance: number | null = null): boolean {
-		return this.#withRuntimeOptions("mnemopi.edit", () => this.beam.updateWorking(memoryId, content, importance));
+	update(memoryId: string, content: string | null = null, importance: number | null = null): Promise<boolean> {
+		return this.#operation("mnemopi.edit", () => this.beam.updateWorking(memoryId, content, importance));
 	}
 
-	sleep(dryRun = false): SleepResult {
-		return this.#withRuntimeOptions("mnemopi.consolidate", () => this.beam.sleep(dryRun));
+	invalidate(memoryId: string, replacementId: string | null = null): Promise<boolean> {
+		return this.#operation("mnemopi.edit", () => this.beam.invalidate(memoryId, replacementId));
 	}
 
-	sleepAllSessions(dryRun = false): SleepResult {
-		return this.#withRuntimeOptions("mnemopi.consolidate", () => this.beam.sleepAllSessions(dryRun));
+	sleep(dryRun = false): Promise<SleepResult> {
+		return this.#operation("mnemopi.consolidate", () =>
+			withPreparedConsolidation(
+				this.beam,
+				false,
+				dryRun,
+				() => withLoopPhase("mnemopi.consolidate", () => this.beam.sleep(dryRun)),
+				this.#closeSignal.signal,
+			),
+		);
 	}
 
-	scratchpadWrite(content: string): string {
-		return this.#withRuntimeOptions("mnemopi.retain", () => this.beam.scratchpadWrite(content));
+	sleepAllSessions(dryRun = false): Promise<SleepResult> {
+		return this.#operation("mnemopi.consolidate", () =>
+			withPreparedConsolidation(
+				this.beam,
+				true,
+				dryRun,
+				() => withLoopPhase("mnemopi.consolidate", () => this.beam.sleepAllSessions(dryRun)),
+				this.#closeSignal.signal,
+			),
+		);
+	}
+
+	scratchpadWrite(content: string): Promise<string> {
+		return this.#operation("mnemopi.retain", () => this.beam.scratchpadWrite(content));
 	}
 
 	scratchpadRead(): unknown[] {
 		return this.#withRuntimeOptions("mnemopi.read", () => this.beam.scratchpadRead());
 	}
 
-	scratchpadClear(): void {
-		this.#withRuntimeOptions("mnemopi.edit", () => this.beam.scratchpadClear());
+	scratchpadClear(): Promise<void> {
+		return this.#operation("mnemopi.edit", () => this.beam.scratchpadClear());
 	}
 
-	addMemory(memory: string | RememberInput, options: RememberFacadeOptions = {}): string {
+	addMemory(memory: string | RememberInput, options: RememberFacadeOptions = {}): Promise<string> {
 		return this.remember(memory, options);
 	}
 
-	saveMemory(memory: string | RememberInput, options: RememberFacadeOptions = {}): string {
+	saveMemory(memory: string | RememberInput, options: RememberFacadeOptions = {}): Promise<string> {
 		return this.remember(memory, options);
 	}
 
-	storeMemory(memory: string | RememberInput, options: RememberFacadeOptions = {}): string {
+	storeMemory(memory: string | RememberInput, options: RememberFacadeOptions = {}): Promise<string> {
 		return this.remember(memory, options);
 	}
 
@@ -604,10 +665,74 @@ export class Mnemopi {
 		return this.recall(query, topK, options);
 	}
 
-	consolidate(dryRun = false): SleepResult {
+	consolidate(dryRun = false): Promise<SleepResult> {
 		return this.sleep(dryRun);
 	}
+	#operation<T>(label: string, fn: (signal: AbortSignal) => T | Promise<T>, callerSignal?: AbortSignal): Promise<T> {
+		if (this.#closed) return Promise.reject(new Error("Mnemopi closed"));
+		const key = this.#operationKey;
+		let entry = memoryOperations.get(key);
+		if (!entry) {
+			entry = { serial: new Serial(), pending: 0 };
+			memoryOperations.set(key, entry);
+		}
+		const owner = entry;
+		owner.pending++;
+		this.#pendingOperations++;
+		const completion = Promise.withResolvers<T>();
+		let started = false;
+		let settled = false;
+		const signal = callerSignal
+			? AbortSignal.any([callerSignal, this.#closeSignal.signal])
+			: this.#closeSignal.signal;
+		const finish = (outcome: { value: T } | { error: unknown }): void => {
+			if (settled) return;
+			settled = true;
+			signal.removeEventListener("abort", cancelQueued);
+			owner.pending--;
+			this.#pendingOperations--;
+			if (owner.pending === 0) memoryOperations.delete(key);
+			if (this.#closed && this.#ownsDb && this.#pendingOperations === 0) {
+				withLoopPhase("mnemopi.close", () => this.beam.close());
+			}
+			if ("error" in outcome) completion.reject(outcome.error);
+			else completion.resolve(outcome.value);
+		};
+		const cancelQueued = (): void => {
+			if (!started) finish({ error: signal.reason });
+		};
+		signal.addEventListener("abort", cancelQueued, { once: true });
+		if (signal.aborted) cancelQueued();
+		// Serial's own promise still consumes a cancelled placeholder later; it
+		// checks cancellation before touching the connection and cannot restart embeds.
+		void owner.serial
+			.run(async () => {
+				started = true;
+				signal.throwIfAborted();
+				// Cooperating processes share the OS-backed lease, which is released on
+				// crash. No durable consolidation claim or SQLite write lock spans awaits.
+				// Explicit transaction owners use the existing synchronous Beam primitives.
+				if (typeof key === "string" && !this.db.inTransaction) {
+					return withFileLock(
+						`${key}.mnemopi-operations`,
+						async () => {
+							signal.throwIfAborted();
+							return this.#withRuntimeOptions(label, () => fn(signal));
+						},
+						{ signal },
+					);
+				}
+				return this.#withRuntimeOptions(label, () => fn(signal));
+			})
+			.then(
+				value => finish({ value }),
+				error => finish({ error }),
+			);
+		return completion.promise;
+	}
+
 	#withRuntimeOptions<T>(label: string, fn: () => T): T {
+		if (this.#closed) throw new Error("Mnemopi closed");
 		return withLoopPhase(label, () => withMnemopiRuntimeOptions(this.runtimeOptions, fn));
 	}
 }
@@ -626,7 +751,7 @@ export function getDefaultInstance(bank: string | null = null): Mnemopi {
 	return defaultFor(bank);
 }
 
-export function remember(content: string | RememberInput, options: ModuleRememberOptions = {}): string {
+export function remember(content: string | RememberInput, options: ModuleRememberOptions = {}): Promise<string> {
 	return defaultFor(options.bank).remember(content, options);
 }
 
@@ -654,7 +779,7 @@ export function get(memoryId: string, bank: string | null = null): unknown | nul
 	return defaultFor(bank).get(memoryId);
 }
 
-export function forget(memoryId: string, bank: string | null = null): boolean {
+export function forget(memoryId: string, bank: string | null = null): Promise<boolean> {
 	return defaultFor(bank).forget(memoryId);
 }
 
@@ -663,15 +788,15 @@ export function update(
 	content: string | null = null,
 	importance: number | null = null,
 	bank: string | null = null,
-): boolean {
+): Promise<boolean> {
 	return defaultFor(bank).update(memoryId, content, importance);
 }
 
-export function sleep(dryRun = false, bank: string | null = null): SleepResult {
+export function sleep(dryRun = false, bank: string | null = null): Promise<SleepResult> {
 	return defaultFor(bank).sleep(dryRun);
 }
 
-export function sleepAllSessions(dryRun = false, bank: string | null = null): SleepResult {
+export function sleepAllSessions(dryRun = false, bank: string | null = null): Promise<SleepResult> {
 	return defaultFor(bank).sleepAllSessions(dryRun);
 }
 
@@ -679,7 +804,7 @@ export function flushExtractions(bank: string | null = null): Promise<void> {
 	return defaultFor(bank).flushExtractions();
 }
 
-export function scratchpadWrite(content: string, bank: string | null = null): string {
+export function scratchpadWrite(content: string, bank: string | null = null): Promise<string> {
 	return defaultFor(bank).scratchpadWrite(content);
 }
 
@@ -687,18 +812,18 @@ export function scratchpadRead(bank: string | null = null): unknown[] {
 	return defaultFor(bank).scratchpadRead();
 }
 
-export function scratchpadClear(bank: string | null = null): void {
-	defaultFor(bank).scratchpadClear();
+export function scratchpadClear(bank: string | null = null): Promise<void> {
+	return defaultFor(bank).scratchpadClear();
 }
-export function addMemory(memory: string | RememberInput, options: ModuleRememberOptions = {}): string {
+export function addMemory(memory: string | RememberInput, options: ModuleRememberOptions = {}): Promise<string> {
 	return remember(memory, options);
 }
 
-export function saveMemory(memory: string | RememberInput, options: ModuleRememberOptions = {}): string {
+export function saveMemory(memory: string | RememberInput, options: ModuleRememberOptions = {}): Promise<string> {
 	return remember(memory, options);
 }
 
-export function storeMemory(memory: string | RememberInput, options: ModuleRememberOptions = {}): string {
+export function storeMemory(memory: string | RememberInput, options: ModuleRememberOptions = {}): Promise<string> {
 	return remember(memory, options);
 }
 

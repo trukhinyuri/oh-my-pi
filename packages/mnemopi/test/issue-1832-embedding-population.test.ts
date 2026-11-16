@@ -82,7 +82,7 @@ function readEmbeddings(memory: Mnemopi): EmbeddingRow[] {
 describe("issue #1832 — embedding write/read coverage", () => {
 	it("remember() writes a row to memory_embeddings after flushExtractions()", async () => {
 		await withFakeMemory(async (memory, calls) => {
-			const memId = memory.remember("alpha facts about migration", { source: "test", importance: 0.5 });
+			const memId = await memory.remember("alpha facts about migration", { source: "test", importance: 0.5 });
 			await memory.flushExtractions();
 
 			const rows = readEmbeddings(memory);
@@ -108,7 +108,7 @@ describe("issue #1832 — embedding write/read coverage", () => {
 		try {
 			const raw =
 				"[role: user]\nI always prefer tabs\n[user:end]\n\n[role: assistant]\nthe parser never initializes\n[assistant:end]";
-			const id = memory.remember(raw, {
+			const id = await memory.remember(raw, {
 				source: "coding-agent-transcript",
 				memoryType: "episode",
 				embedText: "clean projection about parser",
@@ -152,9 +152,9 @@ describe("issue #1832 — embedding write/read coverage", () => {
 
 	it("recall() auto-derives queryEmbedding and surfaces a non-zero dense_score", async () => {
 		await withFakeMemory(async (memory, calls) => {
-			memory.remember("alpha launch checklist", { source: "test" });
-			memory.remember("beta migration plan", { source: "test" });
-			memory.remember("gamma postmortem", { source: "test" });
+			await memory.remember("alpha launch checklist", { source: "test" });
+			await memory.remember("beta migration plan", { source: "test" });
+			await memory.remember("gamma postmortem", { source: "test" });
 			await memory.flushExtractions();
 			const callsAfterEmbedding = calls();
 
@@ -172,7 +172,7 @@ describe("issue #1832 — embedding write/read coverage", () => {
 
 	it("recall() honours an explicit queryEmbedding: null (FTS-only) without auto-derive", async () => {
 		await withFakeMemory(async (memory, calls) => {
-			memory.remember("alpha launch checklist", { source: "test" });
+			await memory.remember("alpha launch checklist", { source: "test" });
 			await memory.flushExtractions();
 			const callsAfterEmbedding = calls();
 
@@ -187,10 +187,10 @@ describe("issue #1832 — embedding write/read coverage", () => {
 
 	it("updateWorking() re-embeds when content changes", async () => {
 		await withFakeMemory(async memory => {
-			const id = memory.remember("alpha facts about migration", { source: "test" });
+			const id = await memory.remember("alpha facts about migration", { source: "test" });
 			await memory.flushExtractions();
 
-			expect(memory.update(id, "gamma postmortem")).toBe(true);
+			expect(await memory.update(id, "gamma postmortem")).toBe(true);
 			await memory.flushExtractions();
 
 			const rows = readEmbeddings(memory);
@@ -222,11 +222,11 @@ describe("issue #1832 — embedding write/read coverage", () => {
 			embeddings: { provider },
 		});
 		try {
-			const id = memory.remember(oldContent, { source: "test" });
+			const id = await memory.remember(oldContent, { source: "test" });
 			await rememberStarted.promise;
 
 			const pendingBeforeUpdate = new Set(memory.beam.pendingExtractions);
-			expect(memory.update(id, updatedContent)).toBe(true);
+			expect(await memory.update(id, updatedContent)).toBe(true);
 			const updateEmbedding = [...memory.beam.pendingExtractions].find(task => !pendingBeforeUpdate.has(task));
 			expect(updateEmbedding).toBeDefined();
 			await updateEmbedding;
@@ -266,10 +266,10 @@ describe("issue #1832 — embedding write/read coverage", () => {
 			embeddings: { provider },
 		});
 		try {
-			const id = memory.remember(content, { source: "test" });
+			const id = await memory.remember(content, { source: "test" });
 			await embedStarted.promise;
 
-			expect(memory.forget(id)).toBe(true);
+			expect(await memory.forget(id)).toBe(true);
 			let invalidations = 0;
 			(memory.beam.caches as { queryCache?: { invalidate: () => void } }).queryCache = {
 				invalidate: () => {
@@ -291,7 +291,7 @@ describe("issue #1832 — embedding write/read coverage", () => {
 
 	it("consolidateToEpisodic() writes an embedding for the new episodic id", async () => {
 		await withFakeMemory(async memory => {
-			const wmId = memory.remember("alpha launch checklist", { source: "test" });
+			const wmId = await memory.remember("alpha launch checklist", { source: "test" });
 			await memory.flushExtractions();
 
 			const episodicId = inScope(memory, () =>
@@ -476,8 +476,8 @@ describe("issue #1832 — embedding write/read coverage", () => {
 		});
 
 		try {
-			alpha.remember("shared query text", { source: "test" });
-			beta.remember("shared query text", { source: "test" });
+			await alpha.remember("shared query text", { source: "test" });
+			await beta.remember("shared query text", { source: "test" });
 			await alpha.flushExtractions();
 			await beta.flushExtractions();
 

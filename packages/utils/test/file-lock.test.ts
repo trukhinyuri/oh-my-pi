@@ -65,7 +65,9 @@ describe("native file-lock ownership", () => {
 			[process.execPath, path.join(import.meta.dir, "fixtures/file-lock-holder.ts"), target, readyPath],
 			{
 				cwd: path.resolve(import.meta.dir, "../../.."),
-				env: { HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "" },
+				// BUN_BE_BUN: process.execPath runs as the Bun runtime even when it is a
+				// compiled build serving as `bun` (stock Bun ignores it).
+				env: { BUN_BE_BUN: "1", HOME: process.env.HOME ?? "", PATH: process.env.PATH ?? "" },
 				stdin: "ignore",
 				stdout: "ignore",
 				stderr: "pipe",

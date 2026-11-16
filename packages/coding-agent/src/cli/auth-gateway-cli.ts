@@ -14,11 +14,14 @@
  *   - `token` / `token --regenerate` — manages the gateway bearer token file.
  *   - `status` — prints the locally-stored gateway token and bind hint.
  */
+import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	type Api,
+	type AuthCredentialStore,
 	AuthStorage,
+	type AuthStorageOptions,
 	type CompletionProbe,
 	type CompletionProbeInput,
 	type CredentialCompletionResult,
@@ -46,7 +49,7 @@ import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { getConfigRootDir, logger, VERSION } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
-import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
+import { authLoadBalanceOptions, cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
 import { resolveProviderModelReference } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import {
@@ -184,6 +187,7 @@ export function createAuthGatewayClientsReloader(
 ): () => Promise<void> {
 	let applied: string | undefined = appliedText;
 	let inFlight: Promise<void> | undefined;
+	let queued = false;
 	const reload = async (): Promise<void> => {
 		try {
 			const text = await Bun.file(filePath).text();
@@ -202,9 +206,22 @@ export function createAuthGatewayClientsReloader(
 		}
 	};
 	return () => {
-		inFlight ??= reload().finally(() => {
-			inFlight = undefined;
-		});
+		if (inFlight) {
+			queued = true;
+			return inFlight;
+		}
+		inFlight = (async () => {
+			try {
+				await reload();
+				while (queued) {
+					queued = false;
+					await reload();
+				}
+			} finally {
+				inFlight = undefined;
+				queued = false;
+			}
+		})();
 		return inFlight;
 	};
 }
@@ -394,8 +411,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// `RemoteAuthCredentialStore.refreshOAuthCredential` and `.fetchUsageReports`.
 	// AuthStorage discovers them when no explicit option overrides them, so the
 	// gateway only needs to construct the store and pass it in.
-	const storage = new AuthStorage(store, {
-		sourceLabel: `broker ${brokerConfig.url}`,
+	const storage = createGatewayAuthStorage(store, `broker ${brokerConfig.url}`, settings, {
 		accountPolicies,
 		defaultReservePct,
 	});
@@ -432,6 +448,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	});
 	await rebuildCatalog();
 
+	let reloadClients: (() => Promise<void>) | undefined;
 	const handle = startAuthGateway({
 		storage,
 		bind,
@@ -442,6 +459,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		listModels: () => index.qualified.values(),
 		excludeProviders: new Set(cfgDisabledProviders.get(settings)),
 		clients,
+		beforeClientAuth: clientsPath !== undefined ? () => reloadClients?.() : undefined,
 	});
 	process.stdout.write(`auth-gateway listening on ${handle.url}\n`);
 	if (gatewayToken) {
@@ -492,10 +510,22 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	// Re-read the clients file so adding, changing or revoking a client needs
 	// no restart. `unref()` for the same reason as above.
 	let clientsReload: NodeJS.Timeout | undefined;
+	let clientsWatcher: fsSync.FSWatcher | undefined;
 	if (clientsPath !== undefined && clientsText !== undefined) {
-		const reloadClients = createAuthGatewayClientsReloader(clientsPath, clientsText, handle.setClients);
-		clientsReload = setInterval(() => void reloadClients(), CLIENTS_RELOAD_INTERVAL_MS);
+		reloadClients = createAuthGatewayClientsReloader(clientsPath, clientsText, handle.setClients);
+		clientsReload = setInterval(() => void reloadClients?.(), CLIENTS_RELOAD_INTERVAL_MS);
 		clientsReload.unref();
+		try {
+			const watchedBasename = path.basename(clientsPath);
+			clientsWatcher = fsSync.watch(path.dirname(clientsPath), (_eventType, filename) => {
+				if (!filename || filename === watchedBasename) {
+					void reloadClients?.();
+				}
+			});
+			clientsWatcher.unref?.();
+		} catch {
+			// Best-effort watcher; beforeClientAuth + interval reload still cover every request.
+		}
 	}
 
 	const stopped = Promise.withResolvers<void>();
@@ -507,6 +537,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		clearInterval(catalogRefresh);
 		clearInterval(credentialSync);
 		clearInterval(clientsReload);
+		clientsWatcher?.close();
 		let closeError: unknown;
 		try {
 			await handle.close();
@@ -838,6 +869,24 @@ function formatCompletionStatus(completion: CredentialCompletionResult | undefin
 }
 
 /**
+ * The gateway's AuthStorage over the broker-backed store: same account
+ * policies, reserve and least-loaded placement (`auth.loadBalance`) as a
+ * local omp session, so gateway clients spread across the pool too.
+ */
+export function createGatewayAuthStorage(
+	store: AuthCredentialStore,
+	sourceLabel: string,
+	settings: Settings,
+	options: Pick<AuthStorageOptions, "accountPolicies" | "defaultReservePct">,
+): AuthStorage {
+	return new AuthStorage(store, {
+		sourceLabel,
+		...options,
+		loadBalance: authLoadBalanceOptions(settings),
+	});
+}
+
+/**
  * `omp auth-gateway check` — probe each broker-supplied credential and print
  * per-credential auth health. Use this when the gateway is returning 401s and
  * you need to find which row in a multi-account pool is the bad one. The
@@ -868,8 +917,7 @@ async function runCheck(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		initialSnapshot,
 		accountPool,
 	});
-	const storage = new AuthStorage(store, {
-		sourceLabel: `broker ${brokerConfig.url}`,
+	const storage = createGatewayAuthStorage(store, `broker ${brokerConfig.url}`, settings, {
 		accountPolicies,
 		defaultReservePct,
 	});

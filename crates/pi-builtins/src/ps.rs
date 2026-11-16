@@ -54,6 +54,7 @@ struct PsOptions {
 	real_users:          Vec<u32>,
 	real_groups:         Vec<u32>,
 	terminals:           Vec<Option<u64>>,
+	command_names:       Vec<String>,
 	columns:             Vec<PsColumn>,
 	sort:                Vec<PsSort>,
 }
@@ -654,6 +655,13 @@ fn parse_ps_flag_group(
 				parse_group_list(&value, &mut options.real_groups)?;
 				return Ok(());
 			},
+			// procps has no BSD `C` selector, so a bare `C` stays unsupported.
+			'C' if form == FlagForm::Dashed => {
+				let value =
+					take_ps_value(argv, index, (!remainder.is_empty()).then_some(remainder), "-C")?;
+				parse_ps_command_names(&value, &mut options.command_names)?;
+				return Ok(());
+			},
 			_ => return Err(unsupported_option(&format!("unsupported option '-{option}'"))),
 		}
 	}
@@ -762,6 +770,41 @@ fn parse_ps_sort(value: &str, sort: &mut Vec<PsSort>) -> std::result::Result<(),
 	Ok(())
 }
 
+/// `-C` command names, separated by commas or whitespace as in procps. Empty
+/// items are skipped, as in `-o` and `--sort`.
+fn parse_ps_command_names(
+	value: &str,
+	names: &mut Vec<String>,
+) -> std::result::Result<(), (u8, String)> {
+	let start_len = names.len();
+	names.extend(
+		value
+			.split(',')
+			.flat_map(str::split_ascii_whitespace)
+			.map(str::to_string),
+	);
+	if names.len() == start_len {
+		return Err((1, "-C must name at least one command".to_string()));
+	}
+	Ok(())
+}
+
+/// Whether a `-C` name selects `process`, compared with its command name.
+///
+/// Linux keeps only the first 15 bytes of a command name, so, as in procps, a
+/// longer `-C` name also selects a process whose name is exactly its first 15
+/// bytes: `ps -C chrome_crashpad_handler` finds `chrome_crashpad`.
+fn ps_command_name_selected(process: &ProcInfo, wanted: &[String]) -> bool {
+	const KEPT_BYTES: usize = 15;
+	if wanted.is_empty() {
+		return false;
+	}
+	let name = process.command_name();
+	wanted
+		.iter()
+		.any(|wanted| *wanted == name || (name.len() == KEPT_BYTES && wanted.starts_with(&name)))
+}
+
 fn ps_process_selected(
 	process: &ProcInfo,
 	options: &PsOptions,
@@ -777,7 +820,8 @@ fn ps_process_selected(
 		|| !options.effective_users.is_empty()
 		|| !options.real_users.is_empty()
 		|| !options.real_groups.is_empty()
-		|| !options.terminals.is_empty();
+		|| !options.terminals.is_empty()
+		|| !options.command_names.is_empty();
 	if options.all {
 		return true;
 	}
@@ -801,7 +845,8 @@ fn ps_process_selected(
 			|| process
 				.real_group_id()
 				.is_some_and(|value| options.real_groups.contains(&value))
-			|| options.terminals.contains(&process.terminal_id());
+			|| options.terminals.contains(&process.terminal_id())
+			|| ps_command_name_selected(process, &options.command_names);
 	}
 	if options.other_users {
 		return options.include_no_terminal || process.terminal_id().is_some();
@@ -1362,8 +1407,9 @@ fn ps_terminal_names(_rows: &[PsProcessRow]) -> HashMap<u64, String> {
 fn write_ps_help(mut output: impl Write) -> io::Result<()> {
 	writeln!(
 		output,
-		"Usage: ps [options]\n\nSelection:\n-A, -e, --all       select every process\n-p, --pid \
-		 LIST      select process IDs\n-P, --ppid LIST     select parent process IDs\n-u, --user \
+		"Usage: ps [options]\n\nSelection:\n-A, -e, --all       select every process\n-C \
+		 LIST             select command names\n-p, --pid LIST      select process IDs\n-P, --ppid \
+		 LIST     select parent process IDs\n-u, --user \
 		 LIST     select effective users\n-U, --User LIST     select real users\n-t, --tty LIST      \
 		 select terminals\n\nOutput:\n-f                  full format\n-l                  long \
 		 format\n-o, --format LIST   custom columns\n--sort LIST     sort by columns; prefix \
@@ -1377,6 +1423,24 @@ fn write_ps_help(mut output: impl Write) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::host::run_proc;
+
+	/// Runs the builtin as the shell does and returns its exit status, stdout
+	/// and stderr.
+	async fn run_ps(args: &[&str]) -> (i32, String, String) {
+		let argv: Vec<&str> = std::iter::once("ps").chain(args.iter().copied()).collect();
+		run_proc::<PsCommand>(&argv, None).await
+	}
+
+	/// The test process's command name, as `ps -o comm` prints it.
+	fn own_command_name() -> String {
+		let pid = i32::try_from(std::process::id()).expect("pid fits i32");
+		ProcInfo::all()
+			.into_iter()
+			.find(|process| process.pid() == pid)
+			.expect("the test process is in the process table")
+			.command_name()
+	}
 
 	#[test]
 	fn parses_output_field_lists_and_overrides() {
@@ -1440,6 +1504,8 @@ mod tests {
 			(&["-eo", "pid,args", "--forest"][..], "unrecognized option '--forest'"),
 			(&["--cols=200", "-e"][..], "unrecognized option '--cols'"),
 			(&["-eH"][..], "unsupported option '-H'"),
+			// procps has no BSD `C` selector; only the dashed `-C` takes names.
+			(&["axC", "bash"][..], "unsupported option '-C'"),
 		] {
 			let argv: Vec<String> = args.iter().map(ToString::to_string).collect();
 			let Err((code, message)) = parse_ps_args(&argv, &ShellPaths::default()) else {
@@ -1453,6 +1519,21 @@ mod tests {
 			assert!(hint.contains("'ps --help'"), "{args:?}: {message:?}");
 			assert!(hint.contains("system ps"), "{args:?}: {message:?}");
 			assert!(hint.contains("full path"), "{args:?}: {message:?}");
+		}
+	}
+
+	#[test]
+	fn dash_c_without_a_command_name_is_a_usage_error() {
+		for (args, error) in [
+			(&["-C"][..], "option '-C' requires an argument"),
+			(&["-C", ", "][..], "-C must name at least one command"),
+		] {
+			let argv: Vec<String> = args.iter().map(ToString::to_string).collect();
+			let Err((code, message)) = parse_ps_args(&argv, &ShellPaths::default()) else {
+				panic!("{args:?} must be rejected");
+			};
+			assert_eq!(code, 1, "{args:?}");
+			assert!(message.starts_with(error), "{args:?}: {message:?}");
 		}
 	}
 
@@ -1528,6 +1609,92 @@ mod tests {
 			};
 			assert_eq!(code, 1, "{arg:?}");
 			assert!(error.starts_with(message), "{arg:?}: {error}");
+		}
+	}
+
+	/// Asserts that `ps -o pid=,comm= <selection>` succeeds and lists the test
+	/// process, and no process with another command name.
+	async fn assert_selects_test_process(selection: &[&str], pid: &str, name: &str) {
+		let args = [&["-o", "pid=,comm="][..], selection].concat();
+		let (code, stdout, stderr) = run_ps(&args).await;
+		assert_eq!(code, 0, "{args:?}: {stderr}");
+		assert_eq!(stderr, "", "{args:?}");
+		let rows: Vec<(&str, &str)> = stdout
+			.lines()
+			.filter_map(|line| line.trim_start().split_once(' '))
+			.collect();
+		assert!(rows.contains(&(pid, name)), "{args:?}: {stdout:?}");
+		assert!(rows.iter().all(|(_, comm)| *comm == name), "{args:?}: {stdout:?}");
+	}
+
+	/// Field report: `ps -o pid,lstart,args -C omp` failed with "unsupported
+	/// option '-C'", and in `ps -C omp | grep -c .` the error read as "no such
+	/// process". `-C` selects by command name in each form procps accepts.
+	#[tokio::test]
+	async fn dash_c_selects_processes_by_command_name() {
+		let pid = std::process::id().to_string();
+		let name = own_command_name();
+		let comma_list = format!("no-such-command,{name}");
+		let space_list = format!("no-such-command {name}");
+		let attached = format!("-C{name}");
+		for selection in [
+			&["-C", name.as_str()][..],
+			&["-C", comma_list.as_str()][..],
+			&["-C", space_list.as_str()][..],
+			// A repeated `-C` adds its names; no list replaces another.
+			&["-C", "no-such-command", "-C", name.as_str()][..],
+			&["-C", name.as_str(), "-C", "no-such-command"][..],
+			&[attached.as_str()][..],
+			// Selectors add up, as in procps: `-C` does not narrow `-p`.
+			&["-C", "no-such-command", "-p", pid.as_str()][..],
+		] {
+			assert_selects_test_process(selection, &pid, &name).await;
+		}
+
+		// Linux keeps the first 15 bytes of a command name, and the test
+		// binary's file name is longer than that under cargo.
+		#[cfg(target_os = "linux")]
+		{
+			let file_name = std::env::current_exe()
+				.expect("test executable path")
+				.file_name()
+				.expect("test executable file name")
+				.to_string_lossy()
+				.into_owned();
+			assert_selects_test_process(&["-C", &file_name], &pid, &name).await;
+		}
+	}
+
+	/// A name nothing runs under selects nothing (not the default selection),
+	/// and part of a command name does not select it.
+	#[tokio::test]
+	async fn dash_c_selects_only_whole_command_names() {
+		let (code, stdout, stderr) = run_ps(&["-o", "pid=", "-C", "no-such-command"]).await;
+		assert_eq!((code, stdout.as_str(), stderr.as_str()), (1, "", ""));
+
+		let pid = std::process::id().to_string();
+		let name = own_command_name();
+		let shorter: String = name.chars().take(name.chars().count() - 1).collect();
+		let (_, stdout, stderr) = run_ps(&["-o", "pid=", "-C", &shorter]).await;
+		assert_eq!(stderr, "", "{shorter:?}");
+		assert!(!stdout.lines().any(|line| line.trim() == pid), "{shorter:?}: {stdout:?}");
+
+		// `sleep` is shorter than the 15 bytes Linux keeps, so a longer name
+		// that starts with it is another command.
+		#[cfg(unix)]
+		{
+			let mut child = std::process::Command::new("sleep")
+				.arg("30")
+				.spawn()
+				.expect("spawn sleep");
+			let child_pid = child.id().to_string();
+			let (_, exact, _) = run_ps(&["-o", "pid=", "-C", "sleep"]).await;
+			let (_, longer, _) = run_ps(&["-o", "pid=", "-C", "sleepy"]).await;
+			child.kill().expect("kill sleep");
+			child.wait().expect("reap sleep");
+			let listed = |output: &str| output.lines().any(|line| line.trim() == child_pid);
+			assert!(listed(&exact), "{exact:?}");
+			assert!(!listed(&longer), "{longer:?}");
 		}
 	}
 }

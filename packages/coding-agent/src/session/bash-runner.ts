@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import type { Agent } from "@oh-my-pi/pi-agent-core";
+import { capArtifactText } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import {
@@ -10,7 +11,7 @@ import {
 	releaseShellSessions,
 } from "../exec/bash-executor";
 import type { ExtensionRunner } from "../extensibility/extensions";
-import { outputMeta } from "../tools/output-meta";
+import { outputMeta, resolveOutputSinkArtifactMaxBytes } from "../tools/output-meta";
 import { clampTimeout } from "../tools/tool-timeouts";
 import type { BashExecutionMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
@@ -218,6 +219,26 @@ export class BashRunner {
 		}
 	}
 
+	/**
+	 * Like {@link withBranchTransition} for a leaf rewrite that commits asynchronously (an atomic,
+	 * journaled append). In-flight and queued bash keep their originating branch only when
+	 * `committed(result)` reports that the leaf actually moved; otherwise they stay on the live leaf.
+	 */
+	async withAsyncBranchTransition<T>(mutate: () => Promise<T>, committed: (result: T) => boolean): Promise<T> {
+		const transition = this.beginSessionTransition();
+		let transitioned = false;
+		try {
+			const result = await mutate();
+			if (committed(result)) {
+				this.markSessionTransition(transition);
+				transitioned = true;
+			}
+			return result;
+		} finally {
+			this.finishSessionTransition(transition, transitioned);
+		}
+	}
+
 	/** Snapshots the owner of in-flight bash before a session or branch transition. */
 	beginSessionTransition(options?: { persistDetached?: boolean }): BashSessionTransition {
 		const oldTarget = this.#sessionTarget;
@@ -299,7 +320,8 @@ export class BashRunner {
 	async #saveOriginalArtifact(target: BashSessionTarget, originalText: string): Promise<string | undefined> {
 		try {
 			const destination = target.destination ?? (await target.pending);
-			return await destination?.manager.saveArtifact(originalText, "bash-original");
+			const capped = capArtifactText(originalText, resolveOutputSinkArtifactMaxBytes(this.#host.settings));
+			return await destination?.manager.saveArtifact(capped, "bash-original");
 		} catch {
 			return undefined;
 		}

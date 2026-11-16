@@ -19,11 +19,14 @@ describe("InteractiveMode restart", () => {
 	let sessionManager: SessionManager;
 	let session: AgentSession | undefined;
 	let originalArgv: string[];
+	let originalCwd: string;
 
 	beforeAll(() => initTheme());
 	beforeEach(async () => {
 		resetSettingsForTest();
 		tempDir = TempDir.createSync("@omp-restart-");
+		originalCwd = process.cwd();
+		process.chdir(tempDir.path());
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		originalArgv = process.argv;
@@ -33,12 +36,16 @@ describe("InteractiveMode restart", () => {
 	afterEach(async () => {
 		vi.restoreAllMocks();
 		process.argv = originalArgv;
-		await session?.dispose();
-		session = undefined;
-		await sessionManager.close();
-		authStorage.close();
-		tempDir.removeSync();
-		resetSettingsForTest();
+		try {
+			await session?.dispose();
+			session = undefined;
+			await sessionManager.close();
+			authStorage.close();
+		} finally {
+			process.chdir(originalCwd);
+			tempDir.removeSync();
+			resetSettingsForTest();
+		}
 	});
 
 	async function restart(argv: string[]): Promise<string[]> {

@@ -31,6 +31,7 @@ After all 5 settled: call `goal` with `op: "create"`, final objective, and `toke
 ## Objective
 ## Success criteria
 ## Verification
+Under `## Verification`, include a fenced `acceptance` code block containing the exact executable verification commands, one per line.
 ## Boundaries
 ## Stop conditions
 

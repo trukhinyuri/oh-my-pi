@@ -223,6 +223,23 @@ describe("integrations thread service", () => {
 		expect(await probe.localRoot(local)).toBe(resolveLocalRoot(local));
 	}, 20_000);
 
+	it("rejects an unproven in-memory factory before crossing the worker boundary", async () => {
+		let calls = 0;
+		// A file-looking display path is not proof that the closure came from that module.
+		const prepared = {
+			path: path.join(FIXTURES, "integrations-extension.ts"),
+			resolvedPath: path.join(FIXTURES, "integrations-extension.ts"),
+			factory: () => {
+				calls++;
+			},
+			error: null,
+		};
+		await expect(Promise.resolve().then(() => probe.bindExtensions([prepared], dir))).rejects.toThrow(
+			"Cannot transfer in-memory extension",
+		);
+		expect(calls).toBe(0);
+	}, 20_000);
+
 	it("re-binds a parent-prepared extension against the worker's own ExtensionAPI", async () => {
 		const prepared = await importExtensionModule(path.join(FIXTURES, "integrations-extension.ts"), dir);
 		expect(prepared.error).toBeNull();
@@ -232,8 +249,11 @@ describe("integrations thread service", () => {
 		expect(await probe.bindExtensions([prepared], dir)).toEqual({ commands: ["thread-worker"], errors: [] });
 	}, 20_000);
 
-	it("binds module-backed extensions in the worker and reports, once, an inline factory it cannot import", async () => {
-		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+	// omp-ng keeps a session whose extensions include an inline factory on the factory's own thread (executor
+	// routing places it on main), so its hooks always run. Upstream instead ships such a session to a worker
+	// without the factory and warns; here the codec refuses the transfer outright, so a placement bug cannot
+	// silently drop the hooks.
+	it("refuses to move an inline factory to a worker and still binds module-backed extensions there", async () => {
 		const inline: PreparedExtension = {
 			path: "<inline-0>",
 			resolvedPath: "<inline-0>",
@@ -244,15 +264,9 @@ describe("integrations thread service", () => {
 		};
 		const fileBacked = await importExtensionModule(path.join(FIXTURES, "integrations-extension.ts"), dir);
 
-		// Two worker-hosted spawns: neither treats the `<inline-0>` source id as a module to import.
-		for (let spawn = 0; spawn < 2; spawn++) {
-			expect(await probe.bindExtensions([inline, fileBacked], dir)).toEqual({
-				commands: ["thread-worker"],
-				errors: [],
-			});
-		}
-		// The lost hooks are reported by the parent once, naming the extension, not dropped silently.
-		const reports = warn.mock.calls.filter(([, context]) => context?.extension === inline.path);
-		expect(reports.map(([, context]) => context)).toEqual([{ extension: "<inline-0>", factory: "sdkInlineFactory" }]);
+		await expect(probe.bindExtensions([inline, fileBacked], dir)).rejects.toThrow(
+			"Cannot transfer in-memory extension <inline-0> across threads",
+		);
+		expect(await probe.bindExtensions([fileBacked], dir)).toEqual({ commands: ["thread-worker"], errors: [] });
 	}, 20_000);
 });

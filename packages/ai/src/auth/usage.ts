@@ -26,9 +26,11 @@ import type { CredentialBlocks } from "./blocks";
 import type { KeyOverrides } from "./cascade";
 import {
 	buildUsageCredential,
+	isTerminalUsageAuthError,
 	oauthUsageRequest,
 	USAGE_FAILURE_BACKOFF_MS,
 	USAGE_HEADER_INGEST_INTERVAL_MS,
+	USAGE_TERMINAL_FAILURE_BACKOFF_MS,
 	usageCacheIdentity,
 	usageRequest,
 } from "./usage-cache";
@@ -232,9 +234,12 @@ export class UsageService implements UsageApi {
 	}
 
 	/** Probe a provider endpoint, refreshing near-expiry OAuth tokens when possible. */
-	async #fetchUsageUncached(request: UsageRequestDescriptor, timeoutMs?: number): Promise<UsageReport | null> {
+	async #fetchUsageUncached(
+		request: UsageRequestDescriptor,
+		timeoutMs?: number,
+	): Promise<{ report: UsageReport | null; terminalFailure: boolean }> {
 		const providerImpl = this.providerFor(request.provider);
-		if (!providerImpl) return null;
+		if (!providerImpl) return { report: null, terminalFailure: false };
 
 		const timeoutSignal =
 			typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
@@ -246,6 +251,7 @@ export class UsageService implements UsageApi {
 			signal: timeoutSignal,
 		};
 
+		let terminalRefreshFailure = false;
 		if (
 			request.credential.type === "oauth" &&
 			request.credential.expiresAt !== undefined &&
@@ -280,7 +286,11 @@ export class UsageService implements UsageApi {
 					};
 				} catch (error) {
 					const errorMsg = String(error);
-					if (request.credential.expiresAt <= Date.now() && AIError.isDefinitiveOAuthFailure(errorMsg)) {
+					if (
+						request.credential.expiresAt <= Date.now() &&
+						(AIError.isDefinitiveOAuthFailure(errorMsg) || isTerminalUsageAuthError(error))
+					) {
+						terminalRefreshFailure = true;
 						// The current access token is unusable, so don't replay an
 						// old usage report after its rotating refresh token is revoked.
 						// This changes cache state only; usage polling remains
@@ -301,7 +311,9 @@ export class UsageService implements UsageApi {
 			}
 		}
 
-		if (providerImpl.supports && !providerImpl.supports(params)) return null;
+		if (providerImpl.supports && !providerImpl.supports(params)) {
+			return { report: null, terminalFailure: false };
+		}
 
 		try {
 			const previousReport = this.#deps.cache.getStale<UsageReport | null>(
@@ -330,10 +342,12 @@ export class UsageService implements UsageApi {
 					};
 				}
 			}
-			return report;
+			return { report, terminalFailure: report === null && terminalRefreshFailure };
 		} catch (error) {
-			if (error instanceof AIError.ProviderHttpError && (error.status === 401 || error.status === 403)) {
-				// Definitive auth failure (revoked key, lapsed subscription): purge
+			const terminalFailure = terminalRefreshFailure || isTerminalUsageAuthError(error);
+			if (terminalFailure) {
+				// Definitive auth/subscription failure (revoked key, lapsed
+				// subscription, exhausted credits, unconfigured billing): purge
 				// the last-good report so #fetchUsageCached's failure branch can't
 				// keep rendering and ranking from stale quota the way it does for
 				// transient failures. Mirrors the definitive-OAuth-refresh path.
@@ -346,7 +360,7 @@ export class UsageService implements UsageApi {
 				provider: request.provider,
 				error: String(error),
 			});
-			return null;
+			return { report: null, terminalFailure };
 		}
 	}
 
@@ -384,7 +398,7 @@ export class UsageService implements UsageApi {
 		const refreshEpoch = this.#deps.cache.refreshEpoch(request.provider);
 		const recoveryEpoch = this.#deps.cache.recoveryEpoch(request.provider);
 		const promise = (async () => {
-			const report = await this.#fetchUsageUncached(request, timeoutMs);
+			const { report, terminalFailure } = await this.#fetchUsageUncached(request, timeoutMs);
 			// Block marks bump the generation too: a report racing a fresh 429 may
 			// predate it, so it answers this probe but is neither cached nor used
 			// to heal blocks.
@@ -406,13 +420,17 @@ export class UsageService implements UsageApi {
 				return report;
 			}
 			// Failure: apply a short jittered cool-down so the credential doesn't
-			// re-hit the endpoint on every poll. Most providers serve the last good
-			// value through transient failures. Session-cookie providers can opt out
-			// so an expired login does not display stale quota indefinitely.
+			// re-hit the endpoint on every poll, or a 6-hour terminal backoff when
+			// upstream rejected the credential/subscription permanently. Most
+			// providers serve the last good value through transient failures.
+			// Session-cookie providers can opt out so an expired login does not
+			// display stale quota indefinitely.
 			const providerImpl = this.providerFor(request.provider);
-			const retainLastGood = !invalidated && providerImpl?.retainLastGoodOnFailure !== false;
+			const retainLastGood = !invalidated && !terminalFailure && providerImpl?.retainLastGoodOnFailure !== false;
 			const lastGood = retainLastGood ? this.#deps.cache.lastGood(cacheKey) : null;
-			const failureBackoffMs = providerImpl?.failureBackoffMs ?? USAGE_FAILURE_BACKOFF_MS;
+			const failureBackoffMs = terminalFailure
+				? USAGE_TERMINAL_FAILURE_BACKOFF_MS
+				: (providerImpl?.failureBackoffMs ?? USAGE_FAILURE_BACKOFF_MS);
 			const backoffJitter = failureBackoffMs * (Math.random() * 0.5 - 0.25);
 			const coolDown = Date.now() + failureBackoffMs + backoffJitter;
 			// Dropping snapshots is not recovery from a failed endpoint. Persist its
@@ -759,6 +777,44 @@ export class UsageService implements UsageApi {
 			usageCredential.apiKey = resolvedApiKey;
 		}
 		return this.#fetchUsageCached(usageRequest(provider, usageCredential, options?.baseUrl), {
+			timeoutMs: options?.timeoutMs ?? this.requestTimeoutMs,
+		});
+	}
+
+	/**
+	 * Read the best available usage report for one stored credential without
+	 * initiating a live network probe against default upstream usage endpoints
+	 * when no cached/header report or custom provider/store hook is present.
+	 */
+	async peekReport(
+		provider: Provider,
+		credential: AuthCredential,
+		options?: { baseUrl?: string; timeoutMs?: number; signal?: AbortSignal },
+	): Promise<UsageReport | null> {
+		if (credential.type === "oauth" && this.#deps.store.getUsageReport) {
+			return this.report(provider, credential, options);
+		}
+		const usageCredential = buildUsageCredential(credential);
+		if (credential.type === "api_key") {
+			const resolvedApiKey = await this.#deps.overrides.resolve(credential.key);
+			if (!resolvedApiKey) return null;
+			usageCredential.apiKey = resolvedApiKey;
+		}
+		const request = usageRequest(provider, usageCredential, options?.baseUrl);
+		const cacheKey = this.#deps.cache.reportKey(request);
+		const stale = this.#deps.cache.getStale<UsageReport | null>(cacheKey);
+		if (stale?.value) {
+			this.#deps.blocks.reconcileRequest(request, stale.value);
+			return stale.value;
+		}
+		const providerImpl = this.providerFor(provider);
+		if (!providerImpl) return null;
+		const isDefaultNetworkProvider =
+			!this.#runtimeUsageProviderOverrides.has(provider) &&
+			this.fetch === globalThis.fetch &&
+			DEFAULT_USAGE_PROVIDERS.includes(providerImpl);
+		if (isDefaultNetworkProvider) return null;
+		return this.#fetchUsageCached(request, {
 			timeoutMs: options?.timeoutMs ?? this.requestTimeoutMs,
 		});
 	}

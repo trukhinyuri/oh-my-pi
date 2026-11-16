@@ -17,7 +17,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
  * permanently blocked because `planModePaused` stayed true.
  *
  * Contract: three consecutive `/plan` invocations from a fresh session must
- * land on `enabled=false, paused=false` and append a `mode_change` to `"none"`.
+ * land on `enabled=false, paused=false` and persist a mode set with base `"none"`.
  */
 describe("issue #2510 — /plan toggles plan → plan_paused → none", () => {
 	let tempDir: TempDir;
@@ -69,20 +69,20 @@ describe("issue #2510 — /plan toggles plan → plan_paused → none", () => {
 		await mode.handlePlanModeCommand();
 		expect(mode.planModeEnabled).toBe(true);
 		expect(mode.planModePaused).toBe(false);
-		expect(session.sessionManager.buildSessionContext().mode).toBe("plan");
+		expect(session.sessionManager.buildSessionContext().modes.base).toMatchObject({ id: "plan", paused: false });
 
 		// Second /plan → pause (PLAN.md is empty so no confirm prompt).
 		await mode.handlePlanModeCommand();
 		expect(mode.planModeEnabled).toBe(false);
 		expect(mode.planModePaused).toBe(true);
-		expect(session.sessionManager.buildSessionContext().mode).toBe("plan_paused");
+		expect(session.sessionManager.buildSessionContext().modes.base).toMatchObject({ id: "plan", paused: true });
 
 		// Third /plan → fully disable. Pre-fix this re-entered plan mode and the
 		// session cycled forever between plan ↔ plan_paused.
 		await mode.handlePlanModeCommand();
 		expect(mode.planModeEnabled).toBe(false);
 		expect(mode.planModePaused).toBe(false);
-		expect(session.sessionManager.buildSessionContext().mode).toBe("none");
+		expect(session.sessionManager.buildSessionContext().modes.base).toEqual({ id: "none" });
 	});
 
 	it("after exiting through paused, /plan starts a fresh plan session (not a re-entry)", async () => {

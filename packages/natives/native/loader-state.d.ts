@@ -1,6 +1,6 @@
 export interface EmbeddedAddonFile {
 	variant: "modern" | "baseline" | "default";
-	/** Basename of the extracted `.node` file. */
+	/** Content-addressed basename: `<addon>.<sha256-of-decompressed-bytes>.node`. */
 	filename: string;
 	/** Decompressed addon size in bytes. */
 	size: number;
@@ -43,6 +43,8 @@ export interface ResolveLoaderCandidatesInput {
 	addonFilenames: string[];
 	isCompiledBinary: boolean;
 	stageFromNodeModules?: boolean;
+	/** Restrict compiled builds with a manifest to their embedded generation. */
+	embeddedOnly?: boolean;
 	nativeDir: string;
 	leafPackageDir?: string | null;
 	execDir: string;
@@ -69,6 +71,7 @@ export interface NativeLoaderContext {
 	stageFromNodeModules: boolean;
 	selectedVariant: "modern" | "baseline" | null;
 	addonFilenames: string[];
+	embeddedFiles: EmbeddedAddonFile[] | null;
 	addonLabel: string;
 	candidates: string[];
 	isWorkspaceLoad: boolean;
@@ -93,6 +96,18 @@ export interface ExtractEmbeddedAddonsInput {
 
 /** Decompress every manifest addon missing or wrong-sized in `targetDir`; returns the paths written. */
 export function extractEmbeddedAddons(input: ExtractEmbeddedAddonsInput): string[];
+
+export function selectEmbeddedAddonFiles(input: {
+	files: EmbeddedAddonFile[];
+	arch: string;
+	variant: string | null;
+}): EmbeddedAddonFile[];
+
+/** Best-effort removal of obsolete content-addressed files idle for ten minutes. */
+export function cleanupStaleEmbeddedAddons(input: {
+	versionedDir: string;
+	files: Pick<EmbeddedAddonFile, "filename">[];
+}): string[];
 
 export interface SelectCpuVariantInput {
 	arch: string;

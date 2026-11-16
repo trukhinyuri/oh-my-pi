@@ -177,47 +177,51 @@ pub struct Source {
 #[derive(Clone)]
 pub struct GrepOptions {
 	/// Compiled pattern.
-	pub engine:             Arc<Engine>,
+	pub engine:              Arc<Engine>,
 	/// What `engine` was compiled from; with it, an ovnfs daemon may answer a
 	/// directory search below one of its checkouts instead of a walk. `None`
 	/// for engines not built by [`Engine::compile`].
-	pub source:             Option<Source>,
+	pub source:              Option<Source>,
 	/// The engine was compiled for multiline matching.
-	pub multiline:          bool,
+	pub multiline:           bool,
 	/// Restrict directory searches to [`crate::glob::Selector::scope`] of `glob`
 	/// and `recursive`; ignored for a file root.
-	pub glob:               Option<String>,
+	pub glob:                Option<String>,
 	/// See [`crate::glob::Selector::new`].
-	pub recursive:          bool,
+	pub recursive:           bool,
 	/// [`crate::glob::Selector::exclude`] patterns; ignored for a file root.
-	pub exclude:            Vec<String>,
+	pub exclude:             Vec<String>,
 	/// Keep files of one type from pi's table (`rust`, `ts`, `py`, …); any
 	/// other value is a case-insensitive extension or exact file name. A
 	/// leading `.` is ignored.
-	pub file_type:          Option<String>,
+	pub file_type:           Option<String>,
 	/// What to report.
-	pub mode:               Mode,
+	pub mode:                Mode,
 	/// Context lines before each match ([`Mode::Content`]).
-	pub before:             usize,
+	pub before:              usize,
 	/// Context lines after each match ([`Mode::Content`]).
-	pub after:              usize,
+	pub after:               usize,
 	/// Cut reported lines longer than this many bytes.
-	pub max_columns:        Option<usize>,
+	pub max_columns:         Option<usize>,
 	/// Skip this many results in path order (matches in content and count
 	/// mode, files in files-with-matches mode).
-	pub offset:             u64,
+	pub offset:              u64,
 	/// Return at most this many results after `offset`; the search stops as
 	/// soon as they are known.
-	pub max_count:          Option<u64>,
+	pub max_count:           Option<u64>,
 	/// Keep at most this many matches per file ([`Mode::Content`]).
-	pub max_count_per_file: Option<u64>,
+	pub max_count_per_file:  Option<u64>,
+	/// Return the next page of source limits strictly after this exact path.
+	/// Repeat the same query; matches and counts are unaffected. Pages reflect
+	/// the filesystem at the time of each query, not a retained snapshot.
+	pub source_limits_after: Option<String>,
 	/// Traversal: `hidden`, `gitignore`, `workers`, `cache` are honoured;
 	/// `.git` is always pruned and `node_modules` unless the glob names it.
-	pub walk:               walk::Options,
+	pub walk:                walk::Options,
 	/// Deliver results per file (batches of at most 1024 entries, all from
 	/// one file) instead of returning them; a full channel pauses the search.
 	/// Incompatible with `offset` and `max_count`.
-	pub sink:               Option<tokio::sync::mpsc::Sender<Vec<Match>>>,
+	pub sink:                Option<tokio::sync::mpsc::Sender<Vec<Match>>>,
 }
 
 impl GrepOptions {
@@ -239,6 +243,7 @@ impl GrepOptions {
 			offset: 0,
 			max_count: None,
 			max_count_per_file: None,
+			source_limits_after: None,
 			walk: walk::Options { hidden: true, gitignore: true, ..walk::Options::default() },
 			sink: None,
 		}
@@ -259,25 +264,60 @@ impl GrepOptions {
 	}
 }
 
+/// Why a source cannot be treated as fully searched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceLimitKind {
+	/// Only a bounded prefix was supplied to the scanner.
+	Bytes,
+	/// Opening or reading a file, or listing a directory, failed.
+	Unreadable,
+}
+
+/// An incomplete source, including sources with no matches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceLimit {
+	/// Same path spelling as [`Match::path`].
+	pub path:           String,
+	/// The source coverage boundary's reason.
+	pub kind:           SourceLimitKind,
+	/// Exclusive byte boundary of the prefix supplied to the scanner, or zero
+	/// when unreadable. Other match limits may stop scanning within this window.
+	pub searched_bytes: u64,
+	/// First line to read to recover unsearched content. Overlaps a line cut
+	/// by the byte boundary; one if a match limit may have stopped earlier.
+	pub next_line:      Option<u64>,
+}
+
 /// Outcome of a [`grep`] search.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GrepResult {
 	/// Selected results in path order; empty when streamed.
-	pub matches:            Vec<Match>,
+	pub matches:             Vec<Match>,
 	/// Matches found in the searched files (in files-with-matches mode, the
 	/// matching files); exact unless a budget stopped the search.
-	pub total_matches:      u64,
+	pub total_matches:       u64,
 	/// Searched files with at least one match.
-	pub files_with_matches: u64,
+	pub files_with_matches:  u64,
 	/// Files read and searched (binary and match-free files included).
-	pub files_searched:     u64,
+	pub files_searched:      u64,
 	/// Results were left out by `max_count` or `max_count_per_file`.
-	pub limit_reached:      bool,
+	pub limit_reached:       bool,
 	/// Files over [`MAX_FILE_BYTES`] that could not be read.
-	pub skipped_oversized:  u64,
+	pub skipped_oversized:   u64,
+	/// At most 1024 incomplete sources, in UTF-8 path order, strictly after
+	/// `source_limits_after`. Zero-match sources are included, streamed or not.
+	pub source_limits:       Vec<SourceLimit>,
+	/// Total incomplete sources in the observed search, before pagination.
+	/// Includes selected descendant directories whose traversal failed.
+	/// Deferred and unvisited files are not included; `limit_reached` still
+	/// signals a match budget that left traversal incomplete.
+	pub source_limits_total: u64,
+	/// More source limits remain: repeat the same query with this exact path
+	/// as `source_limits_after`. No entries are silently dropped.
+	pub source_limits_next:  Option<String>,
 	/// Walk-relative paths, sorted, of files whose content binary detection
 	/// skipped although it holds a match.
-	pub binary_matches:     Vec<String>,
+	pub binary_matches:      Vec<String>,
 }
 
 /// Why a [`grep`] failed.

@@ -8,6 +8,7 @@ import {
 	acquireModelRoleMutation,
 	applyModelPreset,
 	deleteModelPreset,
+	findActiveModelPreset,
 	getModelPreset,
 	getModelPresetNames,
 	formatModelPresetSwitch,
@@ -21,7 +22,12 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	cfgDefaultThinkingLevel,
+	cfgTierAnthropic,
+	cfgTierOpenai,
+	cfgTierSubagent,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const SONNET = "anthropic/claude-sonnet-4-5";
@@ -417,5 +423,85 @@ describe("model presets", () => {
 		release();
 		expect((await applying).kind).toBe("switched");
 		expect(settings.getModelRole("default")).toBe(OPUS);
+	});
+
+	it("switching applies recorded service tiers to settings and the live session, leaving unrecorded ones", async () => {
+		const settings = Settings.isolated();
+		settings.setModelRole("default", SONNET);
+		cfgTierAnthropic.set(settings, "priority");
+		cfgModelPresets.setEntry(settings, "rush", {
+			modelRoles: { default: OPUS },
+			serviceTiers: { openai: "ultrafast", subagent: "inherit" },
+		});
+		const session = createSession(settings);
+
+		const result = await applyModelPreset(settings, session, "rush");
+
+		expect(result).toMatchObject({ kind: "switched", shadowedServiceTiers: [] });
+		expect(cfgTierOpenai.get(settings)).toBe("ultrafast");
+		expect(cfgTierSubagent.get(settings)).toBe("inherit");
+		expect(cfgTierAnthropic.get(settings)).toBe("priority");
+		expect(session.serviceTierByFamily.openai).toBe("ultrafast");
+	});
+
+	it("a saved preset restores the tiers it was saved with, and a tier change unmarks it as active", async () => {
+		const settings = Settings.isolated();
+		settings.setModelRole("default", OPUS);
+		cfgTierOpenai.set(settings, "ultrafast");
+		cfgTierSubagent.set(settings, "inherit");
+		saveModelPreset(settings, "rush");
+		expect(findActiveModelPreset(settings)).toBe("rush");
+
+		cfgTierOpenai.set(settings, "none");
+		cfgTierSubagent.set(settings, "none");
+		expect(findActiveModelPreset(settings)).toBeUndefined();
+		const session = createSession(settings, OPUS);
+
+		expect((await applyModelPreset(settings, session, "rush")).kind).toBe("switched");
+		expect(cfgTierOpenai.get(settings)).toBe("ultrafast");
+		expect(cfgTierSubagent.get(settings)).toBe("inherit");
+		expect(findActiveModelPreset(settings)).toBe("rush");
+	});
+
+	it("rejects a tier the family cannot take, or an unknown tier key, without writing anything", async () => {
+		const settings = Settings.isolated();
+		settings.setModelRole("default", SONNET);
+		cfgModelPresets.setEntry(settings, "bad-family", {
+			modelRoles: { default: OPUS },
+			serviceTiers: { anthropic: "ultrafast" } as never,
+		});
+		cfgModelPresets.setEntry(settings, "bad-key", {
+			modelRoles: { default: OPUS },
+			serviceTiers: { fireworks: "priority" } as never,
+		});
+		const session = createSession(settings);
+
+		for (const name of ["bad-family", "bad-key"]) {
+			const lookup = getModelPreset(settings, name);
+			expect(lookup.kind).toBe("invalid");
+			expect((await applyModelPreset(settings, session, name)).kind).toBe("invalid");
+		}
+		expect(settings.getModelRole("default")).toBe(SONNET);
+		expect(cfgTierAnthropic.get(settings)).toBe("none");
+	});
+
+	it("applies a family tier live and names the layer that still decides the setting", async () => {
+		const settings = await projectSettings({ project: "tier:\n  openai: priority\n" });
+		cfgModelPresets.setEntry(settings, "rush", {
+			modelRoles: { default: OPUS },
+			serviceTiers: { openai: "ultrafast" },
+		});
+		const session = createSession(settings);
+
+		const result = await applyModelPreset(settings, session, "rush");
+
+		if (result.kind !== "switched") throw new Error(`expected switched, got ${result.kind}`);
+		expect(session.serviceTierByFamily.openai).toBe("ultrafast");
+		expect(result.shadowedServiceTiers).toEqual([
+			{ setting: "tier.openai", expected: "ultrafast", actual: "priority", source: "project" },
+		]);
+		expect(formatModelPresetSwitch("rush", result)).toBe(
+			'Switched to preset "rush" (anthropic/claude-opus-4-5 · high); still set elsewhere: tier.openai: priority from project config (preset: ultrafast)',
+		);
 	});
 });

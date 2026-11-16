@@ -15,6 +15,7 @@ import { AgentSession } from "../src/session/agent-session";
 import { AuthStorage } from "../src/session/auth-storage";
 import { convertToLlm } from "../src/session/messages";
 import { SessionManager } from "../src/session/session-manager";
+import { legacyModeOf } from "@oh-my-pi/pi-coding-agent/session/mode-set";
 
 test("a dismissed review cannot inject an approved plan after /plan pauses", async () => {
 	resetSettingsForTest();
@@ -95,7 +96,7 @@ test("a dismissed review cannot inject an approved plan after /plan pauses", asy
 		vi.spyOn(mode, "showHookConfirm").mockResolvedValue(true);
 		await mode.handlePlanModeCommand();
 		await session.prompt("What does the second step mean?");
-		expect(manager.buildSessionContext().mode).toBe("plan_paused");
+		expect(legacyModeOf(manager.buildSessionContext().modes).mode).toBe("plan_paused");
 		expect(messageCounts).toEqual([1]);
 	} finally {
 		mode.stop();

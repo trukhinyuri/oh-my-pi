@@ -17,6 +17,7 @@ import {
 	recordJudgmentTelemetry,
 	resolveTelemetry,
 } from "@oh-my-pi/pi-agent-core";
+import { modelPresetRequestTier, modelPresetRequiresExactServing } from "../config/model-preset-execution";
 import {
 	type Answer,
 	type AssistantMessage,
@@ -94,6 +95,13 @@ export interface JudgeDeps {
 	registry: ModelRegistry;
 	/** The session's active model, appended when the judge role does not already route to it. */
 	sessionModel?: Model;
+	/**
+	 * The caller's controller is the configured native judge itself (strict auto-thinking policy). When the
+	 * `judge` role names a native judge that is currently unusable (credential removed, catalog entry gone),
+	 * no implicit {@link sessionModel} candidate is appended: the judgment reports no judge model instead of
+	 * a chat model answering in its place. Without a configured native judge nothing changes.
+	 */
+	requireConfiguredNative?: boolean;
 	sessionId?: string;
 	metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
 	/** Why the judgment runs (`find`, `ttsr`, `judge_batch`, …); labels ledger entries and telemetry spans. */
@@ -187,17 +195,21 @@ const kRejections = Symbol("judgment.rejections");
 const kTimeouts = Symbol("judgment.timeouts");
 /** Last resolved judge role chain, carried by the registry it was drawn from. */
 const kRoleChain = Symbol("judgment.roleChain");
+/** The resolved judge role chain with its text list; `configuredNative` is derived lazily, only on a miss. */
+interface RoleChainCache {
+	settings: Settings;
+	revision: number;
+	/** The judge role's candidate pool the chain was drawn from; a lead model resolves against it. */
+	pool: Model[];
+	roleChain: RoleChainCandidate[];
+	list: RoleChainCandidate[];
+	expiresAt: number;
+	configuredNative?: boolean;
+}
 interface RegistryWithRejections extends ModelRegistry {
 	[kRejections]?: Map<string, CandidateRejection>;
 	[kTimeouts]?: Map<string, number>;
-	[kRoleChain]?: {
-		settings: Settings;
-		revision: number;
-		pool: Model[];
-		roleChain: RoleChainCandidate[];
-		list: RoleChainCandidate[];
-		expiresAt: number;
-	};
+	[kRoleChain]?: RoleChainCache;
 }
 
 /**
@@ -206,10 +218,7 @@ interface RegistryWithRejections extends ModelRegistry {
  * afresh; registry or credential changes still wait out the TTL, so {@link hasNativeJudge} (uncached) can
  * briefly see a different chain after a login or discovery change.
  */
-function cachedJudgeRoleChain(
-	settings: Settings,
-	registry: RegistryWithRejections,
-): { pool: Model[]; roleChain: RoleChainCandidate[]; list: RoleChainCandidate[] } {
+function cachedJudgeRoleChain(settings: Settings, registry: RegistryWithRejections): RoleChainCache {
 	const now = Date.now();
 	const revision = settings.revision;
 	const cached = registry[kRoleChain];
@@ -218,7 +227,7 @@ function cachedJudgeRoleChain(
 	}
 	const pool = roleCandidatePool("judge", settings, registry);
 	const roleChain = resolveRoleChain("judge", settings, pool);
-	const entry = {
+	const entry: RoleChainCache = {
 		settings,
 		revision,
 		pool,
@@ -228,6 +237,18 @@ function cachedJudgeRoleChain(
 	};
 	registry[kRoleChain] = entry;
 	return entry;
+}
+
+/**
+ * Whether settings explicitly configure the `judge` role (primary or fallback entry), usable or not. An explicit
+ * primary selector counts even when it no longer matches the catalog (a removed or renamed judge version), and
+ * fallback entries resolve over the native catalog regardless of credentials; only an unconfigured role
+ * (built-in defaults) never counts.
+ */
+function configuredNativeJudge(settings: Settings, registry: ModelRegistry): boolean {
+	if (settings.getModelRole("judge")?.trim()) return true;
+	const native = registry.getAll("all").filter(model => isJudgmentApi(model.api));
+	return resolveRoleChain("judge", settings, native).some(candidate => candidate.explicit);
 }
 
 /** Append a compatible session model when no candidate is native and the chain does not already route to it. */
@@ -468,7 +489,7 @@ export class ChainJudge implements Judge {
 	#candidates: { chain: RoleChainCandidate[]; list: RoleChainCandidate[] } | undefined;
 	#lead:
 		| {
-				source: { pool: Model[]; roleChain: RoleChainCandidate[]; list: RoleChainCandidate[] };
+				source: RoleChainCache;
 				roleChain: RoleChainCandidate[];
 				list: RoleChainCandidate[];
 		  }
@@ -675,9 +696,20 @@ export class ChainJudge implements Judge {
 		return timeouts;
 	}
 
-	#roleChains(): { roleChain: RoleChainCandidate[]; list: RoleChainCandidate[] } {
-		const { settings, registry, leadModel, purpose } = this.#deps;
-		const cached = cachedJudgeRoleChain(settings, registry);
+	/**
+	 * The implicit session-model candidate, withheld while a required configured native judge is unusable.
+	 * `roleChain` is the chain the request will walk (lead model and provider restriction applied).
+	 */
+	#sessionModel(entry: RoleChainCache, roleChain: RoleChainCandidate[]): Model | undefined {
+		const { sessionModel, requireConfiguredNative, settings, registry } = this.#deps;
+		if (!requireConfiguredNative || sessionModel === undefined) return sessionModel;
+		if (roleChain.some(candidate => kindOf(candidate) === "native")) return sessionModel;
+		entry.configuredNative ??= configuredNativeJudge(settings, registry);
+		return entry.configuredNative ? undefined : sessionModel;
+	}
+
+	#roleChains(cached: RoleChainCache): { roleChain: RoleChainCandidate[]; list: RoleChainCandidate[] } {
+		const { settings, leadModel, purpose } = this.#deps;
 		const selector = leadModel?.trim();
 		if (!selector) return cached;
 		if (this.#lead?.source === cached) return this.#lead;
@@ -697,14 +729,16 @@ export class ChainJudge implements Judge {
 	}
 
 	#resolveCandidates(request?: JudgmentRequest): RoleChainCandidate[] {
-		const { sessionModel } = this.#deps;
-		const resolved = this.#roleChains();
-		const restricted = cfgNoJudge.get(this.#deps.settings) || cfgOffline.get(this.#deps.settings);
-		if (restricted && !sessionModel?.provider) return [];
+		const { settings, registry, sessionModel: activeModel } = this.#deps;
+		const entry = cachedJudgeRoleChain(settings, registry);
+		const resolved = this.#roleChains(entry);
+		const restricted = cfgNoJudge.get(settings) || cfgOffline.get(settings);
+		if (restricted && !activeModel?.provider) return [];
 		const roleChain = restricted
-			? allowedJudgeCandidates(resolved.roleChain, this.#deps.settings, sessionModel)
+			? allowedJudgeCandidates(resolved.roleChain, settings, activeModel)
 			: resolved.roleChain;
 		const chain = restricted ? textJudgeRoleChain(roleChain) : resolved.list;
+		const sessionModel = this.#sessionModel(entry, roleChain);
 		const images = request?.images ?? [];
 		// A prompted model cannot locate anything, so no session fallback either.
 		if (request && asksForBoxes(request.questions)) {
@@ -722,6 +756,7 @@ export class ChainJudge implements Judge {
 
 	async #createJudge(candidate: RoleChainCandidate, signal: AbortSignal | undefined): Promise<Judge | undefined> {
 		const model = candidate.model;
+		const serviceTier = modelPresetRequestTier(this.#deps.registry, model);
 		if (model.api === "local-inference") return new TextJudge(new LocalTextBackend(model.id));
 		if (!(await this.#deps.registry.getApiKey(model, this.#deps.sessionId, { signal }))) return undefined;
 		const apiKey = this.#deps.registry.resolver(model, this.#deps.sessionId);
@@ -738,6 +773,8 @@ export class ChainJudge implements Judge {
 		const backend = chatTextBackend(model, {
 			apiKey,
 			sessionId: this.#deps.sessionId,
+			serviceTier,
+			disableServerSideFallback: modelPresetRequiresExactServing(this.#deps.registry),
 			metadata,
 			// Sole attribution point for prompted judgments: TextJudge's result.usage
 			// aggregates these same attempts and must never be billed again.
@@ -828,83 +865,89 @@ function nativeJudge(
 			request: JudgmentRequest<Q>,
 			options?: JudgeOptions,
 		): Promise<JudgmentResult<Q>> {
-			const startedAt = Date.now();
-			const cacheRequest =
-				request.images === undefined
-					? request
-					: {
-							...request,
-							images: request.images.map(image => ({
-								...image,
-								detail: judge.effectiveImageDetail(image.detail),
-							})),
-						};
-			const cached = cache?.lookup(cacheModel, cacheRequest);
-			const known = cached?.answers ?? {};
-			const pending: Questions = {};
-			let questions = 0;
-			let pendingCount = 0;
-			for (const id in request.questions) {
-				questions++;
-				if (known[id] !== undefined) continue;
-				pending[id] = request.questions[id];
-				pendingCount++;
-			}
-			const attempt = {
-				role: TYPESAFE_PROVIDER,
-				api: judge.api,
-				provider: judge.provider,
-				model: model.id,
-				startedAt,
-				questions,
-				cachedQuestions: questions - pendingCount,
-			};
-			let fresh: JudgmentResult | undefined;
-			if (pendingCount > 0 || questions === 0) {
-				let partial = tokenUsage(0, 0);
-				try {
-					fresh = await judge.judge(
-						{
-							state: request.state,
-							questions: pending,
-							...(request.images === undefined ? {} : { images: request.images }),
-						},
-						{
-							signal: options?.signal,
-							onPartialUsage: usage => {
-								partial = usage;
-							},
-						},
-					);
-				} catch (error) {
-					// A split judgment that fails still billed the chunks that succeeded.
-					if (partial.cost.total === 0) calculateCost(model, partial);
-					report({
-						...attempt,
-						usage: partial,
-						stopReason: isAbortOrTimeout(error) ? "aborted" : "error",
-						errorMessage: error instanceof Error ? error.message : String(error),
-					});
-					throw error;
+			const releaseCache = cache?.acquire();
+			const activeCache = releaseCache ? cache : undefined;
+			try {
+				const startedAt = Date.now();
+				const cacheRequest =
+					request.images === undefined
+						? request
+						: {
+								...request,
+								images: request.images.map(image => ({
+									...image,
+									detail: judge.effectiveImageDetail(image.detail),
+								})),
+							};
+				const cached = activeCache?.lookup(cacheModel, cacheRequest);
+				const known = cached?.answers ?? {};
+				const pending: Questions = {};
+				let questions = 0;
+				let pendingCount = 0;
+				for (const id in request.questions) {
+					questions++;
+					if (known[id] !== undefined) continue;
+					pending[id] = request.questions[id];
+					pendingCount++;
 				}
-				if (fresh.usage.cost.total === 0) calculateCost(model, fresh.usage);
-				if (cache && cached) cache.record(cacheModel, cached, pending, fresh);
+				const attempt = {
+					role: TYPESAFE_PROVIDER,
+					api: judge.api,
+					provider: judge.provider,
+					model: model.id,
+					startedAt,
+					questions,
+					cachedQuestions: questions - pendingCount,
+				};
+				let fresh: JudgmentResult | undefined;
+				if (pendingCount > 0 || questions === 0) {
+					let partial = tokenUsage(0, 0);
+					try {
+						fresh = await judge.judge(
+							{
+								state: request.state,
+								questions: pending,
+								...(request.images === undefined ? {} : { images: request.images }),
+							},
+							{
+								signal: options?.signal,
+								onPartialUsage: usage => {
+									partial = usage;
+								},
+							},
+						);
+					} catch (error) {
+						// A split judgment that fails still billed the chunks that succeeded.
+						if (partial.cost.total === 0) calculateCost(model, partial);
+						report({
+							...attempt,
+							usage: partial,
+							stopReason: isAbortOrTimeout(error) ? "aborted" : "error",
+							errorMessage: error instanceof Error ? error.message : String(error),
+						});
+						throw error;
+					}
+					if (fresh.usage.cost.total === 0) calculateCost(model, fresh.usage);
+					if (activeCache && cached) activeCache.record(cacheModel, cached, pending, fresh);
+				}
+				const usage = fresh?.usage ?? tokenUsage(0, 0);
+				report({ ...attempt, usage, stopReason: "stop", responseModel: fresh?.model });
+				const answers: Record<string, Answer> = {};
+				for (const id in request.questions) {
+					const answer = known[id] ?? fresh?.answers[id];
+					if (answer) answers[id] = answer;
+				}
+				return {
+					api: judge.api,
+					provider: judge.provider,
+					model: fresh?.model ?? model.id,
+					// Every id was answered by the cache or by `fresh`, which NativeJudge validated per question type.
+					answers: answers as JudgmentResult<Q>["answers"],
+					usage,
+				};
+			} finally {
+				releaseCache?.();
 			}
-			const usage = fresh?.usage ?? tokenUsage(0, 0);
-			report({ ...attempt, usage, stopReason: "stop", responseModel: fresh?.model });
-			const answers: Record<string, Answer> = {};
-			for (const id in request.questions) {
-				const answer = known[id] ?? fresh?.answers[id];
-				if (answer) answers[id] = answer;
-			}
-			return {
-				api: judge.api,
-				provider: judge.provider,
-				model: fresh?.model ?? model.id,
-				// Every id was answered by the cache or by `fresh`, which NativeJudge validated per question type.
-				answers: answers as JudgmentResult<Q>["answers"],
-				usage,
-			};
 		},
 	};
 }

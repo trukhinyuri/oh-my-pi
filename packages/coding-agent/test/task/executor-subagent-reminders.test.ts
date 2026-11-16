@@ -20,7 +20,6 @@ import {
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { logger } from "@oh-my-pi/pi-utils";
 import { createSessionDefaults } from "../helpers/session-defaults";
 
 function createAssistantStopMessage(text: string): AssistantMessage {
@@ -924,6 +923,75 @@ describe("runSubprocess yield reminders", () => {
 		expect(abortCalls).toBe(1);
 	});
 
+	it("ends incomplete when the same outcome refusal repeats without native progress", async () => {
+		const promptReleased = Promise.withResolvers<void>();
+		const session = createMockSession(async ({ emit }) => {
+			for (let attempt = 1; attempt <= 3; attempt++) {
+				emit({
+					type: "tool_execution_end",
+					toolCallId: `same-${attempt}`,
+					toolName: "yield",
+					result: {
+						content: [{ type: "text", text: "Todo work remains pending." }],
+						details: { status: "blocked", outcomeBlocked: true },
+					},
+					isError: true,
+				});
+			}
+			await promptReleased.promise;
+		});
+		// The mock session type omits abort; existing tests attach it the same way.
+		const abortableSession = session as unknown as { abort: () => Promise<void> };
+		abortableSession.abort = async () => promptReleased.resolve();
+		mockCreateAgentSession(session);
+		const result = await runSubprocess({ ...baseOptions, id: "subagent-identical-outcome-blocks" });
+		expect(result.exitCode).toBe(1);
+		expect(result.stderr).toContain("outcome incomplete");
+		expect(result.stderr).toContain("Todo work remains pending.");
+		expect(result.stderr).not.toContain("invalid yield");
+	});
+
+	it("does not spend the malformed-yield budget on outcome refusals separated by native progress", async () => {
+		const session = createMockSession(async ({ emit }) => {
+			// More refusals than MAX_YIELD_TOOL_ERRORS (6), each after real progress.
+			for (let attempt = 1; attempt <= 8; attempt++) {
+				emit({
+					type: "tool_execution_end",
+					toolCallId: `blocked-${attempt}`,
+					toolName: "yield",
+					result: {
+						content: [{ type: "text", text: "Todo work remains pending." }],
+						details: { status: "blocked", outcomeBlocked: true },
+					},
+					isError: true,
+				});
+				// A successful todo/read/work tool changes the state behind the refusal.
+				emit({
+					type: "tool_execution_end",
+					toolCallId: `progress-${attempt}`,
+					toolName: "todo",
+					result: { content: [{ type: "text", text: "updated" }], details: {} },
+					isError: false,
+				});
+			}
+			emit({
+				type: "tool_execution_end",
+				toolCallId: "accepted-after-progress",
+				toolName: "yield",
+				result: {
+					content: [{ type: "text", text: "Result submitted" }],
+					details: { status: "success", data: { completed: true } },
+				},
+				isError: false,
+			});
+		});
+		mockCreateAgentSession(session);
+		const result = await runSubprocess({ ...baseOptions, id: "subagent-outcome-progress" });
+		expect(result.exitCode).toBe(0);
+		expect(result.output).toContain('"completed": true');
+		expect(result.stderr).not.toContain("invalid yield");
+	});
+
 	it("ignores malformed yield siblings after a valid yield", async () => {
 		const promptReleased = Promise.withResolvers<void>();
 		let abortCalls = 0;
@@ -1298,14 +1366,32 @@ describe("runSubprocess yield reminders", () => {
 		expect(createAgentSessionSpy).not.toHaveBeenCalled();
 	});
 
-	it("logs reminder-loop aborts at debug, not error (issue #1623)", async () => {
-		// Repro: user ^C or compaction aborts pending operations while the
-		// yield-reminder loop is awaiting session.prompt. awaitAbortable rejects
-		// with ToolAbortError, which previously surfaced as logger.error and
-		// polluted operator dashboards.
+	it("does not create a prompt when caller cancellation wins immediately before dispatch", async () => {
+		const controller = new AbortController();
+		let prompts = 0;
+		const session = createMockSession(() => {
+			prompts++;
+		});
+		// This boundary follows setup's last abort check and precedes the driver.
+		vi.spyOn(session, "holdIrcWakes").mockImplementation(() => {
+			controller.abort();
+			return () => {};
+		});
+		mockCreateAgentSession(session);
+		const result = await runSubprocess({
+			...baseOptions,
+			id: "subagent-cancel-before-dispatch",
+			signal: controller.signal,
+		});
+		expect(prompts).toBe(0);
+		expect(result.aborted).toBe(true);
+		expect(result.exitCode).toBe(1);
+	});
+
+	it("observes a rejected reminder prompt after synchronous abort without an unhandled rejection", async () => {
+		// A synchronous caller abort must not leave the prompt's rejection
+		// unobserved after the driver has returned its cancelled outcome.
 		const abortController = new AbortController();
-		const debugSpy = vi.spyOn(logger, "debug").mockImplementation(() => {});
-		const errorSpy = vi.spyOn(logger, "error").mockImplementation(() => {});
 
 		const session = createMockSession(({ promptIndex, emit, state }) => {
 			if (promptIndex === 1) {
@@ -1315,10 +1401,11 @@ describe("runSubprocess yield reminders", () => {
 				emit({ type: "message_end", message: assistant });
 				return;
 			}
-			// Reminder prompt: abort the run while it is in flight. The follow-up
-			// awaitAbortable(session.waitForIdle()) then throws ToolAbortError into
-			// the catch we are guarding.
+			// The prompt has already produced a rejected promise when the abort
+			// helper sees the cancelled signal. It must still observe that promise;
+			// an early checkAbort() would orphan it and fail the test runner.
 			abortController.abort();
+			throw new Error("prompt rejected during caller abort");
 		});
 
 		mockCreateAgentSession(session);
@@ -1330,8 +1417,7 @@ describe("runSubprocess yield reminders", () => {
 		});
 
 		expect(result.aborted).toBe(true);
-		expect(errorSpy).not.toHaveBeenCalledWith("Subagent prompt failed", expect.anything());
-		expect(debugSpy).toHaveBeenCalledWith("Subagent prompt aborted");
+		expect(result.exitCode).toBe(1);
 	});
 });
 

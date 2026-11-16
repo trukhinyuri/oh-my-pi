@@ -353,6 +353,10 @@ describe("AgentSession unexpected stop guard", () => {
 				"features.unexpectedStopDetection": "smart",
 			},
 		);
+		const failures: string[] = [];
+		session.subscribe(event => {
+			if (event.type === "auto_retry_end" && !event.success) failures.push(event.finalError ?? "");
+		});
 
 		await session.prompt("do the thing");
 		await session.waitForIdle();
@@ -361,6 +365,25 @@ describe("AgentSession unexpected stop guard", () => {
 		expect(mock.calls).toHaveLength(4);
 		expect(reminderMessages(session.agent.state.messages)).toHaveLength(3);
 		expect(warnSpy).toHaveBeenCalled();
+		expect(failures).toEqual(["Assistant returned no final output after unexpected-stop retry cap"]);
+		expect(
+			session.messages.some(
+				message =>
+					message.role === "assistant" &&
+					Array.isArray(message.content) &&
+					message.content.some(block => block.type === "thinking" && block.thinking === "fourth thought"),
+			),
+		).toBe(false);
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("error");
+		expect(session.getLastAssistantMessage()?.errorMessage).toBe(failures[0]);
+		// The next request has a complete visible answer, not another
+		// deliberately premature response from the previous fixture phase.
+		spy.mockResolvedValue(false);
+		mock.push({ content: ["fresh visible answer"], stopReason: "stop" });
+		await session.prompt("try a fresh request");
+		await session.waitForIdle();
+		expect(session.getLastAssistantMessage()?.stopReason).toBe("stop");
+		expect(session.getLastAssistantMessage()?.errorMessage).toBeUndefined();
 	});
 
 	it("does not classify a message that contains a tool call", async () => {

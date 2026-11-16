@@ -24,10 +24,15 @@
 //!   would have released under POSIX (the WAL-index `DMS` lock, notably).
 //! - An inode the process already holds POSIX locks on (a connection opened
 //!   before [`install`]) keeps using POSIX locks, since its own OFD requests
-//!   would conflict with them.
+//!   would conflict with them. [`install`] finds those inodes once, from the
+//!   `lock:` lines of `/proc/self/fdinfo` of its own regular files: after it,
+//!   SQLite takes no new POSIX locks. The system-wide `/proc/locks` is not
+//!   used: scanning it per newly locked inode cost every startup ~1 ms per
+//!   database file on a host running many omp processes, and its device field
+//!   is the superblock's, which differs from `st_dev` on btrfs subvolumes.
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	ffi::{CStr, c_char, c_int, c_void},
 	mem::MaybeUninit,
 	sync::{
@@ -75,6 +80,12 @@ struct Locks {
 
 static INODES: LazyLock<Mutex<HashMap<Inode, Locks>>> =
 	LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Inodes this process held POSIX locks on when [`install`] ran; each leaves
+/// the set once its last SQLite descriptor closes, which releases those locks.
+/// Lock order: [`INODES`] before this.
+static PRE_INSTALL_POSIX: LazyLock<Mutex<HashSet<Inode>>> =
+	LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// A readable mapping of this process, from `/proc/self/maps`.
 struct Mapping {
@@ -167,31 +178,54 @@ fn real_close(fd: c_int) -> c_int {
 	unsafe { real(fd) }
 }
 
-fn inode_of(fd: c_int) -> Option<Inode> {
+fn stat_of(fd: c_int) -> Option<libc::stat> {
 	let mut stat = MaybeUninit::<libc::stat>::uninit();
 	// SAFETY: `stat` is valid for writes of one `struct stat`.
 	if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
 		return None;
 	}
 	// SAFETY: a successful `fstat` filled `stat`.
-	let stat = unsafe { stat.assume_init() };
-	Some(Inode { dev: stat.st_dev, ino: stat.st_ino })
+	Some(unsafe { stat.assume_init() })
 }
 
-/// Whether this process holds a POSIX lock on `inode` (`/proc/locks`).
-fn holds_posix_lock(inode: Inode) -> bool {
-	let Ok(locks) = std::fs::read_to_string("/proc/locks") else {
-		return false;
+fn inode_of(fd: c_int) -> Option<Inode> {
+	stat_of(fd).map(|stat| Inode { dev: stat.st_dev, ino: stat.st_ino })
+}
+
+/// The inodes this process holds POSIX locks on. A POSIX lock is listed in
+/// the `fdinfo` of the descriptor it was taken through, and closing that
+/// descriptor would have released it, so scanning every open regular file
+/// finds them all; the inode comes from `fstat`, the same key [`inode_of`]
+/// gives later lock requests.
+fn posix_locked_inodes() -> HashSet<Inode> {
+	let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+		return HashSet::new();
 	};
 	let pid = std::process::id().to_string();
-	let (major, minor) = (libc::major(inode.dev), libc::minor(inode.dev));
-	let device = format!("{major:02x}:{minor:02x}:{}", inode.ino);
-	locks.lines().any(|line| {
-		let fields: Vec<&str> = line.split_whitespace().filter(|f| *f != "->").collect();
-		fields.get(1) == Some(&"POSIX")
-			&& fields.get(4) == Some(&pid.as_str())
-			&& fields.get(5) == Some(&device.as_str())
-	})
+	entries
+		.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<c_int>().ok())
+		.filter_map(|fd| {
+			let stat = stat_of(fd)?;
+			if stat.st_mode & libc::S_IFMT != libc::S_IFREG {
+				return None;
+			}
+			let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
+			info
+				.lines()
+				.filter_map(|line| line.strip_prefix("lock:"))
+				.any(|lock| {
+					let fields: Vec<&str> = lock.split_whitespace().filter(|f| *f != "->").collect();
+					fields.get(1) == Some(&"POSIX") && fields.get(4) == Some(&pid.as_str())
+				})
+				.then_some(Inode { dev: stat.st_dev, ino: stat.st_ino })
+		})
+		.collect()
+}
+
+/// Whether this process held POSIX locks on `inode` when [`install`] ran and
+/// has not released them since.
+fn holds_posix_lock(inode: Inode) -> bool {
+	PRE_INSTALL_POSIX.lock().contains(&inode)
 }
 
 /// A private descriptor of `fd`'s inode: its own open file description.
@@ -255,6 +289,16 @@ extern "C" fn ofd_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
 extern "C" fn ofd_close(fd: c_int) -> c_int {
 	let released = {
 		let mut inodes = INODES.lock();
+		{
+			// Under POSIX any close of an inode releases every lock the process
+			// holds on it, so a later first lock request there may use OFD.
+			let mut pre_install = PRE_INSTALL_POSIX.lock();
+			if !pre_install.is_empty()
+				&& let Some(inode) = inode_of(fd)
+			{
+				pre_install.remove(&inode);
+			}
+		}
 		let mut released = None;
 		inodes.retain(|_, locks| {
 			let Some(position) = locks.users.iter().position(|&user| user == fd) else {
@@ -300,12 +344,18 @@ pub fn install() -> bool {
 				Ordering::Acquire,
 			);
 		}
+		// Hold the inode table while swapping and scanning the descriptors, so no
+		// lock request reaches the shims before the snapshot is in place, and
+		// every POSIX lock taken before the swap is in it.
+		let inodes = INODES.lock();
 		fcntl
 			.current
 			.store(ofd_fcntl as *mut c_void, Ordering::Release);
 		close
 			.current
 			.store(ofd_close as *mut c_void, Ordering::Release);
+		*PRE_INSTALL_POSIX.lock() = posix_locked_inodes();
+		drop(inodes);
 		true
 	});
 	*INSTALLED

@@ -14,7 +14,7 @@ afterEach(() => {
 	mock.restore();
 });
 
-function makeSession(): ToolSession {
+function makeSession(overrides: Record<string, unknown> = {}): ToolSession {
 	return {
 		cwd: "/tmp",
 		hasUI: false,
@@ -29,6 +29,7 @@ function makeSession(): ToolSession {
 			"astEdit.enabled": false,
 			"grep.enabled": false,
 			"glob.enabled": false,
+			...overrides,
 		}),
 		getClientBridge: () => undefined,
 	} as unknown as ToolSession;
@@ -319,6 +320,66 @@ describe("BashTool execution results", () => {
 
 			expect(result.isError).toBeUndefined();
 			expect(stdout).toBe(scenario.expected);
+		}
+	});
+
+	it("caps the saved original of a minimized command at tools.artifactMaxBytes", async () => {
+		// 64 KiB that the minimizer rewrote, against a 16 KiB artifact cap (the setting is in MB).
+		const capBytes = 16 * 1024;
+		const rawOutput = Array.from(
+			{ length: 2048 },
+			(_, i) => `commit ${String(i).padStart(4, "0")} ${"x".repeat(19)}\n`,
+		).join("");
+		spyOn(Shell.prototype, "run").mockImplementation(function (this: Shell, _options, onChunk) {
+			onChunk?.(null, rawOutput);
+			return Promise.resolve({
+				exitCode: 0,
+				cancelled: false,
+				timedOut: false,
+				workingDir: process.cwd(),
+				minimized: {
+					filter: "git",
+					text: "2048 commits\n",
+					originalText: rawOutput,
+					inputBytes: Buffer.byteLength(rawOutput, "utf-8"),
+					outputBytes: 13,
+				},
+			});
+		});
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "bash-original-cap-"));
+		const ids: Record<string, string> = { bash: "1", "bash-original": "2" };
+		const session = {
+			...makeSession({ "tools.artifactMaxBytes": capBytes / (1024 * 1024) }),
+			allocateOutputArtifact: async (kind: string) => ({
+				id: ids[kind],
+				path: path.join(artifactsDir, `${kind}.log`),
+			}),
+		} as unknown as ToolSession;
+
+		try {
+			const result = await new BashTool(session).execute("call-original-cap", { command: "git log -p" });
+			expect(result.content.find(c => c.type === "text")?.text ?? "").toContain("[raw output: artifact://2]");
+
+			const saved = await Bun.file(path.join(artifactsDir, "bash-original.log")).text();
+			expect(saved.match(/\[ARTIFACT TRUNCATED:[^\]]+\]/g) ?? []).toHaveLength(1);
+			const [head = "", tail = ""] = saved.split(/\n?\[ARTIFACT TRUNCATED:[^\]]+\]\n?/);
+			expect(head.length).toBeGreaterThan(0);
+			expect(tail.length).toBeGreaterThan(0);
+			expect(rawOutput.startsWith(head)).toBe(true);
+			expect(rawOutput.endsWith(tail)).toBe(true);
+			expect(Buffer.byteLength(head + tail, "utf-8")).toBeLessThanOrEqual(capBytes);
+
+			const unboundedSession = {
+				...makeSession({ "tools.artifactMaxBytes": 0 }),
+				allocateOutputArtifact: async (kind: string) => ({
+					id: ids[kind],
+					path: path.join(artifactsDir, `${kind}-unbounded.log`),
+				}),
+			} as unknown as ToolSession;
+			await new BashTool(unboundedSession).execute("call-original-unbounded", { command: "git log -p" });
+			expect(await Bun.file(path.join(artifactsDir, "bash-original-unbounded.log")).text()).toBe(rawOutput);
+		} finally {
+			await fs.rm(artifactsDir, { recursive: true, force: true });
 		}
 	});
 });

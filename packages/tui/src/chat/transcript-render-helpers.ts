@@ -5,13 +5,20 @@
  * here keeps the two byte-for-byte identical.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { type Component } from "../tui";
 import { formatBytes, formatCount, formatDuration } from "@oh-my-pi/pi-utils";
 import { span } from "../native/describe";
 import type { JobSnapshot } from "../tools/wait";
 import type { DaemonSnapshot } from "../tools/daemon";
-import { type CustomMessage, type FileMentionMessage, resolveAbortLabel, shouldRenderAbortReason } from "./messages";
+import {
+	type CustomMessage,
+	type FileMentionMessage,
+	isUserTurnInitiator,
+	resolveAbortLabel,
+	shouldRenderAbortReason,
+} from "./messages";
 import { createIrcMessageCard } from "../tools/wait";
 import {
 	formatArtifactErrorNotice,
@@ -22,6 +29,7 @@ import {
 import type { OutputArtifactError } from "../tools/streaming-output";
 import { formatStyledPath, replaceTabs, TRUNCATE_LENGTHS, truncateToWidth } from "../render/render-utils";
 import { canonicalizeMessage } from "./thinking-display";
+import { stripPartialScopeDirectives } from "./partial-scope";
 import { ToolActivityContainer } from "../chrome/tool-activity";
 import { CustomMessageComponent } from "./custom-message";
 import type { MessageRenderer } from "./extension-types";
@@ -31,6 +39,29 @@ import { theme } from "../theme";
 
 type CustomOrHookMessage = Extract<AgentMessage, { role: "custom" | "hookMessage" }>;
 type AssistantAgentMessage = Extract<AgentMessage, { role: "assistant" }>;
+type DeveloperAgentMessage = Extract<AgentMessage, { role: "developer" }>;
+
+const TURN_RECOVERY_RETRY_CONTINUE_PROMPT =
+	"Resume the user's latest request after the interrupted provider attempt. Keep completed work and tool results; do not repeat completed actions.";
+
+export function isTurnRecoveryDeveloperMessage(message: AgentMessage): boolean {
+	if (message.role !== "developer") return false;
+	const dev = message as DeveloperAgentMessage;
+	if (dev.synthetic || dev.attribution !== "agent") return false;
+	const text =
+		typeof dev.content === "string"
+			? dev.content.trim()
+			: dev.content
+					.filter((part): part is { type: "text"; text: string } => part.type === "text")
+					.map(part => part.text)
+					.join("\n")
+					.trim();
+	return (
+		text.startsWith("<system-injection>") ||
+		text.startsWith("<system-interrupt") ||
+		text === TURN_RECOVERY_RETRY_CONTINUE_PROMPT
+	);
+}
 
 /**
  * Render an `async-result` custom message (a completed background bash/task job,
@@ -280,12 +311,122 @@ export function buildFileMentionBlock(files: FileMentionMessage["files"], indent
  * Whether an assistant turn has visible text, thinking, or image content — i.e.
  * content that closes the current read-tool run.
  */
+export function assistantHasVisibleProse(message: AssistantAgentMessage): boolean {
+	const presented = presentNarrationAsAnswer(message);
+	return presented.content.some(
+		content =>
+			content.type === "image" ||
+			(content.type === "text" && Boolean(canonicalizeMessage(stripPartialScopeDirectives(content.text)))),
+	);
+}
+
+export function hasStrippedPartialScopeDirective(message: AssistantAgentMessage): boolean {
+	return message.content.some(
+		content =>
+			(content.type === "text" && stripPartialScopeDirectives(content.text) !== content.text) ||
+			(content.type === "thinking" && stripPartialScopeDirectives(content.thinking) !== content.thinking),
+	);
+}
+
+export function isEmptyDirectiveOnlyStop(message: AssistantAgentMessage): boolean {
+	if (message.stopReason !== "stop" || Boolean(message.errorMessage)) return false;
+	if (message.content.some(content => content.type === "toolCall")) return false;
+	return hasStrippedPartialScopeDirective(message) && !assistantHasVisibleContent(message);
+}
+
+export function isSilentCoverageContinuationTurn(message: AssistantAgentMessage, hasEpisodeAnchor = false): boolean {
+	if (message.stopReason !== "stop" || Boolean(message.errorMessage)) return false;
+	if (message.content.some(content => content.type === "toolCall")) return false;
+	if (assistantHasVisibleProse(message)) return false;
+	return hasEpisodeAnchor || isEmptyDirectiveOnlyStop(message);
+}
+
+export function isSilentPartialScopeTurn(message: AssistantAgentMessage): boolean {
+	return isEmptyDirectiveOnlyStop(message);
+}
+
+export interface CoverageContinuationState {
+	/** Whether the next assistant turn is inside an active `partial-output-continuation` episode. */
+	active: boolean;
+	/** Prior visible `stop` reply that armed this episode, if any. */
+	anchorMessage: AssistantAgentMessage | undefined;
+	/** Latest visible non-error `stop` reply within the current user turn. */
+	lastVisibleStop: AssistantAgentMessage | undefined;
+}
+
+export function createCoverageContinuationState(): CoverageContinuationState {
+	return { active: false, anchorMessage: undefined, lastVisibleStop: undefined };
+}
+
+export function advanceCoverageContinuation(
+	state: CoverageContinuationState,
+	message: AgentMessage,
+): { suppressDisplay: boolean; episodeAnchor: AssistantAgentMessage | undefined } {
+	if (
+		message.role === "toolResult" ||
+		message.role === "bashExecution" ||
+		message.role === "pythonExecution" ||
+		message.role === "fileMention"
+	) {
+		return { suppressDisplay: false, episodeAnchor: undefined };
+	}
+	if (message.role === "assistant") {
+		const armedAnchor = state.active ? state.anchorMessage : undefined;
+		const isEpisodeSilent =
+			armedAnchor !== undefined &&
+			message.stopReason === "stop" &&
+			!message.errorMessage &&
+			!message.content.some(content => content.type === "toolCall") &&
+			!assistantHasVisibleProse(message);
+		const suppressDisplay = isEpisodeSilent || isEmptyDirectiveOnlyStop(message);
+		const episodeAnchor = isEpisodeSilent ? armedAnchor : undefined;
+		if (message.stopReason !== "toolUse") {
+			state.active = false;
+			if (!episodeAnchor) {
+				state.anchorMessage = undefined;
+			}
+			if (message.stopReason === "stop" && !message.errorMessage && assistantHasVisibleProse(message)) {
+				state.lastVisibleStop = message;
+			}
+		}
+		return { suppressDisplay, episodeAnchor };
+	}
+	if (
+		(message.role === "user" && !message.synthetic && message.attribution !== "agent") ||
+		(message.role === "developer" && message.synthetic) ||
+		(message.role === "custom" && isUserTurnInitiator(message as CustomMessage))
+	) {
+		state.active = false;
+		state.anchorMessage = undefined;
+		state.lastVisibleStop = undefined;
+		return { suppressDisplay: false, episodeAnchor: undefined };
+	}
+	if (message.role === "custom" && message.customType === "partial-output-continuation") {
+		if (state.lastVisibleStop !== undefined) {
+			state.active = true;
+			state.anchorMessage = state.lastVisibleStop;
+		}
+		return { suppressDisplay: false, episodeAnchor: undefined };
+	}
+	if (state.anchorMessage !== undefined && isTurnRecoveryDeveloperMessage(message)) {
+		state.active = true;
+		return { suppressDisplay: false, episodeAnchor: undefined };
+	}
+	// Any other mid-turn continuation (`session-stop-continuation`, developer todo/plan
+	// reminder, advisor tool-loop redirect, hookMessage) starts a distinct objective and
+	// closes any prior silent coverage-continuation episode.
+	state.active = false;
+	state.anchorMessage = undefined;
+	state.lastVisibleStop = undefined;
+	return { suppressDisplay: false, episodeAnchor: undefined };
+}
+
 export function assistantHasVisibleContent(message: AssistantAgentMessage): boolean {
 	return message.content.some(
 		content =>
 			content.type === "image" ||
-			(content.type === "text" && canonicalizeMessage(content.text)) ||
-			(content.type === "thinking" && canonicalizeMessage(content.thinking)),
+			(content.type === "text" && Boolean(canonicalizeMessage(stripPartialScopeDirectives(content.text)))) ||
+			(content.type === "thinking" && Boolean(canonicalizeMessage(stripPartialScopeDirectives(content.thinking)))),
 	);
 }
 

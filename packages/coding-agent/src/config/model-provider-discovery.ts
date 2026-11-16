@@ -142,24 +142,27 @@ export function getOAuthCredentialsForProvider(authStorage: AuthStorage, provide
 
 /**
  * Resolve every stored OAuth account of an account-scoped discovery provider
- * (Codex `/models`, Antigravity `fetchAvailableModels`), refreshing each
- * credential exactly once. Discovery must fetch per account and union the
- * results; resolving a single access token hid models available only through
- * a sibling account (#6265, #14924).
+ * (Codex `/models`, Antigravity `fetchAvailableModels`, Anthropic
+ * `/v1/models`), refreshing each credential exactly once. Discovery must fetch
+ * per account and union the results; resolving a single access token hid
+ * models available only through a sibling account (#6265, #14924).
  *
  * `resolvedAccessToken` is the token the discovery preflight resolved; it is
  * appended when it belongs to no stored account (runtime or env credential).
+ * Omit it when the caller already matched that token to a stored account: a
+ * refresh between the preflight and this call would otherwise append the
+ * rotated-out token as an extra account without an identity.
  *
  * Returns `null` when any stored account fails to resolve (e.g. a transient
- * refresh failure): both managers are authoritative, so unioning only the
- * accounts that resolved would cache a partial catalog and hide the failed
- * account's models for the cache TTL. Aborting keeps the previous/bundled
+ * refresh failure): unioning only the accounts that resolved would cache a
+ * partial catalog and hide the failed account's models, or leave it off every
+ * model's access list, for the cache TTL. Aborting keeps the previous/bundled
  * catalog instead.
  */
 export async function resolveOAuthDiscoveryAccounts(
 	authStorage: AuthStorage,
 	provider: string,
-	resolvedAccessToken: string,
+	resolvedAccessToken?: string,
 ): Promise<OAuthAccess[] | null> {
 	const accesses = await authStorage.oauth.accessAll(provider);
 	const accounts: OAuthAccess[] = [];
@@ -167,7 +170,7 @@ export async function resolveOAuthDiscoveryAccounts(
 		if (!access.ok) return null;
 		accounts.push(access);
 	}
-	if (!accounts.some(account => account.accessToken === resolvedAccessToken)) {
+	if (resolvedAccessToken !== undefined && !accounts.some(account => account.accessToken === resolvedAccessToken)) {
 		const matchingCredential = getOAuthCredentialsForProvider(authStorage, provider).find(
 			credential => credential.access === resolvedAccessToken,
 		);

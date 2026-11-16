@@ -16,6 +16,7 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 
+import { inspectToolBlocker } from "../../src/tools/blocker";
 import { cfgTaskIsolationEnabled } from "@oh-my-pi/pi-coding-agent/task/settings";
 
 const jobManagers = new Set<AsyncJobManager>();
@@ -98,6 +99,41 @@ describe("runEvalAgent", () => {
 		await Promise.all([...jobManagers].map(manager => manager.dispose()));
 		jobManagers.clear();
 	});
+
+	for (const failed of [false, true]) {
+		it(`retains a child tool blocker when the agent result ${failed ? "fails" : "completes"}`, async () => {
+			const agent: AgentDefinition = { name: "task", description: "Task", systemPrompt: "Work", source: "bundled" };
+			const blocker = inspectToolBlocker({
+				toolName: "bash",
+				isError: true,
+				details: {
+					status: 429,
+					headers: { "ratelimit-name": "unauthenticated_traffic_per_ip", "retry-after": "1552" },
+				},
+			});
+			vi.spyOn(taskDiscovery, "discoverAgents").mockResolvedValue({ agents: [agent], projectAgentsDir: null });
+			vi.spyOn(taskExecutor, "runSubprocess").mockResolvedValue(
+				createResult({
+					blocker,
+					output: "An authorized alternative is needed.",
+					exitCode: failed ? 1 : 0,
+					...(failed ? { error: "Child could not complete" } : {}),
+				}),
+			);
+			const manager = new AsyncJobManager({});
+			jobManagers.add(manager);
+			const s = {
+				...createBudgetSession(SessionManager.inMemory()),
+				asyncJobManager: manager,
+				getAgentId: () => "Main",
+			};
+			const handle = await runEvalAgent({ prompt: "do work", agent: "task" }, { session: s });
+			const waited = await runEvalWait({ items: [{ kind: "agent", id: handle.id }] }, { session: s });
+			expect(waited.items[0]?.details?.blocker).toEqual(blocker);
+			expect(manager.getJob(handle.id)?.latestDetails?.blocker).toEqual(blocker);
+			expect(waited.items[0]?.status).toBe(failed ? "failed" : "completed");
+		});
+	}
 
 	it("updates the real turn budget by output tokens only", async () => {
 		const agent: AgentDefinition = {

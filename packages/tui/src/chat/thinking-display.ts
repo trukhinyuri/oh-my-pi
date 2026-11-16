@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { FENCE_RE } from "../render/render-utils";
+import { isPartialScopeDirectiveLine } from "./partial-scope";
 
 // Small per-mode MRU memo for formatThinkingForDisplay. During a streaming
 // tick the same growing thinking text is formatted up to three times (reveal
@@ -68,6 +69,8 @@ interface DisplayCache {
 	state: FoldState;
 	/** whether the fold checkpoint in {@link state} is valid to resume from */
 	resumable: boolean;
+	/** whether `value` was computed with trailing streaming-prefix suppression */
+	streaming: boolean;
 }
 
 function freshFoldState(): FoldState {
@@ -85,7 +88,15 @@ function freshFoldState(): FoldState {
 }
 
 function freshDisplayCache(): DisplayCache {
-	return { text: "", value: "", hadComment: false, startLineByte: 0, state: freshFoldState(), resumable: true };
+	return {
+		text: "",
+		value: "",
+		hadComment: false,
+		startLineByte: 0,
+		state: freshFoldState(),
+		resumable: true,
+		streaming: false,
+	};
 }
 
 /** Slots per mode: enough for the thinking blocks of one streaming message. */
@@ -112,11 +123,19 @@ export function resetThinkingDisplayCacheForTests(): void {
 function acquireDisplayCache(
 	slots: DisplayCache[],
 	text: string,
+	streaming: boolean,
 ): { cache: DisplayCache; match: "hit" | "append" | "miss" } {
 	// Identity pass first: the repeated renders of one streaming tick must not
 	// pay any prefix verification against the other blocks' slots.
 	let index = slots.findIndex(slot => slot.text === text);
-	let match: "hit" | "append" | "miss" = index === -1 ? "miss" : "hit";
+	let match: "hit" | "append" | "miss" =
+		index === -1
+			? "miss"
+			: slots[index]!.streaming === streaming
+				? "hit"
+				: slots[index]!.resumable
+					? "append"
+					: "miss";
 	if (index === -1) {
 		let appendLength = 0;
 		let retired = -1;
@@ -252,9 +271,9 @@ function renderFold(state: FoldState): string {
  * sentinel lines outside code fences (see {@link isCommentNoise}); prose-only
  * mode additionally elides fenced code down to a trailing ellipsis.
  */
-export function formatThinkingForDisplay(text: string, proseOnly: boolean): string {
+export function formatThinkingForDisplay(text: string, proseOnly: boolean, streaming = false): string {
 	if (!text) return text;
-	const { cache, match } = acquireDisplayCache(proseOnly ? proseSlots : rawSlots, text);
+	const { cache, match } = acquireDisplayCache(proseOnly ? proseSlots : rawSlots, text, streaming);
 	if (match === "hit") return cache.value;
 	let hasComment: boolean;
 	let fromByte: number;
@@ -263,11 +282,18 @@ export function formatThinkingForDisplay(text: string, proseOnly: boolean): stri
 		// Append: a `<!--` introduced by the suffix flips the noise gate, and a
 		// marker straddling the seam can start at most 3 bytes back — identical
 		// to rescanning the full text, at O(delta).
-		hasComment = cache.hadComment || text.indexOf("<!--", Math.max(0, cache.text.length - 3)) !== -1;
+		hasComment =
+			cache.hadComment ||
+			text.indexOf("<!--", Math.max(0, cache.text.length - 3)) !== -1 ||
+			text.indexOf("[partial-scope", Math.max(0, cache.text.length - 15)) !== -1 ||
+			(streaming && isPartialScopeDirectiveLine(text.slice(text.lastIndexOf("\n") + 1), true));
 		fromByte = cache.startLineByte;
 		state = { ...cache.state };
 	} else {
-		hasComment = text.includes("<!--");
+		hasComment =
+			text.includes("<!--") ||
+			text.includes("[partial-scope:") ||
+			(streaming && isPartialScopeDirectiveLine(text.slice(text.lastIndexOf("\n") + 1), true));
 		fromByte = 0;
 		state = freshFoldState();
 	}
@@ -283,6 +309,7 @@ export function formatThinkingForDisplay(text: string, proseOnly: boolean): stri
 		cache.startLineByte = 0;
 		cache.state = freshFoldState();
 		cache.resumable = false;
+		cache.streaming = streaming;
 		return text;
 	}
 
@@ -314,7 +341,11 @@ export function formatThinkingForDisplay(text: string, proseOnly: boolean): stri
 		}
 
 		// Drop the whole line so `**Headline**\n\n<!-- -->` leaves no blank tail.
-		if (hasComment && isCommentNoise(line, i === last)) continue;
+		if (
+			hasComment &&
+			(isCommentNoise(line, i === last) || isPartialScopeDirectiveLine(line, streaming && i === last))
+		)
+			continue;
 
 		const open = FENCE_RE.exec(line);
 		if (open) {
@@ -346,6 +377,7 @@ export function formatThinkingForDisplay(text: string, proseOnly: boolean): stri
 	// Retire the checkpoint: later calls hit the identity memo on exact
 	// repeats and recompute fully on growth — bounded per call.
 	cache.resumable = text.length - cache.startLineByte <= MAX_RESUME_PARTIAL_BYTES;
+	cache.streaming = streaming;
 	return formatted;
 }
 

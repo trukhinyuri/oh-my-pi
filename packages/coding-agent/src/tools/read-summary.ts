@@ -2,13 +2,13 @@ import * as path from "node:path";
 import { type SummaryResult, summarizeCodeAsync } from "@oh-my-pi/pi-natives";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { isMarkdownPath } from "@oh-my-pi/pi-tui/theme";
-import type { ClientBridge } from "../session/client-bridge";
 import type { ToolSession } from "../sdk";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { ensureGrammar } from "../utils/grammars";
 import { countTextLines } from "./read-format";
 import { formatReadSummary } from "@oh-my-pi/pi-tui/tools/read";
 import { throwIfAborted } from "./tool-errors";
+import { getReadTextFileBridge, readTextSource, type ReadTextSource } from "./read-source";
 import { getToolConversationState } from "./tool-state";
 
 import {
@@ -45,24 +45,11 @@ export const MAX_SUMMARY_LINES = 20_000;
 export function isProseSummaryPath(filePath: string): boolean {
 	return isMarkdownPath(filePath) || path.extname(filePath).toLowerCase() === ".txt";
 }
-export function getReadTextFileBridge(session: ToolSession): ClientBridge | undefined {
-	const bridge = session.getClientBridge?.();
-	return bridge?.capabilities.readTextFile && bridge.readTextFile ? bridge : undefined;
-}
-
-export function routeReadThroughBridge(
-	session: ToolSession,
-	absolutePath: string,
-	options?: { line?: number; limit?: number },
-): Promise<string> | undefined {
-	const bridge = getReadTextFileBridge(session);
-	return bridge ? bridge.readTextFile!({ path: absolutePath, ...options }) : undefined;
-}
 /**
  * Structural summary of `absolutePath`, or `null` when the file is too large,
- * too short, or unparseable. `diskText` lets a caller that already read the file
- * hand those bytes over instead of forcing a second read; an ACP bridge still
- * wins, since the editor's buffer is the source of truth. `languagePath`
+ * too short, or unparseable. `source` is the already-acquired authoritative text,
+ * shared with the caller's rendering and snapshot. Without it, acquire through
+ * the current client capability (never a fallback after refusal). `languagePath`
  * overrides only parser-language inference (speculative reads pass the
  * requested lexical path while reading the resolved target); bytes and cache
  * identity stay on `absolutePath`.
@@ -72,16 +59,16 @@ export async function trySummarize(
 	absolutePath: string,
 	fileSize: number,
 	signal?: AbortSignal,
-	diskText?: string,
+	source?: ReadTextSource,
 	languagePath?: string,
 ): Promise<SummaryResult | null> {
-	if (fileSize > MAX_SUMMARY_BYTES) return null;
-
+	if (!source && !getReadTextFileBridge(session) && fileSize > MAX_SUMMARY_BYTES) return null;
+	// Acquisition errors must escape the best-effort parser catch.
+	throwIfAborted(signal);
+	const code = (source ?? (await readTextSource(session, absolutePath))).text;
+	if (Buffer.byteLength(code, "utf-8") > MAX_SUMMARY_BYTES) return null;
 	try {
 		throwIfAborted(signal);
-		const bridgePromise = routeReadThroughBridge(session, absolutePath);
-		const readDisk = async () => diskText ?? (await Bun.file(absolutePath).text());
-		const code = bridgePromise !== undefined ? await bridgePromise.catch(readDisk) : await readDisk();
 		throwIfAborted(signal);
 		const lineCount = countTextLines(code);
 		if (lineCount > MAX_SUMMARY_LINES) return null;

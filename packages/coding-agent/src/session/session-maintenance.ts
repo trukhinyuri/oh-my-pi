@@ -1,6 +1,7 @@
 /** Context maintenance for an active coding-agent session. */
 
 import { scheduler } from "node:timers/promises";
+import { getModelPresetExecutionScope } from "../config/model-preset-execution";
 import {
 	type Agent,
 	type AgentMessage,
@@ -18,6 +19,7 @@ import {
 	CompactionCancelledError,
 	type CompactionDetails,
 	type CompactionPreparation,
+	type CompactionProviderContext,
 	type CompactionResult,
 	type CompactionSummaryMessage,
 	calculateContextTokens,
@@ -55,14 +57,7 @@ import {
 	readToolSupersedeKey,
 } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
-import type {
-	AssistantMessage,
-	CodexCompactionContext,
-	Context,
-	Message,
-	Model,
-	ProviderSessionState,
-} from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, CodexCompactionContext, Message, Model, ProviderSessionState } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
@@ -73,6 +68,12 @@ import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isRecord, logger, prompt, Snowflake, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { writeArtifact } from "./artifacts";
+import {
+	AssistantRecoveryCommitError,
+	discardAllowsContinuation,
+	type AssistantDiscardResult,
+	type AssistantDiscardTarget,
+} from "./assistant-discard";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { CHAT_MODEL_ROLE_IDS } from "../config/model-roles";
@@ -119,7 +120,7 @@ import {
 	getReadableCompactionEntry,
 } from "./session-context";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
-import type { SessionManager } from "./session-manager";
+import { SessionPersistenceIndeterminateError, type SessionManager } from "./session-manager";
 import type { ShakeMode, ShakeResult } from "./shake-types";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
@@ -476,13 +477,13 @@ export interface SessionMaintenanceHost {
 	/** Preserve the eval runtime snapshot at the history rewrite boundary for replay. */
 	persistEvalStateContext(): void;
 	convertToLlmForSideRequest(messages: AgentMessage[]): Message[];
-	/** The provider context a live turn sends for `summarized` + `retained`, cut to the `summarized` range, as `model` reads it. */
+	/** Both partitions of one live provider transformation, as the summarizer model reads them. */
 	buildLiveProviderContext(
 		summarized: AgentMessage[],
 		retained: AgentMessage[],
 		signal: AbortSignal | undefined,
 		model: Model,
-	): Promise<Context>;
+	): Promise<CompactionProviderContext>;
 	obfuscateTextForProvider(text: string | undefined): string | undefined;
 	obfuscatePreparationForProvider(preparation: CompactionPreparation): CompactionPreparation;
 	/** Gated cache identity: the agent's explicit key, else the Task family key when `model` opts in. */
@@ -508,14 +509,15 @@ export interface SessionMaintenanceHost {
 		customInstructions?: string,
 		options?: SessionHandoffOptions,
 	): Promise<HandoffResult | undefined>;
-	removeAssistantMessageFromActiveContext(message: AssistantMessage): void;
-	dropPersistedAssistantTurn(message: AssistantMessage): Promise<string | undefined>;
+	discardAssistantTurn(message: AssistantMessage): Promise<AssistantDiscardResult>;
 	/**
 	 * Keep a terminal failure whose turn was dropped from history visible to
 	 * post-settle readers (`AgentSession.getLastAssistantMessage`) until the next run.
 	 */
 	retainTerminalFailure(message: AssistantMessage): void;
-	runRecoveryCompactionWithRollback(
+	/** Final display view after a successful output-limit continuation. */
+	retainCompletedOutput?(message: AssistantMessage): void;
+	runRecoveryCompaction(
 		reason: "overflow" | "incomplete",
 		message: AssistantMessage,
 		options: { autoContinue: boolean; triggerContextTokens?: number; excludeMediaMethods?: boolean },
@@ -605,6 +607,9 @@ export class SessionMaintenance {
 	 * prompt ({@link resetForNewPrompt}).
 	 */
 	#incompleteRecoveryAttempts = 0;
+	/** Bounds only a consecutive output-recovery burst, not the task. */
+	#outputRecoveryAttempts = 0;
+	#outputRecoveryStart: number | undefined;
 	/** Latest rollover boundary that already received its pre-threshold notebook reminder. */
 	#experimentalNotesReminderBoundaryId: string | undefined;
 	/** Each archive's no-reasoning view, rendered (or failed closed) once per compaction entry. */
@@ -697,6 +702,25 @@ export class SessionMaintenance {
 	/** Clears per-prompt recovery counters when a new user prompt starts. */
 	resetForNewPrompt(): void {
 		this.#incompleteRecoveryAttempts = 0;
+		this.#outputRecoveryAttempts = 0;
+		this.#outputRecoveryStart = undefined;
+	}
+
+	#outputRecoveryContent(message: AssistantMessage): AssistantMessage["content"] {
+		const content: AssistantMessage["content"] = [];
+		let includesCurrent = false;
+		for (const entry of this.#host.sessionManager.getBranch()) {
+			if (
+				entry.type !== "message" ||
+				entry.message.role !== "assistant" ||
+				entry.message.timestamp < (this.#outputRecoveryStart ?? message.timestamp)
+			)
+				continue;
+			content.push(...entry.message.content.filter(block => block.type === "text"));
+			if (Bun.deepEquals(entry.message, message)) includesCurrent = true;
+		}
+		if (!includesCurrent) content.push(...message.content.filter(block => block.type === "text"));
+		return content;
 	}
 
 	/** Whether compaction or a manual handoff is active. */
@@ -1888,13 +1912,22 @@ export class SessionMaintenance {
 			triggerContextTokens?: number;
 			explicitNewContextRequest?: boolean;
 			detachPostCommit?: boolean;
+			recoveryDiscard?: AssistantDiscardTarget;
+			recoveryIsCurrent?: () => boolean;
 		},
 	): Promise<CompactionCheckResult> {
 		const model = this.#model;
 		if (!model || this.isCompacting) return COMPACTION_CHECK_NONE;
 		const settings = this.#compactionSettings;
+		// The threshold fixed-context gate runs once in the shared dispatcher before this rollover.
+		const recoverySnapshot = options.recoveryIsCurrent ? this.#host.agent.state.messages.slice() : undefined;
 		const branch = this.#host.sessionManager.getBranch();
-		const preparation = prepareCompaction(branch, settings, model, this.#tokenizer);
+		const preparation = prepareCompaction(
+			options.recoveryDiscard ? branch.filter(entry => entry.id !== options.recoveryDiscard!.entryId) : branch,
+			settings,
+			model,
+			this.#tokenizer,
+		);
 		if (!preparation) return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 		const sourceLeafId = branch.at(-1)?.id;
 		const sourceSessionId = this.#host.sessionId();
@@ -2021,6 +2054,9 @@ export class SessionMaintenance {
 				codexCompaction: undefined,
 				advisorResetReason: "experimental-context-rollover",
 				detachExtensionEmit: detachPostCommit,
+				recoveryDiscard: options.recoveryDiscard,
+				recoveryIsCurrent: options.recoveryIsCurrent,
+				recoverySnapshot,
 			});
 			this.#experimentalNotesReminderBoundaryId = undefined;
 
@@ -2668,30 +2704,71 @@ export class SessionMaintenance {
 		providerReplayThroughEntryId?: string;
 		advisorResetReason: string;
 		detachExtensionEmit?: boolean;
+		recoveryDiscard?: AssistantDiscardTarget;
+		recoveryIsCurrent?: () => boolean;
+		recoverySnapshot?: readonly AgentMessage[];
+		onCommitted?: () => void;
 	}): Promise<CompactionEntry | undefined> {
-		const entryId = this.#host.sessionManager.appendCompaction(
-			args.summary,
-			args.shortSummary,
-			args.firstKeptEntryId,
-			args.tokensBefore,
-			{
-				details: args.details,
-				fromExtension: args.fromExtension,
-				preserveData: args.preserveData,
-				method: args.method,
-				providerReplayThroughEntryId: args.providerReplayThroughEntryId,
-				tokensAfter:
-					isRecord(args.details) && args.details.kind === "experimental-context-rollover"
-						? this.#projectExperimentalContextRolloverTokens(args)
-						: this.#projectCompactedContextTokens(args),
-			},
-		);
-		this.#host.persistEvalStateContext();
+		let entryId = "";
+		const append = () => {
+			entryId = this.#host.sessionManager.appendCompaction(
+				args.summary,
+				args.shortSummary,
+				args.firstKeptEntryId,
+				args.tokensBefore,
+				{
+					details: args.details,
+					fromExtension: args.fromExtension,
+					preserveData: args.preserveData,
+					method: args.method,
+					providerReplayThroughEntryId: args.providerReplayThroughEntryId,
+					tokensAfter:
+						isRecord(args.details) && args.details.kind === "experimental-context-rollover"
+							? this.#projectExperimentalContextRolloverTokens(args)
+							: this.#projectCompactedContextTokens(args),
+				},
+			);
+			this.#host.persistEvalStateContext();
+		};
+		if (args.recoveryIsCurrent) {
+			const isCurrent = () =>
+				args.recoveryIsCurrent!() &&
+				(!args.recoverySnapshot ||
+					(this.#host.agent.state.messages.length === args.recoverySnapshot.length &&
+						this.#host.agent.state.messages.every(
+							(message, index) => message === args.recoverySnapshot![index],
+						)));
+			const commitLive = () => {
+				this.#host.agent.replaceMessages(this.#host.buildDisplaySessionContext().messages);
+				args.onCommitted?.();
+			};
+			try {
+				if (args.recoveryDiscard) {
+					const committed = await this.#host.sessionManager.appendAssistantDiscardBoundary(
+						{ ...args.recoveryDiscard, isCurrent: () => args.recoveryDiscard!.isCurrent() && isCurrent() },
+						append,
+						commitLive,
+					);
+					if (!committed) throw new DOMException("Recovery history changed", "AbortError");
+				} else {
+					await this.#host.sessionManager.appendEntriesAtomically(append, {
+						isCurrent,
+						commitLive,
+					});
+				}
+			} catch (error) {
+				if (error instanceof Error && error.name === "AbortError") throw error;
+				throw new AssistantRecoveryCommitError(error);
+			}
+			if (!args.recoveryIsCurrent()) throw new DOMException("Recovery superseded", "AbortError");
+		} else {
+			append();
+			args.onCommitted?.();
+			this.#host.replaceMessagesFromSessionContext(this.#host.buildDisplaySessionContext().messages);
+		}
 		// A committed compaction starts a new cycle; native compaction gets a fresh try.
 		this.#failedNativeSpeculation = undefined;
 		const newEntries = this.#host.sessionManager.getEntries();
-		const sessionContext = this.#host.buildDisplaySessionContext();
-		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
 		this.#host.rebaseAfterCompaction();
 		// Compaction discarded the conversation history that carried the approved
 		// plan reference. Clear the sent-flag so #buildPlanReferenceMessage re-reads
@@ -3083,6 +3160,14 @@ export class SessionMaintenance {
 	): Promise<CompactionCheckResult> {
 		// Skip if message was aborted (user cancelled) - unless skipAbortedCheck is false
 		if (skipAbortedCheck && assistantMessage.stopReason === "aborted") return COMPACTION_CHECK_NONE;
+		if (autoContinue && assistantMessage.stopReason === "stop" && this.#outputRecoveryAttempts > 0) {
+			this.#host.retainCompletedOutput?.({
+				...assistantMessage,
+				content: this.#outputRecoveryContent(assistantMessage),
+			});
+			this.#outputRecoveryAttempts = 0;
+			this.#outputRecoveryStart = undefined;
+		}
 		const contextWindow = this.#model?.contextWindow ?? 0;
 		const generation = this.#host.promptGeneration();
 		// A delivered turn means the incomplete-recovery loop broke through: clear
@@ -3211,7 +3296,9 @@ export class SessionMaintenance {
 		) {
 			// None of these branches has usage-backed overflow evidence; the
 			// provider's byte/media limit can still be hit with local token headroom.
-			this.#host.removeAssistantMessageFromActiveContext(assistantMessage);
+			if (!discardAllowsContinuation(await this.#host.discardAssistantTurn(assistantMessage))) {
+				return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+			}
 			this.#host.retainTerminalFailure(assistantMessage);
 			this.#host.emitNotice("warning", payloadRejectionNotice(storedTokens, contextWindow), "compaction");
 			logger.debug("Payload-shaped 413 withheld from token compaction", {
@@ -3226,12 +3313,12 @@ export class SessionMaintenance {
 		const overflowEvidence =
 			sameModel && !errorIsFromBeforeCompaction && AIError.isContextOverflow(assistantMessage, contextWindow);
 		if (overflowEvidence || reclaimablePayloadHistory || (payloadRejection && !trustedPayloadRejection)) {
-			this.#host.removeAssistantMessageFromActiveContext(assistantMessage);
-
 			// A larger token window cannot raise a trusted byte-size limit.
 			const promoted = !trustedPayloadRejection && (await this.#tryContextPromotion(assistantMessage));
 			if (promoted) {
-				await this.#host.dropPersistedAssistantTurn(assistantMessage);
+				if (!discardAllowsContinuation(await this.#host.discardAssistantTurn(assistantMessage))) {
+					return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+				}
 				// Retry on the promoted (larger) model without compacting
 				this.#host.scheduleAgentContinue({
 					source: "context-promotion-overflow",
@@ -3243,39 +3330,20 @@ export class SessionMaintenance {
 
 			// No promotion target available fall through to compaction
 			if (compactionAvailable) {
-				const compactionResult = await this.#host.runRecoveryCompactionWithRollback("overflow", assistantMessage, {
+				const compactionResult = await this.#host.runRecoveryCompaction("overflow", assistantMessage, {
 					autoContinue,
 					excludeMediaMethods: excludeMediaForPayloadRejection,
 				});
-				// A statically usable method (per `hasUsableCompactionMethod`) can still
-				// reclaim nothing at runtime — e.g. `methodOrder: ["shake"]` with no
-				// heavy/droppable content on a plain text history — or `runAutoCompaction`
-				// itself can already return `automaticContinuationBlocked` without a
-				// rewrite (e.g. a single oversized latest turn `prepareCompaction` can't
-				// shrink). Either way, when a payload rejection sees no history rewrite
-				// and no scheduled continuation, `runRecoveryCompactionWithRollback` has
-				// already restored the failed turn into active context (and, unless
-				// already blocked, an unconverted no-op result here has neither a
-				// scheduled continuation nor a block: the caller would treat it as an
-				// ordinary turn end and could resubmit the same oversized history on the
-				// next auto-continue, looping the same 413 silently with no notice ever
-				// shown) (#11482).
+				// A no-op staged compaction leaves the original turn in place.
+				// A payload rejection must stop automatic resubmission of that same input.
 				if (
 					payloadRejection &&
 					!compactionResult.continuationScheduled &&
 					compactionResult.historyRewritten !== true
 				) {
-					// `runRecoveryCompactionWithRollback`'s no-rewrite path re-appends the
-					// failed turn to active context (so it isn't silently lost) before
-					// returning here. Unlike the immediate and no-method dead ends above/
-					// below, this branch discovers the no-progress outcome only *after*
-					// that restoration, so it must re-remove the turn itself — otherwise
-					// the next prompt's pre-prompt maintenance finds the same error via
-					// `#findLastAssistantMessage()` and repeats this entire no-progress
-					// compaction + warning before accepting new input (#11482). The
-					// persisted session history (separate from this active-context view)
-					// still keeps the turn visible.
-					this.#host.removeAssistantMessageFromActiveContext(assistantMessage);
+					if (!discardAllowsContinuation(await this.#host.discardAssistantTurn(assistantMessage))) {
+						return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+					}
 					this.#host.retainTerminalFailure(assistantMessage);
 					if (compactionResult.automaticContinuationBlocked === true) {
 						// `runAutoCompaction` already blocked and emitted its own notice for
@@ -3367,8 +3435,9 @@ export class SessionMaintenance {
 				modelsAreEqual(promotionTarget, this.#model) &&
 				AIError.isContextOverflow(assistantMessage, failedWindow)
 			) {
-				this.#host.removeAssistantMessageFromActiveContext(assistantMessage);
-				await this.#host.dropPersistedAssistantTurn(assistantMessage);
+				if (!discardAllowsContinuation(await this.#host.discardAssistantTurn(assistantMessage))) {
+					return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+				}
 				logger.debug("Overflow on pre-promotion model; retrying on promoted model", {
 					failed: `${assistantMessage.provider}/${assistantMessage.model}`,
 					current: `${this.#model.provider}/${this.#model.id}`,
@@ -3389,6 +3458,9 @@ export class SessionMaintenance {
 		// output cap. Unlike overflow, the *input* is fine, so a reachable handoff
 		// preference may run.
 		if (sameModel && !errorIsFromBeforeCompaction && assistantMessage.stopReason === "length") {
+			// Prompt-time inspection of an older turn is not a delivery attempt.
+			// Do not seed a new burst or manufacture a pause/error for that turn.
+			if (!autoContinue) return COMPACTION_CHECK_NONE;
 			const incompleteCompactionSettings = this.#compactionSettings;
 			const incompleteContextTokens = calculateContextTokens(assistantMessage.usage);
 			// The cut output is dropped before the next request, so only the prompt
@@ -3405,31 +3477,60 @@ export class SessionMaintenance {
 				contextWindow <= 0 ||
 				incompletePromptTokens > resolveThresholdTokens(contextWindow, incompleteCompactionSettings) ||
 				incompleteContextTokens > promptBudgetTokens(contextWindow, incompleteCompactionSettings);
-			if (!windowExhausted && assistantTurnDelivered(assistantMessage)) {
-				// The output cap truncated a real deliverable with the window still open:
-				// neither a larger window nor compaction buys output room, and a retry
-				// would regenerate the same truncation. Keep it and let the user steer.
-				logger.warn("response.incomplete: output cap reached below compaction threshold; keeping truncated turn", {
-					model: `${assistantMessage.provider}/${assistantMessage.model}`,
-					promptTokens: incompletePromptTokens,
-					outputTokens: assistantMessage.usage.output,
-				});
+			if ((!windowExhausted && assistantTurnDelivered(assistantMessage)) || this.#outputRecoveryAttempts > 0) {
+				if (this.#host.agent.hasQueuedMessages()) {
+					// The next native input, not a generated remainder prompt, owns
+					// the revised request. Leave the original prefix untouched.
+					this.resetForNewPrompt();
+					this.#host.scheduleAgentContinue({ source: "output-limit-user-input", delayMs: 100, generation });
+					return COMPACTION_CHECK_CONTINUATION;
+				}
+				this.#outputRecoveryStart ??= assistantMessage.timestamp;
+				const goalStatus = this.#host.goalModeState()?.goal.status;
+				const mayContinue =
+					incompleteCompactionSettings.autoContinue && goalStatus !== "paused" && goalStatus !== "budget-limited";
+				// Exact or changing repetition has the same finite automatic
+				// burst. No full-text chunk set, and compaction cannot reset it.
+				if (!mayContinue || windowExhausted || this.#outputRecoveryAttempts >= INCOMPLETE_RECOVERY_MAX_RETRIES) {
+					const errorMessage = !mayContinue
+						? "Output-limit response is incomplete; automatic continuation is paused."
+						: "Output-limit automatic recovery burst exhausted. The response remains incomplete; its prefix and obligations are retained. Continue explicitly to resume the remainder.";
+					const content = this.#outputRecoveryContent(assistantMessage);
+					this.#host.retainTerminalFailure({ ...assistantMessage, content, stopReason: "error", errorMessage });
+					this.#host.emitNotice("error", errorMessage, "compaction");
+					return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+				}
+				this.#outputRecoveryAttempts++;
+				const continuation: AgentMessage = {
+					role: "developer",
+					content: [
+						{
+							type: "text",
+							text:
+								"The output limit interrupted the response. The preceding text is a preserved, incomplete prefix. " +
+								"Continue only the remaining text/work from its end; do not repeat or replace the prefix. " +
+								"Use smaller sections. Current user steering or a pause takes priority over this generated continuation.",
+						},
+					],
+					attribution: "agent",
+					timestamp: Date.now(),
+				};
+				this.#host.agent.appendMessage(continuation);
+				this.#host.sessionManager.appendMessage(continuation);
 				this.#host.emitNotice(
 					"warning",
-					`Response hit the ${assistantMessage.provider}/${assistantMessage.model} output limit (${assistantMessage.usage.output} tokens) and was truncated.`,
+					"Response hit the output limit; preserving its prefix and continuing the remainder.",
 					"compaction",
 				);
-				return COMPACTION_CHECK_NONE;
+				this.#host.scheduleAgentContinue({ source: "output-limit-remainder", delayMs: 100, generation });
+				return COMPACTION_CHECK_CONTINUATION;
 			}
-
-			// Same active-context vs persisted-history split as the overflow path
-			// above: clear the dead turn from agent state so it cannot be replayed,
-			// but keep it on the branch unless promotion or compaction actually runs.
-			this.#host.removeAssistantMessageFromActiveContext(assistantMessage);
 
 			const promoted = await this.#tryContextPromotion(assistantMessage);
 			if (promoted) {
-				await this.#host.dropPersistedAssistantTurn(assistantMessage);
+				if (!discardAllowsContinuation(await this.#host.discardAssistantTurn(assistantMessage))) {
+					return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+				}
 				this.#incompleteRecoveryAttempts = 0;
 				logger.debug("Context promotion triggered by response.incomplete (length stop)", {
 					from: `${assistantMessage.provider}/${assistantMessage.model}`,
@@ -3457,12 +3558,9 @@ export class SessionMaintenance {
 				if (this.#incompleteRecoveryAttempts >= INCOMPLETE_RECOVERY_MAX_RETRIES) {
 					const attempts = this.#incompleteRecoveryAttempts;
 					this.#incompleteRecoveryAttempts = 0;
-					const droppedEntryId = await this.#host.dropPersistedAssistantTurn(assistantMessage);
-					// Reparenting the live branch is insufficient when this terminal path
-					// appends no successor: on restart, the loader selects the last physical
-					// journal entry and revives the discarded length turn. Persist the branch
-					// marker/rewrite before blocking further continuation.
-					if (droppedEntryId) await this.#host.sessionManager.discardEntryDurably(droppedEntryId);
+					if (!discardAllowsContinuation(await this.#host.discardAssistantTurn(assistantMessage))) {
+						return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+					}
 					const finalError = `Length-stop recovery gave up after ${attempts} consecutive \`length\` responses from ${assistantMessage.provider}/${assistantMessage.model} with no text or tool call. Try switching models or raising the model's max output tokens.`;
 					logger.warn("response.incomplete recovery cap reached; halting retries", {
 						model: `${assistantMessage.provider}/${assistantMessage.model}`,
@@ -3478,7 +3576,9 @@ export class SessionMaintenance {
 				if (!windowExhausted) {
 					// Nothing delivered and the window still has room: compaction would
 					// only rewrite history the next attempt does not need shrunk.
-					await this.#host.dropPersistedAssistantTurn(assistantMessage);
+					if (!discardAllowsContinuation(await this.#host.discardAssistantTurn(assistantMessage))) {
+						return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+					}
 					// The dropped turn spent the output cap on reasoning. Re-sending the
 					// same context re-runs the same plan into the same cap, so tell the
 					// model what happened and to act in smaller steps.
@@ -3512,17 +3612,17 @@ export class SessionMaintenance {
 					methods: resolveCompactionMethodOrder(incompleteCompactionSettings.methodOrder),
 					attempt: this.#incompleteRecoveryAttempts,
 				});
-				return await this.#host.runRecoveryCompactionWithRollback("incomplete", assistantMessage, {
+				return await this.#host.runRecoveryCompaction("incomplete", assistantMessage, {
 					autoContinue,
 					triggerContextTokens: calculateContextTokens(assistantMessage.usage),
 				});
 			}
-			// Neither promotion nor compaction is available — surface the dead-end so
-			// the user understands why the turn yielded with nothing.
-			logger.warn("response.incomplete with no recovery path (promotion + compaction both unavailable)", {
-				model: `${assistantMessage.provider}/${assistantMessage.model}`,
-			});
-			return COMPACTION_CHECK_NONE;
+			// No runnable recovery must remain an explicit failure, not an idle
+			// success inferred by a task executor from an empty assistant turn.
+			const errorMessage = "Length-stop response is incomplete and no recovery path is available.";
+			this.#host.retainTerminalFailure({ ...assistantMessage, stopReason: "error", errorMessage });
+			this.#host.emitNotice("error", errorMessage, "compaction");
+			return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 		}
 
 		// Stale-result pass runs every turn, before any threshold gating: it is
@@ -3788,6 +3888,16 @@ export class SessionMaintenance {
 		let nativeCompactionFailure: { error: NativeCompactionError; provider: string } | undefined;
 
 		for (const candidate of candidates) {
+			const scope = getModelPresetExecutionScope(this.#host.settings);
+			if (scope?.active && shouldUseProviderNativeCompaction(candidate, preparation.settings)) {
+				const target = remoteCompactionPolicyModel(candidate);
+				scope.assertSelector(target.provider ?? candidate.provider, target.id ?? candidate.id);
+				const tier = scope.tier(candidate);
+				if (tier && tier !== "auto")
+					throw new Error(
+						"Native compaction does not support this model preset service tier; choose conventional compaction",
+					);
+			}
 			const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 			if (!apiKey) continue;
 			if (
@@ -5247,8 +5357,13 @@ export class SessionMaintenance {
 			 * request (#11482).
 			 */
 			excludeMediaMethods?: boolean;
+			recoveryDiscard?: AssistantDiscardTarget;
+			recoveryIsCurrent?: () => boolean;
+			recoveryMessage?: AssistantMessage;
 		} = {},
 	): Promise<CompactionCheckResult> {
+		if (options.recoveryIsCurrent?.() === false) return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+		const recoverySnapshot = options.recoveryIsCurrent ? this.#host.agent.state.messages.slice() : undefined;
 		const compactionSettings = this.#compactionSettings;
 		// An explicit model-requested rollover bypasses the Auto-Compact toggle;
 		// automatic threshold rollover stays gated exactly as before.
@@ -5335,7 +5450,7 @@ export class SessionMaintenance {
 		// Snapcompact is local and instant, so an armed LLM summary (possible
 		// only when settings/model changed since arming) never overrides it.
 		const claimedSpec = this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
-		const armedSpec = method === "snapcompact" ? undefined : claimedSpec;
+		const armedSpec = method === "snapcompact" || options.recoveryIsCurrent ? undefined : claimedSpec;
 
 		const effectiveSettings = resolveMethodSettings(compactionSettings, method);
 		const fallbackFromShake = options.fallbackFromShake === true;
@@ -5352,6 +5467,8 @@ export class SessionMaintenance {
 				options.triggerContextTokens,
 				suppressContinuation,
 				options.detachPostCommit === true,
+				options.recoveryMessage,
+				options.recoveryIsCurrent,
 			);
 			if (outcome !== "fallback") return outcome;
 			return await this.runAutoCompaction(reason, willRetry, {
@@ -5466,8 +5583,44 @@ export class SessionMaintenance {
 
 			const pathEntries = this.#host.sessionManager.getBranch();
 
-			let pathEntriesForCompaction = pathEntries;
+			if (options.recoveryIsCurrent?.() === false) throw new DOMException("Recovery superseded", "AbortError");
+			if (options.recoveryDiscard && this.#host.sessionManager.getLeafId() !== options.recoveryDiscard.entryId) {
+				throw new DOMException("Recovery history changed", "AbortError");
+			}
+			let pathEntriesForCompaction = options.recoveryDiscard
+				? pathEntries.filter(entry => entry.id !== options.recoveryDiscard!.entryId)
+				: pathEntries;
 			let preparation = prepareCompaction(pathEntriesForCompaction, effectiveSettings, this.#model, this.#tokenizer);
+			// Recovery preparation is a snapshot: no frame-rescue mutation on a no-op.
+			if (!preparation && options.recoveryIsCurrent) {
+				const warning = this.#compactionDeadEndWarning("clear large tool output");
+				this.#host.emitNotice("warning", warning, "compaction");
+				await this.#emitLifecycleEvent(
+					{
+						type: "auto_compaction_end",
+						action,
+						result: undefined,
+						aborted: false,
+						willRetry: false,
+						skipped: true,
+						errorMessage: warning,
+					},
+					options.detachPostCommit === true,
+				);
+				// A no-op blocks generated recovery, not input already queued
+				// by the user. Preserve the failed record while that input drains.
+				if (
+					options.recoveryIsCurrent() &&
+					this.#host.scheduleCompactionContinuation({
+						generation,
+						autoContinue: false,
+						terminalTextAnswer,
+						suppressContinuation,
+					})
+				)
+					return COMPACTION_CHECK_CONTINUATION;
+				return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+			}
 			if (!preparation) {
 				// prepareCompaction found nothing to summarize because the kept region
 				// is a single oversized recent turn — findCutPoint never cuts inside a
@@ -5951,6 +6104,16 @@ export class SessionMaintenance {
 
 				for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
 					const candidate = candidates[candidateIndex];
+					const scope = getModelPresetExecutionScope(this.#host.settings);
+					if (scope?.active && shouldUseProviderNativeCompaction(candidate, preparation.settings)) {
+						const target = remoteCompactionPolicyModel(candidate);
+						scope.assertSelector(target.provider ?? candidate.provider, target.id ?? candidate.id);
+						const tier = scope.tier(candidate);
+						if (tier && tier !== "auto")
+							throw new Error(
+								"Native compaction does not support this model preset service tier; choose conventional compaction",
+							);
+					}
 					const hasMoreCandidates = candidateIndex < candidates.length - 1;
 					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 					if (!apiKey) continue;
@@ -6000,6 +6163,14 @@ export class SessionMaintenance {
 									preferWebsockets: this.#host.preferWebsockets(candidate),
 									codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 									codexCompaction,
+									completeImpl: async (requestModel, requestContext, requestOptions) => {
+										const stream = await this.#host.sideStreamFn(
+											requestModel,
+											requestContext,
+											requestOptions,
+										);
+										return stream.result();
+									},
 									// This loop already retries the whole compaction attempt on
 									// transient errors, so the summarization oneshots must not
 									// retry too — the budgets would multiply and each outer
@@ -6238,12 +6409,21 @@ export class SessionMaintenance {
 				fallbackFromShake,
 				detachPostCommit: options.detachPostCommit === true,
 				autoCompactionSignal,
+				recoveryDiscard: options.recoveryDiscard,
+				recoveryIsCurrent: options.recoveryIsCurrent,
+				recoverySnapshot,
 				onCommitted: () => {
 					compactionCommitted = true;
 				},
 			});
 		} catch (error) {
-			if (autoCompactionSignal.aborted) {
+			const recoveryCommitFailure =
+				error instanceof AssistantRecoveryCommitError || error instanceof SessionPersistenceIndeterminateError;
+			if (
+				!recoveryCommitFailure &&
+				(autoCompactionSignal.aborted ||
+					(options.recoveryIsCurrent && error instanceof Error && error.name === "AbortError"))
+			) {
 				await this.#emitLifecycleEvent(
 					{
 						type: "auto_compaction_end",
@@ -6254,7 +6434,7 @@ export class SessionMaintenance {
 					},
 					options.detachPostCommit === true,
 				);
-				return COMPACTION_CHECK_NONE;
+				return options.recoveryIsCurrent ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
 			}
 			const errorMessage = error instanceof Error ? error.message : "compaction failed";
 			const contextErrorMessage =
@@ -6263,7 +6443,7 @@ export class SessionMaintenance {
 					: reason === "incomplete"
 						? `Incomplete response recovery failed: ${errorMessage}`
 						: `Auto-compaction failed: ${errorMessage}`;
-			if (!compactionCommitted && methodIndex + 1 < methods.length) {
+			if (!recoveryCommitFailure && !compactionCommitted && methodIndex + 1 < methods.length) {
 				logger.warn("Automatic compaction method failed; trying next preference", {
 					method,
 					error: errorMessage,
@@ -6295,6 +6475,9 @@ export class SessionMaintenance {
 				},
 				options.detachPostCommit === true,
 			);
+			if (recoveryCommitFailure) {
+				throw error instanceof AssistantRecoveryCommitError ? error : new AssistantRecoveryCommitError(error);
+			}
 		} finally {
 			if (this.#autoCompactionAbortController === autoCompactionAbortController) {
 				this.#autoCompactionAbortController = undefined;
@@ -6332,6 +6515,9 @@ export class SessionMaintenance {
 		detachPostCommit: boolean;
 		autoCompactionSignal: AbortSignal;
 		onCommitted: () => void;
+		recoveryDiscard?: AssistantDiscardTarget;
+		recoveryIsCurrent?: () => boolean;
+		recoverySnapshot?: readonly AgentMessage[];
 	}): Promise<CompactionCheckResult> {
 		const { action, reason, willRetry, detachPostCommit, autoCompactionSignal } = args;
 		if (autoCompactionSignal.aborted) {
@@ -6348,7 +6534,6 @@ export class SessionMaintenance {
 			return COMPACTION_CHECK_NONE;
 		}
 
-		args.onCommitted();
 		const savedCompactionEntry = await this.#commitCompactionEntry({
 			summary: args.summary,
 			shortSummary: args.shortSummary,
@@ -6362,6 +6547,10 @@ export class SessionMaintenance {
 			providerReplayThroughEntryId: args.providerReplayThroughEntryId,
 			advisorResetReason: "auto-compaction",
 			detachExtensionEmit: detachPostCommit,
+			recoveryDiscard: args.recoveryDiscard,
+			recoveryIsCurrent: args.recoveryIsCurrent,
+			recoverySnapshot: args.recoverySnapshot,
+			onCommitted: args.onCommitted,
 		});
 
 		const result: CompactionResult = {
@@ -6399,28 +6588,8 @@ export class SessionMaintenance {
 		let hasHeadroom = false;
 
 		if (willRetry) {
-			const messages = this.#host.agent.state.messages;
-			const lastMsg = messages[messages.length - 1];
-			if (lastMsg?.role === "assistant") {
-				const lastAssistant = lastMsg as AssistantMessage;
-				// Drop the prior turn before retry when it carries no actionable deliverable:
-				// - "error": failure was kept in history but must not re-enter the next turn's prompt.
-				// - reason === "incomplete" && stopReason === "length": truncated output (typically
-				//   reasoning-only) — re-running it produces the same dead-end.
-				const shouldDrop =
-					lastAssistant.stopReason === "error" ||
-					(reason === "incomplete" && lastAssistant.stopReason === "length");
-				if (shouldDrop) {
-					this.#host.agent.replaceMessages(messages.slice(0, -1));
-					this.#host.rebaseAfterCompaction();
-				}
-			}
-
-			// Retry only needs the rebuilt prompt to fit the window again — measured
-			// AFTER the drop above so the just-failed turn (which the retry prompt
-			// won't include) is excluded. Reusing the auto-continue recovery band
-			// here turned recoverable overflows into manual dead-ends (#3412 review),
-			// so use the looser fit budget.
+			// The exact failed turn is excluded by the guarded journal commit.
+			// Never remove an unrelated successor by its position after awaiting.
 			retryFits = this.#compactionCreatedRetryFit();
 			if (!retryFits) {
 				retryFits = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
@@ -6525,6 +6694,8 @@ export class SessionMaintenance {
 		triggerContextTokens?: number,
 		suppressContinuation = false,
 		detachPostCommit = false,
+		recoveryMessage?: AssistantMessage,
+		recoveryIsCurrent?: () => boolean,
 	): Promise<CompactionCheckResult | "fallback"> {
 		const action = "shake";
 		this.#autoCompactionAbortController?.abort();
@@ -6533,8 +6704,9 @@ export class SessionMaintenance {
 		const signal = controller.signal;
 		try {
 			await this.#emitLifecycleEvent({ type: "auto_compaction_start", reason, action }, false);
+			if (recoveryIsCurrent?.() === false) throw new DOMException("Recovery superseded", "AbortError");
 			const result = await this.#host.shake("elide", { config: DEFAULT_SHAKE_CONFIG, signal });
-			if (signal.aborted) {
+			if (signal.aborted || recoveryIsCurrent?.() === false) {
 				await this.#emitLifecycleEvent(
 					{
 						type: "auto_compaction_end",
@@ -6545,7 +6717,7 @@ export class SessionMaintenance {
 					},
 					detachPostCommit,
 				);
-				return COMPACTION_CHECK_NONE;
+				return recoveryIsCurrent ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
 			}
 			const reclaimed = result.toolResultsDropped + result.blocksDropped > 0;
 			// Detect the dead-loop reported in issues #2119/#2275: the threshold check
@@ -6615,18 +6787,11 @@ export class SessionMaintenance {
 
 			let continuationScheduled = false;
 			if (willRetry) {
-				// The shake rebuild replays every entry, so a trailing error/length
-				// assistant from the failed turn re-enters agent state — drop it before
-				// retrying, same as the context-full tail.
-				const messages = this.#host.agent.state.messages;
-				const lastMsg = messages[messages.length - 1];
-				if (lastMsg?.role === "assistant") {
-					const lastAssistant = lastMsg as AssistantMessage;
-					const shouldDrop =
-						lastAssistant.stopReason === "error" ||
-						(reason === "incomplete" && lastAssistant.stopReason === "length");
-					if (shouldDrop) this.#host.agent.replaceMessages(messages.slice(0, -1));
+				if (recoveryIsCurrent?.() === false) return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
+				if (recoveryMessage && !discardAllowsContinuation(await this.#host.discardAssistantTurn(recoveryMessage))) {
+					return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 				}
+				if (recoveryIsCurrent?.() === false) return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 				this.#host.scheduleAgentContinue({
 					source: "shake-retry",
 					delayMs: 100,
@@ -6653,7 +6818,10 @@ export class SessionMaintenance {
 				historyRewritten: true,
 			};
 		} catch (error) {
-			if (signal.aborted) {
+			if (
+				!(error instanceof SessionPersistenceIndeterminateError) &&
+				(signal.aborted || (recoveryIsCurrent && error instanceof Error && error.name === "AbortError"))
+			) {
 				await this.#emitLifecycleEvent(
 					{
 						type: "auto_compaction_end",
@@ -6664,7 +6832,7 @@ export class SessionMaintenance {
 					},
 					detachPostCommit,
 				);
-				return COMPACTION_CHECK_NONE;
+				return recoveryIsCurrent ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
 			}
 			const message = error instanceof Error ? error.message : "shake failed";
 			await this.#emitLifecycleEvent(
@@ -6679,6 +6847,7 @@ export class SessionMaintenance {
 				},
 				detachPostCommit,
 			);
+			if (error instanceof SessionPersistenceIndeterminateError) throw new AssistantRecoveryCommitError(error);
 			// Overflow still needs recovery even if shake threw.
 			return reason === "overflow" ? "fallback" : COMPACTION_CHECK_NONE;
 		} finally {

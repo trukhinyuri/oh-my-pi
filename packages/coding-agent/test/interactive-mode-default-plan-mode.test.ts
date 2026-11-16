@@ -494,7 +494,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 		await created.handleClearCommand();
 
 		expect(session?.sessionFile).not.toBe(previousSessionFile);
-		expect(session?.sessionManager.buildSessionContext().mode).toBe("none");
+		expect(session?.sessionManager.buildSessionContext().modes.base).toEqual({ id: "none" });
 		expect(created.planModeEnabled).toBe(false);
 		expect(created.planModePaused).toBe(false);
 		expect(session?.getPlanModeState()).toBeUndefined();
@@ -518,7 +518,7 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 
 		expect(session?.sessionFile).not.toBe(previousSessionFile);
 		expect(created.planModeEnabled).toBe(true);
-		expect(session?.sessionManager.buildSessionContext().mode).toBe("plan");
+		expect(session?.sessionManager.buildSessionContext().modes.base).toMatchObject({ id: "plan", paused: false });
 		expect(session?.getPlanModeState()?.enabled).toBe(true);
 		expect(session?.peekPlanProposalHandler()).toBeDefined();
 		expect(session?.model?.id).toBe("claude-sonnet-4-6");
@@ -555,8 +555,8 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 			manager.appendCompaction("prior conversation summary", undefined, "first-kept", 1000);
 			expect(shouldEnterPlanModeOnStartup(manager, enabled)).toBe(false);
 
-			manager.appendModeChange("plan", { planFilePath: "local://PLAN.md" });
-			manager.appendModeChange("none");
+			manager.appendModeSetPatch({ base: { id: "plan", paused: false, planFilePath: "local://PLAN.md" } });
+			manager.appendModeSetPatch({ base: { id: "none" } });
 			expect(shouldEnterPlanModeOnStartup(manager, enabled)).toBe(false);
 		} finally {
 			await manager.close();
@@ -571,7 +571,9 @@ describe("InteractiveMode plan.defaultOnStartup", () => {
 			}),
 		);
 		created.sessionManager.appendModelChange("anthropic/claude-sonnet-4-5");
-		created.sessionManager.appendModeChange("plan", { planFilePath: "local://PLAN.md" });
+		created.sessionManager.appendModeSetPatch({
+			base: { id: "plan", paused: false, planFilePath: "local://PLAN.md" },
+		});
 		created.sessionManager.appendMessage({ role: "user", content: "prior plan turn", timestamp: Date.now() });
 
 		await created.init({ suppressWelcomeIntro: true });

@@ -5,7 +5,6 @@ import {
 	resolveAnthropicApiVersion,
 } from "@oh-my-pi/pi-catalog/compat/anthropic";
 import { hostMatchesUrl, isVertexRawPredictUrl, modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { mapEffortToAnthropicAdaptiveEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -44,13 +43,11 @@ import type {
 	AssistantMessageEvent,
 	CacheRetention,
 	Context,
-	DeveloperMessage,
 	FetchImpl,
 	ImageContent,
 	Message,
 	Model,
 	ProviderInputTransformation,
-	ProviderPayload,
 	ProviderSessionState,
 	RawSseEvent,
 	RedactedThinkingContent,
@@ -162,6 +159,21 @@ import {
 	supportsAnthropicCompactionOnClient,
 } from "./anthropic-compaction";
 import {
+	ANTHROPIC_COMPACTION_CONTROLS,
+	type AnthropicCompactionContext,
+	type AnthropicCompactionReplay,
+	type AnthropicControlRecord,
+	anthropicControlOf,
+	collectAnthropicControlRecords,
+	effortControlsBlockDisabledThinking,
+	insertAnthropicControlMarkers,
+	isReplayableAnthropicCompaction,
+	planAnthropicEffortControls,
+	planAnthropicToolControls,
+	preparedCompactionEffort,
+	replaysAnthropicCompactionBlock,
+} from "./anthropic-controls";
+import {
 	applyClaudeToolPrefix,
 	deriveClaudeDeviceId,
 	extractClaudeMetadataSessionId,
@@ -173,6 +185,7 @@ import {
 	resolveAnthropicMetadataUserId,
 	stripClaudeToolPrefix,
 } from "./anthropic-identity";
+import { shouldStripThinkingHistory } from "./anthropic-thinking-history";
 import { fitBedrockAnthropicPayload } from "./bedrock-anthropic";
 import { buildClaudeCodeTlsFetchOptions, resolveAnthropicBaseUrl } from "./anthropic-http-options";
 import {
@@ -1372,41 +1385,6 @@ function parseAnthropicFallbackWireBlock(value: unknown): AnthropicFallbackConte
 	return { type: "fallback", from: { model: from }, to: { model: to } };
 }
 
-/**
- * Whether a persisted compaction summary replays as a native `compaction`
- * block: only the provider that produced it may replay it, and only on a
- * request whose endpoint supports compaction (the caller decides that with
- * {@link supportsAnthropicCompaction}); every other model reads the text.
- */
-function isReplayableAnthropicCompaction(
-	payload: ProviderPayload | undefined,
-	model: Model<"anthropic-messages">,
-): payload is AnthropicCompactionPayload {
-	return payload?.type === "anthropicCompaction" && payload.provider === model.provider && payload.content.length > 0;
-}
-
-/** Which persisted compaction summaries a request replays as native blocks. */
-interface AnthropicCompactionReplay {
-	model: Model<"anthropic-messages">;
-	/** Replay persisted legacy threshold blocks (encrypted content) too. */
-	legacy: boolean;
-}
-
-/**
- * Whether `payload` goes on the wire as a `compaction` block under `replay`:
- * replayable for the model, and carrying a signature or (when legacy replay is
- * on) the legacy ciphertext. Anything else is sent as the summary's text.
- */
-function replaysAnthropicCompactionBlock(
-	payload: ProviderPayload | undefined,
-	replay: AnthropicCompactionReplay,
-): payload is AnthropicCompactionPayload {
-	return (
-		isReplayableAnthropicCompaction(payload, replay.model) &&
-		(payload.signature !== undefined || (replay.legacy && payload.encryptedContent !== undefined))
-	);
-}
-
 /** The wire block for a replayed compaction payload, opaque state included. */
 function compactionBlockParam(payload: AnthropicCompactionPayload): CompactionBlockParam {
 	const { content, signature, encryptedContent, toolChanges } = payload;
@@ -1973,6 +1951,8 @@ const streamAnthropicOnce = (
 			let disableStrictTools =
 				(providerSessionState?.strictToolsDisabled ?? false) || (model.compat?.disableStrictTools ?? false);
 			let dropFastMode = providerSessionState?.fastModeDisabled ?? false;
+			if (dropFastMode && options?.requireServiceTier && options.serviceTier === "priority")
+				throw new AIError.ConfigurationError("Required Anthropic priority tier is unavailable for this session");
 			let forceDemoteUnsignedThinking = providerSessionState?.replayUnsignedThinkingDisabled ?? false;
 			let droppedAllThinkingForSignature = providerSessionState?.thinkingReplayDisabled ?? false;
 			// Seeded from the session so a `cache_control` rejection learned on an
@@ -3561,6 +3541,7 @@ const streamAnthropicOnce = (
 						firstTokenTime === undefined &&
 						AIError.isFastModeUnsupported(streamFailure)
 					) {
+						if (options?.requireServiceTier) throw streamFailure;
 						logger.debug("anthropic: fast mode unsupported, retrying without speed", {
 							model: model.id,
 							error: streamFailure instanceof Error ? streamFailure.message : String(streamFailure),
@@ -3622,15 +3603,28 @@ const streamAnthropicOnce = (
 						firstTokenTime = undefined;
 						continue;
 					}
+					const failureStatus = (streamFailure as { status?: unknown } | null)?.status;
+					const httpStatus = typeof failureStatus === "number" ? failureStatus : AIError.status(streamFailure);
+					const failureText = streamFailure instanceof Error ? streamFailure.message : String(streamFailure);
+					const safetyBlocked = AIError.hasSafetyRefusalEvidence(streamFailure);
+					const isRateLimitOr429 =
+						!safetyBlocked &&
+						!AIError.isConcurrencyCapExclusion(httpStatus, failureText) &&
+						(AIError.isUsageLimit(streamFailure) || AIError.isRateLimitOr429Outcome(httpStatus, failureText));
+					const rotateToSiblingOnRateLimit =
+						isRateLimitOr429 &&
+						firstTokenTime === undefined &&
+						!streamedReplayUnsafeContent &&
+						!activeAbortTracker.wasCallerAbort() &&
+						(await options?.hasSiblingCredential?.(options?.signal)) === true;
 					if (
+						!safetyBlocked &&
+						!rotateToSiblingOnRateLimit &&
 						slowMode &&
 						firstTokenTime === undefined &&
 						!streamedReplayUnsafeContent &&
 						!activeAbortTracker.wasCallerAbort()
 					) {
-						const failureStatus = (streamFailure as { status?: unknown } | null)?.status;
-						const httpStatus = typeof failureStatus === "number" ? failureStatus : undefined;
-						const failureText = streamFailure instanceof Error ? streamFailure.message : String(streamFailure);
 						const slowRetry = await slowMode.onFailure({
 							lane: slowLane,
 							httpStatus,
@@ -3701,8 +3695,11 @@ const streamAnthropicOnce = (
 					const isLocalIdleTimeout =
 						streamFailure === idleTimeoutAbortError ||
 						(streamFailure instanceof Error && streamFailure.message === idleTimeoutAbortError.message);
-					const canRetryTransientEnvelopeFailure = isTransientEnvelopeFailure && !streamedReplayUnsafeContent;
+					const canRetryTransientEnvelopeFailure =
+						!safetyBlocked && isTransientEnvelopeFailure && !streamedReplayUnsafeContent;
 					const canRetryProviderFailure =
+						!safetyBlocked &&
+						!rotateToSiblingOnRateLimit &&
 						!isLocalIdleTimeout &&
 						firstTokenTime === undefined &&
 						!streamedReplayUnsafeContent &&
@@ -4706,318 +4703,8 @@ function extractClaudeCodeFirstWireUserMessageText(messages: readonly Message[])
 	return "";
 }
 
-/**
- * Marks a developer message synthesized from {@link AnthropicRequestControls}
- * records. {@link convertAnthropicMessages} renders it as a bare
- * mid-conversation `role: "system"` control. Object spread copies symbol keys,
- * so the marker survives `transformMessages`.
- */
-const ANTHROPIC_CONTROL = Symbol("anthropicControl");
-
 /** `max_tokens` requested when the catalog has no output ceiling for the model. */
 const UNKNOWN_MODEL_MAX_OUTPUT_TOKENS = 64_000;
-
-/** One control message: tool changes (removals first) and an optional per-message effort. */
-type AnthropicControlSpec = { toolChanges: AnthropicToolChange[]; effort?: AnthropicOutputEffort };
-
-type AnthropicControlCarrier = object & { [ANTHROPIC_CONTROL]?: AnthropicControlSpec };
-
-/**
- * An assistant message in `context.messages` whose request declared controls.
- * `live` when it still sits at the index it was written at: the history before
- * it is the one its request sent.
- */
-type AnthropicControlRecord = { index: number; live: boolean; controls: AnthropicRequestControls };
-
-/** A control to splice in before `context.messages[index]`. */
-type AnthropicControlInsert = { index: number; spec: AnthropicControlSpec };
-
-type AnthropicToolControls = NonNullable<AnthropicRequestControls["tools"]>;
-type AnthropicEffortControls = NonNullable<AnthropicRequestControls["effort"]>;
-
-function anthropicControlOf(message: Message): AnthropicControlSpec | undefined {
-	const carrier: AnthropicControlCarrier = message;
-	return message.role === "developer" ? carrier[ANTHROPIC_CONTROL] : undefined;
-}
-
-function collectAnthropicControlRecords(messages: readonly Message[]): AnthropicControlRecord[] {
-	const records: AnthropicControlRecord[] = [];
-	for (let index = 0; index < messages.length; index++) {
-		const message = messages[index];
-		if (message?.role === "assistant" && message.requestControls) {
-			records.push({
-				index,
-				live: message.requestControls.messageIndex === index,
-				controls: message.requestControls,
-			});
-		}
-	}
-	return records;
-}
-
-/**
- * Slot for an effort control of the request whose response lands at `end`:
- * before the turn's user message, where Anthropic applies it to that
- * response, or at `end` when the request continues a tool loop. It never
- * lands between a `tool_use` and its `tool_result`, where `transformMessages`
- * would flush synthetic aborted results; a mid-turn change therefore takes
- * effect from the next step.
- *
- * A summary replayed as a `compaction` block is never a slot: the block must
- * open the request, so nothing may precede it. A response opened by the block
- * (no real user turn between them) takes the change from its next step. A
- * summary sent as text is an ordinary user turn.
- */
-function anthropicEffortInsertIndex(
-	messages: readonly Message[],
-	end: number,
-	compactionReplay: AnthropicCompactionReplay | undefined,
-): number {
-	for (let i = end - 1; i >= 0; i--) {
-		const message = messages[i];
-		if (message?.role === "assistant") return end;
-		if (message?.role !== "user") continue;
-		if (!compactionReplay || !replaysAnthropicCompactionBlock(message.providerPayload, compactionReplay)) return i;
-		let next = end;
-		if (messages[next]?.role === "assistant") next++;
-		while (messages[next]?.role === "toolResult") next++;
-		return next;
-	}
-	return end;
-}
-
-/** `tool_removal`s (in `previous` order) then `tool_addition`s (in `next` order), limited to `declared`. */
-function diffAnthropicActiveTools(
-	previous: readonly string[],
-	next: readonly string[],
-	declared: ReadonlySet<string>,
-): AnthropicToolChange[] {
-	const previousSet = new Set(previous);
-	const nextSet = new Set(next);
-	const changes: AnthropicToolChange[] = [];
-	for (const name of previous) {
-		if (!nextSet.has(name) && declared.has(name)) changes.push({ type: "tool_removal", name });
-	}
-	for (const name of next) {
-		if (!previousSet.has(name) && declared.has(name)) changes.push({ type: "tool_addition", name });
-	}
-	return changes;
-}
-
-/**
- * Keep top-level `tools` byte-stable across a conversation. The declared list
- * is the latest record's, minus names with no definition in `tools` or
- * `inactiveTools`, plus newly active tools appended with `defer_loading`.
- * Every recorded active-set change is replayed as a control before the
- * response of the request that made it; the change this request makes goes
- * at the tail. Records at a different index than they were written at are
- * rewritten history: they keep the declaration but emit no controls, so the
- * net change from the declared baseline lands at the first live position.
- * Without `ownChange` (an on-demand compaction request, which ends inside the
- * conversation) the tail control is left out: there it would sit between the
- * summarized prefix and the retained turns, where live requests never sent
- * it, and invalidate their signed thinking. The next live turn sends it.
- */
-function planAnthropicToolControls(
-	context: Context,
-	records: readonly AnthropicControlRecord[],
-	enabled: boolean,
-	ownChange: boolean,
-): { tools: Tool[] | undefined; inserts: AnthropicControlInsert[]; record: AnthropicToolControls | undefined } {
-	if (!enabled || !context.tools) return { tools: context.tools, inserts: [], record: undefined };
-	const definitions = new Map<string, Tool>();
-	for (const tool of context.tools) definitions.set(tool.name, tool);
-	for (const tool of context.inactiveTools ?? []) {
-		if (!definitions.has(tool.name)) definitions.set(tool.name, tool);
-	}
-	const activeNames = context.tools.map(tool => tool.name);
-
-	const toolRecords: { index: number; live: boolean; tools: AnthropicToolControls }[] = [];
-	for (const record of records) {
-		if (record.controls.tools) {
-			toolRecords.push({ index: record.index, live: record.live, tools: record.controls.tools });
-		}
-	}
-	const inserts: AnthropicControlInsert[] = [];
-	let declared = activeNames;
-	const deferred = new Set<string>();
-	const latest = toolRecords.at(-1);
-	if (latest) {
-		// A declared name without a definition cannot be re-sent: accepted cache miss (e.g. after a resume).
-		declared = latest.tools.declared.filter(name => definitions.has(name));
-		const declaredSet = new Set(declared);
-		for (const name of latest.tools.deferred) {
-			if (declaredSet.has(name)) deferred.add(name);
-		}
-		for (const name of activeNames) {
-			if (declaredSet.has(name)) continue;
-			declared.push(name);
-			declaredSet.add(name);
-			deferred.add(name);
-		}
-		// The API rejects a declaration whose tools are all deferred (a tool-less
-		// conversation gaining tools, or a resume that kept none of the loaded
-		// ones), so load them all and let the controls below replay availability.
-		if (declared.every(name => deferred.has(name))) deferred.clear();
-		// The chain starts from what the top-level declaration makes active, so a
-		// rewritten history converges on the current roster instead of trusting a
-		// record whose earlier controls were summarized away.
-		let previous = declared.filter(name => !deferred.has(name));
-		for (const record of toolRecords) {
-			if (!record.live) continue;
-			const toolChanges = diffAnthropicActiveTools(previous, record.tools.active, declaredSet);
-			if (toolChanges.length > 0) inserts.push({ index: record.index, spec: { toolChanges } });
-			previous = record.tools.active;
-		}
-		const toolChanges = ownChange ? diffAnthropicActiveTools(previous, activeNames, declaredSet) : [];
-		if (toolChanges.length > 0) inserts.push({ index: context.messages.length, spec: { toolChanges } });
-	}
-
-	const tools: Tool[] = [];
-	for (const name of declared) {
-		const tool = definitions.get(name);
-		if (tool) tools.push(deferred.has(name) ? { ...tool, deferLoading: true } : tool);
-	}
-	return {
-		tools,
-		inserts,
-		record: {
-			declared: tools.map(tool => tool.name),
-			deferred: tools.filter(tool => tool.deferLoading === true).map(tool => tool.name),
-			active: activeNames,
-		},
-	};
-}
-
-/**
- * Keep top-level `output_config.effort` byte-stable across a conversation and
- * replay every recorded change as a per-message effort control. An omitted
- * effort means the API's per-model default, which a per-message control cannot
- * restore, so a request without an explicit effort keeps the level in force.
- * Records at a different index than they were written at are rewritten history:
- * they keep the top-level effort but emit no controls, so the net change lands
- * at the first live position. Without `ownChange` (an on-demand compaction
- * request) `current` is not applied: the request runs at the effort in force.
- */
-function planAnthropicEffortControls(
-	current: AnthropicOutputEffort | undefined,
-	messages: readonly Message[],
-	records: readonly AnthropicControlRecord[],
-	enabled: boolean,
-	compactionReplay: AnthropicCompactionReplay | undefined,
-	ownChange: boolean,
-): {
-	topLevel: AnthropicOutputEffort | undefined;
-	inserts: AnthropicControlInsert[];
-	record: AnthropicEffortControls | undefined;
-} {
-	if (!enabled) return { topLevel: current, inserts: [], record: undefined };
-	const effortRecords: { index: number; live: boolean; effort: AnthropicEffortControls }[] = [];
-	for (const record of records) {
-		if (record.controls.effort) {
-			effortRecords.push({ index: record.index, live: record.live, effort: record.controls.effort });
-		}
-	}
-	const latest = effortRecords.at(-1);
-	if (!latest) {
-		return { topLevel: current, inserts: [], record: { topLevel: current ?? null, tail: current ?? null } };
-	}
-	const topLevel = latest.effort.topLevel ?? undefined;
-	const inserts: AnthropicControlInsert[] = [];
-	let tail = topLevel;
-	for (const record of effortRecords) {
-		if (!record.live) continue;
-		const recorded = record.effort.tail;
-		if (recorded !== null && recorded !== tail) {
-			inserts.push({
-				index: anthropicEffortInsertIndex(messages, record.index, compactionReplay),
-				spec: { toolChanges: [], effort: recorded },
-			});
-		}
-		tail = recorded ?? tail;
-	}
-	if (ownChange && current !== undefined && current !== tail) {
-		inserts.push({
-			index: anthropicEffortInsertIndex(messages, messages.length, compactionReplay),
-			spec: { toolChanges: [], effort: current },
-		});
-		tail = current;
-	}
-	return { topLevel, inserts, record: { topLevel: topLevel ?? null, tail: tail ?? null } };
-}
-
-/**
- * The effort whose thinking allowance an on-demand compaction request over
- * `messages` gets. It sends no effort change of its own, so once an earlier
- * request recorded an effort, the one it left in force applies, even when
- * `requested` differs or is off. When that request named none, the API's
- * per-model default applies, which is not known here: the request gets the
- * largest effort's allowance (`max_tokens` is a cap, not spend). Without a
- * recorded effort the request sets its own.
- */
-export function resolveAnthropicCompactionEffort(
-	model: Model<"anthropic-messages">,
-	messages: readonly Message[],
-	requested: Effort | undefined,
-): Effort | undefined {
-	if (model.compat.supportsPerMessageEffort !== true) return requested;
-	const records = collectAnthropicControlRecords(messages);
-	if (!records.some(record => record.controls.effort)) return requested;
-	const inForce = planAnthropicEffortControls(undefined, messages, records, true, undefined, false).record?.tail;
-	if (!inForce) return requested && (model.thinking?.efforts.at(-1) ?? requested);
-	if (requested && mapEffortToAnthropicAdaptiveEffort(model, requested) === inForce) return requested;
-	return (
-		model.thinking?.efforts?.findLast(effort => mapEffortToAnthropicAdaptiveEffort(model, effort) === inForce) ??
-		requested
-	);
-}
-
-/**
- * Whether effort controls earlier requests left in `messages` rule out
- * `thinking: {type: "disabled"}`: Anthropic rejects a per-message effort
- * control with thinking off, and `disabled` above `high` effort. Both stay in
- * force across a thinking toggle, so such a request falls back to the
- * adaptive-only off path (lowest effort) instead of a 400.
- */
-function effortControlsBlockDisabledThinking(
-	model: Model<"anthropic-messages">,
-	messages: readonly Message[],
-	records: readonly AnthropicControlRecord[],
-): boolean {
-	if (model.compat.supportsPerMessageEffort !== true) return false;
-	const plan = planAnthropicEffortControls(undefined, messages, records, true, undefined, false);
-	return plan.inserts.length > 0 || plan.topLevel === "xhigh" || plan.topLevel === "max";
-}
-
-/**
- * Splice control markers into `messages`. Inserts sharing an index come from
- * one request and merge into one control: tool changes first, then the effort.
- */
-function insertAnthropicControlMarkers(messages: Message[], inserts: readonly AnthropicControlInsert[]): Message[] {
-	if (inserts.length === 0) return messages;
-	const merged = new Map<number, AnthropicControlSpec>();
-	for (const { index, spec } of inserts) {
-		const existing = merged.get(index);
-		if (!existing) {
-			merged.set(index, { ...spec, toolChanges: [...spec.toolChanges] });
-			continue;
-		}
-		existing.toolChanges.push(...spec.toolChanges);
-		if (spec.effort !== undefined) existing.effort = spec.effort;
-	}
-	const result = messages.slice();
-	for (const [index, spec] of [...merged].sort((a, b) => b[0] - a[0])) {
-		const marker: DeveloperMessage & AnthropicControlCarrier = {
-			role: "developer",
-			content: [],
-			attribution: "agent",
-			timestamp: messages[index - 1]?.timestamp ?? 0,
-		};
-		marker[ANTHROPIC_CONTROL] = spec;
-		result.splice(index, 0, marker);
-	}
-	return result;
-}
 
 /** Wire `tool_addition`/`tool_removal` blocks for `changes`. */
 function anthropicToolChangeBlocks(
@@ -5097,73 +4784,6 @@ function wantsAnthropicFastMode(model: Model<"anthropic-messages">, options: Ant
 	return model.compat.fastMode === true || (model.compat.firstPartyProvider && options?.serviceTier === "priority");
 }
 
-/**
- * The block that decides whether an assistant turn is thinking-led. A
- * `fallback` boundary is bookkeeping, not model output: a response that fell
- * back before the primary emitted any reasoning opens with
- * `[fallback, thinking(fallbackModel), …]` and is still a thinking-led turn,
- * so treat the marker as transparent. Tolerates malformed blocks replayed off
- * disk.
- */
-function thinkingLedLeadBlock(content: readonly unknown[]): { type?: unknown } | undefined {
-	for (const block of content) {
-		if (block == null || typeof block !== "object") return undefined;
-		const typed = block as { type?: unknown };
-		if (typed.type !== "fallback") return typed;
-	}
-	return undefined;
-}
-
-/**
- * Native Factory Droid history predicate (ported from the CLI's request
- * builder): true when the conversation contains assistant turns but none of
- * them leads with a `thinking`/`redactedThinking` block.
- */
-function hasThinkinglessAssistantHistory(messages: readonly Message[]): boolean {
-	let hasAssistant = false;
-	for (const message of messages) {
-		if (message.role !== "assistant") continue;
-		if (!Array.isArray(message.content) || message.content.length === 0) continue;
-		hasAssistant = true;
-		const first = thinkingLedLeadBlock(message.content);
-		if (first?.type === "thinking" || first?.type === "redactedThinking") return false;
-	}
-	return hasAssistant;
-}
-
-/**
- * Native Factory Droid history predicate: true when the message after the last
- * user turn is an assistant turn whose first block is not
- * `thinking`/`redactedThinking` (the conversation is not resuming a
- * thinking-led chain).
- */
-function hasNonThinkingTurnAfterLastUser(messages: readonly Message[]): boolean {
-	let lastUser = -1;
-	for (let i = messages.length - 1; i >= 0; i--) {
-		if (messages[i].role === "user") {
-			lastUser = i;
-			break;
-		}
-	}
-	if (lastUser === -1 || lastUser === messages.length - 1) return false;
-	const next = messages[lastUser + 1];
-	if (next.role !== "assistant") return false;
-	if (!Array.isArray(next.content) || next.content.length === 0) return false;
-	const first = thinkingLedLeadBlock(next.content);
-	if (first === undefined) return false;
-	return first.type !== "thinking" && first.type !== "redactedThinking";
-}
-
-/**
- * Whether the conversation has stopped being thinking-led, so routes with
- * `compat.stripThinkingHistory` drop the budget `thinking` config and replay
- * history without thinking blocks. Exported so the factory-droid provider can
- * gate its header-level interleaved beta on the same decision.
- */
-export function shouldStripThinkingHistory(messages: readonly Message[]): boolean {
-	return hasThinkinglessAssistantHistory(messages) || hasNonThinkingTurnAfterLastUser(messages);
-}
-
 function buildParams(
 	model: Model<"anthropic-messages">,
 	context: Context,
@@ -5216,15 +4836,27 @@ function buildParams(
 	// An on-demand compaction request ends inside the conversation: it gets
 	// nothing live requests lack there, so it makes no tool or effort change.
 	const compactionRequest = compactionSupported ? options?.anthropicCompaction : undefined;
+	const preparedControls = compactionRequest
+		? (context as AnthropicCompactionContext)[ANTHROPIC_COMPACTION_CONTROLS]
+		: undefined;
+	// Retained control metadata is meaningful only for the block this request
+	// actually replays. Text fallback must reconstruct tool availability.
+	const signedReplay = compactionSupported && contextReplaysAnthropicCompaction(context.messages, model, "signed");
+	const compactionReplay: AnthropicCompactionReplay | undefined = compactionSupported
+		? { model: effectiveModel, legacy: !compactionRequest && !signedReplay }
+		: undefined;
 	// Controls earlier requests recorded on their responses fix the declared
 	// tools, the top-level effort and every control message in between.
 	const records = controlRecords ?? collectAnthropicControlRecords(context.messages);
-	const toolPlan = planAnthropicToolControls(
-		context,
-		records,
-		model.compat.supportsMidConversationToolChanges === true,
-		!compactionRequest,
-	);
+	const toolPlan = preparedControls
+		? { tools: preparedControls.tools, inserts: [], record: preparedControls.toolRecord }
+		: planAnthropicToolControls(
+				context,
+				records,
+				model.compat.supportsMidConversationToolChanges === true,
+				!compactionRequest,
+				compactionReplay,
+			);
 
 	// Pre-compute tools.
 	let tools: AnthropicWireTool[] | undefined;
@@ -5268,7 +4900,10 @@ function buildParams(
 		if (
 			options?.thinkingEnabled === false &&
 			disabledThinking !== undefined &&
-			!(disabledThinking === "disabled" && effortControlsBlockDisabledThinking(model, context.messages, records))
+			!(
+				disabledThinking === "disabled" &&
+				effortControlsBlockDisabledThinking(model, context.messages, records, preparedControls, compactionReplay)
+			)
 		) {
 			if (disabledThinking === "between-tools") {
 				thinking = { type: "between_tools" };
@@ -5381,7 +5016,6 @@ function buildParams(
 	// A new on-demand compaction request cannot carry context_management.
 	// Later turns carrying its signed block may keep clear_thinking as usual.
 	// Persisted encrypted threshold blocks alone need a legacy replay edit.
-	const signedReplay = compactionSupported && contextReplaysAnthropicCompaction(context.messages, model, "signed");
 	const legacyReplay =
 		compactionSupported && !signedReplay && contextReplaysAnthropicCompaction(context.messages, model, "legacy");
 	const contextManagementEdits: NonNullable<MessageCreateParams["context_management"]>["edits"] = [];
@@ -5397,9 +5031,6 @@ function buildParams(
 	// the `effort-2025-11-24` beta, which that adapter can only accept in the body
 	// (`anthropic_beta`), never as the `anthropic-beta` HTTP header this path sets
 	// — so the field is dropped alongside the beta to avoid a 400 (#5614).
-	const compactionReplay: AnthropicCompactionReplay | undefined = compactionSupported
-		? { model: effectiveModel, legacy: !compactionRequest && !signedReplay }
-		: undefined;
 	// `minimizeEffort` lowers only an effort a per-message control can carry: once an
 	// earlier request recorded one, the plan keeps the top-level effort in force.
 	const lowestEffort = model.thinking?.efforts[0];
@@ -5411,14 +5042,23 @@ function buildParams(
 		records.some(record => record.controls.effort)
 			? mapEffortToAnthropicAdaptiveEffort(model, lowestEffort)
 			: undefined;
-	const effortPlan = planAnthropicEffortControls(
-		minimizedEffort && minimizedEffort !== "adaptive" ? minimizedEffort : outputConfigEffort,
-		context.messages,
-		records,
-		model.compat.supportsPerMessageEffort === true,
-		compactionReplay,
-		!compactionRequest,
-	);
+	const effortPlan = preparedControls?.hasEffortHistory
+		? {
+				topLevel: preparedControls.topLevelEffort,
+				inserts: [],
+				record: {
+					topLevel: preparedControls.topLevelEffort ?? null,
+					tail: preparedCompactionEffort(context, preparedControls) ?? null,
+				},
+			}
+		: planAnthropicEffortControls(
+				minimizedEffort && minimizedEffort !== "adaptive" ? minimizedEffort : outputConfigEffort,
+				context.messages,
+				records,
+				model.compat.supportsPerMessageEffort === true,
+				compactionReplay,
+				!compactionRequest,
+			);
 	// `between_tools` returns a 400 at `xhigh`/`max` effort, and the effort in
 	// force from earlier turns outlives a thinking toggle. Fall back to the
 	// default adaptive request, which accepts every effort level.

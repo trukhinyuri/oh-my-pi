@@ -20,5 +20,6 @@ A data-less `type: "result"` finalizes previously submitted incremental sections
 It is invalid when no sections were submitted — prose in your last turn can never satisfy the schema.
 {{else}}
 Pass `type: "result"` to finalize; when `data` is omitted, your last assistant turn becomes the raw final result.
+No output schema: a text answer is `data` as that exact string (`{ data: "…" }`); never wrap it in an object of your own keys.
 {{/if}}
 {{/unless}}

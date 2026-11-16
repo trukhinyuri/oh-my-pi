@@ -112,7 +112,10 @@ export class XdProtocolHandler implements ProtocolHandler {
 		);
 		return {
 			content: result.content,
-			details: { xdev: dispatch },
+			details: {
+				xdev: dispatch,
+				...(isRecord(result.details) && result.details.blocker ? { blocker: result.details.blocker } : {}),
+			},
 			isError: result.isError,
 			useless: result.useless,
 		};

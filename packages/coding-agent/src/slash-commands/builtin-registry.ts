@@ -14,6 +14,7 @@ import {
 	buildStaticInlineHint,
 	buildSubcommandInlineHint,
 } from "./builtin-completions";
+import { COUNCIL_SLASH_COMMANDS } from "../council/slash";
 import { BUILTIN_CONTROL_SLASH_COMMANDS } from "./builtin-control";
 import { BUILTIN_LIFECYCLE_SLASH_COMMANDS } from "./builtin-lifecycle";
 import { BUILTIN_MARKETPLACE_SLASH_COMMANDS, reloadTuiPluginState } from "./builtin-marketplace";
@@ -50,6 +51,7 @@ const BUILTIN_SLASH_COMMAND_REGISTRY: ReadonlyArray<SlashCommandSpec> = [
 	...BUILTIN_MARKETPLACE_SLASH_COMMANDS,
 	...BUILTIN_SKILLS_SLASH_COMMANDS,
 	...BUILTIN_CONTROL_SLASH_COMMANDS,
+	...COUNCIL_SLASH_COMMANDS,
 ];
 
 const BUILTIN_SLASH_COMMAND_LOOKUP = new Map<string, SlashCommandSpec>();
@@ -73,7 +75,10 @@ export const BUILTIN_SLASH_COMMAND_DEFS: ReadonlyArray<BuiltinSlashCommand> = BU
 			return command.description;
 		},
 		icon: command.icon,
-		subcommands: command.subcommands,
+		// Getter: profile-driven lists (e.g. `/concern` leaders) are read when the menu is built.
+		get subcommands() {
+			return command.subcommands;
+		},
 		subcommandOptional: command.subcommandOptional,
 		inlineHint: command.inlineHint,
 		getTuiAutocompleteDescription: command.getTuiAutocompleteDescription,

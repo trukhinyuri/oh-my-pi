@@ -17,10 +17,17 @@ import * as path from "node:path";
 import { expandWindowsLongPath } from "@oh-my-pi/pi-natives/path";
 import { engines, version } from "../package.json" with { type: "json" };
 import { isEnoent, isEnotdir } from "./fs-error";
-import { isBunTestRuntime } from "./test-runtime";
+import { isBunTestRunner, isBunTestRuntime } from "./test-runtime";
 
 /** App name (e.g. "omp") */
 export const APP_NAME: string = "omp";
+
+/**
+ * Product name of this build: omp-ng, Yuri Trukhin's fork of oh-my-pi. The command (`omp`), the config directory
+ * (`~/.omp`) and the machine-readable `omp --version` line (`omp/<version>`) stay upstream's so existing installs,
+ * scripts and remote-worker parity checks keep working.
+ */
+export const PRODUCT_NAME: string = "omp-ng";
 
 /** Public homepage that inference gateways (OpenRouter, Vercel AI Gateway) credit omp traffic to. */
 export const APP_URL: string = "https://omp.sh/";
@@ -198,6 +205,12 @@ function comparablePath(inputPath: string, options?: EquivalentPathOptions): str
 
 export function normalizePathForComparison(inputPath: string): string {
 	return comparablePath(inputPath);
+}
+
+/** Roots unsuitable for implicit recursive discovery, even when explicitly used as cwd. */
+export function isUnboundedWalkRoot(inputPath: string): boolean {
+	const normalized = normalizePathForComparison(inputPath);
+	return normalized === path.parse(normalized).root || normalized === normalizePathForComparison(os.homedir());
 }
 
 /**
@@ -487,6 +500,17 @@ function resolvePreProfileAgentDir(
 
 let activeProfile = readProfileFromEnvSafe();
 
+// A `bun test` process that names neither an agent dir nor a profile would
+// write session markers, blobs and databases into the developer's real
+// `~/.omp/agent`; give it `<tmpdir>/omp-test-agent-<uid>` instead. The variable
+// is exported before anything reads it, so the snapshot below, suites that save
+// and restore it, and the omp processes they spawn with its env all resolve that
+// directory. Spawned processes are not redirected themselves: a fixture that
+// drops the variable and sets its own HOME still gets that HOME's agent dir.
+if (isBunTestRunner() && !activeProfile && !process.env.PI_CODING_AGENT_DIR) {
+	process.env.PI_CODING_AGENT_DIR = getTestTempDir("omp-test-agent");
+}
+
 /**
  * Resolve the agent-dir override for the current `activeProfile` from the live
  * environment. A named profile derives its own agent dir (no override); default
@@ -674,8 +698,7 @@ export function getTestTempDir(prefix: string): string {
 /**
  * Get the logs directory (~/.omp/logs). `bun test` processes get
  * `<tmpdir>/omp-test-logs-<uid>` instead, so suites never write into the
- * developer's real logs; the uid suffix (as for the test session-owners dir)
- * keeps users of a shared `/tmp` from owning each other's directory.
+ * developer's real logs.
  */
 export function getLogsDir(): string {
 	if (isBunTestRuntime()) {

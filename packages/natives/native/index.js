@@ -63,6 +63,7 @@ export const applyBinaryPatch = nativeBindings.applyBinaryPatch ?? missingNative
 export const astEdit = nativeBindings.astEdit ?? missingNativeExport("astEdit");
 export const astGrep = nativeBindings.astGrep ?? missingNativeExport("astGrep");
 export const astMatch = nativeBindings.astMatch ?? missingNativeExport("astMatch");
+export const binaryVectorDistances = nativeBindings.binaryVectorDistances ?? missingNativeExport("binaryVectorDistances");
 export const blockRangeAt = nativeBindings.blockRangeAt ?? missingNativeExport("blockRangeAt");
 export const closeDesktopEventTaps = nativeBindings.closeDesktopEventTaps ?? missingNativeExport("closeDesktopEventTaps");
 export const copyToClipboard = nativeBindings.copyToClipboard ?? missingNativeExport("copyToClipboard");
@@ -97,6 +98,7 @@ export const getWindowsShortPath = nativeBindings.getWindowsShortPath ?? missing
 export const getWorkProfile = nativeBindings.getWorkProfile ?? missingNativeExport("getWorkProfile");
 export const glob = nativeBindings.glob ?? missingNativeExport("glob");
 export const grep = nativeBindings.grep ?? missingNativeExport("grep");
+export const hammingDistanceBits = nativeBindings.hammingDistanceBits ?? missingNativeExport("hammingDistanceBits");
 export const hashlineCountOps = nativeBindings.hashlineCountOps ?? missingNativeExport("hashlineCountOps");
 export const hashlineFileHash = nativeBindings.hashlineFileHash ?? missingNativeExport("hashlineFileHash");
 export const hashlineFormatHeader = nativeBindings.hashlineFormatHeader ?? missingNativeExport("hashlineFormatHeader");
@@ -213,6 +215,10 @@ export const GrepOutputMode = {
 	Content: "content",
 	Count: "count",
 	FilesWithMatches: "filesWithMatches",
+};
+export const GrepSourceLimitKind = {
+	Bytes: "bytes",
+	Unreadable: "unreadable",
 };
 export const HeldFileKind = {
 	Database: "database",

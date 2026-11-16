@@ -9,6 +9,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { updateModelPresetExecution } from "@oh-my-pi/pi-coding-agent/config/model-preset-execution";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { hindsightBackend, rebindMemoryBackendForCwd } from "@oh-my-pi/pi-coding-agent/hindsight/backend";
 import { MEMORY_BACKEND_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/memory-backend/tool-names";
@@ -23,7 +24,7 @@ import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-c
 import { BUILTIN_TOOLS, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { tinyModelClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
-import { getProjectAgentDir, getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
+import { getProjectAgentDir, getProjectDir, logger, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
@@ -266,6 +267,59 @@ describe("AgentSession memory backend lifecycle", () => {
 
 		expect(await complete("Sam works at Globex.")).toBe("Sam works at Globex.");
 		expect(current.sessionManager.getBranch().filter(entry => entry.type === "model_usage")).toEqual([]);
+	});
+
+	it("filters memory candidates against the active scope after a preset switch, before credential lookup", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-6")!;
+		const backup = getBundledModel("anthropic", "claude-opus-4-5")!;
+		const completion = spyOn(ai, "completeSimple").mockImplementation(async candidate => memoryReply(candidate));
+		const { current, complete } = await startMemoryCompletion([model, backup]);
+		const key = spyOn(current.modelRegistry, "getApiKey");
+		const warn = spyOn(logger, "warn");
+		updateModelPresetExecution(settings, { policy: { allowedModels: [`${backup.provider}/${backup.id}`] } });
+
+		expect(await complete("Sam works at Globex.")).toBe("Sam works at Globex.");
+		expect(key).toHaveBeenCalledTimes(1);
+		expect(key.mock.calls[0]?.[0].id).toBe(backup.id);
+		expect(completion).toHaveBeenCalledTimes(1);
+		expect(completion.mock.calls[0]?.[0].id).toBe(backup.id);
+		expect(warn.mock.calls.some(([message]) => message.includes("memory completion model threw"))).toBe(false);
+	});
+
+	it("reports when a policy switch leaves no captured memory candidate eligible", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-6")!;
+		const completeModel = spyOn(ai, "completeSimple");
+		const { current, complete } = await startMemoryCompletion([model]);
+		updateModelPresetExecution(settings, { policy: { allowedModels: ["anthropic/claude-opus-4-5"] } });
+		const key = spyOn(current.modelRegistry, "getApiKey");
+		const warn = spyOn(logger, "warn");
+
+		expect(await complete("Sam works at Globex.")).toBeNull();
+		expect(key).not.toHaveBeenCalled();
+		expect(completeModel).not.toHaveBeenCalled();
+		expect(warn).toHaveBeenCalledWith(
+			"Mnemopi: no captured memory model is allowed by the active policy; continuing without LLM.",
+		);
+	});
+
+	it("keeps material diagnostics from an admitted memory model", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-6")!;
+		const backup = getBundledModel("anthropic", "claude-opus-4-5")!;
+		spyOn(ai, "completeSimple").mockImplementation(async candidate => {
+			if (candidate.id === model.id) throw new Error("memory transport broke");
+			return memoryReply(candidate);
+		});
+		const { complete } = await startMemoryCompletion([model, backup]);
+		updateModelPresetExecution(settings, {
+			policy: { allowedModels: [model, backup].map(candidate => `${candidate.provider}/${candidate.id}`) },
+		});
+		const warn = spyOn(logger, "warn");
+
+		expect(await complete("Sam works at Globex.")).toBe("Sam works at Globex.");
+		expect(warn).toHaveBeenCalledWith(
+			"Mnemopi: memory completion model threw; trying the next configured fallback.",
+			{ provider: model.provider, model: model.id, error: "memory transport broke" },
+		);
 	});
 
 	it("drops a late memory usage entry after the session changes", async () => {

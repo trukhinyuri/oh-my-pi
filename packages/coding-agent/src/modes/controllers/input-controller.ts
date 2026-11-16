@@ -44,7 +44,12 @@ import { createPromptActionAutocompleteProvider } from "@oh-my-pi/pi-tui/prompt/
 import { createModelMentionSource } from "@oh-my-pi/pi-tui/prompt/model-mention-autocomplete";
 import { createModelBrowserSource } from "../model-browser-source";
 import { formatQueueShorthand, parseQueueShorthand, splitQueuedMessages } from "@oh-my-pi/pi-tui/prompt/queue-input";
-import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
+import {
+	buildSkillCommandPrompt,
+	invokeSkillCommandFromText,
+	isKnownSkillCommand,
+	skillInvocationWarning,
+} from "../../modes/skill-command";
 import { parseFileSlashInvocation, renderFileSlashCommand } from "../../extensibility/slash-commands";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
 import { openLocalFileInEditor } from "../local-file-editor";
@@ -148,10 +153,14 @@ interface PasteTarget {
 	pasteText(text: string): void;
 	/** Reserve delivery before an async clipboard read; undefined releases it without text. */
 	beginPaste?(): (text: string | undefined) => boolean;
-	/** The prompt accepts pasted images (the ask dialog's answer and note editors). */
-	acceptsImages?: boolean;
+	/** The prompt accepts pasted images (AskDialog, HookEditor, PlanReviewOverlay). */
+	acceptsImages?: boolean | (() => boolean);
+	/** True when the target's own BracketedPasteHandler already dispatches empty bracketed pastes to `onPasteImage`. */
+	hasPasteImageCallback?: boolean;
 	/** Attach an image; returns the marker to deliver as pasted text. */
 	attachImage?(image: ImageContent, dims?: { width: number; height: number }): string | undefined;
+	/** Attach an image from a local file path. */
+	pasteImagePath?(path: string): Promise<boolean> | void;
 }
 
 /** Where a pasted image lands: the main editor's attachments, or a prompt that opted into images. */
@@ -170,6 +179,10 @@ interface PromptImagePaste {
 
 function hasPasteText(value: unknown): value is PasteTarget {
 	return typeof value === "object" && value !== null && typeof (value as PasteTarget).pasteText === "function";
+}
+
+function acceptsImagesTarget(target: PasteTarget): boolean {
+	return typeof target.acceptsImages === "function" ? target.acceptsImages() : Boolean(target.acceptsImages);
 }
 
 const SHELL_PROMPT_COMMAND_RE =
@@ -207,6 +220,8 @@ const FOCUSED_VIEW_COMMAND_LIST = Object.keys(FOCUSED_VIEW_COMMANDS)
 const DETACHED_DRAFT_COMMANDS = new Set([
 	"plan",
 	"vibe",
+	"multitask",
+	"mt",
 	"goal",
 	"guided-goal",
 	"tan",
@@ -413,10 +428,26 @@ export class InputController {
 			this.#focusedPasteListenerInstalled = true;
 			this.ctx.ui.addInputListener(data => {
 				const focused = this.ctx.ui.getFocused();
-				if (!focused || focused === this.ctx.editor || !hasPasteText(focused)) return undefined;
-				if (!this.ctx.keybindings.matches(data, "app.clipboard.pasteImage")) return undefined;
-				void this.handleImagePaste();
-				return { consume: true };
+				if (!focused || focused === this.ctx.editor || focused instanceof ApprovalDialogComponent) return undefined;
+				const target = this.#resolveFocusedPasteTarget(focused);
+				if (this.ctx.keybindings.matches(data, "app.clipboard.pasteImage")) {
+					if (!target) {
+						this.ctx.showStatus("Image paste is not supported in this prompt");
+						return { consume: true };
+					}
+					void this.handleImagePaste();
+					return { consume: true };
+				}
+				if (
+					target &&
+					data === `${BRACKETED_PASTE_START}${BRACKETED_PASTE_END}` &&
+					acceptsImagesTarget(target) &&
+					!target.hasPasteImageCallback
+				) {
+					void this.handleImagePaste();
+					return { consume: true };
+				}
+				return undefined;
 			});
 		}
 		if (!this.#globalEditorActionsListenerInstalled) {
@@ -441,6 +472,7 @@ export class InputController {
 					const focused = this.ctx.ui.getFocused();
 					if (
 						focused instanceof HookEditorComponent ||
+						(focused instanceof AskDialogComponent && focused.isInlineExternalEditorAvailable()) ||
 						focused === this.ctx.hookSelector ||
 						focused === this.ctx.hookInput
 					) {
@@ -754,6 +786,9 @@ export class InputController {
 		const planModeKeys = this.ctx.keybindings.getKeys("app.plan.toggle");
 		for (const key of planModeKeys) {
 			this.ctx.editor.setCustomKeyHandler(key, () => void this.ctx.handlePlanModeCommand());
+		}
+		for (const key of this.ctx.keybindings.getKeys("app.multitask.toggle")) {
+			this.ctx.editor.setCustomKeyHandler(key, () => void this.ctx.handleMultitaskModeCommand());
 		}
 
 		for (const key of this.ctx.keybindings.getKeys("app.session.new")) {
@@ -1175,6 +1210,15 @@ export class InputController {
 					({ text, images: inputImages, imageLinks: inputImageLinks } = input);
 					hasInputImages = (inputImages?.length ?? 0) > 0;
 				}
+			} catch (error) {
+				// The editor submits fire-and-forget: a failed hook stage (a deferred extension that
+				// fails to load, image materialization) must not escape as an unhandled rejection.
+				// The submission leaves without its images; give both back behind a newer draft.
+				// `text` is still the compacted draft here, so its markers match `submittedImages`.
+				this.#dropSubmittedPending(submittedImages);
+				restoreDetachedDraft(this.ctx.editor, text, submittedImages, inputImageLinks);
+				this.ctx.showError(error instanceof Error ? error.message : String(error));
+				return;
 			} finally {
 				hooksDone.resolve();
 			}
@@ -1216,12 +1260,14 @@ export class InputController {
 				try {
 					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached });
 				} catch (error) {
-					// Detached mode commands (plan/vibe/goal/guided-goal) rethrow so
-					// this caller — the one that took the draft's images out of the
-					// editor before dispatch — restores the submission and reports
-					// the error, mirroring `handleFollowUp`'s Ctrl+Enter path.
-					if (!draftDetached) throw error;
-					restoreDetachedDraft(this.ctx.editor, text, inputImages, inputImageLinks);
+					// The editor submits fire-and-forget: a handler error must never
+					// escape as an unhandled rejection. Restore the failed submission
+					// without overwriting a newer draft.
+					if (draftDetached) {
+						restoreDetachedDraft(this.ctx.editor, text, inputImages, inputImageLinks);
+					} else if (!this.ctx.editor.getText()) {
+						this.ctx.editor.setCollapsedText(text);
+					}
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
 					return;
 				}
@@ -1274,6 +1320,22 @@ export class InputController {
 					restore: () => this.#restoreResetSubmission(submittedText),
 				})
 			) {
+				return;
+			}
+
+			// Multitask changes model requests, not local commands, focused-agent
+			// chat, approval replies or compaction. Expand skills in the submitting
+			// session before forking: the child must receive their actual contents,
+			// not rely on a second discovery pass finding the same skill aliases.
+			if (
+				this.#shouldForkMultitaskInput() &&
+				!text.startsWith("!") &&
+				!parsePythonCommandInput(text) &&
+				!this.#isLocalExtensionCommand(text) &&
+				!this.#isLocalCustomCommand(text)
+			) {
+				this.#dropSubmittedPending(submittedImages);
+				await this.#submitMultitaskRequest(text, inputImages, inputImageLinks);
 				return;
 			}
 
@@ -1357,13 +1419,13 @@ export class InputController {
 				return;
 			}
 
-			// Extension commands are local actions. Execute them before the normal
+			// Extension and TypeScript commands are local actions. Execute them before the normal
 			// submission path creates an optimistic user message; otherwise a
 			// consumed command remains rendered like a prompt sent to the model.
-			if (this.#isLocalExtensionCommand(text)) {
+			if (this.#isLocalExtensionCommand(text) || this.#isLocalCustomCommand(text)) {
 				this.ctx.editor.clearDraft(text);
 				try {
-					await this.ctx.session.prompt(text, { images: inputImages });
+					await this.ctx.session.prompt(text, { images: inputImages, streamingBehavior: "steer" });
 				} catch (error) {
 					// Restore the snapshot only when nothing newer was attached
 					// while the command ran; otherwise the newer draft wins.
@@ -1510,6 +1572,87 @@ export class InputController {
 		this.ctx.editor.onSubmit = text => this.#trackSubmission(() => submit(text));
 	}
 
+	#shouldForkMultitaskInput(): boolean {
+		return (
+			this.ctx.multitaskModeEnabled &&
+			!this.ctx.multitaskModeSuspended &&
+			!this.ctx.planModeEnabled &&
+			!this.ctx.planModePaused &&
+			!this.ctx.vibeModeEnabled &&
+			!this.ctx.approvalOwnsComposer &&
+			!this.ctx.session.isCompacting &&
+			this.ctx.session.isStreaming &&
+			// A turn blocked only in an interruptible wait takes the request as a
+			// steer (`wait` returns `interrupted: true`); a fork would hide it.
+			!this.ctx.session.isBlockedOnInterruptibleWait
+		);
+	}
+
+	/** Detached Enter request: a refused fork is an unsent draft, never a parent steer. */
+	async #submitMultitaskRequest(
+		text: string,
+		images?: ImageContent[],
+		imageLinks?: (string | undefined)[],
+	): Promise<void> {
+		const origin = conversationPosition(this.ctx.sessionManager);
+		try {
+			const skill = await buildSkillCommandPrompt(this.ctx, text, "steer");
+			let work = text || "User submitted the attached images without text.";
+			if (skill) {
+				const warning = skillInvocationWarning(skill);
+				if (warning) this.ctx.showWarning(warning);
+				work =
+					typeof skill.message.content === "string"
+						? skill.message.content
+						: skill.message.content
+								.filter(part => part.type === "text")
+								.map(part => part.text)
+								.join("\n");
+			}
+			// Skill loading yields. Recheck admission so entering Plan, switching
+			// conversation or disabling the overlay cannot dispatch a stale fork.
+			if (!this.#shouldForkMultitaskInput() || !continuesConversation(this.ctx.sessionManager, origin)) {
+				throw new Error("Multitask dispatch cancelled: session or mode changed; request restored.");
+			}
+			if (!(await this.ctx.handleTanCommand(work, images))) {
+				throw new Error("Background request was not dispatched; request restored.");
+			}
+			this.ctx.editor.addToHistory(text);
+		} catch (error) {
+			restoreDetachedDraft(this.ctx.editor, text, images, imageLinks);
+			this.ctx.showError(error instanceof Error ? error.message : String(error));
+		}
+		this.ctx.ui.requestRender();
+	}
+
+	/** Explicit `/multitask steer`: keep the parent-turn path available when Enter forks. */
+	async handleSteerCommand(text: string, input?: Pick<SubmittedUserInput, "images" | "imageLinks">): Promise<boolean> {
+		if (!text && !input?.images?.length) {
+			this.ctx.showStatus("Usage: /multitask steer <message>");
+			return false;
+		}
+		if (this.ctx.session.isCompacting) {
+			this.ctx.queueCompactionMessage(text, "steer", input?.images, { preserveDraft: true });
+			return true;
+		}
+		if (
+			await invokeSkillCommandFromText(this.ctx, text, "steer", {
+				...input,
+				propagateErrors: true,
+			})
+		) {
+			return true;
+		}
+		await this.ctx.withLocalSubmission(
+			text,
+			() => this.ctx.session.prompt(text, { streamingBehavior: "steer", images: input?.images }),
+			{ imageCount: input?.images?.length ?? 0 },
+		);
+		this.ctx.updatePendingMessagesDisplay();
+		this.ctx.ui.requestRender();
+		return true;
+	}
+
 	/**
 	 * Map a bare command word (no leading `/`) to its slash form, or return
 	 * `undefined` to leave the submission as a prompt. The whole submitted input
@@ -1634,6 +1777,11 @@ export class InputController {
 		);
 	}
 
+	#isLocalCustomCommand(text: string): boolean {
+		const name = text.startsWith("/") ? text.slice(1).split(/\s+/, 1)[0] : undefined;
+		return name !== undefined && this.ctx.session.customCommands.some(loaded => loaded.command.name === name);
+	}
+
 	/** Submit editor text to the focused subagent session (chat and continue shortcuts only). */
 	async #submitToFocusedSession(text: string, streamingBehavior: "steer" | "followUp"): Promise<void> {
 		const target = this.ctx.viewSession;
@@ -1660,7 +1808,16 @@ export class InputController {
 				// /model, /switch, /effort change the focused agent's model and thinking.
 				this.#recordSlashCommandUsage(text);
 				const input = images ? { images, imageLinks } : undefined;
-				if ((await executeBuiltinSlashCommand(text, { ctx: this.ctx, input })) === true) {
+				let handled: string | boolean;
+				try {
+					handled = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input });
+				} catch (error) {
+					// Same invariant as the main dispatch: the submit is fire-and-forget.
+					if (!this.ctx.editor.getText()) this.ctx.editor.setCollapsedText(text);
+					this.ctx.showError(error instanceof Error ? error.message : String(error));
+					return;
+				}
+				if (handled === true) {
 					if (!shouldSkipHistory(text)) this.ctx.editor.addToHistory(text);
 					return;
 				}
@@ -2478,7 +2635,7 @@ export class InputController {
 		const prepared = await this.#preparePastedImage(image, unsupportedMessage, sourcePath);
 		if (!prepared) return undefined;
 		const dims = await this.#imageDimensions(prepared.image);
-		if (this.ctx.ui.getFocused() !== target) return undefined;
+		if (this.#resolveFocusedPasteTarget(this.ctx.ui.getFocused()) !== target) return undefined;
 		const attachment = prepared.source
 			? tagImageAttachmentSource(prepared.image, prepared.source.path, prepared.source.kind)
 			: prepared.image;
@@ -2609,13 +2766,15 @@ export class InputController {
 	 * hook (modal Input prompts: OAuth API-key entry, Perplexity OTP, GitHub Enterprise URL,
 	 * manual redirect URL), else as the bracketed paste a terminal without enhanced paste sends
 	 * it (dialogs that keep their field inside: the agents hub's New agent, the /annotate note).
-	 * Falling back to the main editor would bury the text in the detached editor while the
-	 * dialog has focus (#2127). The main editor takes it as a bracketed paste too, so a pasted
-	 * or dropped image path attaches (#3506) instead of landing as text.
+	 * A dialog whose prompt field is a child (an ask card's inline editor) takes the text through
+	 * that field's hook. Falling back to the main editor would bury the text in the detached
+	 * editor while the dialog has focus (#2127). The main editor takes it as a bracketed paste
+	 * too, so a pasted or dropped image path attaches (#3506) instead of landing as text.
 	 */
 	#pasteTextIntoFocus(text: string): void {
 		const focused = this.ctx.ui.getFocused();
-		if (focused && focused !== this.ctx.editor && hasPasteText(focused)) focused.pasteText(text);
+		const target = this.#resolveFocusedPasteTarget(focused);
+		if (target) target.pasteText(text);
 		else if (focused && focused !== this.ctx.editor && focused.handleInput)
 			focused.handleInput(`${BRACKETED_PASTE_START}${text}${BRACKETED_PASTE_END}`);
 		else this.ctx.editor.handleInput(`${BRACKETED_PASTE_START}${text}${BRACKETED_PASTE_END}`);
@@ -2648,17 +2807,44 @@ export class InputController {
 	 * Route an image paste to the focused destination. A focused prompt that did not opt into
 	 * images refuses, so the image never lands in the hidden main editor (#6057).
 	 */
+	#resolveFocusedPasteTarget(focused: unknown): (Component & PasteTarget) | null {
+		if (!focused || typeof focused !== "object" || focused === this.ctx.editor) return null;
+		if (hasPasteText(focused)) {
+			// `getFocused()` holds TUI components or unit-test `PasteTarget` stubs.
+			const pasteComponent = focused as Component & PasteTarget;
+			return pasteComponent;
+		}
+		if (!("children" in focused) || !Array.isArray(focused.children) || focused.children.length === 0) {
+			return null;
+		}
+		let fallback: (Component & PasteTarget) | null = null;
+		for (const child of focused.children) {
+			if (!child || typeof child !== "object" || child === this.ctx.editor) continue;
+			const found = this.#resolveFocusedPasteTarget(child);
+			if (found) {
+				if ("focused" in found && found.focused === true) return found;
+				if (!fallback) fallback = found;
+			}
+		}
+		return fallback;
+	}
+
 	async #pasteImageIntoFocus(paste: (sink: ImagePasteSink) => Promise<unknown>): Promise<void> {
 		const focused = this.ctx.ui.getFocused();
-		if (!focused || focused === this.ctx.editor || !hasPasteText(focused)) {
-			await paste(this.#editorImageSink);
-			return;
-		}
-		if (!focused.acceptsImages) {
+		const promptTarget = this.#resolveFocusedPasteTarget(focused);
+		if (!promptTarget) {
+			if (!focused || focused === this.ctx.editor || focused instanceof ApprovalDialogComponent) {
+				await paste(this.#editorImageSink);
+				return;
+			}
 			this.ctx.showStatus("Image paste is not supported in this prompt");
 			return;
 		}
-		const promptPaste = this.#beginPromptImagePaste(focused);
+		if (!acceptsImagesTarget(promptTarget)) {
+			this.ctx.showStatus("Image paste is not supported in this prompt");
+			return;
+		}
+		const promptPaste = this.#beginPromptImagePaste(promptTarget);
 		try {
 			await paste(promptPaste.sink);
 		} finally {
@@ -2688,7 +2874,8 @@ export class InputController {
 			finish: () => {
 				const text = pasted.join(" ");
 				if (finishPaste) finishPaste(text || undefined);
-				else if (text && this.ctx.ui.getFocused() === target) target.pasteText(text);
+				else if (text && this.#resolveFocusedPasteTarget(this.ctx.ui.getFocused()) === target)
+					target.pasteText(text);
 				this.ctx.ui.requestRender();
 			},
 		};
@@ -2806,9 +2993,17 @@ export class InputController {
 			// A prompt that opted into images gets the main editor's full image flow
 			// instead, delivered through one reservation.
 			const focusedNow = this.ctx.ui.getFocused();
-			const promptTarget =
-				focusedNow && focusedNow !== this.ctx.editor && hasPasteText(focusedNow) ? focusedNow : null;
-			if (promptTarget?.acceptsImages) promptPaste = this.#beginPromptImagePaste(promptTarget);
+			const promptTarget = this.#resolveFocusedPasteTarget(focusedNow);
+			if (
+				focusedNow &&
+				focusedNow !== this.ctx.editor &&
+				!(focusedNow instanceof ApprovalDialogComponent) &&
+				!promptTarget
+			) {
+				this.ctx.showStatus("Image paste is not supported in this prompt");
+				return false;
+			}
+			if (promptTarget && acceptsImagesTarget(promptTarget)) promptPaste = this.#beginPromptImagePaste(promptTarget);
 			else finishPaste = promptTarget?.beginPaste?.();
 			const textOnlyPrompt = promptTarget !== null && promptPaste === undefined;
 			const sink = promptPaste?.sink ?? this.#editorImageSink;
@@ -2892,7 +3087,7 @@ export class InputController {
 				return true;
 			}
 			// Keep the initiating prompt as the only possible modal destination.
-			if (promptTarget && this.ctx.ui.getFocused() !== promptTarget) return false;
+			if (promptTarget && this.#resolveFocusedPasteTarget(this.ctx.ui.getFocused()) !== promptTarget) return false;
 			if (finishPaste) {
 				const accepted = finishPaste(text);
 				finishPaste = undefined;

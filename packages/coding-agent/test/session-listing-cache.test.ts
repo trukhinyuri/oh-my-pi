@@ -87,4 +87,21 @@ describe("session listing scan cache", () => {
 		expect(await listSessions(SESSION_DIR, storage)).toEqual([]);
 		expect(readSpy).toHaveBeenCalledTimes(1);
 	});
+
+	it("reuses cached metadata when a bucket is larger than 4096 files", async () => {
+		const storage = new MemorySessionStorage();
+		const fileCount = 5000;
+		for (let i = 0; i < fileCount; i++) {
+			writeSession(storage, `${SESSION_DIR}/large-${i}.jsonl`, `prompt ${i}`);
+		}
+		const readSpy = spyOn(storage, "readTextSlices");
+
+		const first = await listSessions(SESSION_DIR, storage);
+		expect(first).toHaveLength(fileCount);
+		expect(readSpy).toHaveBeenCalledTimes(fileCount);
+
+		const second = await listSessions(SESSION_DIR, storage);
+		expect(second).toEqual(first);
+		expect(readSpy).toHaveBeenCalledTimes(fileCount);
+	});
 });

@@ -158,7 +158,7 @@ describe("advisor memory context", () => {
 				for (let attempt = 0; !session.getMnemopiSessionState() && attempt < 100; attempt++) {
 					await Bun.sleep(10);
 				}
-				const id = session.getMnemopiSessionState()?.rememberInScope("Advisor scoped memory marker.");
+				const id = await session.getMnemopiSessionState()?.rememberInScope("Advisor scoped memory marker.");
 				if (!id) throw new Error("Expected a stored memory id");
 				const row = await read.execute("advisor-memory-read", { path: `memory://${id}` });
 				expect(JSON.stringify(row.content)).toContain("Advisor scoped memory marker.");

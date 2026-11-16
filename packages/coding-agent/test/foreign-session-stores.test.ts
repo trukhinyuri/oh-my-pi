@@ -3,11 +3,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ClaudeSessionStore } from "../src/session/claude-session-store";
 import { CodexSessionStore } from "../src/session/codex-session-store";
 import { persistForeignSession } from "../src/session/foreign-session-import";
 import type { ForeignSessionInfo } from "../src/session/foreign-session-store";
+import { convertToLlm } from "../src/session/messages";
 import { buildSessionContext } from "../src/session/session-context";
+import type { SessionEntry } from "../src/session/session-entries";
 import { SessionManager } from "../src/session/session-manager";
 import { FileSessionStorage } from "../src/session/session-storage";
 
@@ -33,6 +38,31 @@ afterEach(async () => {
 async function writeJsonl(filePath: string, records: Record<string, unknown>[]): Promise<void> {
 	await fs.mkdir(path.dirname(filePath), { recursive: true });
 	await Bun.write(filePath, `${records.map(record => JSON.stringify(record)).join("\n")}\n`);
+}
+
+// Codex stores rollouts it no longer writes as zstd-compressed `.jsonl.zst` files.
+async function writeCompressedJsonl(filePath: string, records: Record<string, unknown>[]): Promise<void> {
+	await Bun.write(filePath, Bun.zstdCompressSync(`${records.map(record => JSON.stringify(record)).join("\n")}\n`));
+}
+
+function codexRollout(meta: Record<string, unknown>, prompts: string[]): Record<string, unknown>[] {
+	return [
+		{ type: "session_meta", timestamp: "2026-01-01T00:00:00.000Z", payload: meta },
+		...prompts.map(prompt => ({
+			type: "response_item",
+			timestamp: "2026-01-01T00:00:01.000Z",
+			payload: { type: "message", role: "user", content: [{ type: "input_text", text: prompt }] },
+		})),
+	];
+}
+
+function importedPrompts(manager: SessionManager): string[] {
+	return manager.getEntries().flatMap(entry => {
+		if (entry.type !== "message" || entry.message.role !== "user" || typeof entry.message.content === "string") {
+			return [];
+		}
+		return entry.message.content.flatMap(part => (part.type === "text" ? [part.text] : []));
+	});
 }
 
 // Claude Code's documented project-dir encoding: every non-alphanumeric
@@ -274,6 +304,69 @@ describe("ClaudeSessionStore", () => {
 		).toBe(true);
 	});
 
+	it("does not replay a non-Claude turn's thinking signature to Anthropic", async () => {
+		// Claude Code behind a gateway records other vendors' models in the same
+		// transcript. The gateway minted their signatures; Anthropic cannot verify them.
+		const file = path.join(tempRoot, "claude-gateway-history.jsonl");
+		const prompt = (uuid: string, parentUuid: string | null, content: string) => ({
+			type: "user",
+			uuid,
+			parentUuid,
+			message: { content },
+		});
+		const answer = (uuid: string, parentUuid: string, model: string, signature: string) => ({
+			type: "assistant",
+			uuid,
+			parentUuid,
+			message: {
+				model,
+				stop_reason: "end_turn",
+				content: [
+					{ type: "thinking", thinking: `${model} reasoning`, signature },
+					{ type: "text", text: `${model} answer` },
+				],
+			},
+		});
+		await writeJsonl(file, [
+			prompt("u1", null, "Remember the codeword."),
+			answer("a1", "u1", "claude-opus-5-5", "claude-signature"),
+			prompt("u2", "a1", "What is 2+2?"),
+			answer("a2", "u2", "gpt-6.1-sol", "gateway-signature"),
+			prompt("u3", "a2", "Thanks."),
+		]);
+		const manager = await new ClaudeSessionStore(tempRoot).load({
+			source: "claude",
+			id: "gateway",
+			path: file,
+			cwd: tempRoot,
+			created: new Date(),
+			modified: new Date(),
+		});
+		const model = getBundledModel("anthropic", "claude-opus-5-5");
+		if (!model) throw new Error("Expected the bundled anthropic/claude-opus-5-5 model");
+		const bodies: Array<{ messages?: Array<{ content: string | Array<{ type: string; signature?: string }> }> }> = [];
+		const stream = streamSimple(
+			model,
+			{ messages: convertToLlm(manager.buildSessionContext().messages) },
+			{
+				apiKey: "test-key",
+				fetch: async (_url, init) => {
+					bodies.push(JSON.parse(requestBodyText(init) ?? "{}"));
+					return new Response(JSON.stringify({ error: { message: "Request captured" } }), { status: 400 });
+				},
+			},
+		);
+		await stream.result();
+
+		const request = bodies.find(body => body.messages !== undefined);
+		const replayedSignatures = (request?.messages ?? []).flatMap(message =>
+			typeof message.content === "string"
+				? []
+				: message.content.filter(block => block.type === "thinking").map(block => block.signature),
+		);
+		expect(replayedSignatures).toEqual(["claude-signature"]);
+	});
+
 	it("uses current history metadata and converts linked messages in memory", async () => {
 		const { info, store } = await createClaudeFixture();
 
@@ -361,6 +454,120 @@ describe("ClaudeSessionStore", () => {
 });
 
 describe("CodexSessionStore", () => {
+	// A response item the way current Codex writes it: `kinds` labels each content part with its source.
+	function codexMessage(role: "user" | "assistant", texts: string[], kinds?: string[]): Record<string, unknown> {
+		return {
+			type: "response_item",
+			timestamp: "2026-01-01T00:00:01.000Z",
+			payload: {
+				type: "message",
+				role,
+				content: texts.map(text => ({ type: role === "user" ? "input_text" : "output_text", text })),
+				...(kinds && { internal_chat_message_metadata_passthrough: { content_item_kinds: kinds } }),
+			},
+		};
+	}
+
+	async function loadCodexRollout(records: Record<string, unknown>[]): Promise<SessionManager> {
+		const id = "66666666-6666-4666-8666-666666666666";
+		const cwd = path.join(tempRoot, "codex-project");
+		const sessionPath = path.join(tempRoot, ".codex", "sessions", "2026", "01", "01", `rollout-${id}.jsonl`);
+		await writeJsonl(sessionPath, [
+			{ type: "session_meta", timestamp: "2026-01-01T00:00:00.000Z", payload: { id, cwd } },
+			...records,
+		]);
+		return new CodexSessionStore(path.join(tempRoot, ".codex")).load({
+			source: "codex",
+			id,
+			path: sessionPath,
+			cwd,
+			created: new Date(0),
+			modified: new Date(0),
+		});
+	}
+
+	it("skips the context Codex adds to user messages", async () => {
+		// Codex writes AGENTS.md instructions, environment context and selected skills as user-role items and labels
+		// each content part with its source. Imported as user turns, that context reads to the next model as text the
+		// user typed. Items Codex itself counts as user input stay.
+		const manager = await loadCodexRollout([
+			codexMessage(
+				"user",
+				[
+					"# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nRun the tests.\n</INSTRUCTIONS>",
+					"<environment_context />",
+				],
+				["agents_md.instructions", "environments.environment_context"],
+			),
+			// Codex counts every item below as user input: typed text, notes that stand in for media, unknown or
+			// empty labels, an item with at least one user part, and items whose labels do not cover every part.
+			codexMessage("user", ["Fix the failing test"], ["user.text"]),
+			codexMessage("user", ["image could not be prepared"], ["images.preparation_error"]),
+			codexMessage("user", ["image omitted"], ["images.unsupported"]),
+			codexMessage("user", ["audio omitted"], ["audio.unsupported"]),
+			codexMessage("user", ["source not recorded"], ["unknown"]),
+			codexMessage("user", ["empty label"], [""]),
+			codexMessage(
+				"user",
+				["<skill>review</skill>", "and review it", "<codex_internal_context />"],
+				["skills.selected_skill_instructions", "user.text", "goal.internal_context"],
+			),
+			codexMessage(
+				"user",
+				["<environment_context />", "one label for two parts"],
+				["environments.environment_context"],
+			),
+			codexMessage("user", ["unlabelled prompt"]),
+		]);
+
+		const userTexts = manager.getEntries().flatMap(entry => {
+			if (entry.type !== "message" || entry.message.role !== "user" || typeof entry.message.content === "string") {
+				return [];
+			}
+			return entry.message.content.flatMap(part => (part.type === "text" ? [part.text] : []));
+		});
+		expect(userTexts).toEqual([
+			"Fix the failing test",
+			"image could not be prepared",
+			"image omitted",
+			"audio omitted",
+			"source not recorded",
+			"empty label",
+			"<skill>review</skill>",
+			"and review it",
+			"<codex_internal_context />",
+			"<environment_context />",
+			"one label for two parts",
+			"unlabelled prompt",
+		]);
+	});
+
+	it("rolls back the turn Codex rolled back after an interrupted turn", async () => {
+		// Codex can add a turn-aborted note as a user-role item when the user interrupts a turn, and its own rollback
+		// does not count such items as turns. Counted as the last user turn, the note was rolled back instead, and the
+		// interrupted turn the user had dropped in Codex came back.
+		const manager = await loadCodexRollout([
+			codexMessage("user", ["first prompt"], ["user.text"]),
+			codexMessage("assistant", ["first answer"]),
+			codexMessage("user", ["interrupted prompt"], ["user.text"]),
+			codexMessage("assistant", ["partial answer"]),
+			codexMessage(
+				"user",
+				["<turn_aborted>The user interrupted the turn.</turn_aborted>"],
+				["generic.turn_aborted"],
+			),
+			{
+				type: "event_msg",
+				timestamp: "2026-01-01T00:00:02.000Z",
+				payload: { type: "thread_rolled_back", num_turns: 1 },
+			},
+		]);
+
+		const messages = buildSessionContext(manager.getEntries()).messages;
+		expect(messages.map(message => message.role)).toEqual(["user", "assistant"]);
+		expect(messages[0]).toMatchObject({ role: "user", content: [{ type: "text", text: "first prompt" }] });
+	});
+
 	it("lists current indexed sessions without opening rollout files", async () => {
 		const root = path.join(tempRoot, ".codex");
 		await fs.mkdir(root, { recursive: true });
@@ -391,6 +598,114 @@ describe("CodexSessionStore", () => {
 			firstMessage: "Indexed prompt",
 		});
 		expect(sessions[0]?.modified.toISOString()).toBe("2026-01-01T00:01:00.000Z");
+	});
+
+	it("leaves out the threads Codex starts itself when listing its state database", async () => {
+		// Codex records why it created each thread. Listing its guardian reviews, subagents and memory
+		// consolidation runs would offer them in the import picker as if a user had started them. Each hidden row
+		// carries a single mark, so every mark is checked on its own.
+		const root = path.join(tempRoot, ".codex");
+		await fs.mkdir(root, { recursive: true });
+		const threads: Array<[id: string, source: string, threadSource: string | null]> = [
+			["55555555-5555-4555-8555-555555555551", "vscode", "user"],
+			["55555555-5555-4555-8555-555555555552", "cli", null],
+			["55555555-5555-4555-8555-555555555553", "vscode", "guardian_review"],
+			["55555555-5555-4555-8555-555555555554", "vscode", "subagent"],
+			["55555555-5555-4555-8555-555555555555", "vscode", "memory_consolidation"],
+			["55555555-5555-4555-8555-555555555556", '{"subagent":"review"}', null],
+			["55555555-5555-4555-8555-555555555557", '{"internal":"guardian"}', null],
+		];
+		const database = new Database(path.join(root, "state_5.sqlite"));
+		try {
+			database.run(
+				"CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, source TEXT, cwd TEXT, title TEXT, first_user_message TEXT, thread_source TEXT)",
+			);
+			for (const [index, [id, source, threadSource]] of threads.entries()) {
+				database.run("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+					id,
+					`sessions/${id}.jsonl`,
+					1_767_225_600,
+					1_767_225_660 - index,
+					source,
+					path.join(tempRoot, "codex-project"),
+					null,
+					"",
+					threadSource,
+				]);
+			}
+		} finally {
+			database.close();
+		}
+
+		const sessions = await new CodexSessionStore(root).list();
+
+		expect(sessions.map(session => session.id)).toEqual([
+			"55555555-5555-4555-8555-555555555551",
+			"55555555-5555-4555-8555-555555555552",
+		]);
+	});
+
+	it("leaves out the threads Codex starts itself when scanning rollouts", async () => {
+		// Without a state database the same marks come from each rollout's session_meta, where a `source` mark is an
+		// object rather than JSON text. Each hidden rollout carries a single mark.
+		const root = path.join(tempRoot, ".codex");
+		const userId = "66666666-6666-4666-8666-666666666661";
+		const rollouts: Array<[id: string, meta: Record<string, unknown>]> = [
+			[userId, { source: "cli" }],
+			["66666666-6666-4666-8666-666666666662", { source: "vscode", thread_source: "subagent" }],
+			["66666666-6666-4666-8666-666666666663", { source: { subagent: { other: "guardian" } } }],
+		];
+		for (const [id, meta] of rollouts) {
+			await writeJsonl(path.join(root, "sessions", "2026", "01", "01", `rollout-2026-01-01T00-00-00-${id}.jsonl`), [
+				{
+					type: "session_meta",
+					timestamp: "2026-01-01T00:00:00.000Z",
+					payload: { id, cwd: path.join(tempRoot, "codex-project"), ...meta },
+				},
+			]);
+		}
+
+		const sessions = await new CodexSessionStore(root).list();
+
+		expect(sessions.map(session => session.id)).toEqual([userId]);
+	});
+
+	it("does not fall back to a rollout scan when the state database holds only Codex's own threads", async () => {
+		// An older database (`source`, no `thread_source`). Falling back to the rollout scan because nothing a user
+		// started is indexed would read every rollout file and list threads the database does not hold.
+		const root = path.join(tempRoot, ".codex");
+		await fs.mkdir(root, { recursive: true });
+		const database = new Database(path.join(root, "state_5.sqlite"));
+		try {
+			database.run(
+				"CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, source TEXT, cwd TEXT, title TEXT, first_user_message TEXT)",
+			);
+			database.run("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+				"77777777-7777-4777-8777-777777777771",
+				"sessions/missing.jsonl",
+				1_767_225_600,
+				1_767_225_660,
+				'{"subagent":{"other":"guardian"}}',
+				path.join(tempRoot, "codex-project"),
+				"Guardian review",
+				"",
+			]);
+		} finally {
+			database.close();
+		}
+		const unindexedId = "77777777-7777-4777-8777-777777777772";
+		await writeJsonl(
+			path.join(root, "sessions", "2026", "01", "01", `rollout-2026-01-01T00-00-00-${unindexedId}.jsonl`),
+			[
+				{
+					type: "session_meta",
+					timestamp: "2026-01-01T00:00:00.000Z",
+					payload: { id: unindexedId, cwd: path.join(tempRoot, "codex-project"), source: "cli" },
+				},
+			],
+		);
+
+		expect(await new CodexSessionStore(root).list()).toEqual([]);
 	});
 
 	it("lists and converts legacy rollouts with complete tool linkage", async () => {
@@ -527,6 +842,99 @@ describe("CodexSessionStore", () => {
 		expect(calls).toEqual(new Set(["call-codex", "call-web"]));
 		expect(resultCount).toBe(2);
 	});
+
+	it("loads compressed rollouts whichever form the state database recorded", async () => {
+		const root = path.join(tempRoot, ".codex");
+		const cwd = path.join(tempRoot, "codex-project");
+		const day = path.join(root, "sessions", "2026", "01", "01");
+		// Recorded as .jsonl, compressed by Codex afterwards.
+		const stale = "55555555-5555-4555-8555-555555555555";
+		// Recorded as .jsonl.zst.
+		const compressed = "66666666-6666-4666-8666-666666666666";
+		// Recorded as .jsonl.zst, restored to .jsonl by Codex to append a turn; the plain file is current.
+		const restored = "77777777-7777-4777-8777-777777777777";
+		await writeCompressedJsonl(
+			path.join(day, `rollout-${stale}.jsonl.zst`),
+			codexRollout({ id: stale, cwd }, ["stale path"]),
+		);
+		await writeCompressedJsonl(
+			path.join(day, `rollout-${compressed}.jsonl.zst`),
+			codexRollout({ id: compressed, cwd }, ["compressed path"]),
+		);
+		await writeCompressedJsonl(
+			path.join(day, `rollout-${restored}.jsonl.zst`),
+			codexRollout({ id: restored, cwd }, ["before append"]),
+		);
+		await writeJsonl(
+			path.join(day, `rollout-${restored}.jsonl`),
+			codexRollout({ id: restored, cwd }, ["before append", "after append"]),
+		);
+		const database = new Database(path.join(root, "state_5.sqlite"));
+		try {
+			database.run(
+				"CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, cwd TEXT, title TEXT, first_user_message TEXT)",
+			);
+			for (const [id, recorded] of [
+				[stale, `rollout-${stale}.jsonl`],
+				[compressed, `rollout-${compressed}.jsonl.zst`],
+				[restored, `rollout-${restored}.jsonl.zst`],
+			]) {
+				database.run("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?)", [
+					id,
+					path.join(day, recorded),
+					1_767_225_600,
+					1_767_225_600,
+					cwd,
+					null,
+					null,
+				]);
+			}
+		} finally {
+			database.close();
+		}
+
+		const store = new CodexSessionStore(root);
+		const imported: Record<string, string[]> = {};
+		for (const info of await store.list()) imported[info.id] = importedPrompts(await store.load(info));
+
+		expect(imported).toEqual({
+			[stale]: ["stale path"],
+			[compressed]: ["compressed path"],
+			[restored]: ["before append", "after append"],
+		});
+	});
+
+	it("lists compressed rollouts in the rollout scan, once per thread", async () => {
+		const root = path.join(tempRoot, ".codex");
+		const cwd = path.join(tempRoot, "codex-project");
+		const archived = path.join(root, "archived_sessions");
+		const compressed = "88888888-8888-4888-8888-888888888888";
+		const restored = "99999999-9999-4999-8999-999999999999";
+		// No id in the metadata: the id comes from the file name.
+		await writeCompressedJsonl(
+			path.join(archived, `rollout-2026-01-01T00-00-00-${compressed}.jsonl.zst`),
+			codexRollout({ cwd }, ["archived prompt"]),
+		);
+		await writeCompressedJsonl(
+			path.join(archived, `rollout-2026-01-01T00-00-01-${restored}.jsonl.zst`),
+			codexRollout({ id: restored, cwd }, ["before append"]),
+		);
+		await writeJsonl(
+			path.join(archived, `rollout-2026-01-01T00-00-01-${restored}.jsonl`),
+			codexRollout({ id: restored, cwd }, ["before append", "after append"]),
+		);
+		const store = new CodexSessionStore(root);
+
+		const sessions = (await store.list()).sort((left, right) => left.id.localeCompare(right.id));
+
+		expect(sessions.map(info => [info.id, path.basename(info.path)])).toEqual([
+			[compressed, `rollout-2026-01-01T00-00-00-${compressed}.jsonl.zst`],
+			[restored, `rollout-2026-01-01T00-00-01-${restored}.jsonl`],
+		]);
+		const [archivedInfo] = sessions;
+		if (!archivedInfo) throw new Error("Compressed Codex rollout was not listed");
+		expect(importedPrompts(await store.load(archivedInfo))).toEqual(["archived prompt"]);
+	});
 });
 
 describe("foreign session persistence", () => {
@@ -553,5 +961,78 @@ describe("foreign session persistence", () => {
 		} finally {
 			await reopened.close();
 		}
+	});
+});
+
+describe("Codex import provider", () => {
+	const threadId = "55555555-5555-4555-8555-555555555555";
+
+	async function loadCodexRollout(records: Record<string, unknown>[]): Promise<SessionEntry[]> {
+		const file = path.join(tempRoot, ".codex", "sessions", `rollout-2026-10-26T10-00-00-${threadId}.jsonl`);
+		await writeJsonl(file, records);
+		const manager = await new CodexSessionStore(path.join(tempRoot, ".codex")).load({
+			source: "codex",
+			id: threadId,
+			path: file,
+			cwd: tempRoot,
+			created: new Date("2026-10-26T10:00:00.000Z"),
+			modified: new Date("2026-10-26T10:05:00.000Z"),
+		});
+		return manager.getEntries();
+	}
+
+	function turn(text: string, model?: string): Record<string, unknown>[] {
+		return [
+			...(model ? [{ type: "turn_context", payload: { model } }] : []),
+			{ type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text }] } },
+			{
+				type: "response_item",
+				payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `${text} done` }] },
+			},
+		];
+	}
+
+	function settingsApplied(provider: string, model: string, owner?: string): Record<string, unknown> {
+		return {
+			type: "event_msg",
+			payload: {
+				type: "thread_settings_applied",
+				...(owner ? { thread_id: owner } : {}),
+				thread_settings: { model, model_provider_id: provider },
+			},
+		};
+	}
+
+	function assistantLabels(entries: SessionEntry[]): string[] {
+		return entries.flatMap(entry =>
+			entry.type === "message" && entry.message.role === "assistant"
+				? [`${entry.message.provider}/${entry.message.model}`]
+				: [],
+		);
+	}
+
+	it("records the custom provider Codex ran the thread on", async () => {
+		const entries = await loadCodexRollout([
+			{ type: "session_meta", payload: { id: threadId, cwd: tempRoot, model_provider: "azure" } },
+			...turn("Inspect", "gpt-5.6-sol"),
+		]);
+
+		expect(assistantLabels(entries)).toEqual(["azure/gpt-5.6-sol"]);
+		expect(buildSessionContext(entries).models.default).toBe("azure/gpt-5.6-sol");
+	});
+
+	it("follows the provider changes Codex records for the thread", async () => {
+		const entries = await loadCodexRollout([
+			{ type: "session_meta", payload: { id: threadId, cwd: tempRoot, model_provider: "azure" } },
+			...turn("First", "gpt-5.5"),
+			settingsApplied("openai", "gpt-5.6-sol", threadId),
+			...turn("Second", "gpt-5.6-sol"),
+			settingsApplied("ollama", "qwen3-coder"),
+			...turn("Third"),
+			settingsApplied("lmstudio", "other-model", "66666666-6666-4666-8666-666666666666"),
+		]);
+
+		expect(assistantLabels(entries)).toEqual(["azure/gpt-5.5", "openai-codex/gpt-5.6-sol", "ollama/qwen3-coder"]);
+		expect(buildSessionContext(entries).models.default).toBe("ollama/qwen3-coder");
 	});
 });

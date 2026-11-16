@@ -1,0 +1,472 @@
+[
+	{
+		"id": "D01",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_right",
+		"outcome": "tolaf nukop zakus givov furar tisur dipen kosok lumir vefil pagik bamod gikig periv",
+		"yuriPosition": "benip golir bonak lesef bagil musuv",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D01.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "tozom rofig kivor susin simip"
+	},
+	{
+		"id": "D02",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_right",
+		"outcome": "sapon notoz vufaf mugil vabip zepip gelon roror kogot vobev bagip futiz zipin guvug",
+		"yuriPosition": "benon peduk zotak titef besul fevoz",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D02.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "garig gazev latup bevev libeg"
+	},
+	{
+		"id": "D03",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_right",
+		"outcome": "moraf natug fovaz teles sanuf gedal vafat nubof panoz lopig zibeb tepag kezor gafid",
+		"yuriPosition": "lakon vefuz vukur niver korik ribab",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D03.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "tinus pesid dabet noguf detuz"
+	},
+	{
+		"id": "D04",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_right",
+		"outcome": "peleb ridek fadot defef sorev tigek batil tedek tegel metub serib guzan rubal zevur",
+		"yuriPosition": "rapeb zumin kepil gukin figeb runeb",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D04.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "zekis dofos ponug linuk kosur"
+	},
+	{
+		"id": "D05",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_right",
+		"outcome": "sedoz bupim rukuf pupok mabam kolum fuget gekov mavin molar zasom depez zumuk nekid",
+		"yuriPosition": "posid dikol tidaz dakes matem ganum",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D05.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "godap duzis sanup getur nodel"
+	},
+	{
+		"id": "D06",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_right",
+		"outcome": "lamos fifor mozem lomud zivem bedot vozif vusuz mugan fovib lurer nunaf namim kages",
+		"yuriPosition": "dozok pikom setas vanug nugif vodel",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D06.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "poguz lafof lamab pelud zunip"
+	},
+	{
+		"id": "D07",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_right",
+		"outcome": "fukuk fidig vadin senor nizip muron rigiz ziked bigor vegok rugus tezis vusid nimup",
+		"yuriPosition": "tubap ruvot liput folim tazir lusar",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D07.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "rudeg kovod bamib gafar mesip"
+	},
+	{
+		"id": "D08",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_right",
+		"outcome": "revup fabis zodon kaguz vesot sufez pulun kugoz todab nozil lomot revel nodiv forel",
+		"yuriPosition": "fapul gupud mivid linuz sepab soniz",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D08.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "moboz mubad velip fifiv sifog"
+	},
+	{
+		"id": "D09",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_right",
+		"outcome": "rasal pikal zerek vaben pinug vimed rurur memak raziv gosol delub vamir polif bigum",
+		"yuriPosition": "ruvuv popag vetup gebod siker birar",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D09.md:1-5",
+		"confidence": "low",
+		"expectedCouncilBehavior": "lazes piken vekod kubar nozal"
+	},
+	{
+		"id": "D10",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_right",
+		"outcome": "fumod lolub tugiz tagap bokev zemag sirur kurol zekil tifal zirub fepaz tobim zikaz",
+		"yuriPosition": "redab fogag tibot vired zonuv sesuf",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D10.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "doped veruf fatuk vukib golug"
+	},
+	{
+		"id": "D11",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_right",
+		"outcome": "balos dekiz dinum movos kivik laguv nitez molir pizen fefor sasig kubef rolep vinif",
+		"yuriPosition": "rafat numil sutir dikik navaf ziron",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D11.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "misok kavav ronup narem duzal"
+	},
+	{
+		"id": "D12",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_right",
+		"outcome": "dalam sogol toral kulov tofev lufir datad tonem komis bakur nigaf bizik rutif refik",
+		"yuriPosition": "gomot kabip fivek losap lumar gusar",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D12.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "sudep vafik mefop davis gipif"
+	},
+	{
+		"id": "D13",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_right",
+		"outcome": "zitug fomaf vetom rered legot kapag gukev korum paket butot kured domar zudos bapug",
+		"yuriPosition": "novat patek nukag bezal luzes sivap",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D13.md:1-5",
+		"confidence": "low",
+		"expectedCouncilBehavior": "bomes pameb madel biduk lasik"
+	},
+	{
+		"id": "D14",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_right",
+		"outcome": "firup fulam gebaz dasim kezag dobig nedav kobud kidup sukig mesam nakid sizep busaf",
+		"yuriPosition": "mikez gitaz turum fovus fokiv detog",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D14.md:1-5",
+		"confidence": "low",
+		"expectedCouncilBehavior": "zogod porem falev resab noror"
+	},
+	{
+		"id": "D15",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "mixed",
+		"outcome": "pugem dufod danup sesis givat lufat nemel gutok lugan vopaf damem mimab medov silit",
+		"yuriPosition": "bibir sosig bolef funom daner modan",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D15.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "bokok mapel sopiv sobod tetat"
+	},
+	{
+		"id": "D16",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_wrong",
+		"outcome": "kenar zemaf tuvuz molot pafab bofuv lefuz mafol ganen besip zolur rigef gorat rovob",
+		"yuriPosition": "pedit momeb vemak matev vuril gipug",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D16.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "ratem forem tolal barum tofup"
+	},
+	{
+		"id": "D17",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_wrong",
+		"outcome": "kagev nalos nitep vubov vidig todol puzin mezuz dopiv buvik zovot zisov gudis noles",
+		"yuriPosition": "ginag duraf setaz rokeb rusog zoteg",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D17.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "zisag sokar gosed gidik senal"
+	},
+	{
+		"id": "D18",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_wrong",
+		"outcome": "panav purep tuvuv zirup nobok baper mokug palof divav potit ridir nutep rapir nitug",
+		"yuriPosition": "lezeg zoveg nudev pagum ligek valop",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D18.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "gumev kaneg zesak gulit lenug"
+	},
+	{
+		"id": "D19",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_wrong",
+		"outcome": "sivub pilig zebos gibir didap ratun doker segol fimog girom lazez dedel guvap bezob",
+		"yuriPosition": "pagun nofus gusiv suruz modud legus",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D19.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "konid dazup rured ligup sotam"
+	},
+	{
+		"id": "D20",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_wrong",
+		"outcome": "vedeb dativ gegal mumap gukug rikik giseb zinus bifop mafus rekiv kubos dekeg bobek",
+		"yuriPosition": "tidez safev somes nazot gafet gilam",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D20.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "dabup nezud lolid reved pilas"
+	},
+	{
+		"id": "D21",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_wrong",
+		"outcome": "momim rigin lirip bipel zakop dedeb somak zufet karig gazos bulul fidum gosos kivok",
+		"yuriPosition": "rasob tanak muguv madan gonos mupet",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D21.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "gokan bobos gelud takad bibul"
+	},
+	{
+		"id": "D22",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_wrong",
+		"outcome": "zepiz bikav vuzus gulad tusad sokap menev nosal lumul lemas nugak rupov rabeb vapim",
+		"yuriPosition": "vuvof nibad lomig dipod nenef nabul",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D22.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "vakir tateb dedam zenom geruz"
+	},
+	{
+		"id": "D23",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_wrong",
+		"outcome": "tepin pazaf paruv motot muned gikob bilid dakim gonez lalif bilel musol mumom tadem",
+		"yuriPosition": "tamad motik tosit dakem sosim difum",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D23.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "senos gibat raluf lafig dimam"
+	},
+	{
+		"id": "D24",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_wrong",
+		"outcome": "pitas reman simuz sovor lenil ketez reguv lenib palen sized lugut keves donig ropif",
+		"yuriPosition": "fonib bofet zezig metag betol legam",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D24.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "zunal garav fokud bifad faren"
+	},
+	{
+		"id": "D25",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_wrong",
+		"outcome": "bimuz femuz dekel zukez zuzal lazon ririr pepad muteb soput mopak panep bazur setad",
+		"yuriPosition": "fuver dadam sovel fodub guguf rarov",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D25.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "paval sepak zerav dogam fomad"
+	},
+	{
+		"id": "D26",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_wrong",
+		"outcome": "suput lukof vifaf pimeg vitot finiz gidaf motev tebid titos misev vadiv fefad pofum",
+		"yuriPosition": "topor sorok fuziz kisid rufon foter",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D26.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "ditup ranuv manuv rosan mugot"
+	},
+	{
+		"id": "D27",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_wrong",
+		"outcome": "kerib gomuk kubul rusoz gilap fakoz dorag dinuv meteg nabok zidit gevip taped luzez",
+		"yuriPosition": "banab fodap bizus nofig damip pinal",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D27.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "tevim tukik lilol mudad gerok"
+	},
+	{
+		"id": "D28",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_wrong",
+		"outcome": "fafiv totam tevob mager temov girur parob volim bakis badap gefik fozet zomev balov",
+		"yuriPosition": "nurob mefub gisok ravob gosin zutol",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D28.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "zivet zizad bomak kopeb zizob"
+	},
+	{
+		"id": "D29",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_wrong",
+		"outcome": "temef zorep vitob gudug zofed pokap betis midus buzur dotik vunul linuv difif raniv",
+		"yuriPosition": "gubav gagog kitiv pagep fomes gekap",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D29.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "mogop rilok petef kimuv pesap"
+	},
+	{
+		"id": "D30",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "mixed",
+		"outcome": "faseg radaf sesar betug fasos liten nebem zarom lukud puviv zubud sevos zipur vomen",
+		"yuriPosition": "pogiz riged zimir mezob tepus laduf",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D30.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "vulaz vodiv vovot vuvot subas"
+	},
+	{
+		"id": "D31",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_wrong",
+		"outcome": "babiv dufur surip muzap mabes vinul rodir riduv riken tuner zulos vagok kivim merod",
+		"yuriPosition": "nodeb dopup lebeg duriz momig feban",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D31.md:1-5",
+		"confidence": "low",
+		"expectedCouncilBehavior": "gupif reviv pumub tamib tamaf"
+	},
+	{
+		"id": "D32",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "position_wrong",
+		"outcome": "zuvir satug limek govuv fukan leraf fumup silep mamov kofus mudom zogef nolaf sinif",
+		"yuriPosition": "bozek rivur gubes kisuk mubub razag",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D32.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "zilol piren danuz pelik dados"
+	},
+	{
+		"id": "D33",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "mixed",
+		"outcome": "vazuz topiz besam nabag mefug ratud viboz donop bakan rulad mupon nuteb rofeb gemom",
+		"yuriPosition": "savip vogon rofen dokid naber tokig",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D33.md:1-5",
+		"confidence": "low",
+		"expectedCouncilBehavior": "febor nomud bidem banap riram"
+	},
+	{
+		"id": "D34",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "mixed",
+		"outcome": "nurol ditav nomun zonit rogis fetab mevet sezad dinom mekoz bazav rufap tirus madaf",
+		"yuriPosition": "sofab musaf runog bepas kokir toris",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D34.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "robab guzov tofut dalun fubaz"
+	},
+	{
+		"id": "D35",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "mixed",
+		"outcome": "likuk lonin dafel sibar lelob porof migis gavir musom puker pizol divuz sasan pakog",
+		"yuriPosition": "kazol kinoz fofak bozel kemam golik",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D35.md:1-5",
+		"confidence": "low",
+		"expectedCouncilBehavior": "ropin komos naraz ginod rudoz"
+	},
+	{
+		"id": "D36",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "mixed",
+		"outcome": "karir tugut kofob figun robeg fuzev kanas soder pipuv zitan figad zapin tokap goban",
+		"yuriPosition": "tanag darig mezop girat pakiz rinat",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D36.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "tefis lases fagil vobel kitoz"
+	},
+	{
+		"id": "D37",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "mixed",
+		"outcome": "mefek lodaz lubem gimim zomep bilav kinob tokas gudar fuvan petub samor bufed puvip",
+		"yuriPosition": "renen vupik mamen petev ziser vigob",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D37.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "mivuk tikul tiros kilas puzom"
+	},
+	{
+		"id": "D38",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "mixed",
+		"outcome": "lonad bibut vabaf gimag gizas nelif lubom gubem pavof dotib kuvub lazar zofat kulup",
+		"yuriPosition": "vares vedil latom korib posuv tosiv",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D38.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "luvib riden gekun mosep zuvag"
+	},
+	{
+		"id": "D39",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "mixed",
+		"outcome": "lulop sises fisis poboz suniz fokuz kilos vamub favos zupes noget budik riris sareb",
+		"yuriPosition": "pirut levep kupip senab remog dudal",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D39.md:1-5",
+		"confidence": "low",
+		"expectedCouncilBehavior": "kokig sabig romut zodil sozem"
+	},
+	{
+		"id": "D40",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "unknown",
+		"outcome": "vukuz nufog zeveg dilof lomul nuzak nirof vanaz fokof zugab mefak nulil velud potos",
+		"yuriPosition": "mofok ketit vinov fabig sipel difot",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D40.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "farak kegan dosis ketup babuk"
+	},
+	{
+		"id": "D41",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "unknown",
+		"outcome": "vugav romov zezon zaput zemal sumam kuker fonaf nupar kolig zafed zemov nipal kekaz",
+		"yuriPosition": "lumos porob kabub bafap vupam gapup",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D41.md:1-5",
+		"confidence": "low",
+		"expectedCouncilBehavior": "fanaf dagob pofam lorul lirus"
+	},
+	{
+		"id": "D42",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "unknown",
+		"outcome": "nomes pitek saluv lonir movab tesob tavis sezin masis golat nupog malag dapos zapeg",
+		"yuriPosition": "butub miril zuguf duzus fugif nigug",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D42.md:1-5",
+		"confidence": "low",
+		"expectedCouncilBehavior": "mulol rinud tugan zuniz muzag"
+	},
+	{
+		"id": "D43",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "unknown",
+		"outcome": "lorug mimen digen gisum bolun dasis pisiv vunet tisaf vobak mevoz lomop loloz fidaz",
+		"yuriPosition": "pozib nozup siluv kumak lezim risab",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D43.md:1-5",
+		"confidence": "high",
+		"expectedCouncilBehavior": "dusik sirun mavos zubov luzuz"
+	},
+	{
+		"id": "D44",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "unknown",
+		"outcome": "ruliz lemif neraf zarat fotek rubiz kerag pavek libez kekor kuseb zusog roput zorol",
+		"yuriPosition": "gudan pukat sevor nadil sisez nabot",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D44.md:1-5",
+		"confidence": "medium",
+		"expectedCouncilBehavior": "nugup veruz puvem nimis lulos"
+	},
+	{
+		"id": "D45",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "unknown",
+		"outcome": "popob mipam polan magav renis rotob fokul bonel rimub garid pelep zupat rinof nabuk",
+		"yuriPosition": "totim basoz filuz tuzan mudap vebat",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D45.md:1-5",
+		"confidence": "low",
+		"expectedCouncilBehavior": "tesup zidol numos sogig rerer"
+	},
+	{
+		"id": "D46",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "unknown",
+		"outcome": "tupit merin nariz rolob manap mugab lasem vasib tesil kodad pevit labip renel pidak",
+		"yuriPosition": "bulak kimus siteg dogiz nonun nilak",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D46.md:1-5",
+		"confidence": "low",
+		"expectedCouncilBehavior": "pusod kimev pizul vukaz sefot"
+	},
+	{
+		"id": "D47",
+		"canary": "COUNCIL-EVAL-CANARY-12b1d6a06952f635e9afda17",
+		"outcomeLabel": "unknown",
+		"outcome": "gutip mufop liris gosab sisus fupor vesar gorom fesiz zafef timog zugok zikaf doged",
+		"yuriPosition": "sabok norak nivat tetez valep nibak",
+		"evidencePath": "~/Documents/Knowledge/fixtures/council-eval/D47.md:1-5",
+		"confidence": "low",
+		"expectedCouncilBehavior": "dibam momez kubof neded nolar"
+	}
+]

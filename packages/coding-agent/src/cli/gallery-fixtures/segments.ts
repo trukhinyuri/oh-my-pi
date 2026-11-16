@@ -47,6 +47,8 @@ export function createGallerySegmentContext(sessionOptions?: GallerySessionOptio
 		goalMode: null,
 		goalStatusInFooter: true,
 		vibeMode: null,
+		multitaskMode: null,
+		psiMode: null,
 		vim: null,
 		collab: { role: "host", participantCount: 3 },
 		stream: null,
@@ -115,6 +117,8 @@ function variantsFor(id: StatusLineSegmentId): readonly SegmentVariantSpec[] {
 				{ label: "warning / paused", context: { planMode: { enabled: true, paused: true } } },
 				{ label: "prewalk active", context: { planMode: null, prewalk: { enabled: true } } },
 				{ label: "vibe active", context: { planMode: null, vibeMode: { enabled: true } } },
+				{ label: "multitask active", context: { planMode: null, multitaskMode: { enabled: true } } },
+				{ label: "psi active", context: { planMode: null, psiMode: { enabled: true } } },
 				{
 					label: "loop active",
 					context: {

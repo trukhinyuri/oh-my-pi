@@ -171,6 +171,8 @@ export interface InitialRetryFallbackState {
 	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
 	/** Prevent cooldown restoration when startup selected this fallback from live usage health. */
 	pinned?: boolean;
+	/** Usage health alone set `pinned`, so the primary is restored once it reports healthy again. */
+	pinnedByUsagePreflight?: boolean;
 }
 
 /** Dependencies and initial state used to construct an AgentSession. */
@@ -216,6 +218,8 @@ export interface AgentSessionConfig {
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); every later change, including retry-fallback recovery, is re-clamped to it. */
 	thinkingLevelCeiling?: Effort;
+	/** Explicit originating task role; preserves exact specialist admission through continuation and revival. */
+	modelRole?: string;
 	/**
 	 * Disable retry fallback, context promotion and usage-aware fallback: the turn retries on, or fails
 	 * with, its own model instead. Startup model selection, and the return to the primary after a
@@ -390,7 +394,7 @@ export interface AgentSessionConfig {
 	/** Builds each advisor's own tool slate against a tool session no other advisor shares. */
 	advisorTools?: AdvisorToolFactory;
 	/**
-	 * The execute-time context for the advisor's loop and bridge tools.
+	 * The execute-time context for the advisor's loop and bridge tools, including artifact storage and approval.
 	 *
 	 * `ExtensionToolWrapper` reads `tools.approvalMode`, per-tool
 	 * `tools.approval.<tool>` policies and `autoApprove` only from this context;

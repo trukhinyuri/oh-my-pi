@@ -14,6 +14,7 @@ import geminiToolReminderTemplate from "../prompts/system/gemini-tool-call-remin
 import streamingEditRecoveryTemplate from "../prompts/system/streaming-edit-recovery.md" with { type: "text" };
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
+import { discardAllowsContinuation, type AssistantDiscardResult } from "./assistant-discard";
 import {
 	renderToolCallLoopRedirect,
 	TOOL_CALL_LOOP_REDIRECT_TYPE,
@@ -62,7 +63,7 @@ export interface StreamGuardsHost {
 	promptSequence(): number;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>): void;
-	discardAssistantTurn(message: AssistantMessage): void;
+	discardAssistantTurn(message: AssistantMessage): Promise<AssistantDiscardResult>;
 }
 
 /** Guards streamed edit calls against invalid final previews. */
@@ -304,11 +305,21 @@ export class LoopGuards {
 			if (signal.aborted || this.#host.isDisposed() || this.#host.promptGeneration() !== generation) return;
 			await this.#host.agent.waitForIdle();
 			if (signal.aborted || this.#host.isDisposed() || this.#host.promptGeneration() !== generation) return;
-			const aborted = this.#host.agent.state.messages.findLast(
+			const matches = this.#host.agent.state.messages.filter(
 				(message): message is AssistantMessage =>
 					message.role === "assistant" && message.timestamp === targetTimestamp,
 			);
-			if (aborted) this.#host.discardAssistantTurn(aborted);
+			if (matches.length > 1) {
+				this.#host.emitNotice(
+					"warning",
+					"Thinking-loop recovery stopped: assistant identity is ambiguous.",
+					"recovery",
+				);
+				return;
+			}
+			const aborted = matches[0];
+			if (aborted && !discardAllowsContinuation(await this.#host.discardAssistantTurn(aborted))) return;
+			if (signal.aborted || this.#host.isDisposed() || this.#host.promptGeneration() !== generation) return;
 			const content = prompt.render(geminiToolReminderTemplate, { count: headerCount });
 			const details = { headers: headerCount };
 			this.#host.agent.appendMessage({

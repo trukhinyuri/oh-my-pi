@@ -1741,7 +1741,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 		expect(appendCompactionSpy).not.toHaveBeenCalled();
 	});
 
-	it("runs threshold compaction for active goal turns that end with yield", async () => {
+	it("does not restart maintenance after an admitted terminal yield", async () => {
 		const now = Date.now();
 		session.setGoalModeState({
 			enabled: true,
@@ -1797,11 +1797,11 @@ describe("AgentSession auto-compaction queue resume", () => {
 		await session.waitForIdle();
 
 		const runtimeSignals = getRuntimeSignals();
-		expect(runtimeSignals).toContain("compaction:start:threshold");
-		expect(runtimeSignals.some(signal => signal.startsWith("compaction:end:"))).toBe(true);
+		expect(runtimeSignals).not.toContain("compaction:start:threshold");
+		expect(runtimeSignals.some(signal => signal.startsWith("compaction:end:"))).toBe(false);
 	});
 
-	it("runs active-goal threshold compaction after yield followed by a trailing empty stop", async () => {
+	it("keeps an admitted yield terminal despite a trailing empty stop", async () => {
 		const debugSpy = vi.spyOn(logger, "debug").mockImplementation(() => {});
 
 		const now = Date.now();
@@ -1877,12 +1877,12 @@ describe("AgentSession auto-compaction queue resume", () => {
 		await session.waitForIdle();
 
 		const runtimeSignals = getRuntimeSignals();
-		expect(runtimeSignals).toContain("compaction:start:threshold");
-		expect(runtimeSignals.some(signal => signal.startsWith("compaction:end:"))).toBe(true);
+		expect(runtimeSignals).not.toContain("compaction:start:threshold");
+		expect(runtimeSignals.some(signal => signal.startsWith("compaction:end:"))).toBe(false);
 		expect(
 			debugSpy.mock.calls.some(([message, context]) => {
 				if (message !== "agent_end maintenance routing") return false;
-				if (context?.route !== "post-yield-trailing-stop-active-goal-checkCompaction") return false;
+				if (context?.route !== "admitted-yield-terminal") return false;
 				return context.successfulYield === true;
 			}),
 		).toBe(true);

@@ -9,6 +9,83 @@ import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
 
+/** A request to hand the result back now (English, Russian). */
+const FINISH_VERB =
+	/\b(?:yield|submit|return|emit|publish|finish|finali[sz]e|wrap\s+(?:it\s+)?up|hand\s+(?:back|in|over))\b|(?:^|\s)(?:верни|выдай|отдавай|отдай|сдай|заверши)/iu;
+const FINISH_NOW =
+	/\b(?:now|immediately|right\s+away|at\s+once|asap|promptly|this\s+turn|within\s+~?\d+\s*(?:min|minutes?))\b|with\s+what\s+you\s+(?:already\s+)?have|(?:^|\s)(?:сразу|немедленно|сейчас|в\s+этом\s+ходе)/iu;
+/** Guidance for getting a refused `yield` through a result guard; an accepted result makes it moot. */
+const RESULT_GUARD =
+	/partial[-\s](?:output|scope)|completeness\s+guard|yield\s+gate|unresolved\s+partial|byte-cut|tool_call_id|passes?\s+(?:the\s+)?json\s+schema/i;
+/** A stop on further work, a time budget, or "you already have enough": satisfied once the run ends. */
+const STOP_WORK =
+	/^(?:please\s+)?(?:stop|wrap\s+up|no\s+(?:more|further|extra)\s|do\s+not\s|don'?t\s|avoid\s)|^(?:прекращай|прекрати|хватит|не\s)/iu;
+const TIME_BUDGET = /^(?:the\s+)?(?:\d+-minute\s+)?(?:time|budget)\b.*\b(?:is\s+up|is\s+over|box)\b/i;
+const HAVE_ENOUGH = /^you\s+have\s+(?:already\s+)?(?:enough|gathered|completed|read)\b/i;
+/** Where to put what the run could not check: shapes gaps in the result, asks for no new work. */
+const GAP_FALLBACK = /\b(?:inconclusive|not[_\s]checked|not\s+documented|unknowns?|неподтвержд)/iu;
+const IGNORE_EARLIER = /^ignore\s+(?:the|that|my)\s+(?:broadcast|previous|earlier|last)\b/i;
+/** Asks for work beyond handing back the result; checked outside negated spans. */
+const OTHER_WORK =
+	/\b(?:write|create|save|implement|add|fix|edit|change|correct|update|run|read|check|verify|investigate|inspect|search|open|test|expand|judge|compare|explain|clarify|send|patch|commit|refactor|install|build|deploy|rename|delete|remove)\b|(?:^|\s)(?:запиши|проверь|исправь|добавь|прочитай|сделай)/iu;
+/** Work that guard guidance never needs: code changes and writing files. */
+const CODE_WORK =
+	/\b(?:implement|edit|patch|commit|refactor|install|build|deploy|rename|delete|remove|add)\b|\b(?:write|save|create)\s+(?:to\s+)?`?(?:[\w.~-]*:\/\/|[\w./~-]+\.\w+)|(?:^|\s)запиши\s+файл/iu;
+const NEGATED_SPAN =
+	/\b(?:do\s+not|don'?t|no\s+(?:more|further|extra)|without|stop|avoid|never)\s+(?:\S+\s+){0,3}\S+|(?:^|\s)(?:без|не)\s+\S+(?:\s+\S+){0,2}/giu;
+const SPEAKER_LABEL = /^(?:main|coordinator(?:\s+note)?|from\s+the\s+main\s+session|note)\s*[:.,]\s*/i;
+const PRAISE = /^(?:great|good|excellent|nice|отличн|хорош)/iu;
+
+/**
+ * Whether a parent's message only asks its subagent to finish: hand back the result now, stop
+ * further work, or get a refused `yield` through its guard. An accepted result satisfies it.
+ *
+ * Conservative by design: every clause must be one of those, a time-budget remark, or a fallback
+ * for unchecked parts, and a clause that asks for any other work keeps the whole message an
+ * instruction. A message wrongly kept as an instruction costs one wake turn; one wrongly read as a
+ * finish request would drop the parent's request, so anything unrecognized is an instruction.
+ */
+export function isParentFinishNudge(body: string): boolean {
+	let text = body.trim();
+	if (text.length === 0 || text.length > 600) return false;
+	for (let label = SPEAKER_LABEL.exec(text); label; label = SPEAKER_LABEL.exec(text)) {
+		text = text.slice(label[0].length).trimStart();
+	}
+	// A guard's message also says how to pass it (read the rest, state why a slice sufficed),
+	// which the accepted result made moot; it still must not ask for code changes or files.
+	const otherWork = RESULT_GUARD.test(text) ? CODE_WORK : OTHER_WORK;
+	const clauses = text
+		// A colon inside a code span (`yield({ data: … })`) does not end a clause.
+		.replace(/`[^`]*`/g, span => span.replace(/:\s+/g, ":"))
+		.split(/(?<=[.!?])\s+|[;\n]+|\s[—–]\s|:\s/u)
+		.map(clause => clause.trim().replace(SPEAKER_LABEL, ""))
+		.filter(clause => clause.length > 0 && /[\p{L}\p{N}]/u.test(clause));
+	let asksToFinish = false;
+	for (const clause of clauses) {
+		// "You have already read …" reports past work; only what follows it can ask for more.
+		const outsideNegation = clause.replace(HAVE_ENOUGH, " ").replace(NEGATED_SPAN, " ");
+		if (RESULT_GUARD.test(clause)) {
+			if (CODE_WORK.test(outsideNegation)) return false;
+			asksToFinish = true;
+			continue;
+		}
+		if (FINISH_VERB.test(clause) && FINISH_NOW.test(clause)) {
+			if (otherWork.test(outsideNegation)) return false;
+			asksToFinish = true;
+			continue;
+		}
+		if (STOP_WORK.test(clause) || TIME_BUDGET.test(clause) || HAVE_ENOUGH.test(clause)) {
+			if (otherWork.test(outsideNegation)) return false;
+			continue;
+		}
+		if (GAP_FALLBACK.test(clause) && !otherWork.test(outsideNegation)) continue;
+		if (IGNORE_EARLIER.test(clause)) continue;
+		if (clause.length <= 40 && PRAISE.test(clause)) continue;
+		return false;
+	}
+	return asksToFinish;
+}
+
 /** Capabilities the IRC bridge borrows from its owning session. */
 export interface IrcBridgeHost {
 	agent: Agent;
@@ -30,6 +107,12 @@ export class IrcBridge {
 	/** Queued broadcast legs and progress notes: they ask nothing of the recipient, so they
 	 *  inject at the next step boundary like any record but never cut a `wait` short. */
 	readonly #quietRecords = new WeakSet<AgentMessage>();
+	/** The IRC message behind each parent steer, to rebuild it as a wake record when the
+	 *  subagent's result was accepted before the steer was read. */
+	readonly #parentSteerSources = new WeakMap<AgentMessage, IrcMessage>();
+	/** Parent records re-delivered after an accepted result: like a peer's message, they get a
+	 *  monitored wake turn of their own once the run that produced the result lets go. */
+	readonly #afterResultRecords = new WeakSet<AgentMessage>();
 
 	readonly #host: IrcBridgeHost;
 	#interrupts: AgentMessage[] = [];
@@ -54,6 +137,48 @@ export class IrcBridge {
 	/** Whether `record` came to a subagent from anyone but its parent, or as a broadcast leg. */
 	isPeerMessage(record: AgentMessage): boolean {
 		return this.#peerMessages.has(record);
+	}
+
+	/** Whether `record` must wait for the driven run to release its wake hold before it wakes a
+	 *  turn: a peer's message, or a parent request re-delivered after the run's accepted result. */
+	waitsForRunRelease(record: AgentMessage): boolean {
+		return this.#peerMessages.has(record) || this.#afterResultRecords.has(record);
+	}
+
+	/**
+	 * Rebuilds a parent steer that was still queued when the subagent's result was accepted as an
+	 * idle wake record: its reply is relayed to the parent when the woken turn stops. Returns
+	 * `undefined` for a message that is not a parent IRC steer.
+	 */
+	parentSteerWakeRecord(steer: AgentMessage): CustomMessage | undefined {
+		const msg = this.#parentSteerSources.get(steer);
+		if (!msg) return undefined;
+		const record: CustomMessage = {
+			role: "custom",
+			customType: "irc:incoming",
+			content: prompt.render(ircIncomingTemplate, {
+				from: msg.from,
+				message: escapeHarnessTags(msg.body),
+				replyTo: msg.replyTo ?? "",
+				progress: false,
+				interrupting: false,
+				relayOnStop: msg.to !== MAIN_AGENT_ID,
+				afterResult: true,
+			}),
+			display: true,
+			details: {
+				id: msg.id,
+				from: msg.from,
+				message: msg.body,
+				...(msg.replyTo ? { replyTo: msg.replyTo } : {}),
+				fromParent: true,
+				afterResult: true,
+			},
+			attribution: "agent",
+			timestamp: msg.ts,
+		};
+		this.#afterResultRecords.add(record);
+		return record;
 	}
 
 	/** Whether an incoming message can interrupt a wait: anything queued but a broadcast or progress note. */
@@ -260,6 +385,7 @@ export class IrcBridge {
 					steering: true,
 				};
 				this.#parentSteers.add(steer);
+				this.#parentSteerSources.set(steer, msg);
 				this.#host.agent.steer(steer);
 			} else {
 				if (quiet) this.#quietRecords.add(record);

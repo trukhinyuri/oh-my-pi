@@ -10,6 +10,7 @@ import {
 	setSessionTerminalTitle,
 	setTerminalSessionSource,
 	setTerminalTitleSpinnerInterval,
+	TITLE_SPINNER_MIN_INTERVAL_MS,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
 } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
@@ -112,8 +113,9 @@ describe("buildTerminalTitleWithState", () => {
 //     `setTerminalHeadless(false)` and restore it.
 //   - `setTerminalTitle` (and the spinner start) also no-op unless
 //     `process.stdout.isTTY`; force it true and restore.
-// `vi.useFakeTimers()` makes the real 80ms interval advanceable without a
-// wall-clock wait, so the test is fully deterministic.
+// `vi.useFakeTimers()` makes the real title interval (`tui.spinnerInterval`
+// floored to `TITLE_SPINNER_MIN_INTERVAL_MS`) advanceable without a wall-clock
+// wait, so the test is fully deterministic.
 
 /** Titles observed through either sink (OSC writes plus the native title mock). */
 function observedTitles(writes: string[], windowsTitleMock: WindowsConsoleTitleMock | undefined): string[] {
@@ -196,7 +198,7 @@ describe("disposeTerminalTitleState", () => {
 		// timer was actually running, so the post-dispose silence is meaningful and
 		// not a headless/TTY misconfiguration masking all writes).
 		resetObserved(writes, windowsTitleMock);
-		vi.advanceTimersByTime(400);
+		vi.advanceTimersByTime(TITLE_SPINNER_MIN_INTERVAL_MS * 5);
 		const ticksWhileLive = observedTitles(writes, windowsTitleMock).length;
 		expect(ticksWhileLive).toBeGreaterThan(0);
 
@@ -302,7 +304,7 @@ describe("disposeTerminalTitleState", () => {
 		setTerminalTitleState("working");
 		resetObserved(writes, windowsTitleMock);
 
-		vi.advanceTimersByTime(400);
+		vi.advanceTimersByTime(TITLE_SPINNER_MIN_INTERVAL_MS * 5);
 
 		const titles = observedTitles(writes, windowsTitleMock);
 		expect(titles.length).toBeGreaterThan(0);
@@ -319,7 +321,7 @@ describe("disposeTerminalTitleState", () => {
 		setTerminalTitleState("working");
 		resetObserved(writes, windowsTitleMock);
 
-		vi.advanceTimersByTime(DEFAULT_SPINNER_INTERVAL_MS * 2);
+		vi.advanceTimersByTime(TITLE_SPINNER_MIN_INTERVAL_MS * 2);
 
 		const titles = observedTitles(writes, windowsTitleMock);
 		expect(titles.length).toBeGreaterThan(0);
@@ -331,7 +333,7 @@ describe("disposeTerminalTitleState", () => {
 		setTerminalTitleState("working");
 		resetObserved(writes, windowsTitleMock);
 
-		vi.advanceTimersByTime(400);
+		vi.advanceTimersByTime(TITLE_SPINNER_MIN_INTERVAL_MS * 5);
 
 		const titles = observedTitles(writes, windowsTitleMock);
 		expect(titles.length).toBeGreaterThan(0);
@@ -358,22 +360,40 @@ describe("disposeTerminalTitleState", () => {
 
 		// ...and the spinner is genuinely ticking again, not frozen on one frame.
 		resetObserved(writes, windowsTitleMock);
-		vi.advanceTimersByTime(400);
+		vi.advanceTimersByTime(TITLE_SPINNER_MIN_INTERVAL_MS * 5);
 		expect(observedTitles(writes, windowsTitleMock).length).toBeGreaterThan(0);
 	});
 
 	it("ticks at the configured interval, re-arming a live spinner on change", () => {
 		setTerminalTitleState("working");
-		setTerminalTitleSpinnerInterval(1000);
+		setTerminalTitleSpinnerInterval(2000);
 		resetObserved(writes, windowsTitleMock);
 
-		// Nothing before the new period elapses, even though the default period has passed several times.
-		vi.advanceTimersByTime(999);
+		// Nothing before the new period elapses, even though the floored default period has passed.
+		vi.advanceTimersByTime(1999);
 		expect(observedTitles(writes, windowsTitleMock)).toEqual([]);
 		vi.advanceTimersByTime(1);
 		expect(observedTitles(writes, windowsTitleMock)).toHaveLength(1);
-		vi.advanceTimersByTime(1000);
+		vi.advanceTimersByTime(2000);
 		expect(observedTitles(writes, windowsTitleMock)).toHaveLength(2);
+	});
+
+	it("floors the title cadence to TITLE_SPINNER_MIN_INTERVAL_MS: at 80 ms nothing writes before 1 s, then one title", () => {
+		// CONTRACT: every OSC title write makes the terminal and each multiplexer
+		// repaint its tab bar, so the shared 80 ms TUI cadence must not reach the
+		// title. The in-screen spinners keep `tui.spinnerInterval`; the title ticks
+		// at most once per `TITLE_SPINNER_MIN_INTERVAL_MS`.
+		expect(TITLE_SPINNER_MIN_INTERVAL_MS).toBe(1000);
+		setTerminalTitleSpinnerInterval(80);
+		setTerminalTitleState("working");
+		resetObserved(writes, windowsTitleMock);
+
+		vi.advanceTimersByTime(TITLE_SPINNER_MIN_INTERVAL_MS - 1);
+		expect(observedTitles(writes, windowsTitleMock)).toEqual([]);
+		vi.advanceTimersByTime(1);
+		const titles = observedTitles(writes, windowsTitleMock);
+		expect(titles).toHaveLength(1);
+		expect(titles[0]).toMatch(/^π [⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] my-project$/);
 	});
 
 	it("pins a static ':' working separator and schedules no timer at interval 0", () => {
@@ -384,7 +404,7 @@ describe("disposeTerminalTitleState", () => {
 		expect(observedTitles(writes, windowsTitleMock)).toEqual(["π : my-project"]);
 		expect(vi.getTimerCount()).toBe(0);
 		resetObserved(writes, windowsTitleMock);
-		vi.advanceTimersByTime(DEFAULT_SPINNER_INTERVAL_MS * 10);
+		vi.advanceTimersByTime(TITLE_SPINNER_MIN_INTERVAL_MS * 10);
 		expect(observedTitles(writes, windowsTitleMock)).toEqual([]);
 
 		// Other states are unaffected by the static spinner.

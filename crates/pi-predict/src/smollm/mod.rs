@@ -49,6 +49,8 @@
 
 mod config;
 mod cpu;
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+mod cuda;
 mod gguf;
 #[cfg(target_os = "macos")]
 mod metal;
@@ -120,7 +122,8 @@ pub fn open(config: &Config) -> anyhow::Result<Box<dyn Predictor>> {
 	Ok(Box::new(SmolLm::open(model_dir, &config.state_dir, config.show_threshold, decoder, bos)?))
 }
 
-/// Load the weights onto Metal when available (macOS), else the CPU.
+/// Load the weights onto Metal (macOS) or CUDA (Linux) when available, else the
+/// CPU.
 fn load_decoder(weights: LlamaWeights<std::fs::File>) -> anyhow::Result<Box<dyn Decoder>> {
 	let requested = std::env::var("PI_SMOLLM_DEVICE").ok();
 	#[cfg(target_os = "macos")]
@@ -137,7 +140,22 @@ fn load_decoder(weights: LlamaWeights<std::fs::File>) -> anyhow::Result<Box<dyn 
 		requested.as_deref() != Some("metal"),
 		"PI_SMOLLM_DEVICE=metal needs macOS with a Metal GPU"
 	);
-	Ok(Box::new(CpuLlama::load(weights)?))
+	let cpu = CpuLlama::load(weights)?;
+	#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+	if matches!(requested.as_deref(), None | Some("cuda" | "gpu")) {
+		match cuda::CudaLlama::from_cpu(cpu) {
+			Ok(cuda) => return Ok(Box::new(cuda)),
+			Err((_, error)) if matches!(requested.as_deref(), Some("cuda" | "gpu")) => {
+				return Err(error);
+			},
+			Err((cpu, _)) => return Ok(cpu),
+		}
+	}
+	anyhow::ensure!(
+		!matches!(requested.as_deref(), Some("cuda" | "gpu")),
+		"PI_SMOLLM_DEVICE=cuda needs Linux with an NVIDIA GPU"
+	);
+	Ok(Box::new(cpu))
 }
 
 fn utf16_len(text: &str) -> usize {

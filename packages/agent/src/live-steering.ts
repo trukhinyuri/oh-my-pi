@@ -31,12 +31,19 @@ export class LiveSteeringChannel implements LiveSteering {
 	/** Steering taken from the queue but not delivered; always queued after {@link accepted}. */
 	readonly deferred: AgentMessage[] = [];
 	readonly #queue: LiveSteeringQueue;
+	#listening = false;
 
 	constructor(queue: LiveSteeringQueue) {
 		this.#queue = queue;
 	}
 
+	/** Whether the provider has asked for steering on this call, i.e. can deliver it into the response. */
+	get listening(): boolean {
+		return this.#listening;
+	}
+
 	wait(signal: AbortSignal): Promise<void> {
+		this.#listening = true;
 		// Once input is deferred, later input must follow it at the boundary;
 		// delivering it live would reorder the user's messages.
 		if (this.deferred.length === 0) return this.#queue.wait(signal);

@@ -3,7 +3,12 @@ import {
 	BROWSER_PAGE_PROTOCOL_TIMEOUT_MS,
 	BROWSER_PROTOCOL_TIMEOUT_MS,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
-import { resolveOpTimeouts, resolveWaitTimeout } from "@oh-my-pi/pi-coding-agent/tools/browser/op-timeouts";
+import {
+	resolveOpTimeouts,
+	resolveTypeTimeout,
+	resolveWaitTimeout,
+	TYPE_PER_CHAR_MS,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/op-timeouts";
 import { dispatchScroll, normalizeSelector } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import { resolvePredicateTimeout } from "@oh-my-pi/pi-coding-agent/tools/run-scope";
 import { Connection, type ConnectionTransport } from "puppeteer-core";
@@ -155,6 +160,32 @@ describe("browser wait-helper timeout resolution", () => {
 		const { budgetBound, actionOpMs } = resolveOpTimeouts(cell);
 		expect(resolveWaitTimeout(cell, -5_000)).toBe(actionOpMs);
 		expect(resolveWaitTimeout(cell, -5_000)).not.toBe(budgetBound);
+	});
+});
+
+describe("browser type deadline resolution", () => {
+	it("adds a per-code-point allowance to the action ceiling", () => {
+		const cell = 120_000;
+		const { actionOpMs } = resolveOpTimeouts(cell);
+		expect(resolveTypeTimeout(cell, "")).toBe(actionOpMs);
+		expect(resolveTypeTimeout(cell, "abc")).toBe(actionOpMs + 3 * TYPE_PER_CHAR_MS);
+		// Code points, not UTF-16 units: the typer sends one key per code point.
+		expect(resolveTypeTimeout(cell, "😀😀")).toBe(actionOpMs + 2 * TYPE_PER_CHAR_MS);
+		expect(resolveTypeTimeout(cell, "x".repeat(2000))).toBe(actionOpMs + 2000 * TYPE_PER_CHAR_MS);
+	});
+
+	it("clamps the scaled deadline to the cell budget", () => {
+		const cell = 30_000;
+		const { budgetBound, actionOpMs } = resolveOpTimeouts(cell);
+		const long = "x".repeat(10_000);
+		expect(actionOpMs + long.length * TYPE_PER_CHAR_MS).toBeGreaterThan(budgetBound);
+		expect(resolveTypeTimeout(cell, long)).toBe(budgetBound);
+		expect(resolveTypeTimeout(cell, long)).toBeLessThan(cell);
+	});
+
+	it("gives a non-string the plain action ceiling", () => {
+		const cell = 30_000;
+		expect(resolveTypeTimeout(cell, 123 as unknown as string)).toBe(resolveOpTimeouts(cell).actionOpMs);
 	});
 });
 

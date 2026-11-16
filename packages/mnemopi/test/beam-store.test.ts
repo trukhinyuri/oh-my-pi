@@ -454,19 +454,19 @@ describe("consolidated memory retirement", () => {
 		const memory = new Mnemopi({ dbPath: ":memory:", noEmbeddings: true, llm: false });
 		try {
 			const timestamp = new Date(Date.now() - 13 * 60 * 60 * 1000).toISOString();
-			const retired = memory.remember("Orchid deployment requires the violet release branch.", {
+			const retired = await memory.remember("Orchid deployment requires the violet release branch.", {
 				source: "retired",
 				timestamp,
 			});
-			const sibling = memory.remember("Jasmine releases require signed artifacts.", {
+			const sibling = await memory.remember("Jasmine releases require signed artifacts.", {
 				source: "retired",
 				timestamp,
 			});
-			const kept = memory.remember("Cobalt backup requires quarterly recovery drills.", {
+			const kept = await memory.remember("Cobalt backup requires quarterly recovery drills.", {
 				source: "kept",
 				timestamp,
 			});
-			memory.sleep();
+			await memory.sleep();
 			const recall = (query: string) => memory.recallEnhanced(query, 5, { includeFacts: true });
 			expect((await recall("orchid")).map(row => row.id)).toEqual([retired]);
 
@@ -483,10 +483,10 @@ describe("consolidated memory retirement", () => {
 	it("rolls back source retirement when a linked summary cannot be retired", async () => {
 		const memory = new Mnemopi({ dbPath: ":memory:", noEmbeddings: true, llm: false });
 		try {
-			const id = memory.remember("Orchid deployment requires the violet release branch.", {
+			const id = await memory.remember("Orchid deployment requires the violet release branch.", {
 				timestamp: new Date(Date.now() - 13 * 60 * 60 * 1000).toISOString(),
 			});
-			memory.sleep();
+			await memory.sleep();
 			memory.db.run(`
 				CREATE TEMP TRIGGER prevent_summary_retirement
 				BEFORE UPDATE OF valid_until ON episodic_memory

@@ -22,6 +22,7 @@ export {
 	BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
 	PREWALK_PLAN_MESSAGE_TYPE,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
+	MULTITASK_MODE_CONTEXT_MESSAGE_TYPE,
 	DEFAULT_CUSTOM_MESSAGE_TYPE,
 	LIVE_DELEGATION_MESSAGE_TYPE,
 	type CustomMessageContent,
@@ -457,6 +458,8 @@ export const CHECKPOINT_ACTIVE_REMINDER_TYPE = "checkpoint-active-reminder";
 /** Custom message type carrying a completed rewind's report into model context. */
 export const REWIND_REPORT_MESSAGE_TYPE = "rewind-report";
 
+/** Custom message type for the transient Psi (Ψ) foresight mode directive. */
+export const PSI_MODE_CONTEXT_MESSAGE_TYPE = "psi-mode-context";
 /** Metadata persisted with a hidden interrupted-thinking continuity message. */
 export interface InterruptedThinkingDetails {
 	interruptedAt: number;

@@ -98,14 +98,19 @@ _TODO_STATUS_VALUES: Final[frozenset[str]] = frozenset({"pending", "in_progress"
 _decode_todo_status = cast("Decoder[TodoStatus]", literal(_TODO_STATUS_VALUES))
 
 
-GoalOp: TypeAlias = Literal["get", "create", "resume", "pause", "drop"]
-_GOAL_OP_VALUES: Final[frozenset[str]] = frozenset({"get", "create", "resume", "pause", "drop"})
+GoalOp: TypeAlias = Literal["get", "create", "resume", "pause", "drop", "set_checks", "clear_checks", "refreeze_checks"]
+_GOAL_OP_VALUES: Final[frozenset[str]] = frozenset({"get", "create", "resume", "pause", "drop", "set_checks", "clear_checks", "refreeze_checks"})
 _decode_goal_op = cast("Decoder[GoalOp]", literal(_GOAL_OP_VALUES))
 
 
 GoalStatus: TypeAlias = Literal["active", "paused", "budget-limited", "complete", "dropped"]
 _GOAL_STATUS_VALUES: Final[frozenset[str]] = frozenset({"active", "paused", "budget-limited", "complete", "dropped"})
 _decode_goal_status = cast("Decoder[GoalStatus]", literal(_GOAL_STATUS_VALUES))
+
+
+GoalGateStage: TypeAlias = Literal["evidence", "no-checks", "tampered", "checks", "verifier", "acceptance", "changed"]
+_GOAL_GATE_STAGE_VALUES: Final[frozenset[str]] = frozenset({"evidence", "no-checks", "tampered", "checks", "verifier", "acceptance", "changed"})
+_decode_goal_gate_stage = cast("Decoder[GoalGateStage]", literal(_GOAL_GATE_STAGE_VALUES))
 
 
 SlashCommandSource: TypeAlias = Literal["builtin", "skill", "extension", "custom", "mcp_prompt", "file"]
@@ -592,6 +597,54 @@ class ToolDescriptor:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class GoalAcceptance:
+    checks: tuple[str, ...]
+    source: Literal["objective", "user", "agent"]
+    script_hashes: dict[str, str]
+    frozen_at: int
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class GoalCheckResult:
+    command: str
+    exit_code: int | None
+    timed_out: bool
+    duration_ms: float
+    output_tail: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class GoalVerifierResult:
+    verdict: Literal["pass", "fail", "error", "off"]
+    model: str | None = None
+    summary: str | None = None
+    unmet: tuple[str, ...] | None = None
+    inadequate_checks: tuple[str, ...] | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class GoalCompletionSettings:
+    require_checks: bool
+    verifier: Literal["required", "off"]
+    user_acceptance: Literal["interactive", "always", "off"]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class GoalCompletionAttempt:
+    at: int
+    acceptance_digest: str
+    goal_revision: int
+    outcome: Literal["complete", "refused"]
+    checks: tuple[GoalCheckResult, ...]
+    settings: GoalCompletionSettings | None = None
+    refused_at: GoalGateStage | None = None
+    reason: str | None = None
+    unfrozen_scripts: tuple[str, ...] | None = None
+    verifier: GoalVerifierResult | None = None
+    acceptance: Literal["accepted", "rejected", "off", "no-ui"] | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Goal:
     """A tracked goal: its objective, lifecycle status, and resource accounting."""
     id: str
@@ -601,7 +654,10 @@ class Goal:
     time_used_seconds: float
     created_at: int
     updated_at: int
+    revision: int | None = None
     token_budget: int | None = None
+    acceptance: GoalAcceptance | None = None
+    last_completion_attempt: GoalCompletionAttempt | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1200,6 +1256,19 @@ class AdvisorYieldedEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorReviewEvent:
+    """Terminal-boundary advisor review status, separate from the streamed answer."""
+    type: Literal["advisor_review"] = "advisor_review"
+    phase: Literal["start", "end"]
+    outcome: Literal["clean", "continuing", "notes", "unchecked", "revised_unchecked"] | None = None
+    """Present on end. revised_unchecked has no start when the continuation's re-review limit is exhausted."""
+    reason: str | None = None
+    """Present for unchecked: why the review wait released without completion."""
+    revision: bool | None = None
+    """True when this wait reviews an advisor-triggered revision."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class TtsrTriggeredEvent:
     """Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`."""
     type: Literal["ttsr_triggered"] = "ttsr_triggered"
@@ -1725,7 +1794,7 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
 
 
-RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorReviewEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
@@ -1992,6 +2061,64 @@ def parse_tool_descriptor(value: object, path: str = "ToolDescriptor") -> ToolDe
     )
 
 
+def parse_goal_acceptance(value: object, path: str = "GoalAcceptance") -> GoalAcceptance:
+    payload = expect_object(value, path)
+    return GoalAcceptance(
+        checks=required(payload, "checks", array(decode_str), path),
+        source=required(payload, "source", cast('Decoder[Literal["objective", "user", "agent"]]', literal(frozenset({"objective", "user", "agent"}))), path),
+        script_hashes=required(payload, "scriptHashes", record(decode_str), path),
+        frozen_at=required(payload, "frozenAt", decode_int, path),
+    )
+
+
+def parse_goal_check_result(value: object, path: str = "GoalCheckResult") -> GoalCheckResult:
+    payload = expect_object(value, path)
+    return GoalCheckResult(
+        command=required(payload, "command", decode_str, path),
+        exit_code=required(payload, "exitCode", nullable(decode_int), path),
+        timed_out=required(payload, "timedOut", decode_bool, path),
+        duration_ms=required(payload, "durationMs", decode_float, path),
+        output_tail=required(payload, "outputTail", decode_str, path),
+    )
+
+
+def parse_goal_verifier_result(value: object, path: str = "GoalVerifierResult") -> GoalVerifierResult:
+    payload = expect_object(value, path)
+    return GoalVerifierResult(
+        verdict=required(payload, "verdict", cast('Decoder[Literal["pass", "fail", "error", "off"]]', literal(frozenset({"pass", "fail", "error", "off"}))), path),
+        model=optional(payload, "model", decode_str, path),
+        summary=optional(payload, "summary", decode_str, path),
+        unmet=optional(payload, "unmet", array(decode_str), path),
+        inadequate_checks=optional(payload, "inadequateChecks", array(decode_str), path),
+    )
+
+
+def parse_goal_completion_settings(value: object, path: str = "GoalCompletionSettings") -> GoalCompletionSettings:
+    payload = expect_object(value, path)
+    return GoalCompletionSettings(
+        require_checks=required(payload, "requireChecks", decode_bool, path),
+        verifier=required(payload, "verifier", cast('Decoder[Literal["required", "off"]]', literal(frozenset({"required", "off"}))), path),
+        user_acceptance=required(payload, "userAcceptance", cast('Decoder[Literal["interactive", "always", "off"]]', literal(frozenset({"interactive", "always", "off"}))), path),
+    )
+
+
+def parse_goal_completion_attempt(value: object, path: str = "GoalCompletionAttempt") -> GoalCompletionAttempt:
+    payload = expect_object(value, path)
+    return GoalCompletionAttempt(
+        at=required(payload, "at", decode_int, path),
+        acceptance_digest=required(payload, "acceptanceDigest", decode_str, path),
+        goal_revision=required(payload, "goalRevision", decode_int, path),
+        outcome=required(payload, "outcome", cast('Decoder[Literal["complete", "refused"]]', literal(frozenset({"complete", "refused"}))), path),
+        checks=required(payload, "checks", array(parse_goal_check_result), path),
+        settings=optional(payload, "settings", parse_goal_completion_settings, path),
+        refused_at=optional(payload, "refusedAt", _decode_goal_gate_stage, path),
+        reason=optional(payload, "reason", decode_str, path),
+        unfrozen_scripts=optional(payload, "unfrozenScripts", array(decode_str), path),
+        verifier=optional(payload, "verifier", parse_goal_verifier_result, path),
+        acceptance=optional(payload, "acceptance", cast('Decoder[Literal["accepted", "rejected", "off", "no-ui"]]', literal(frozenset({"accepted", "rejected", "off", "no-ui"}))), path),
+    )
+
+
 def parse_goal(value: object, path: str = "Goal") -> Goal:
     payload = expect_object(value, path)
     return Goal(
@@ -2002,7 +2129,10 @@ def parse_goal(value: object, path: str = "Goal") -> Goal:
         time_used_seconds=required(payload, "timeUsedSeconds", decode_float, path),
         created_at=required(payload, "createdAt", decode_int, path),
         updated_at=required(payload, "updatedAt", decode_int, path),
+        revision=optional(payload, "revision", decode_int, path),
         token_budget=optional(payload, "tokenBudget", decode_int, path),
+        acceptance=optional(payload, "acceptance", parse_goal_acceptance, path),
+        last_completion_attempt=optional(payload, "lastCompletionAttempt", parse_goal_completion_attempt, path),
     )
 
 
@@ -2658,6 +2788,17 @@ def parse_advisor_yielded_event(value: object, path: str = "AdvisorYieldedEvent"
     )
 
 
+def parse_advisor_review_event(value: object, path: str = "AdvisorReviewEvent") -> AdvisorReviewEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["advisor_review"]]', literal(frozenset({"advisor_review"}))), path)
+    return AdvisorReviewEvent(
+        phase=required(payload, "phase", cast('Decoder[Literal["start", "end"]]', literal(frozenset({"start", "end"}))), path),
+        outcome=optional(payload, "outcome", cast('Decoder[Literal["clean", "continuing", "notes", "unchecked", "revised_unchecked"]]', literal(frozenset({"clean", "continuing", "notes", "unchecked", "revised_unchecked"}))), path),
+        reason=optional(payload, "reason", decode_str, path),
+        revision=optional(payload, "revision", decode_bool, path),
+    )
+
+
 def parse_ttsr_triggered_event(value: object, path: str = "TtsrTriggeredEvent") -> TtsrTriggeredEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["ttsr_triggered"]]', literal(frozenset({"ttsr_triggered"}))), path)
@@ -3276,6 +3417,7 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
         "config_warnings_changed": parse_config_warnings_changed_event,
         "advisor_cost_changed": parse_advisor_cost_changed_event,
         "advisor_yielded": parse_advisor_yielded_event,
+        "advisor_review": parse_advisor_review_event,
         "ttsr_triggered": parse_ttsr_triggered_event,
         "todo_reminder": parse_todo_reminder_event,
         "todo_auto_clear": parse_todo_auto_clear_event,
@@ -3335,6 +3477,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "config_warnings_changed": parse_rpc_agent_event,
         "advisor_cost_changed": parse_rpc_agent_event,
         "advisor_yielded": parse_rpc_agent_event,
+        "advisor_review": parse_rpc_agent_event,
         "ttsr_triggered": parse_rpc_agent_event,
         "todo_reminder": parse_rpc_agent_event,
         "todo_auto_clear": parse_rpc_agent_event,
@@ -3430,7 +3573,7 @@ class WireClient:
         params["enabled"] = enabled
         return required(expect_object(self._command("set_slow_mode", params), "set_slow_mode"), "enabled", decode_bool, "set_slow_mode")
 
-    def goal(self, op: GoalOp, *, objective: str | None = None, token_budget: int | None = None) -> GoalResult:
+    def goal(self, op: GoalOp, *, objective: str | None = None, token_budget: int | None = None, checks: Sequence[str] | None = None) -> GoalResult:
         """Read or change goal mode with the lifecycle of the interactive `/goal` command."""
         params: dict[str, object] = {}
         params["op"] = op
@@ -3438,6 +3581,8 @@ class WireClient:
             params["objective"] = objective
         if token_budget is not None:
             params["token_budget"] = token_budget
+        if checks is not None:
+            params["checks"] = list(checks)
         return parse_goal_result(self._command("goal", params), "goal")
 
     def set_ask_dialog(self, enabled: bool) -> bool:
@@ -3987,6 +4132,10 @@ class WireClient:
         """Subscribe to `advisor_yielded` frames."""
         return self._listen("advisor_yielded", listener)
 
+    def on_advisor_review(self, listener: Callable[[AdvisorReviewEvent], None]) -> Callable[[], None]:
+        """Subscribe to `advisor_review`: Terminal-boundary advisor review status, separate from the streamed answer."""
+        return self._listen("advisor_review", listener)
+
     def on_ttsr_triggered(self, listener: Callable[[TtsrTriggeredEvent], None]) -> Callable[[], None]:
         """Subscribe to `ttsr_triggered`: Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`."""
         return self._listen("ttsr_triggered", listener)
@@ -4023,6 +4172,7 @@ class WireClient:
 __all__ = [
     "AbortAndRestoreQueueResult",
     "AdvisorCostChangedEvent",
+    "AdvisorReviewEvent",
     "AdvisorYieldedEvent",
     "AgentEndEvent",
     "AgentMessage",
@@ -4099,11 +4249,17 @@ __all__ = [
     "FileMentionMessage",
     "GetSessionLeaseResult",
     "Goal",
+    "GoalAcceptance",
+    "GoalCheckResult",
+    "GoalCompletionAttempt",
+    "GoalCompletionSettings",
+    "GoalGateStage",
     "GoalModeState",
     "GoalOp",
     "GoalResult",
     "GoalStatus",
     "GoalUpdatedEvent",
+    "GoalVerifierResult",
     "HandoffResult",
     "HookMessage",
     "HostToolDefinition",
@@ -4225,6 +4381,7 @@ __all__ = [
     "WidgetPlacement",
     "parse_abort_and_restore_queue_result",
     "parse_advisor_cost_changed_event",
+    "parse_advisor_review_event",
     "parse_advisor_yielded_event",
     "parse_agent_end_event",
     "parse_agent_message",
@@ -4290,9 +4447,14 @@ __all__ = [
     "parse_file_mention_message",
     "parse_get_session_lease_result",
     "parse_goal",
+    "parse_goal_acceptance",
+    "parse_goal_check_result",
+    "parse_goal_completion_attempt",
+    "parse_goal_completion_settings",
     "parse_goal_mode_state",
     "parse_goal_result",
     "parse_goal_updated_event",
+    "parse_goal_verifier_result",
     "parse_handoff_result",
     "parse_hook_message",
     "parse_host_tool_definition",

@@ -33,13 +33,15 @@ import {
 	timedOutAskDialogResult,
 } from "../../extensibility/extensions";
 import {
+	appendAdditionalSkillPrompts,
 	type BuiltSkillPromptMessage,
+	buildUserSkillInvocationPrompt,
 	loadSkillPrompt,
-	parseSkillInvocation,
 	type Skill,
 	type SkillPromptInput,
 	type SkillRediscoverySource,
 } from "../../extensibility/skills";
+import { resolveSessionSkillInvocation } from "../skill-command";
 import { type Theme, theme } from "@oh-my-pi/pi-tui/theme";
 import { AgentLifecycleManager } from "../../registry/agent-lifecycle";
 import {
@@ -256,26 +258,26 @@ export type RpcSkillCommandSession = Pick<
 	AgentSession,
 	"buildUserSkillPrompt" | "renderUserSkillPrompt" | "promptCustomMessage" | "skills" | "skillsSettings"
 > &
+	Partial<Pick<AgentSession, "extensionRunner" | "customCommands" | "slashCommands" | "promptTemplates">> &
 	SkillRediscoverySource;
 export type RpcSkillCommandResult = { agentInvoked: true };
 
 export interface RpcSkillInvocation extends SkillPromptInput {
-	skill: Skill;
+	/** Invoked skills in order; the first one carries the user's arguments. */
+	skills: Skill[];
 	queueChipText: string;
 }
 
 /**
  * Fast in-memory pre-check for a skill invocation: settings gate, text shape,
- * and skill lookup. Returns null when the message is not a runnable skill
- * command. Performs no I/O — safe to run on the RPC serial queue.
+ * and skill lookup (every `/skill:` token and bare alias). Returns null when the
+ * message is not a runnable skill command. Performs no I/O — safe to run on the
+ * RPC serial queue.
  */
 export function resolveRpcSkillInvocation(session: RpcSkillCommandSession, text: string): RpcSkillInvocation | null {
-	if (!session.skillsSettings?.enableSkillCommands) return null;
-	const parsed = parseSkillInvocation(text);
-	if (!parsed) return null;
-	const skill = session.skills.find(candidate => candidate.name === parsed.name);
-	if (!skill) return null;
-	return { skill, args: parsed.args, prompt: parsed.prompt, queueChipText: text };
+	const resolved = resolveSessionSkillInvocation(session, text);
+	if (!resolved) return null;
+	return { skills: resolved.skills, args: resolved.parsed.args, prompt: resolved.parsed.prompt, queueChipText: text };
 }
 
 /**
@@ -293,7 +295,7 @@ export async function runRpcSkillCommand(
 	onPromptAdmitted?: () => void,
 	images?: ImageContent[],
 ): Promise<boolean> {
-	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
+	const built = prebuilt ?? (await buildUserSkillInvocationPrompt(session, invocation.skills, invocation));
 	return session.promptCustomMessage(
 		{
 			customType: SKILL_PROMPT_MESSAGE_TYPE,
@@ -331,13 +333,18 @@ export async function dispatchRpcSkillPrompt(input: {
 }): Promise<RpcSkillCommandResult | "cancelled" | null> {
 	const invocation = resolveRpcSkillInvocation(input.session, input.message);
 	if (!invocation) return null;
-	// Read the skill before acknowledging the command so a missing SKILL.md
+	// Read every skill before acknowledging the command so a missing SKILL.md
 	// still fails immediately (a stale one is read from its rediscovered
 	// replacement first). Rendering (and authorizing model tags) happens
 	// only after the in-flight submission survives the currentness check.
-	const loaded = await loadSkillPrompt(invocation.skill, input.session);
+	const [first, ...additional] = await Promise.all(
+		invocation.skills.map(skill => loadSkillPrompt(skill, input.session)),
+	);
 	if (input.isCurrent && !input.isCurrent()) return "cancelled";
-	const built = input.session.renderUserSkillPrompt(loaded.skill, invocation, loaded.body);
+	const built = appendAdditionalSkillPrompts(
+		input.session.renderUserSkillPrompt(first.skill, invocation, first.body),
+		additional,
+	);
 	// A failure before admission still resolves this wait (without rejecting this
 	// call) — reportPromptResult already routed it to onError and a failed prompt_result.
 	await watchAndReportPromptResult({

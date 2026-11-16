@@ -122,7 +122,12 @@ import {
 	shouldDropAutoToolChoiceForReasoning,
 	shouldRetryWithoutStrictTools,
 } from "./openai-shared";
-import { completionsSendsOwnThinking, transformMessages } from "./transform-messages";
+import {
+	completionsSendsOwnThinking,
+	isResponsesFamilyApi,
+	responsesCallComponent,
+	transformMessages,
+} from "./transform-messages";
 import {
 	isOpenAICompletionsVisionSupported,
 	joinTextWithImagePlaceholder,
@@ -398,6 +403,32 @@ function normalizeMistralToolId(id: string, isMistral: boolean): string {
 		normalized = normalized.slice(0, 9);
 	}
 	return normalized;
+}
+
+/**
+ * Per-request Mistral wire-id assignment: one nine-alphanumeric id per distinct
+ * transcript id. Truncation alone maps distinct ids onto one wire id (every
+ * DeepSeek/GLM `chatcmpl-tool-<hex>` id on Mistral becomes `chatcmplt`), which
+ * breaks `transformMessages`' invariant that each distinct call has a unique
+ * wire id. The plain normalization wins when free, so ids that never collide
+ * are unchanged; a colliding id gets a deterministic hash-derived id instead.
+ * Ids are assigned in transcript order, so an earlier turn's wire ids do not
+ * depend on later turns (stable cached prefix).
+ */
+function createMistralToolIdAssigner(): (id: string) => string {
+	const assigned = new Map<string, string>();
+	const used = new Set<string>();
+	return id => {
+		const existing = assigned.get(id);
+		if (existing !== undefined) return existing;
+		let wireId = normalizeMistralToolId(id, true);
+		for (let attempt = 1; used.has(wireId); attempt++) {
+			wireId = normalizeMistralToolId(Bun.hash(`${attempt}:${id}`).toString(36), true);
+		}
+		assigned.set(id, wireId);
+		used.add(wireId);
+		return wireId;
+	};
 }
 // Direct DeepSeek model ids on NanoGPT are routed via the default tools-capable
 // path. We deliberately do NOT append `:tools` here: with `:tools`, NanoGPT
@@ -2430,8 +2461,14 @@ export function convertMessages(
 			? OPENAI_TOOL_CALL_ID_MAX_LENGTH
 			: undefined;
 	const duplicateToolCallIdSuffixPrefix = compat.requiresMistralToolIds ? "dup" : undefined;
+	// Mistral ids keep their transcript identity through `transformMessages`
+	// (pairing and `dup` reuse dedup see distinct ids, cross-model or not) and
+	// get their nine-alphanumeric wire id only here, one per distinct id.
+	// Only Responses-origin composites collapse to their call component;
+	// pipe-bearing Chat Completions ids remain opaque during result pairing.
+	const assignMistralToolId = compat.requiresMistralToolIds ? createMistralToolIdAssigner() : undefined;
 	const normalizeCompletionsToolCallId = (id: string, source?: AssistantMessage): string => {
-		if (compat.requiresMistralToolIds) return normalizeMistralToolId(id, true);
+		if (assignMistralToolId) return assignMistralToolId(id);
 
 		const isSameModelSource =
 			source !== undefined &&
@@ -2453,7 +2490,12 @@ export function convertMessages(
 	const transformedMessages = transformMessages(
 		context.messages,
 		model,
-		(id, _target, source) => normalizeCompletionsToolCallId(id, source),
+		(id, _target, source) =>
+			assignMistralToolId
+				? isResponsesFamilyApi(source.api)
+					? responsesCallComponent(id)
+					: id
+				: normalizeCompletionsToolCallId(id, source),
 		maxNormalizedToolCallIdLength,
 		duplicateToolCallIdSuffixPrefix,
 		compat,

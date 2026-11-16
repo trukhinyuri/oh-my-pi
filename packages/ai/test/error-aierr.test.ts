@@ -187,6 +187,14 @@ describe("AIError.finalize", () => {
 		// The transient flag survives a re-classify from the persisted message fields.
 		const reId = AIError.classifyMessage({ errorId: result.id, errorMessage: result.message });
 		expect(AIError.retriable(reId)).toBe(true);
+		expect(
+			AIError.retriable(
+				AIError.classifyMessage({
+					errorMessage:
+						"Cloud Code Assist stream ended without a finish reason (connection dropped or response truncated)",
+				}),
+			),
+		).toBe(true);
 	});
 
 	it("treats Aliyun multimodal-gateway 400s as transient (flaky, replay succeeds)", () => {
@@ -234,5 +242,13 @@ describe("aierr flag helpers", () => {
 		expect(AIError.isTransientStreamParseError("truncated")).toBe(false);
 		expect(AIError.isTransientStreamParseError("end of file")).toBe(false);
 		expect(AIError.isTransientStreamParseError("Unexpected token in JSON")).toBe(false);
+		// HTTP error bodies are diagnostics, not a stream the client failed to parse.
+		const truncatedBody = `400 ${"x".repeat(16)}\n[Response body truncated after 64 KiB]`;
+		expect(
+			AIError.isTransientStreamParseError(new AIError.AnthropicApiError(400, truncatedBody, new Headers())),
+		).toBe(false);
+		expect(AIError.isTransientStreamParseError(new AIError.ProviderHttpError("502 unexpected EOF", 502))).toBe(false);
+		// Its status still decides: a 5xx stays provider-retryable.
+		expect(AIError.isProviderRetryableError(new AIError.ProviderHttpError("502 unexpected EOF", 502))).toBe(true);
 	});
 });

@@ -7,6 +7,7 @@ import { openrouterDecisionsBaseUrl } from "@oh-my-pi/pi-catalog/provider-models
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { apiServesKind, modelKind, type ModelKind, runnerApiKind } from "@oh-my-pi/pi-catalog/types";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { type ApiKeyResolverModel, catalogModelBinding } from "./api-key-resolver";
 import { createConfigHeaderResolver } from "./resolve-config-value";
 import { SPECIAL_MODEL_MANAGER_PROVIDER_IDS } from "./model-provider-discovery";
 import type { ModelOverride } from "./models-config-schema";
@@ -170,11 +171,12 @@ export function providersWithAuthoritativeProjectCatalog(models: readonly Model<
 export function dropProviderModels(
 	models: readonly Model<Api>[],
 	providers: ReadonlySet<string>,
-	options?: { kind?: ModelKind },
+	options?: { kind?: ModelKind; keepOverrides?: ReadonlyMap<string, ReadonlyMap<string, unknown>> },
 ): Model<Api>[] {
-	return models.filter(
-		model => !providers.has(model.provider) || (options?.kind !== undefined && modelKind(model) !== options.kind),
-	);
+	return models.filter(model => {
+		if (options?.keepOverrides?.get(model.provider)?.has(model.id)) return true;
+		return !providers.has(model.provider) || (options?.kind !== undefined && modelKind(model) !== options.kind);
+	});
 }
 
 /**
@@ -369,6 +371,10 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	// Patches never change model identity. Preserve already-resolved pricing,
 	// including earlier custom prices and the deliberate absence of a schedule.
 	built.cost = result.cost;
+	// Capacity/capability projection keeps the original request authority. An
+	// endpoint retarget retains the old capture and is rejected until explicitly republished.
+	const binding = (base as ApiKeyResolverModel)[catalogModelBinding];
+	if (binding) Object.defineProperty(built, catalogModelBinding, { value: binding, enumerable: true });
 	return built;
 }
 

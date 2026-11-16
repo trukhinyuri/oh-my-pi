@@ -72,6 +72,8 @@ export interface BeamConfig {
 export interface BeamMemoryOptions {
 	sessionId?: string;
 	dbPath?: string;
+	/** Host-owner lifetime; standalone Beam users may omit it. */
+	readonly ownerSignal?: AbortSignal;
 	authorId?: string | null;
 	authorType?: string | null;
 	channelId?: string | null;
@@ -104,6 +106,8 @@ export interface BeamMemoryState {
 	veracityConsolidator: unknown | null;
 	caches: BeamCaches;
 	config: BeamConfig;
+	/** Cancels this owner's queued inference and post-await background persistence. */
+	readonly ownerSignal?: AbortSignal;
 	/** Tracks in-flight background fact-extraction tasks scheduled by `remember(..., { extract: true })`. */
 	pendingExtractions?: Set<Promise<void>>;
 }
@@ -171,6 +175,8 @@ export interface RememberBatchItem extends RememberOptions {
 }
 
 export interface RecallOptions {
+	/** Cancels retrieval before counters or cached results are committed. */
+	signal?: AbortSignal;
 	fromDate?: string | null;
 	toDate?: string | null;
 	authorId?: string | null;

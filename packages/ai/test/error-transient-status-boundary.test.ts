@@ -43,4 +43,21 @@ describe("transient status classification", () => {
 			expect(AIError.is(id, AIError.Flag.Transient)).toBe(false);
 		}
 	});
+
+	it("retries temporary DNS failures without treating them as account or safety failures", () => {
+		const error = new Error("getaddrinfo EAI_AGAIN api.example.test");
+		const id = AIError.classify(error);
+		expect(AIError.is(id, AIError.Flag.Transient)).toBe(true);
+		expect(AIError.retriable(id)).toBe(true);
+		expect(AIError.isProviderRetryableError(error)).toBe(true);
+		for (const flag of [AIError.Flag.AccountPolicy, AIError.Flag.UsageLimit, AIError.Flag.ContentBlocked]) {
+			expect(AIError.is(id, flag)).toBe(false);
+		}
+		for (const message of ["getaddrinfo EAI_AGAINX api.example.test", "blocked by content filters EAI_AGAIN"]) {
+			expect(AIError.retriable(AIError.classify(new Error(message)))).toBe(false);
+		}
+		expect(
+			AIError.retriable(AIError.classify({ message: "getaddrinfo EAI_AGAIN api.example.test", status: 400 })),
+		).toBe(false);
+	});
 });

@@ -248,30 +248,25 @@ describe("browser JavaScript facade", () => {
 		expect(calls).toEqual([]);
 	});
 
-	it("tells console() and errors() callers that treat the result as an array to read .entries", async () => {
+	it("answers console() and errors() with the entry array that also reads as the capture", async () => {
 		const { context } = recordingFacade();
 		runInContext('globalThis.tab = browser.tab("docs");', context);
 
-		for (const use of [
-			"(await tab.console()).slice(-20)",
-			"(await tab.console()).pop()",
-			"(await tab.console()).length",
-			"[...(await tab.console())]",
-		]) {
-			await expect(runInContext(`(async () => ${use})()`, context)).rejects.toThrow(
-				"tab.console() returns { entries, nextSeq, dropped }, not an array",
-			);
-		}
-		await expect(
-			runInContext("(async () => (await tab.console()).map(entry => entry.text))()", context),
-		).rejects.toThrow("read its entries: (await tab.console()).entries.map()");
-		await expect(runInContext("(async () => (await tab.errors()).slice(0, 5))()", context)).rejects.toThrow(
-			"tab.errors() returns { entries, nextSeq, dropped }, not an array",
-		);
+		// Array code agents write works on the result (omp-ng), where upstream 59a678a43b threw a hint instead.
+		expect(
+			await runInContext("(async () => (await tab.console()).slice(-20).map(entry => entry.text))()", context),
+		).toEqual(["low disk"]);
+		expect(await runInContext("(async () => (await tab.console()).length)()", context)).toBe(1);
+		expect(
+			await runInContext("(async () => [...(await tab.console())].map(entry => entry.level))()", context),
+		).toEqual(["warn"]);
+		expect(await runInContext("(async () => (await tab.errors()).slice(0, 5))()", context)).toEqual([]);
+		// The capture's own fields still read as documented.
 		expect(
 			await runInContext("(async () => (await tab.console()).entries.map(entry => entry.text))()", context),
 		).toEqual(["low disk"]);
-		// The members it adds stay out of JSON: the result serialises as the host sent it.
+		expect(await runInContext("(async () => (await tab.console()).nextSeq)()", context)).toBe(2);
+		// It serialises as the host sent it.
 		expect(JSON.parse(await runInContext("(async () => JSON.stringify(await tab.console()))()", context))).toEqual({
 			entries: [{ seq: 1, type: "console", level: "warn", text: "low disk" }],
 			nextSeq: 2,
@@ -517,6 +512,8 @@ describe("browser facade in real Eval runtimes", () => {
 				'print(await tab.id(5).fill("Ada"))',
 				'print(await tab.evaluate("abc", matcher=re.compile("a", re.I)))',
 				'print(await tab.run("return 42;", timeout=2))',
+				"logs = await tab.console()",
+				'print(len(logs), logs[0]["text"], logs["entries"][0]["level"], logs["nextSeq"], logs.next_seq)',
 				"await tab.close()",
 			].join("\n"),
 			{
@@ -535,6 +532,7 @@ describe("browser facade in real Eval runtimes", () => {
 			"True",
 			"9",
 			"{'ok': True}",
+			"1 low disk warn 2 2",
 		]);
 		expect(calls).toContainEqual({
 			action: "call",

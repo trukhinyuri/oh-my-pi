@@ -505,7 +505,10 @@ const modeSegment: StatusLineSegment = {
 		const plan = ctx.planMode;
 		if (plan && (plan.enabled || plan.paused)) {
 			const label = plan.paused ? `Plan${pauseSuffix}` : "Plan";
-			const content = withIcon(theme.icon.plan, label);
+			const parts = [withIcon(theme.icon.plan, label)];
+			if (ctx.psiMode?.enabled) parts.push(withIcon(theme.icon.psi, "Psi"));
+			if (ctx.multitaskMode?.enabled) parts.push(withIcon(theme.icon.multitask, "Multitask"));
+			const content = parts.join(" · ");
 			return {
 				content: plan.paused ? theme.fg("warning", content) : accentFg(ctx, "accent", content),
 				visible: true,
@@ -529,6 +532,16 @@ const modeSegment: StatusLineSegment = {
 			return { content: accentFg(ctx, "accent", content), visible: true };
 		}
 
+		const psi = ctx.psiMode;
+		const multitask = ctx.multitaskMode;
+		if (psi?.enabled || multitask?.enabled) {
+			const parts: string[] = [];
+			if (psi?.enabled) parts.push(withIcon(theme.icon.psi, "Psi"));
+			if (multitask?.enabled) parts.push(withIcon(theme.icon.multitask, "Multitask"));
+			const content = parts.join(" · ");
+			return { content: accentFg(ctx, "accent", content), visible: true };
+		}
+
 		const loop = ctx.loopMode;
 		if (loop) {
 			const icon = loop.state === "paused" ? theme.icon.pause || theme.icon.loop : theme.icon.loop;
@@ -549,14 +562,25 @@ const modeSegment: StatusLineSegment = {
 	describe(ctx) {
 		const plan = ctx.planMode;
 		if (plan && (plan.enabled || plan.paused)) {
+			const psiSuffix = ctx.psiMode?.enabled ? ` · ${withIcon(theme.icon.psi, "Psi")}` : "";
+			const multitaskSuffix = ctx.multitaskMode?.enabled ? ` · ${withIcon(theme.icon.multitask, "Multitask")}` : "";
+			const suffixes = `${psiSuffix}${multitaskSuffix}`;
 			return plan.paused
-				? segView([span("Plan (paused)", "warning")], "plan", "warning")
-				: segView([span("Plan", accentToken(ctx, "accent"))], "plan");
+				? segView([span(`Plan (paused)${suffixes}`, "warning")], "plan", "warning")
+				: segView([span(`Plan${suffixes}`, accentToken(ctx, "accent"))], "plan");
 		}
 		if (ctx.prewalk?.enabled) return segView([span("Prewalk", accentToken(ctx, "accent"))], "prewalk");
 		const goal = ctx.goalMode;
 		if (goal && (goal.enabled || goal.paused)) return describeGoalMode(ctx, goal);
 		if (ctx.vibeMode?.enabled) return segView([span("Vibe", accentToken(ctx, "accent"))], "agents");
+		if (ctx.psiMode?.enabled && ctx.multitaskMode?.enabled) {
+			return segView(
+				[span(`Psi · ${withIcon(theme.icon.multitask, "Multitask")}`, accentToken(ctx, "accent"))],
+				"psi",
+			);
+		}
+		if (ctx.psiMode?.enabled) return segView([span("Psi", accentToken(ctx, "accent"))], "psi");
+		if (ctx.multitaskMode?.enabled) return segView([span("Multitask", accentToken(ctx, "accent"))], "multitask");
 		const loop = ctx.loopMode;
 		if (loop) {
 			const paused = loop.state === "paused";

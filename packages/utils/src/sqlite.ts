@@ -171,6 +171,18 @@ function revealHiddenCorruption(db: Database | undefined, error: unknown): unkno
 	return Object.assign(new Error(`${detail}; initialization failed: ${original}`, { cause: error }), { code, errno });
 }
 
+function applyPerformancePragmas(db: Database, dbPath: string): void {
+	try {
+		db.run("PRAGMA temp_store = MEMORY");
+		db.run("PRAGMA cache_size = -65536");
+		if (dbPath !== ":memory:") {
+			db.run("PRAGMA mmap_size = 268435456");
+		}
+	} catch {
+		// Best-effort tuning; never mask or alter initializer/corruption errors.
+	}
+}
+
 async function openWithBusyRetries<T>(
 	dbPath: string,
 	initialize: (db: Database) => T | Promise<T>,
@@ -184,6 +196,7 @@ async function openWithBusyRetries<T>(
 			db = new Database(dbPath);
 			// WAL recovery can bypass the busy handler; both it and retries are needed (#2421).
 			db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
+			applyPerformancePragmas(db, dbPath);
 			return await initialize(db);
 		} catch (caught) {
 			const error = options.recoverCorruption ? revealHiddenCorruption(db, caught) : caught;
@@ -207,6 +220,7 @@ function openOnce<T>(dbPath: string, initialize: (db: Database) => T, options: S
 		ensureSqliteLockShim();
 		db = new Database(dbPath);
 		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
+		applyPerformancePragmas(db, dbPath);
 		return initialize(db);
 	} catch (caught) {
 		const error = options.recoverCorruption ? revealHiddenCorruption(db, caught) : caught;

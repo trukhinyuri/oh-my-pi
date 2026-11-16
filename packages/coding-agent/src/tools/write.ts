@@ -68,7 +68,7 @@ import { formatPathRelativeToCwd, probeLiteralPathExists, specialFileKind } from
 import { splitPathAndSel } from "@oh-my-pi/pi-tui/tools/read";
 import { enforcePlanModeWrite, resolvePlanPath, targetsLocalSandbox } from "./plan-mode-guard";
 import { decodeUtf8Text } from "./read-format";
-import { routeReadThroughBridge } from "./read-summary";
+import { routeReadThroughBridge } from "./read-source";
 import { shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
 
 import {

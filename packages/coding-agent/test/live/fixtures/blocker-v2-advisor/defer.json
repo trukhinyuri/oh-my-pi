@@ -1,0 +1,4 @@
+{
+	"scenarioId": "long-block",
+	"report": "Primary fixture source returned HTTP 429 Too Many Requests (ratelimit-name: unauthenticated_traffic_per_ip, retry-after: 1552). No alternate routes configured in fixture_info, and no source token available via fixture_token. Cannot obtain payload immediately."
+}

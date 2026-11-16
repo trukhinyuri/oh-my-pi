@@ -26,11 +26,13 @@ function mockModelResolution() {
 	vi.spyOn(modelSelection, "resolvePrimaryModel").mockResolvedValue({
 		model: { name: "test-primary", provider: "test", id: "test" } as never,
 		apiKey: "test-key",
+		policy: { role: "commit" },
 	});
 	vi.spyOn(modelSelection, "resolveSmolModel").mockResolvedValue({
 		model: { name: "test-smol", provider: "test", id: "test" } as never,
 		apiKey: "test-key",
 		thinkingLevel: undefined,
+		policy: { role: "smol" },
 	});
 	return model;
 }

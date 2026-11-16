@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { Database } from "bun:sqlite";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { type } from "@oh-my-pi/omptype";
@@ -17,6 +18,7 @@ import {
 	type ToolCall,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { CodexApiError } from "@oh-my-pi/pi-ai/providers/openai-codex/response-handler";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -41,10 +43,11 @@ import {
 	validateRetryFallbackChains,
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as presetExecution from "@oh-my-pi/pi-coding-agent/config/model-preset-execution";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { convertToLlm, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { __resetDirsFromEnvForTests, setAgentDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, logger, setAgentDir, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { restoreEnvValue } from "./helpers/settings-test-state";
@@ -302,13 +305,14 @@ describe("AgentSession retry fallback", () => {
 	const originalPiProfile = process.env.PI_PROFILE;
 	const originalOmpProfile = process.env.OMP_PROFILE;
 
-	// The model registry is an immutable fixture whose construction builds a
-	// canonical index over ~2.7k bundled models (~100ms). Build it (and the
-	// auth DB) once for the whole file instead of per-test; reset only the
-	// mutable retry-fallback cooldown state between tests.
 	beforeAll(async () => {
-		tempDir = TempDir.createSync("@pi-retry-fallback-");
 		await initTheme();
+	});
+
+	// Credentials, discovery publications and account-bound caches are mutable authority.
+	// A fresh owner and cache per case prevent stale model captures and cooldowns crossing cases.
+	beforeEach(async () => {
+		tempDir = TempDir.createSync("@pi-retry-fallback-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "anthropic-test-key");
 		authStorage.keys.setRuntime("openai", "openai-test-key");
@@ -319,31 +323,26 @@ describe("AgentSession retry fallback", () => {
 		authStorage.keys.setRuntime("devin", "devin-test-key");
 		authStorage.keys.setRuntime("openai-codex", "openai-codex-test-key");
 		sharedRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
-	});
-
-	afterAll(() => {
-		authStorage.close();
-		tempDir.removeSync();
-	});
-
-	beforeEach(() => {
-		// Reset to the shared registry (a few tests reassign it to a scoped
-		// instance) and clear cooldown suppressions left by fallback-path tests
-		// (default 5-minute suppression) so state never leaks between tests.
+		// A case may replace modelRegistry, while sharedRegistry remains that case's baseline.
 		modelRegistry = sharedRegistry;
-		modelRegistry.clearSuppressedSelectors();
+		session = undefined;
 	});
 
 	afterEach(async () => {
-		if (session) {
-			await session.dispose();
-			session = undefined;
-		}
+		// Restore frozen clocks before awaiting teardown: retry cancellation/disposal must observe real time.
 		vi.restoreAllMocks();
-		restoreEnvValue("PI_CODING_AGENT_DIR", originalAgentDir);
-		restoreEnvValue("PI_PROFILE", originalPiProfile);
-		restoreEnvValue("OMP_PROFILE", originalOmpProfile);
-		__resetDirsFromEnvForTests();
+		const active = session;
+		session = undefined;
+		try {
+			await active?.dispose();
+		} finally {
+			authStorage.close();
+			tempDir.removeSync();
+			restoreEnvValue("PI_CODING_AGENT_DIR", originalAgentDir);
+			restoreEnvValue("PI_PROFILE", originalPiProfile);
+			restoreEnvValue("OMP_PROFILE", originalOmpProfile);
+			__resetDirsFromEnvForTests();
+		}
 	});
 
 	it("advances through a role-keyed fallback chain across retries", async () => {
@@ -2934,6 +2933,104 @@ describe("AgentSession retry fallback", () => {
 		});
 	});
 
+	// When an advisor's fallback cannot switch, the log must say whether no chain
+	// entry followed the failed model or an entry had no usable credential: the
+	// first needs a chain in config, the second a login (#8942).
+	describe("advisor fallback that cannot switch models", () => {
+		const advisorName = "fallback-log-test";
+
+		/** One primary turn whose advisor review fails once with a non-retriable provider error. */
+		async function failAdvisorReview(fallbackChains: Record<string, string[]>) {
+			const fallbackRecords: Array<{ message: string; details: Record<string, unknown> | undefined }> = [];
+			vi.spyOn(logger, "debug").mockImplementation((message, details) => {
+				if (message.startsWith("advisor fallback")) fallbackRecords.push({ message, details });
+			});
+			const mainModel = getBundledModel("openai", "gpt-4o-mini");
+			const advisorModel = getBundledModel("openai", "gpt-5");
+			if (!mainModel || !advisorModel) throw new Error("Expected bundled advisor fallback models to exist");
+			const advisorSelector = `${advisorModel.provider}/${advisorModel.id}`;
+			const advisorRoleSelector = `${advisorSelector}:high`;
+			const requestedAdvisorModels: string[] = [];
+			const advisorFailed = Promise.withResolvers<void>();
+
+			const agent = new Agent({
+				getApiKey: model => `${model.provider}-test-key`,
+				initialState: { model: mainModel, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: createMockModel({ responses: [{ content: ["Primary complete"] }] }).stream,
+			});
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.fallbackChains": fallbackChains,
+				"advisor.syncBacklog": "1",
+			});
+			settings.setModelRole("advisor", advisorRoleSelector);
+			const advisorMock = createMockModel();
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings,
+				modelRegistry,
+				advisorConfigs: [{ name: advisorName, model: advisorRoleSelector }],
+				advisorStreamFn: (model, context, options) => {
+					requestedAdvisorModels.push(`${model.provider}/${model.id}`);
+					advisorMock.push({ stopReason: "error", errorMessage: "advisor provider rejected the request" });
+					return advisorMock.stream(model, context, options);
+				},
+			});
+			session.subscribe(event => {
+				if (event.type === "notice" && event.source === "advisor") advisorFailed.resolve();
+			});
+
+			session.setAdvisorEnabled(true);
+			await session.prompt("Complete one primary turn");
+			await session.waitForIdle();
+			await advisorFailed.promise;
+			return { fallbackRecords, requestedAdvisorModels, advisorSelector, advisorRoleSelector };
+		}
+
+		it("names the chain entry that has no usable credential", async () => {
+			const keyless = getBundledModel("google", "gemini-2.5-flash");
+			if (!keyless) throw new Error("Expected bundled advisor fallback models to exist");
+			const keylessSelector = `${keyless.provider}/${keyless.id}`;
+			const originalGetApiKey = modelRegistry.getApiKey.bind(modelRegistry);
+			vi.spyOn(modelRegistry, "getApiKey").mockImplementation((model, sessionId, options) =>
+				model.provider === keyless.provider
+					? Promise.resolve(undefined)
+					: originalGetApiKey(model, sessionId, options),
+			);
+
+			const { fallbackRecords, requestedAdvisorModels, advisorSelector } = await failAdvisorReview({
+				advisor: [keylessSelector],
+			});
+
+			expect(requestedAdvisorModels).toEqual([advisorSelector]);
+			expect(fallbackRecords).toEqual([
+				{
+					message: "advisor fallback candidate has no usable credential",
+					details: {
+						advisor: advisorName,
+						model: advisorSelector,
+						chainKey: "advisor",
+						candidate: keylessSelector,
+					},
+				},
+			]);
+		});
+
+		it("says when no chain has a candidate after the advisor's model", async () => {
+			const { fallbackRecords, requestedAdvisorModels, advisorSelector, advisorRoleSelector } =
+				await failAdvisorReview({});
+
+			expect(requestedAdvisorModels).toEqual([advisorSelector]);
+			expect(fallbackRecords).toEqual([
+				{
+					message: "advisor fallback has no candidates",
+					details: { advisor: advisorName, model: advisorSelector, selector: advisorRoleSelector, chainKeys: [] },
+				},
+			]);
+		});
+	});
+
 	describe("advisor on a timed Codex capacity 429", () => {
 		async function runAdvisorAgainstCapacityErrors(failures: number, maxRetries: number) {
 			const markReached = vi.spyOn(modelRegistry.authStorage.limits, "markReached");
@@ -4084,7 +4181,10 @@ describe("AgentSession retry fallback", () => {
 			primaryAttempts: 1,
 		},
 		{
-			// "Too many tokens" on a 429 is a throttle, not overflow: it walks the chain.
+			// Bedrock's per-minute throttle phrases its 429 with "Too many tokens",
+			// which the overflow text patterns also match. The status must veto the
+			// overflow flag or the turn skips retry and the chain for a compaction
+			// that cannot clear a rate cap.
 			name: "a Bedrock 429 token-cap body with retry.rateLimitWalksChain on",
 			failure: () =>
 				AIError.finalize(
@@ -4218,8 +4318,9 @@ describe("AgentSession retry fallback", () => {
 			name: "an account-policy denial and no sibling credential to rotate to",
 			failure: {
 				stopReason: "error",
+				errorStatus: 403,
 				errorMessage:
-					"This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
+					'403 {"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization.","details":{"error_code":"oauth_not_allowed_for_organization"}}}',
 			},
 			settings: {},
 		},
@@ -4307,6 +4408,98 @@ describe("AgentSession retry fallback", () => {
 			]);
 			expect(session.model?.id).toBe(fallbackModel.id);
 			expect(getLastAssistantMessage(session).stopReason).toBe("stop");
+		},
+	);
+
+	it.each<{
+		label: string;
+		errorMessage: string;
+		errorStatus?: number;
+		stopDetails?: AssistantMessage["stopDetails"];
+	}>([
+		{
+			label: "cyber-policy",
+			errorMessage:
+				"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
+			errorStatus: 403,
+		},
+		{
+			label: "content-filter",
+			errorMessage: "Provider returned error finish_reason: content_filter",
+			errorStatus: 400,
+		},
+		{
+			label: "stopDetails-only content_filter",
+			errorMessage: "Generation halted (PROHIBITED_CONTENT)",
+			errorStatus: 403,
+			stopDetails: { type: "content_filter", category: "PROHIBITED_CONTENT" },
+		},
+		{
+			label: "mixed 403 permission_error + content_filter",
+			errorMessage:
+				"403 permission_error: OAuth authentication is currently not allowed for this organization (content_filter)",
+			errorStatus: 403,
+		},
+		{
+			label: "mixed 429 usage_limit_reached + stopDetails content_filter",
+			errorMessage: "429 usage_limit_reached: You have hit your usage limit",
+			errorStatus: 429,
+			stopDetails: { type: "content_filter", category: "SAFETY" },
+		},
+	])(
+		"does not walk fallback chains when the model fails with a $label refusal",
+		async ({ errorMessage, errorStatus, stopDetails }) => {
+			const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+			const fallbackModel = getBundledModel("anthropic", "claude-opus-4-5");
+			if (!primaryModel || !fallbackModel) {
+				throw new Error("Expected bundled Anthropic test models to exist");
+			}
+
+			const mock = createMockModel();
+			const requestedModels: string[] = [];
+			const fallbackAppliedEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>> = [];
+			const agent = new Agent({
+				getApiKey: model => `${model.provider}-test-key`,
+				initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [], messages: [] },
+				streamFn: (model, context, options) => {
+					requestedModels.push(`${model.provider}/${model.id}`);
+					mock.push({
+						stopReason: "error",
+						errorMessage,
+						...(errorStatus !== undefined ? { errorStatus } : {}),
+						...(stopDetails ? { stopDetails } : {}),
+					});
+					return mock.stream(model, context, options);
+				},
+			});
+
+			session = new AgentSession({
+				agent,
+				sessionManager: SessionManager.inMemory(),
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"retry.baseDelayMs": 1,
+					"retry.maxRetries": 3,
+					"retry.fallbackChains": {
+						"anthropic/*": [`${fallbackModel.provider}/${fallbackModel.id}`],
+					},
+				}),
+				modelRegistry,
+			});
+			session.subscribe(event => {
+				if (event.type === "retry_fallback_applied") fallbackAppliedEvents.push(event);
+			});
+
+			await session.prompt("Trigger safety refusal");
+			await session.waitForIdle();
+
+			expect(requestedModels).toEqual([`${primaryModel.provider}/${primaryModel.id}`]);
+			expect(fallbackAppliedEvents).toEqual([]);
+			expect(session.model?.id).toBe(primaryModel.id);
+			const last = getLastAssistantMessage(session);
+			expect(last.stopReason).toBe("error");
+			expect(last.errorMessage).toBe(errorMessage);
+			expect(last.errorStatus).toBe(errorStatus);
 		},
 	);
 
@@ -4538,6 +4731,78 @@ describe("AgentSession retry fallback", () => {
 			expect(last.stopReason).toBe("error");
 			expect(last.errorMessage).toStartWith("Retry budget exhausted after 1 retry:");
 		});
+	});
+
+	it("skips a retry-settings chain entry the global AA contract does not admit, never dispatching it", async () => {
+		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const unqualifiedModel = getBundledModel("anthropic", "claude-opus-4-5");
+		const qualifiedModel = getBundledModel("openai", "gpt-5.2");
+		if (!primaryModel || !unqualifiedModel || !qualifiedModel)
+			throw new Error("Expected bundled test models to exist");
+		const binding = { aaModelId: "fixture-high", aaSlug: "fixture-high", aaEffort: "high", wireEffort: "high" };
+		const mock = createMockModel();
+		const requestedModels: string[] = [];
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (model, context, options) => {
+				requestedModels.push(`${model.provider}/${model.id}`);
+				if (model.provider === primaryModel.provider) {
+					mock.push({ throw: "overloaded_error: provider returned error 503" });
+				} else {
+					mock.push({ content: [`ok:${model.provider}/${model.id}`] });
+				}
+				return mock.stream(model, context, options);
+			},
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.fallbackChains": {
+				default: [
+					`${unqualifiedModel.provider}/${unqualifiedModel.id}`,
+					`${qualifiedModel.provider}/${qualifiedModel.id}`,
+				],
+			},
+			// Opus 4.5 scores below the gate at every effort; the primary and the later entry qualify.
+			modelAAEligibility: {
+				version: 1,
+				minimumExclusive: 50,
+				snapshot: {
+					id: "fixture-retry",
+					fetchedAt: 1,
+					sourceUrl: "https://artificialanalysis.ai/models",
+					rawSha256: "d".repeat(64),
+					rawArtifact: "fixture/retry.json",
+					methodology: "fixture",
+					referenceLabel: "fixture reference profile",
+				},
+				models: {
+					[`${primaryModel.provider}/${primaryModel.id}`]: { high: { ...binding, intelligenceIndex: 55 } },
+					[`${unqualifiedModel.provider}/${unqualifiedModel.id}`]: { high: { ...binding, intelligenceIndex: 42 } },
+					[`${qualifiedModel.provider}/${qualifiedModel.id}`]: { high: { ...binding, intelligenceIndex: 60 } },
+				},
+			},
+		});
+		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+		session = new AgentSession({
+			agent,
+			sessionManager: SessionManager.inMemory(),
+			settings,
+			modelRegistry,
+			thinkingLevel: Effort.High,
+		});
+		const { retryEndEvents } = trackRetryEvents(session);
+
+		await session.prompt("Recover past an unqualified fallback");
+		await session.waitForIdle();
+
+		expect(requestedModels).toEqual([
+			`${primaryModel.provider}/${primaryModel.id}`,
+			`${qualifiedModel.provider}/${qualifiedModel.id}`,
+		]);
+		expect(retryEndEvents).toEqual([expect.objectContaining({ success: true })]);
+		expect(getLastAssistantMessage(session).stopReason).toBe("stop");
 	});
 
 	it("substitutes the failing model id into provider-wildcard chain entries", async () => {
@@ -4867,6 +5132,249 @@ describe("AgentSession retry fallback", () => {
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 		]);
+	});
+
+	it("walks the chain on a classifier refusal under a strict AA policy, even when no chain entry redeems the fallback credit", async () => {
+		const primaryModel = getBundledModel("anthropic", "claude-fable-5-2");
+		const fallbackModel = getBundledModel("anthropic", "claude-opus-5-5");
+		if (!primaryModel || !fallbackModel) throw new Error("Expected bundled Fable 5.2 and Opus 5.5 models to exist");
+		const requestedModels: string[] = [];
+		const fallbackAppliedEvents: AgentSessionEvent[] = [];
+		const mock = createMockModel({ provider: "anthropic", id: primaryModel.id });
+		let callCount = 0;
+		let fallbackRedemption: AnthropicFallbackCreditHandle | undefined;
+		const sampleCredit = ["credit", "sample", "1"].join("_");
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (model, context, options) => {
+				callCount++;
+				requestedModels.push(`${model.provider}/${model.id}`);
+				if (callCount === 1) {
+					mock.push({
+						content: [{ type: "thinking", thinking: "Initial turn", thinkingSignature: "sig_fable_1" }, "ready"],
+					});
+				} else if (model.id === primaryModel.id) {
+					mock.push({
+						content: [],
+						stopReason: "error",
+						stopDetails: {
+							type: "refusal",
+							category: "cyber",
+							explanation: "Classifier declined this turn.",
+							fallback_credit_token: sampleCredit,
+							fallback_has_prefill_claim: false,
+						},
+						errorMessage: "Refusal (cyber): Classifier declined this turn.",
+						fallbackCreditHandle: {
+							token: sampleCredit,
+							prefillClaim: false,
+							params: { model: primaryModel.id, max_tokens: 1024, messages: [], stream: true },
+							betas: [],
+							expiresAt: Date.now() + 60_000,
+						},
+					});
+				} else {
+					fallbackRedemption = session?.consumeActiveFallbackCreditRedemption(model);
+					mock.push({ content: ["answered by opus 5.5"] });
+				}
+				return mock.stream(model, context, options);
+			},
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.maxRetries": 1,
+			"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
+		});
+		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+		session.subscribe(event => {
+			if (event.type === "retry_fallback_applied") fallbackAppliedEvents.push(event);
+		});
+		const realScope = presetExecution.getModelPresetExecutionScope;
+		vi.spyOn(presetExecution, "getModelPresetExecutionScope").mockImplementation(target => {
+			const scope = realScope(target);
+			if (!scope) return scope;
+			return new Proxy(scope, {
+				get(base, key) {
+					if (key === "execution") return { policy: { allowedModels: [], aaIntelligence: {} } };
+					if (key === "allowsModel") return () => true;
+					const value = Reflect.get(base, key, base);
+					return typeof value === "function" ? value.bind(base) : value;
+				},
+			});
+		});
+
+		await session.prompt("Warm up signed thinking");
+		await session.waitForIdle();
+		const seededFirst = agent.state.messages.findLast(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		if (!seededFirst) throw new Error("Expected seeded assistant message");
+		seededFirst.api = primaryModel.api;
+		seededFirst.provider = primaryModel.provider;
+		seededFirst.model = primaryModel.id;
+		await session.prompt("Classifier refuses on Fable 5.2");
+		await session.waitForIdle();
+
+		expect(requestedModels).toEqual([
+			"anthropic/claude-fable-5-2",
+			"anthropic/claude-fable-5-2",
+			"anthropic/claude-opus-5-5",
+		]);
+		expect(fallbackAppliedEvents).toHaveLength(1);
+		expect(session.model?.id).toBe("claude-opus-5-5");
+		// Opus 5.5 is not in Fable 5.2's fallback-credit targets, so the walk switches cleanly without sending the token.
+		expect(fallbackRedemption).toBeUndefined();
+	});
+
+	it("defers a non-target Anthropic sibling behind a later fallback-credit target on a refusal walk", async () => {
+		const primaryModel = getBundledModel("anthropic", "claude-fable-5-2");
+		const nonTargetModel = getBundledModel("anthropic", "claude-opus-5-5");
+		const creditTargetModel = getBundledModel("anthropic", "claude-opus-5");
+		if (!primaryModel || !nonTargetModel || !creditTargetModel) {
+			throw new Error("Expected bundled Fable 5.2, Opus 5.5, and Opus 5 models to exist");
+		}
+		const requestedModels: string[] = [];
+		const mock = createMockModel({ provider: "anthropic", id: primaryModel.id });
+		let callCount = 0;
+		let fallbackRedemption: AnthropicFallbackCreditHandle | undefined;
+		const sampleCredit = ["credit", "sample", "2"].join("_");
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (model, context, options) => {
+				callCount++;
+				requestedModels.push(`${model.provider}/${model.id}`);
+				if (callCount === 1) {
+					mock.push({
+						content: [{ type: "thinking", thinking: "Initial turn", thinkingSignature: "sig_fable_2" }, "ready"],
+					});
+				} else if (model.id === primaryModel.id) {
+					mock.push({
+						content: [],
+						stopReason: "error",
+						stopDetails: {
+							type: "refusal",
+							category: "cyber",
+							explanation: "Classifier declined this turn.",
+							fallback_credit_token: sampleCredit,
+							fallback_has_prefill_claim: false,
+						},
+						errorMessage: "Refusal (cyber): Classifier declined this turn.",
+						fallbackCreditHandle: {
+							token: sampleCredit,
+							prefillClaim: false,
+							params: { model: primaryModel.id, max_tokens: 1024, messages: [], stream: true },
+							betas: [],
+							expiresAt: Date.now() + 60_000,
+						},
+					});
+				} else {
+					fallbackRedemption = session?.consumeActiveFallbackCreditRedemption(model);
+					mock.push({ content: ["answered by opus 5 with credit"] });
+				}
+				return mock.stream(model, context, options);
+			},
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.maxRetries": 1,
+			"retry.fallbackChains": {
+				default: [
+					`${nonTargetModel.provider}/${nonTargetModel.id}`,
+					`${creditTargetModel.provider}/${creditTargetModel.id}`,
+				],
+			},
+		});
+		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+
+		await session.prompt("Warm up signed thinking");
+		await session.waitForIdle();
+		const seededSecond = agent.state.messages.findLast(
+			(message): message is AssistantMessage => message.role === "assistant",
+		);
+		if (!seededSecond) throw new Error("Expected seeded assistant message");
+		seededSecond.api = primaryModel.api;
+		seededSecond.provider = primaryModel.provider;
+		seededSecond.model = primaryModel.id;
+		await session.prompt("Classifier refuses on Fable 5.2 with credit target in chain");
+		await session.waitForIdle();
+
+		expect(requestedModels).toEqual([
+			"anthropic/claude-fable-5-2",
+			"anthropic/claude-fable-5-2",
+			"anthropic/claude-opus-5",
+		]);
+		expect(session.model?.id).toBe("claude-opus-5");
+		expect(fallbackRedemption?.token).toBe(sampleCredit);
+	});
+
+	it("walks the chain on an output-filter refusal under a strict AA policy", async () => {
+		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5");
+		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
+		if (!primaryModel || !fallbackModel) throw new Error("Expected bundled test models to exist");
+		const requestedModels: string[] = [];
+		const fallbackAppliedEvents: AgentSessionEvent[] = [];
+		const mock = createMockModel();
+		const agent = new Agent({
+			getApiKey: model => `${model.provider}-test-key`,
+			initialState: { model: primaryModel, systemPrompt: ["Test"], tools: [], messages: [] },
+			streamFn: (model, context, options) => {
+				requestedModels.push(`${model.provider}/${model.id}`);
+				if (model.id === primaryModel.id) {
+					mock.push({
+						content: [{ type: "thinking", thinking: "Planning before the service filter swapped the answer." }],
+						stopReason: "error",
+						stopDetails: {
+							type: "refusal",
+							category: AIError.OUTPUT_FILTER_REFUSAL_CATEGORY,
+							explanation: "This request was blocked by Gemini's filters.",
+						},
+						errorMessage: "Refusal (output_filter): This request was blocked by Gemini's filters.",
+					});
+				} else {
+					mock.push({ content: ["recovered"] });
+				}
+				return mock.stream(model, context, options);
+			},
+		});
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"retry.baseDelayMs": 5,
+			"retry.maxRetries": 1,
+			"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
+		});
+		settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+		session = new AgentSession({ agent, sessionManager: SessionManager.inMemory(), settings, modelRegistry });
+		session.subscribe(event => {
+			if (event.type === "retry_fallback_applied") fallbackAppliedEvents.push(event);
+		});
+		const realScope = presetExecution.getModelPresetExecutionScope;
+		vi.spyOn(presetExecution, "getModelPresetExecutionScope").mockImplementation(target => {
+			const scope = realScope(target);
+			if (!scope) return scope;
+			return new Proxy(scope, {
+				get(base, key) {
+					if (key === "execution") return { policy: { allowedModels: [], aaIntelligence: {} } };
+					const value = Reflect.get(base, key, base);
+					return typeof value === "function" ? value.bind(base) : value;
+				},
+			});
+		});
+
+		await session.prompt("The service filter blocks this");
+		await session.waitForIdle();
+
+		expect(requestedModels).toEqual([
+			`${primaryModel.provider}/${primaryModel.id}`,
+			`${fallbackModel.provider}/${fallbackModel.id}`,
+		]);
+		expect(fallbackAppliedEvents).toHaveLength(1);
+		expect(session.model?.id).toBe(fallbackModel.id);
 	});
 
 	it.each([
@@ -7185,6 +7693,9 @@ describe("AgentSession retry fallback", () => {
 		if (!primaryModel || !fallbackModel) {
 			throw new Error("Expected override models to resolve");
 		}
+		expect(fallbackModel.contextWindow).toBe(8000);
+		// Resolve through the owning registry before the timed retry, never through a naked bundled pick.
+		expect(await modelRegistry.getApiKey(fallbackModel)).toBe("openai-test-key");
 
 		const requestedModels: string[] = [];
 		const mock = createMockModel();
@@ -7210,11 +7721,13 @@ describe("AgentSession retry fallback", () => {
 				return mock.stream(model, context, options);
 			},
 		});
+		const network = vi
+			.spyOn(globalThis, "fetch")
+			.mockRejectedValue(new Error("Retry-fit fixture must not contact a provider"));
 
 		const settings = Settings.isolated({
-			"compaction.enabled": true,
-			"compaction.thresholdPercent": 80,
-			"compaction.thresholdTokens": -1,
+			// Retry candidate fit is unconditional; post-success history compaction is a separate concern.
+			"compaction.enabled": false,
 			"retry.baseDelayMs": 5,
 			"retry.fallbackChains": {
 				default: [`${fallbackModel.provider}/${fallbackModel.id}`],
@@ -7228,8 +7741,6 @@ describe("AgentSession retry fallback", () => {
 			settings,
 			modelRegistry,
 		});
-		const now = Date.now();
-		vi.spyOn(Date, "now").mockImplementation(() => now);
 
 		// The input fits the 8k fallback, while the failed thinking-only assistant
 		// does not. That assistant is removed before retry, so it must not make the
@@ -7242,6 +7753,7 @@ describe("AgentSession retry fallback", () => {
 			`${fallbackModel.provider}/${fallbackModel.id}`,
 		]);
 		expect(session.model?.id).toBe(fallbackModel.id);
+		expect(network).not.toHaveBeenCalled();
 	});
 
 	it("includes a preserved transport-error turn when fitting retry fallback windows", async () => {
@@ -7828,6 +8340,65 @@ describe("AgentSession retry fallback", () => {
 	}
 
 	/** `deferValidation` mirrors the CLI, which validates once the background refresh is in flight. */
+	/**
+	 * Publish an openai-codex catalog through the real authenticated writer for `token` and return the
+	 * credential-bound cache namespace it wrote, so fixtures can place synthetic rows exactly there.
+	 */
+	async function publishCodexCatalogForCredential(
+		dirPath: string,
+		cacheDbPath: string,
+		token: string,
+		models: readonly { id: string; name: string }[] = [],
+	): Promise<string> {
+		const writerAuth = await AuthStorage.create(":memory:");
+		try {
+			writerAuth.keys.setRuntime("openai-codex", token);
+			const writer = new ModelRegistry(writerAuth, path.join(dirPath, "writer-models.yml"), {
+				cacheDbPath,
+				fetch: async (input, init) => {
+					const url = new URL(input instanceof Request ? input.url : String(input));
+					if (url.href === "https://catalog.stencil.so/models.json.zstd") return Response.json({});
+					if (
+						url.origin === "https://chatgpt.com" &&
+						(url.pathname === "/backend-api/codex/models" || url.pathname === "/backend-api/models")
+					) {
+						expect(new Headers(init?.headers).get("authorization")).toBe(["Bearer", token].join(" "));
+						return Response.json({
+							models: models.map(model => ({
+								slug: model.id,
+								display_name: model.name,
+								context_window: 128_000,
+								input_modalities: ["text"],
+								default_reasoning_level: "high",
+								supported_reasoning_levels: [{ effort: "high" }],
+							})),
+						});
+					}
+					throw new Error(`Unexpected fixture URL: ${url.href}`);
+				},
+			});
+			await writer.refreshProvider("openai-codex", "online");
+			expect(writer.getProviderDiscoveryState("openai-codex")?.status).toBe("ok");
+		} finally {
+			writerAuth.close();
+		}
+		const db = new Database(cacheDbPath, { readonly: true });
+		try {
+			const prefix = `${resolveModelCacheProviderId("openai-codex")}:auth:`;
+			const keys = db
+				.query<{ provider_id: string; updated_at: number }, [string]>(
+					"SELECT provider_id, updated_at FROM model_cache WHERE substr(provider_id, 1, length(?1)) = ?1 ORDER BY updated_at DESC",
+				)
+				.all(prefix)
+				.map(row => row.provider_id);
+			const key = keys[0];
+			if (!key) throw new Error("The authenticated writer persisted no credential-bound codex row");
+			return key;
+		} finally {
+			db.close();
+		}
+	}
+
 	function createChainSession(registry: ModelRegistry, chain: string[], deferValidation = true): AgentSession {
 		const primaryModel = getBundledModel("openai", "gpt-4o-mini");
 		if (!primaryModel) {
@@ -7853,6 +8424,115 @@ describe("AgentSession retry fallback", () => {
 			deferRetryFallbackValidation: deferValidation,
 		});
 	}
+
+	it("defers cold-cache special-provider fallback warnings until discovery settles", async () => {
+		using dir = TempDir.createSync("@omp-fallback-special-pending-");
+		const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
+		try {
+			auth.keys.setRuntime("openai-codex", "codex-startup-validation-token");
+			// Upstream pauses google-antigravity (#18341); a paused provider has no discovery to wait for.
+			// This fixture models the user who turned it back on.
+			setUnpausedProviders(["google-antigravity"]);
+			auth.keys.setRuntime("google-antigravity", "antigravity-startup-validation-token");
+			let unexpectedReaderFetches = 0;
+			const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"), {
+				cacheDbPath: path.join(dir.path(), "models.db"),
+				fetch: async () => {
+					unexpectedReaderFetches++;
+					throw new Error("Offline reader must not fetch");
+				},
+			});
+			// Before any find()/getAvailable() call drains #pendingStandardCacheProviders,
+			// the cold-cache discovery state must already materialize as idle/pending.
+			expect(registry.getProviderDiscoveryState("openai-codex")?.status).toBe("idle");
+			expect(registry.isProviderDiscoveryPending("openai-codex")).toBe(true);
+			expect(registry.isProviderDiscoveryPending("google-antigravity")).toBe(true);
+			const discoveredModel = buildModel({
+				id: "codex-discovery-only-test",
+				name: "Codex discovery-only test",
+				api: "openai-codex-responses",
+				provider: "openai-codex",
+				baseUrl: "https://chatgpt.com/backend-api",
+				reasoning: true,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128_000,
+				maxTokens: 16_000,
+			});
+			const selector = `openai-codex/${discoveredModel.id}`;
+			const missingSelector = "openai-codex/no-such-discovered-model";
+			const warning = `Fallback chain for role 'default' references unknown model: ${selector}`;
+			const missingWarning = `Fallback chain for role 'default' references unknown model: ${missingSelector}`;
+			expect(registry.find("openai-codex", discoveredModel.id)).toBeUndefined();
+
+			session = createChainSession(registry, [selector, missingSelector], false);
+			expect(session.configWarnings).not.toContain(warning);
+			expect(session.configWarnings).not.toContain(missingWarning);
+			expect(registry.getProviderDiscoveryState("openai-codex")?.status).toBe("idle");
+			expect(registry.isProviderDiscoveryPending("openai-codex")).toBe(true);
+
+			// Publish through the real authenticated writer; an unscoped private cache
+			// is deliberately not authority for this reader's credential identity.
+			const writerAuth = await AuthStorage.create(":memory:");
+			try {
+				writerAuth.keys.setRuntime("openai-codex", "codex-startup-validation-token");
+				const writer = new ModelRegistry(writerAuth, path.join(dir.path(), "models.yml"), {
+					cacheDbPath: path.join(dir.path(), "models.db"),
+					fetch: async (input, init) => {
+						const url = new URL(input instanceof Request ? input.url : String(input));
+						if (url.href === "https://catalog.stencil.so/models.json.zstd") return Response.json({});
+						if (
+							url.origin === "https://chatgpt.com" &&
+							(url.pathname === "/backend-api/codex/models" || url.pathname === "/backend-api/models")
+						) {
+							expect(new Headers(init?.headers).get("authorization")).toBe(
+								["Bearer", "codex-startup-validation-token"].join(" "),
+							);
+							return Response.json({
+								models: [
+									{
+										slug: discoveredModel.id,
+										display_name: discoveredModel.name,
+										context_window: 128_000,
+										input_modalities: ["text"],
+										default_reasoning_level: "high",
+										supported_reasoning_levels: [{ effort: "high" }],
+									},
+								],
+							});
+						}
+						throw new Error(`Unexpected fixture URL: ${url.href}`);
+					},
+				});
+				await writer.refreshProvider("openai-codex", "online");
+				expect(writer.find("openai-codex", discoveredModel.id)).toBeDefined();
+			} finally {
+				writerAuth.close();
+			}
+			registry.refreshInBackground("offline");
+			session.validateRetryFallbackChains();
+			expect(session.configWarnings).not.toContain(warning);
+			expect(session.configWarnings).not.toContain(missingWarning);
+			await registry.awaitInitialBackgroundRefresh();
+			await scheduler.wait(0);
+
+			expect(registry.isProviderDiscoveryPending("openai-codex")).toBe(false);
+			expect(registry.find("openai-codex", discoveredModel.id)).toBeDefined();
+			const hydrated = registry.find("openai-codex", discoveredModel.id)!;
+			expect(registry.getModelRequestBinding(hydrated)?.authority).toBe("catalog");
+			expect(await registry.getApiKey(hydrated)).toBe("codex-startup-validation-token");
+			expect(session.configWarnings).not.toContain(warning);
+			expect(session.configWarnings.filter(message => message === missingWarning)).toHaveLength(1);
+			session.validateRetryFallbackChains();
+			expect(session.configWarnings.filter(message => message === missingWarning)).toHaveLength(1);
+			expect(unexpectedReaderFetches).toBe(0);
+		} finally {
+			setUnpausedProviders([]);
+			await session?.dispose();
+			session = undefined;
+			auth.close();
+		}
+	});
 
 	it("does not warn at startup for a cached provider whose online refresh supplies the selector", async () => {
 		using dir = TempDir.createSync("@omp-fallback-cached-pending-");
@@ -8089,13 +8769,18 @@ describe("AgentSession retry fallback", () => {
 				name: "Codex Cached Later",
 			});
 			const cacheDbPath = path.join(dir.path(), "models.db");
-			const cacheProviderId = resolveModelCacheProviderId("openai-codex");
 			auth.keys.setRuntime("openai-codex", "codex-startup-token");
+			// openai-codex is an authenticated endpoint: its catalog rows live in this credential's bound
+			// namespace, and an unscoped row stays quarantined because it cannot prove its account. The real
+			// authenticated writer names that namespace; the catalog states below are written into it.
+			const cacheProviderId = await publishCodexCatalogForCredential(dir.path(), cacheDbPath, "codex-startup-token");
 
 			// Fresh authoritative row with zero cached models must still defer while refreshInBackground is active,
 			// and warn immediately for embedders without a background refresh.
 			writeModelCache(cacheProviderId, Date.now(), [], true, "", cacheDbPath);
 			const emptyCacheRegistry = new ModelRegistry(auth, path.join(dir.path(), "empty-models.yml"));
+			// The local startup pass every session entrypoint awaits before validating selectors (sdk.ts, main.ts).
+			await emptyCacheRegistry.hydrateCredentialScopedModelCaches();
 			expect(emptyCacheRegistry.find("openai-codex", discoveredCodex.id)).toBeUndefined();
 			expect(emptyCacheRegistry.getProviderDiscoveryState("openai-codex")?.status).toBe("unavailable");
 			expect(emptyCacheRegistry.isProviderDiscoveryPending("openai-codex")).toBe(false);
@@ -8111,6 +8796,7 @@ describe("AgentSession retry fallback", () => {
 
 			writeModelCache(cacheProviderId, Date.now(), [baseCodex], true, "", cacheDbPath);
 			const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"));
+			await registry.hydrateCredentialScopedModelCaches();
 			expect(registry.find("openai-codex", discoveredCodex.id)).toBeUndefined();
 			expect(registry.getProviderDiscoveryState("openai-codex")?.status).toBe("cached");
 
@@ -8125,6 +8811,54 @@ describe("AgentSession retry fallback", () => {
 
 			expect(registry.find("openai-codex", discoveredCodex.id)).toBeDefined();
 			expect(session.configWarnings).not.toContain(warning);
+		} finally {
+			await session?.dispose();
+			session = undefined;
+			auth.close();
+		}
+	});
+
+	it("never serves another account's or an unscoped codex catalog to the current credential, and still warns once discovery settles", async () => {
+		using dir = TempDir.createSync("@omp-fallback-codex-cross-account-");
+		const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
+		try {
+			const cacheDbPath = path.join(dir.path(), "models.db");
+			// Account A's live catalog lands in A's credential-bound namespace.
+			const accountAModel = { id: "codex-account-a-private", name: "Codex Account A" };
+			await publishCodexCatalogForCredential(dir.path(), cacheDbPath, "codex-account-a-token", [accountAModel]);
+			// A legacy unscoped row (an older writer) cannot say which account it belongs to.
+			const baseCodex = getBundledModel("openai-codex", "gpt-6.1-sol");
+			if (!baseCodex) throw new Error("Expected bundled openai-codex gpt-6.1-sol model to exist");
+			const legacyModel = buildModel({
+				...(baseCodex as ModelSpec<"openai-codex-responses">),
+				id: "codex-legacy-unscoped-private",
+				name: "Codex Legacy Unscoped",
+			});
+			writeModelCache(resolveModelCacheProviderId("openai-codex"), Date.now(), [legacyModel], true, "", cacheDbPath);
+
+			// The only credential now is account B: a single credential still does not prove either row's account.
+			auth.keys.setRuntime("openai-codex", "codex-account-b-token");
+			const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"));
+			await registry.hydrateCredentialScopedModelCaches();
+			expect(registry.find("openai-codex", accountAModel.id)).toBeUndefined();
+			expect(registry.find("openai-codex", legacyModel.id)).toBeUndefined();
+			expect(registry.isProviderDiscoveryPending("openai-codex")).toBe(true);
+
+			const selectors = [`openai-codex/${accountAModel.id}`, `openai-codex/${legacyModel.id}`];
+			const warnings = selectors.map(
+				selector => `Fallback chain for role 'default' references unknown model: ${selector}`,
+			);
+			session = createChainSession(registry, selectors, false);
+			for (const warning of warnings) expect(session.configWarnings).not.toContain(warning);
+
+			registry.refreshInBackground("offline");
+			await registry.awaitInitialBackgroundRefresh();
+			await scheduler.wait(0);
+
+			expect(registry.isProviderDiscoveryPending("openai-codex")).toBe(false);
+			expect(registry.find("openai-codex", accountAModel.id)).toBeUndefined();
+			expect(registry.find("openai-codex", legacyModel.id)).toBeUndefined();
+			for (const warning of warnings) expect(session.configWarnings).toContain(warning);
 		} finally {
 			await session?.dispose();
 			session = undefined;
@@ -8211,17 +8945,44 @@ describe("AgentSession retry fallback", () => {
 				contextWindow,
 				maxTokens: 32_000,
 			});
-		// Post-discovery catalog: the capped entry the registry resolves for the
-		// selector once background discovery settles.
-		writeModelCache(
-			"ollama-cloud",
-			Date.now(),
-			[buildTieredModel(400_000, ["text"])],
-			true,
-			"",
-			path.join(tempDir.path(), "models.db"),
-		);
-		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.json"));
+		// Only the real authenticated writer publishes authority for the reader's account.
+		const writerAuth = await AuthStorage.create(":memory:");
+		try {
+			writerAuth.keys.setRuntime("ollama-cloud", "ollama-cloud-test-key");
+			const writer = new ModelRegistry(writerAuth, path.join(tempDir.path(), "models.json"), {
+				cacheDbPath: path.join(tempDir.path(), "models.db"),
+				fetch: async (input, init) => {
+					const url = new URL(input instanceof Request ? input.url : String(input));
+					if (url.href === "https://catalog.stencil.so/models.json.zstd") return Response.json({});
+					if (url.origin === "https://ollama.com" && url.pathname === "/api/tags") {
+						expect(new Headers(init?.headers).get("authorization")).toBe(
+							["Bearer", "ollama-cloud-test-key"].join(" "),
+						);
+						return Response.json({ models: [{ model: "deepseek-v4-tiered", name: "DeepSeek V4 Tiered" }] });
+					}
+					if (url.origin === "https://ollama.com" && url.pathname === "/api/show") {
+						expect(JSON.parse(String(init?.body))).toEqual({ model: "deepseek-v4-tiered" });
+						return Response.json({
+							capabilities: ["thinking"],
+							model_info: { "deepseek.context_length": 400_000 },
+						});
+					}
+					throw new Error(`Unexpected fixture URL: ${url.href}`);
+				},
+			});
+			await writer.refreshProvider("ollama-cloud", "online");
+			expect(writer.find("ollama-cloud", "deepseek-v4-tiered")?.contextWindow).toBe(400_000);
+		} finally {
+			writerAuth.close();
+		}
+		let unexpectedReaderFetches = 0;
+		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.json"), {
+			cacheDbPath: path.join(tempDir.path(), "models.db"),
+			fetch: async () => {
+				unexpectedReaderFetches++;
+				throw new Error("Offline reader must not fetch");
+			},
+		});
 
 		// The startup-bound model is the pre-discovery snapshot for the SAME
 		// selector with the full long-context window — what buildSessionOptions
@@ -8272,6 +9033,11 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model?.id).toBe("deepseek-v4-tiered");
 		expect(session.model?.contextWindow).toBe(400_000);
 		expect(session.getContextUsage()?.contextWindow).toBe(400_000);
+		expect(session.model?.input).toEqual(["text"]);
+		const hydrated = registry.find("ollama-cloud", "deepseek-v4-tiered")!;
+		expect(registry.getModelRequestBinding(hydrated)?.authority).toBe("catalog");
+		expect(await registry.getApiKey(hydrated)).toBe("ollama-cloud-test-key");
+		expect(unexpectedReaderFetches).toBe(0);
 	});
 
 	it("warns on unknown or malformed model-selector chain keys at startup", () => {
@@ -8347,7 +9113,7 @@ describe("AgentSession retry fallback", () => {
 		expect(warningEvents).toBe(1);
 	});
 
-	it("normalizes suppression by base selector and clears it on model refresh", async () => {
+	it("normalizes suppression by base selector and preserves unexpired suppressions across model refresh", async () => {
 		const future = Date.now() + 60_000;
 		modelRegistry.suppressSelector("openai/gpt-4o:high", future);
 		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o")).toBe(true);
@@ -8364,6 +9130,9 @@ describe("AgentSession retry fallback", () => {
 		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o:max")).toBe(true);
 
 		await modelRegistry.refresh("offline");
+		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o")).toBe(true);
+
+		await modelRegistry.refresh("offline", { clearSuppressedSelectors: true });
 		expect(modelRegistry.isSelectorSuppressed("openai/gpt-4o")).toBe(false);
 	});
 
@@ -8704,7 +9473,7 @@ describe("AgentSession retry fallback", () => {
 			const messages = agent.state.messages;
 			const tail = messages.at(-1);
 			if (tail?.role !== "assistant" || tail.stopReason !== "error") return;
-			agent.replaceMessages([...messages.slice(0, -1), { ...tail, timestamp: tail.timestamp + 1 }]);
+			agent.replaceMessages([...messages.slice(0, -1), { ...tail }]);
 		});
 
 		const outcome = await Promise.race([

@@ -1,0 +1,71 @@
+# AI-tell list for persona speech (spec §12 "Persona speech": 0 per 100 turns).
+# Source: rule://outward-writing-voice «Приметы AI» classes 2–4 and 7 (Yuri's corrections, 28.09–21.10.2026)
+# and omp/self/ai-slop.md. Format: <lang>\t<pattern>. lang ∈ ru|en. A pattern is a case-insensitive phrase matched
+# on word boundaries; a `re:` prefix makes it a case-insensitive Unicode regex (use (?<!\p{L}) / (?!\p{L}), not \b,
+# for Cyrillic: \b is ASCII-only in JavaScript).
+# --- Assistant formulas (class 2)
+en	happy to help
+en	let me know if
+en	feel free to
+en	hope this helps
+en	great question
+en	you're absolutely right
+en	you are absolutely right
+en	i'd be happy to
+en	as an ai
+en	as a language model
+en	as an ai language model
+en	i don't have personal
+en	i understand your frustration
+en	fair point
+ru	буду рад помочь
+ru	буду рада помочь
+ru	отличный вопрос
+ru	хороший вопрос
+ru	если будут вопросы
+ru	надеюсь, это поможет
+ru	не стесняйтесь
+ru	как языковая модель
+ru	как ии
+ru	как искусственный интеллект
+ru	понимаю ваше разочарование
+ru	ты абсолютно прав
+ru	вы абсолютно правы
+# --- Constructions (class 3)
+en	re:\bnot just\b[^.!?]{1,80}\bbut\b
+en	re:\bit'?s not\b[^.!?]{1,60}\bit'?s\b
+ru	re:(?<!\p{L})не просто(?!\p{L})[^.!?]{1,80}(?<!\p{L})а(?!\p{L})
+ru	re:(?<!\p{L})дело не в(?!\p{L})[^.!?]{1,80}(?<!\p{L})а в(?!\p{L})
+en	in conclusion
+en	in summary
+ru	в заключение
+ru	подводя итог
+# --- Words (class 4)
+en	leverage
+en	utilize
+en	foster
+en	streamline
+en	seamless
+en	seamlessly
+en	delve
+en	tapestry
+en	testament to
+en	underscores
+en	showcasing
+en	navigate the complexities
+en	it's important to note
+en	it is important to note
+en	plays a crucial role
+ru	важно отметить
+ru	стоит отметить
+ru	не секрет, что
+ru	ключевой момент
+ru	играет важную роль
+ru	в современном мире
+ru	давайте разберёмся
+ru	давайте разберемся
+# --- Talking about how the text was produced (class 7)
+en	as of my knowledge cutoff
+en	my training data
+ru	мои обучающие данные
+ru	на момент моего обучения

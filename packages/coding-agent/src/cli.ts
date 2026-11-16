@@ -20,6 +20,7 @@ import type { CliConfig, CommandMetadata } from "@oh-my-pi/pi-utils/cli";
 import type * as Postmortem from "@oh-my-pi/pi-utils/postmortem";
 import {
 	APP_NAME,
+	PRODUCT_NAME,
 	getActiveProfile,
 	MIN_BUN_VERSION,
 	resolveProfileEnv,
@@ -204,6 +205,8 @@ const JS_EVAL_WORKER_ARG = "__omp_worker_js_eval";
 const JS_EVAL_PROCESS_ARG = "__omp_worker_js_eval_process";
 const STT_WORKER_ARG = "__omp_worker_stt";
 const TTS_WORKER_ARG = "__omp_worker_tts";
+// Must equal COUNCIL_VOICE_WORKER_ARG in council/voice/voice-worker.ts; kept local so CLI startup does not load that module.
+const COUNCIL_VOICE_WORKER_ARG = "__omp_worker_council_voice";
 const MNEMOPI_EMBED_WORKER_ARG = "__omp_worker_mnemopi_embed";
 
 async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
@@ -350,6 +353,11 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		await installNetworkBootstrap();
 		const { runAutoUpdateWorker } = await import("./cli/auto-update");
 		await runAutoUpdateWorker();
+		return true;
+	}
+	if (arg === COUNCIL_VOICE_WORKER_ARG) {
+		const { startCouncilVoiceWorker } = await import("./council/voice/voice-worker");
+		await runIpcSubprocessWorker(startCouncilVoiceWorker);
 		return true;
 	}
 	return false;
@@ -606,7 +614,14 @@ export async function runCli(argv: string[]): Promise<void> {
 			return;
 		}
 		runningCommand = resolved.argv[0];
-		await run({ bin: APP_NAME, version: VERSION, argv: resolved.argv, commands, metadataHelp: showHelp });
+		await run({
+			bin: APP_NAME,
+			title: PRODUCT_NAME,
+			version: VERSION,
+			argv: resolved.argv,
+			commands,
+			metadataHelp: showHelp,
+		});
 	} finally {
 		stopStartupComposer?.();
 	}

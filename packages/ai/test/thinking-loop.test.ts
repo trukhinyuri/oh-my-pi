@@ -6,6 +6,7 @@ import { createMockModel, type MockContent, registerMockApi } from "@oh-my-pi/pi
 import { complete, completeSimple, stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Api, AssistantMessage, AssistantMessageEvent, Context, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { encodeGlyphText } from "@oh-my-pi/pi-ai/utils/glyph-codec";
 import { wrapLeakedThinkingStream } from "@oh-my-pi/pi-ai/utils/leaked-thinking-stream";
 import {
 	GEMINI_HEADER_RUNAWAY_THRESHOLD,
@@ -22,6 +23,41 @@ import { isRetryableError } from "@oh-my-pi/pi-utils";
 
 function context(): Context {
 	return { systemPrompt: [], messages: [{ role: "user", content: "go", timestamp: 0 }] };
+}
+
+/** A request that ran one bash call per entry of `outputs`, in order. */
+function toolResultContext(...outputs: string[]): Context {
+	const messages: Context["messages"] = [
+		{ role: "user", content: "Run the commands, then reply with the first output verbatim.", timestamp: 0 },
+	];
+	for (const [i, text] of outputs.entries()) {
+		const id = `call_${i}`;
+		const call = { role: "assistant", content: [{ type: "toolCall", id, name: "bash", arguments: {} }] };
+		messages.push({ ...call, stopReason: "toolUse", timestamp: 0 } as unknown as AssistantMessage, {
+			role: "toolResult",
+			toolCallId: id,
+			toolName: "bash",
+			content: [{ type: "text", text }],
+			isError: false,
+			timestamp: 0,
+		});
+	}
+	return { systemPrompt: [], messages };
+}
+
+/** `count` identical window records. With `space` 1 this is the tool output of a
+ *  reported session that tripped the guard: one 48-character cycle per record. */
+function windowList(count: number, space?: number): string {
+	return JSON.stringify(
+		{ wins: Array.from({ length: count }, () => ({ app: "quickshell", title: "" })) },
+		null,
+		space,
+	);
+}
+
+/** `count` identical lines of a plain window list: one 32-character cycle per line. */
+function windowLines(count: number): string {
+	return "- quickshell window: (no title)\n".repeat(count);
 }
 
 async function collect(events: AsyncIterable<AssistantMessageEvent>): Promise<AssistantMessageEvent[]> {
@@ -74,8 +110,7 @@ function distinctReasoning(): string {
 
 /** Stream `text` through a fresh detector in small chunks, then flush — mirrors
  *  how the guard feeds thinking deltas per turn. Returns the first loop reason. */
-function feed(text: string, step = 17): string | null {
-	const detector = new ThinkingLoopDetector();
+function feed(text: string, step = 17, detector = new ThinkingLoopDetector()): string | null {
 	let detail: string | null = null;
 	for (let i = 0; i < text.length && !detail; i += step) detail = detector.push(text.slice(i, i + step));
 	return detail ?? detector.flush();
@@ -405,6 +440,70 @@ describe("ThinkingLoopDetector", () => {
 		// path cannot reach them.
 		const detector = new ThinkingLoopDetector();
 		expect(detector.push(`${PUNCTUATION_RUN_PREFIX}${"  ".repeat(2000)}`)).toBeNull();
+	});
+});
+
+describe("exact cycles copied from the request input", () => {
+	// An answer may repeat a cycle back-to-back as often as the request's tool
+	// results or user text do (a tool result quoted verbatim), and trips past that.
+	const detector = (outputs: string[]) => new ThinkingLoopDetector(false, toolResultContext(...outputs));
+
+	test.each([
+		["a 12-record tool result quoted verbatim", [windowList(12, 1)], windowList(12, 1)],
+		["compact JSON quoted pretty-printed", [windowList(12)], windowList(12, 1)],
+		["a tool result quoted after a later tool call", [windowList(12, 1), "ok"], windowList(12, 1)],
+		[
+			"a 200-record tool result quoted verbatim, longer than the tail window",
+			[windowList(200, 1)],
+			windowList(200, 1),
+		],
+		// No partial last row, unlike the JSON rows: passes only if the input's run
+		// is counted in any rotation, since checks land mid-line.
+		["a 12-line plain list quoted verbatim", [windowLines(12)], windowLines(12)],
+	])("does not trip on %s", (_label, outputs, answer) => {
+		expect(feed(answer, 17, detector(outputs))).toBeNull();
+	});
+
+	test.each([
+		["30 records after a 12-record tool result", [windowList(12, 1)], windowList(30, 1)],
+		["300 records after a 200-record tool result", [windowList(200, 1)], windowList(300, 1)],
+	])("trips on %s", (_label, outputs, answer) => {
+		expect(feed(answer, 17, detector(outputs))).toContain("48-character cycle");
+	});
+
+	test("checks a glyph-tokenized stream against the encoded request", async () => {
+		// stream() encodes private-use characters for these models and guards the
+		// encoded wire stream, so the quote is compared with the encoded input.
+		const api = "glyph-echo-test";
+		const model = {
+			api,
+			provider: "test",
+			id: "glyph-echo-model",
+			requiresGlyphTokenization: true,
+		} as unknown as Model<Api>;
+		const rows = '{"icon":"\ue0a0"},\n'.repeat(12);
+		registerCustomApi(api, () => {
+			const answer = encodeGlyphText(rows);
+			const partial = { role: "assistant", content: [], stopReason: "stop" } as unknown as AssistantMessage;
+			const message = { ...partial, content: [{ type: "text", text: answer }] } as AssistantMessage;
+			const inner = new AssistantMessageEventStream();
+			inner.push({ type: "start", partial });
+			inner.push({ type: "text_start", contentIndex: 0, partial });
+			for (let i = 0; i < answer.length; i += 23) {
+				inner.push({ type: "text_delta", contentIndex: 0, delta: answer.slice(i, i + 23), partial });
+			}
+			inner.push({ type: "done", reason: "stop", message });
+			inner.end(message);
+			return inner;
+		});
+		try {
+			const result = await stream(model, toolResultContext(rows)).result();
+
+			expect(result.stopReason).toBe("stop");
+			expect(result.content).toEqual([expect.objectContaining({ type: "text", text: rows })]);
+		} finally {
+			clearCustomApis();
+		}
 	});
 });
 
@@ -1308,7 +1407,8 @@ describe("loopGuard on mapped provider options", () => {
 		maxTokens: 32_768,
 	} satisfies ModelSpec<"openai-responses">);
 	const text = `Healthy lead sentence. ${OBSERVED_KIRO_CYCLE.repeat(6)}`;
-	const fetch = async (): Promise<Response> => {
+	/** A Responses stream that answers `answer` in 23-character deltas. */
+	const answerFetch = (answer: string) => async (): Promise<Response> => {
 		const events: unknown[] = [
 			{
 				type: "response.output_item.added",
@@ -1317,14 +1417,14 @@ describe("loopGuard on mapped provider options", () => {
 			},
 			{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
 		];
-		for (let i = 0; i < text.length; i += 23) {
-			events.push({ type: "response.output_text.delta", delta: text.slice(i, i + 23) });
+		for (let i = 0; i < answer.length; i += 23) {
+			events.push({ type: "response.output_text.delta", delta: answer.slice(i, i + 23) });
 		}
 		events.push(
 			{
 				type: "response.output_item.done",
 				output_index: 0,
-				item: { type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text }] },
+				item: { type: "message", id: "msg_1", role: "assistant", content: [{ type: "output_text", text: answer }] },
 			},
 			{
 				type: "response.completed",
@@ -1343,6 +1443,7 @@ describe("loopGuard on mapped provider options", () => {
 			headers: { "content-type": "text/event-stream" },
 		});
 	};
+	const fetch = answerFetch(text);
 
 	test("trips on an exact answer-text cycle when loopGuard is unset", async () => {
 		const result = await streamSimple(model, context(), { apiKey: "test", fetch }).result();
@@ -1360,5 +1461,15 @@ describe("loopGuard on mapped provider options", () => {
 		expect(result.errorMessage).toBeUndefined();
 		expect(result.stopReason).toBe("stop");
 		expect(result.content).toEqual([expect.objectContaining({ type: "text", text })]);
+	});
+
+	test("returns an answer that quotes a repetitive tool result verbatim", async () => {
+		const rows = windowList(8, 1);
+		const options = { apiKey: "test", fetch: answerFetch(rows) };
+		const result = await streamSimple(model, toolResultContext(rows), options).result();
+
+		expect(result.errorMessage).toBeUndefined();
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toEqual([expect.objectContaining({ type: "text", text: rows })]);
 	});
 });

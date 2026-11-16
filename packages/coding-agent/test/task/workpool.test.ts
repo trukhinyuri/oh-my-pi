@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import { AsyncJobManager } from "../../src/async";
 import { Settings } from "../../src/config/settings";
 import { AgentRegistry } from "../../src/registry/agent-registry";
@@ -13,6 +16,9 @@ import type { AgentDefinition } from "../../src/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
 import { WorkPool, WorkPoolRegistry } from "../../src/task/workpool";
 import type { ToolSession } from "../../src/tools";
+import { inspectToolBlocker } from "../../src/tools/blocker";
+import { runEvalWait } from "../../src/eval/handle-bridge";
+import { runEvalWorkpool } from "../../src/eval/workpool-bridge";
 
 const AGENT: AgentDefinition = {
 	name: "scout",
@@ -43,8 +49,9 @@ function makeSession(
 	concurrency = 2,
 	freshAgents = false,
 	deliveries?: Array<{ id: string; text: string }>,
+	retentionMs = 0,
 ): ToolSession {
-	const manager = new AsyncJobManager({ retentionMs: 0 });
+	const manager = new AsyncJobManager({ retentionMs });
 	if (deliveries) {
 		manager.registerDeliverySink("Main", (id, text) => {
 			deliveries.push({ id, text });
@@ -150,6 +157,80 @@ afterEach(async () => {
 });
 
 describe("WorkPool dispatch", () => {
+	it("retains each truncated turn in a stable artifact", async () => {
+		const dir = await fs.mkdtemp(path.join(os.tmpdir(), "workpool-output-"));
+		try {
+			const session = makeSession([], 1);
+			let allocated = 0;
+			session.sessionManager = {
+				allocateArtifactPath: async () => {
+					const id = String(++allocated);
+					return { id, path: path.join(dir, id) };
+				},
+			} as unknown as ToolSession["sessionManager"];
+			const first = "a".repeat(100_001);
+			const second = "b".repeat(100_001);
+			vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
+				const id = request.identity?.id ?? "missing";
+				markIdle(id);
+				return execution(id, first);
+			});
+			vi.spyOn(executor, "runSubagentFollowUpTurn").mockImplementation(async options => {
+				markIdle(options.id);
+				return singleResult(options.id, second);
+			});
+			const workpool = pool(session, "stable");
+			workpool.push(["one", "two"]);
+			await finishPool(session, workpool);
+			expect(allocated).toBe(2);
+			expect(await fs.readFile(path.join(dir, "1"), "utf8")).toBe(first);
+			expect(await fs.readFile(path.join(dir, "2"), "utf8")).toBe(second);
+		} finally {
+			await fs.rm(dir, { recursive: true, force: true });
+		}
+	});
+	for (const failed of [false, true]) {
+		it(`retains blockers from ${failed ? "failed" : "completed"} batches on pool handles and wait`, async () => {
+			const blocker = inspectToolBlocker({
+				toolName: "bash",
+				isError: true,
+				details: {
+					status: 429,
+					headers: { "ratelimit-name": "unauthenticated_traffic_per_ip", "retry-after": "1552" },
+				},
+			});
+			const session = makeSession([], 1, false, undefined, 60_000);
+			vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
+				const id = request.identity?.id ?? "missing";
+				markIdle(id);
+				const outcome = execution(id, "The endpoint is unavailable.");
+				outcome.result.blocker = blocker;
+				outcome.result.exitCode = failed ? 1 : 0;
+				return outcome;
+			});
+			const workpool = WorkPoolRegistry.global().create(session, { name: "review", policy: POLICY });
+			workpool.push(["inspect endpoint"]);
+			await finishPool(session, workpool);
+			const manager = session.asyncJobManager!;
+			expect(manager.getJob(workpool.name)?.latestDetails?.blocker).toEqual(blocker);
+			expect(workpool.peek().batches[0]?.details?.blocker).toEqual(blocker);
+			const events: Array<{ op: string; blocker?: unknown }> = [];
+			const peeked = await runEvalWorkpool(
+				{ op: "peek", name: workpool.name },
+				{ session, emitStatus: event => events.push(event) },
+			);
+			expect(peeked).toMatchObject({ details: { blocker } });
+			expect(events.find(event => event.blocker)?.blocker).toEqual(blocker);
+			const awaited = await runEvalWait({ items: [{ kind: "agent", id: workpool.name }] }, { session });
+			expect(awaited.items[0]?.details?.blocker).toEqual(blocker);
+			// A separate finished pool is consumed by the ordinary WaitTool, not eval's handle waiter.
+			const another = pool(session, "second");
+			another.push(["inspect again"]);
+			await finishPool(session, another);
+			const waited = await new WaitTool(session).execute("wait-blocker", {});
+			expect(waited.details?.blocker).toEqual(blocker);
+		});
+	}
 	it("spawns while there is room, then queues round-robin, and dispatches to an idle agent", async () => {
 		const cards: CustomMessage[] = [];
 		const session = makeSession(cards);

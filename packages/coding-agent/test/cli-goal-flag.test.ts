@@ -3,12 +3,18 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseArgs, validateGoalLaunch, validateGoalStartup } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { CliUsageError } from "@oh-my-pi/pi-coding-agent/cli/usage-error";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { createSessionManager, runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
+import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { setInteractiveHost, TempDir } from "@oh-my-pi/pi-utils";
+import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 
@@ -158,16 +164,92 @@ describe("--goal launch option", () => {
 		);
 	});
 
-	it("rejects plan startup, resumed sessions, and disabled goal mode", () => {
+	it("rejects plan-yolo, resumed sessions, and disabled goal mode while allowing plan.defaultOnStartup", () => {
 		expect(() => validateGoalStartup(parseArgs(["--goal", "x", "--plan-yolo"]), true)).toThrow("--plan-yolo");
 		expect(() => validateGoalLaunch(parseArgs(["--goal", "x", "--continue"]), true)).toThrow(
 			"requires a fresh session",
 		);
 		expect(() => validateGoalLaunch(parseArgs(["--goal", "x"]), false)).toThrow("requires an interactive terminal");
 		expect(() => validateGoalStartup(parseArgs(["--goal", "x"]), false)).toThrow("goal.enabled");
-		expect(() => validateGoalStartup(parseArgs(["--goal", "x"]), true, undefined, true)).toThrow(
-			"plan.defaultOnStartup",
-		);
+		expect(() => validateGoalStartup(parseArgs(["--goal", "x"]), true, undefined, true)).not.toThrow();
+	});
+
+	it("keeps startup multitask active when --goal starts its first turn", async () => {
+		using dir = TempDir.createSync("@omp-goal-multitask-startup-");
+		const authStorage = createInMemoryAuthStorage();
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		let session: AgentSession | undefined;
+		let mode: InteractiveMode | undefined;
+		resetSettingsForTest();
+		initTheme();
+		vi.spyOn(process.stdout, "write").mockReturnValue(true);
+		vi.spyOn(process.stdin, "resume").mockReturnValue(process.stdin);
+		vi.spyOn(process.stdin, "pause").mockReturnValue(process.stdin);
+		vi.spyOn(process.stdin, "setEncoding").mockReturnValue(process.stdin);
+		if (typeof process.stdin.setRawMode === "function") {
+			vi.spyOn(process.stdin, "setRawMode").mockReturnValue(process.stdin);
+		}
+		try {
+			await Settings.init({ inMemory: true, cwd: dir.path() });
+			const modelRegistry = new ModelRegistry(authStorage);
+			const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
+			if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
+			({ session } = await createAgentSession({
+				cwd: dir.path(),
+				agentDir: dir.path(),
+				modelRegistry,
+				model,
+				sessionManager: SessionManager.create(dir.path(), dir.path()),
+				settings: Settings.isolated({
+					"goal.enabled": true,
+					"goal.continuationModes": [],
+					"plan.defaultOnStartup": false,
+					"multitask.enabled": true,
+					"multitask.defaultOnStartup": true,
+					"async.enabled": true,
+					"todo.enabled": true,
+					"compaction.enabled": false,
+				}),
+				disableExtensionDiscovery: true,
+				extensions: [],
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				rules: [],
+				enableMCP: false,
+				enableLsp: false,
+				cacheWarming: false,
+				workspaceTree: { rootPath: dir.path(), rendered: "", truncated: false, totalLines: 0, agentsMdFiles: [] },
+			}));
+			const activeSession = session;
+			const activeMode = new InteractiveMode(activeSession, "test");
+			mode = activeMode;
+			vi.spyOn(activeMode.statusLine, "watchBranch").mockImplementation(() => {});
+			const objective = parseArgs(["--goal", "Inspect the importer"]).goal!;
+			const prompt = vi.spyOn(activeSession, "prompt").mockImplementation(async () => {
+				expect(activeMode.multitaskModeEnabled).toBe(true);
+				expect(activeMode.goalModeEnabled).toBe(true);
+				expect(activeSession.getEnabledToolNames()).toEqual(
+					expect.arrayContaining(["task", "wait", "todo", "goal"]),
+				);
+				return true;
+			});
+			await activeMode.init({ suppressWelcomeIntro: true });
+			expect(activeMode.multitaskModeEnabled).toBe(true);
+			await activeMode.startGoalAtStartup(objective);
+			expect(prompt).toHaveBeenCalledWith(objective, { streamingBehavior: "steer" });
+			expect(activeSession.sessionManager.getModeSetAtLeaf().overlays).toMatchObject({
+				multitask: {},
+				goal: { paused: false, goal: { objective, status: "active" } },
+			});
+		} finally {
+			mode?.stop();
+			await session?.dispose();
+			authStorage.close();
+			vi.restoreAllMocks();
+			resetSettingsForTest();
+		}
 	});
 
 	it("starts a fresh goal instead of implicitly resuming a previous transcript", async () => {

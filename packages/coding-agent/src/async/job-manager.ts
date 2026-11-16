@@ -1443,15 +1443,20 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 				delivery.attempt += 1;
 				delivery.lastError = error instanceof Error ? error.message : String(error);
 				delivery.nextAttemptAt = Date.now() + this.#getRetryDelay(delivery.attempt);
-				if (!this.isDeliverySuppressed(delivery.jobId) && this.#jobs.has(delivery.jobId)) {
-					this.#queueDelivery(delivery);
+				const retry = !this.isDeliverySuppressed(delivery.jobId) && this.#jobs.has(delivery.jobId);
+				if (retry) this.#queueDelivery(delivery);
+				// A foreground wait (e.g. the task tool) already consumed this result, so the parked async-result entry
+				// went stale and nothing is retried: that is the intended hand-off, not a failed delivery.
+				if (!retry && delivery.lastError.startsWith("Yield queue entry became stale")) {
+					logger.debug("Async job completion already consumed in the foreground", { jobId: delivery.jobId });
+				} else {
+					logger.warn("Async job completion delivery failed", {
+						jobId: delivery.jobId,
+						attempt: delivery.attempt,
+						nextRetryAt: retry ? delivery.nextAttemptAt : undefined,
+						error: delivery.lastError,
+					});
 				}
-				logger.warn("Async job completion delivery failed", {
-					jobId: delivery.jobId,
-					attempt: delivery.attempt,
-					nextRetryAt: delivery.nextAttemptAt,
-					error: delivery.lastError,
-				});
 			} finally {
 				const index = this.#inFlightDeliveries.indexOf(delivery);
 				if (index !== -1) this.#inFlightDeliveries.splice(index, 1);

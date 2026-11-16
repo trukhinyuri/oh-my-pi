@@ -14,13 +14,14 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { finalizeSubagentLifecycle } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
 import { AdvisorLoopGuard } from "../src/advisor/loop-guard";
+import { AdvisorRuntime } from "../src/advisor/runtime";
 import { cfgAdvisorReviewInterval } from "../src/advisor/settings";
 import { activateTodoTool, createInMemoryAuthStorage, fixedAdvisorTools } from "./helpers/agent-session-setup";
 
@@ -83,6 +84,7 @@ describe("advisor tool-call loop guard", () => {
 		advice?: string,
 		adviceSeverity: "nit" | "concern" | "blocker" = "nit",
 		advices?: AdviceArgs[] | ((context: Context) => AdviceArgs | undefined),
+		primaryCompletions = 3,
 	): { advisor: Agent; contexts: Context[]; reviewStarts: Context[] } {
 		const primaryMock = createMockModel({
 			provider: "anthropic",
@@ -97,9 +99,7 @@ describe("advisor tool-call loop guard", () => {
 						},
 					],
 				})),
-				{ content: ["primary complete"] },
-				{ content: ["primary complete"] },
-				{ content: ["primary complete"] },
+				...Array.from({ length: primaryCompletions }, () => ({ content: ["primary complete"] })),
 			],
 		});
 		const advisorMock = createMockModel({ provider: "anthropic" });
@@ -826,6 +826,212 @@ describe("advisor tool-call loop guard", () => {
 					JSON.stringify(message.content).includes(note),
 			),
 		).toBe(true);
+	});
+
+	it.each([
+		{ severity: undefined, outcome: "clean" },
+		{ severity: "nit", outcome: "notes" },
+		{ severity: "concern", outcome: "continuing" },
+	] as const)("reports terminal review status: $outcome", async ({ severity, outcome }) => {
+		const { advisor, reviewStarts } = createAdvisor(
+			{ "advisor.syncBacklog": "strict" },
+			0,
+			{ name: "Final reviewer", reviewMode: "agent-end" },
+			0,
+			severity ? "The update drops the audit row." : undefined,
+			severity,
+		);
+		if (!session) throw new Error("Expected live session");
+		const events: AgentSessionEvent[] = [];
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const prompt = advisor.prompt.bind(advisor);
+		advisor.prompt = async input => {
+			started.resolve();
+			await release.promise;
+			if (typeof input === "string") return prompt(input);
+			return prompt(input);
+		};
+		session.subscribe(event => events.push(event));
+		const run = session.prompt("finish the change");
+		try {
+			await started.promise;
+			expect(events.filter(event => event.type === "advisor_review")).toEqual([
+				{ type: "advisor_review", phase: "start" },
+			]);
+		} finally {
+			release.resolve();
+			await run;
+		}
+		expect(events.filter(event => event.type === "advisor_review")).toEqual([
+			{ type: "advisor_review", phase: "start" },
+			{ type: "advisor_review", phase: "end", outcome },
+			...(outcome === "continuing"
+				? ([{ type: "advisor_review", phase: "end", outcome: "revised_unchecked" }] as const)
+				: []),
+		]);
+		// Default limit zero retains the latch: the corrected answer is not re-checked.
+		expect(reviewStarts).toHaveLength(1);
+		expect(
+			session.agent.state.messages.filter(
+				message => message.role === "assistant" && JSON.stringify(message.content).includes("primary complete"),
+			),
+		).toHaveLength(outcome === "continuing" ? 2 : 1);
+	});
+
+	it("reports unchecked when a strict reviewer fails instead of silently passing", async () => {
+		const { advisor } = createAdvisor({ "advisor.syncBacklog": "strict" }, 0, {
+			name: "Final reviewer",
+			reviewMode: "agent-end",
+		});
+		if (!session) throw new Error("Expected live session");
+		advisor.prompt = async () => {
+			throw new Error("model not found");
+		};
+		const events: AgentSessionEvent[] = [];
+		session.subscribe(event => events.push(event));
+		await session.prompt("finish the change");
+		expect(events.filter(event => event.type === "advisor_review")).toEqual([
+			{ type: "advisor_review", phase: "start" },
+			{ type: "advisor_review", phase: "end", outcome: "unchecked", reason: "reviewer failed" },
+		]);
+	});
+
+	it("does not report review status for asynchronous reviewers", async () => {
+		createAdvisor({ "advisor.syncBacklog": "off" }, 0, undefined, 1);
+		if (!session) throw new Error("Expected live session");
+		const events: AgentSessionEvent[] = [];
+		session.subscribe(event => events.push(event));
+		await session.prompt("finish the change");
+		expect(await session.waitForAdvisorCatchup(2_000)).toBe(true);
+		expect(events.filter(event => event.type === "advisor_review")).toEqual([]);
+	});
+
+	it.each(["timeout", "aborted", "reset", "disposed", "session changed", "review pending"] as const)(
+		"captures an unchecked wait release before runtime state changes: %s",
+		async reason => {
+			const release = Promise.withResolvers<void>();
+			const runtime = new AdvisorRuntime(
+				{ prompt: () => release.promise, abort: () => {}, reset: () => {}, state: { messages: [] } },
+				{ snapshotMessages: () => [{ role: "user", content: "review this", timestamp: 1 }] },
+			);
+			const controller = new AbortController();
+			const reasons: string[] = [];
+			runtime.onTurnEnd();
+			try {
+				const wait = runtime.waitForCatchup(
+					reason === "timeout" ? 0 : undefined,
+					reason === "review pending" ? 2 : 1,
+					controller.signal,
+					{ onUnchecked: value => reasons.push(value) },
+				);
+				if (reason === "aborted") controller.abort();
+				if (reason === "reset") runtime.reset();
+				if (reason === "disposed") runtime.dispose();
+				if (reason === "session changed") void runtime.pauseForSessionTransition();
+				expect(await wait).toBe(reason === "review pending");
+				expect(reasons).toEqual([reason]);
+			} finally {
+				release.resolve();
+				runtime.dispose();
+			}
+		},
+	);
+
+	it("reports a quota-paused reviewer as unchecked", async () => {
+		const quota = Promise.withResolvers<void>();
+		const runtime = new AdvisorRuntime(
+			{
+				prompt: async () => {
+					throw new Error("insufficient_quota");
+				},
+				abort: () => {},
+				reset: () => {},
+				state: { messages: [] },
+			},
+			{
+				snapshotMessages: () => [{ role: "user", content: "review this", timestamp: 1 }],
+				notifyQuotaExhausted: () => quota.resolve(),
+			},
+		);
+		const reasons: string[] = [];
+		try {
+			runtime.onTurnEnd();
+			await quota.promise;
+			expect(
+				await runtime.waitForCatchup(undefined, 1, undefined, { onUnchecked: value => reasons.push(value) }),
+			).toBe(false);
+			expect(reasons).toEqual(["quota exhausted"]);
+		} finally {
+			runtime.dispose();
+		}
+	});
+
+	it("re-reviews only the original scheduled subset without advancing cadence", async () => {
+		const { reviewStarts } = createAdvisor(
+			{ "advisor.syncBacklog": "strict", "advisor.rereviewLimit": 1 },
+			0,
+			[
+				{ name: "Final reviewer", reviewMode: "agent-end", instructions: "final-subset-marker" },
+				{
+					name: "Periodic reviewer",
+					reviewMode: "agent-end",
+					reviewInterval: 2,
+					instructions: "periodic-subset-marker",
+				},
+			],
+			0,
+			undefined,
+			"nit",
+			[{ note: "The update drops an audit row.", severity: "concern" }],
+		);
+		if (!session) throw new Error("Expected live session");
+		await session.prompt("finish the change");
+		expect(reviewStarts).toHaveLength(2);
+		expect(reviewStarts.every(context => JSON.stringify(context.systemPrompt).includes("final-subset-marker"))).toBe(
+			true,
+		);
+		await session.prompt("a fresh input advances cadence");
+		expect(reviewStarts).toHaveLength(4);
+		expect(
+			reviewStarts.filter(context => JSON.stringify(context.systemPrompt).includes("periodic-subset-marker")),
+		).toHaveLength(1);
+	});
+
+	it.each([false, true])("bounds re-review to one and resets on user input: concern=%s", async concern => {
+		const notes = [
+			{ note: "The first update drops an audit row.", severity: "concern" as const },
+			...(concern ? [{ note: "The revision still drops a different row.", severity: "concern" as const }] : []),
+		];
+		const { reviewStarts } = createAdvisor(
+			{ "advisor.syncBacklog": "strict", "advisor.rereviewLimit": 1, "advisor.immuneTurns": 0 },
+			0,
+			{ name: "Final reviewer", reviewMode: "agent-end" },
+			0,
+			undefined,
+			"nit",
+			notes,
+			6,
+		);
+		if (!session) throw new Error("Expected live session");
+		const events: AgentSessionEvent[] = [];
+		session.subscribe(event => events.push(event));
+		const expected: Extract<AgentSessionEvent, { type: "advisor_review" }>[] = [
+			{ type: "advisor_review", phase: "start" },
+			{ type: "advisor_review", phase: "end", outcome: "continuing" },
+			{ type: "advisor_review", phase: "start", revision: true },
+			{ type: "advisor_review", phase: "end", outcome: concern ? "continuing" : "clean", revision: true },
+			...(concern ? ([{ type: "advisor_review", phase: "end", outcome: "revised_unchecked" }] as const) : []),
+		];
+		await session.prompt("finish the first change");
+		expect(events.filter(event => event.type === "advisor_review")).toEqual(expected);
+		expect(reviewStarts).toHaveLength(2);
+		events.length = 0;
+		notes.push({ note: "The new change drops another audit row.", severity: "concern" });
+		if (concern) notes.push({ note: "The new revision still drops a row.", severity: "concern" });
+		await session.prompt("finish a new change");
+		expect(events.filter(event => event.type === "advisor_review")).toEqual(expected);
+		expect(reviewStarts).toHaveLength(4);
 	});
 
 	it("resolves catch-up per advisor: a strict final reviewer waits while an off override never parks the boundary", async () => {

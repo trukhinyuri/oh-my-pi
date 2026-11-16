@@ -67,6 +67,7 @@ function llmMaxTokens(): number {
 	if (active?.maxTokens !== undefined) {
 		return active.maxTokens;
 	}
+	if (process.env.NODE_ENV === "test" || process.env.BUN_ENV === "test") return 2048;
 	return envInt("MNEMOPI_LLM_MAX_TOKENS", 2048);
 }
 

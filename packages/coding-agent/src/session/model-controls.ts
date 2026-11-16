@@ -1,5 +1,12 @@
 import { type Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { Model, ProviderSessionState, ServiceTier, ServiceTierByFamily, ServiceTierFamily } from "@oh-my-pi/pi-ai";
+import type {
+	Context,
+	Model,
+	ProviderSessionState,
+	ServiceTier,
+	ServiceTierByFamily,
+	ServiceTierFamily,
+} from "@oh-my-pi/pi-ai";
 import {
 	Effort,
 	realizesPriorityServiceTier,
@@ -15,9 +22,26 @@ import { isFireworksFastModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id"
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
-import { classifyDifficulty } from "../auto-thinking/classifier";
+import { applyAutoEffortFloor, classifyDifficulty } from "../auto-thinking/classifier";
+import { buildAutoThinkingContext } from "../auto-thinking/context";
+import { AUTO_THINKING_TIMEOUT_MS, AutoThinkingStepController } from "../auto-thinking/steps";
+import {
+	assertPresetThinkingSelection,
+	autoThinkingFallbackEffort,
+	autoThinkingPolicyKey,
+	autoThinkingPool,
+	fixedPresetThinkingLevel,
+	resolveAutoThinkingEffort,
+} from "../auto-thinking/policy";
 import type { ModelRegistry } from "../config/model-registry";
+import {
+	getModelPresetExecutionScope,
+	modelPresetAllowedEfforts,
+	modelPresetThinkingPolicy,
+	presetServiceTiers,
+} from "../config/model-preset-execution";
 import {
 	filterAvailableModelsByEnabledPatterns,
 	formatModelStringWithRouting,
@@ -70,6 +94,18 @@ function takesPerMessageEffort(model: Model): boolean {
 		compat.supportsConfigurationUpdate === true &&
 		model.reasoningMode !== "pro"
 	);
+}
+
+/** A per-turn difficulty classification started ahead of the rest of prompt setup. */
+export interface AutoThinkingClassification {
+	/** The model the turn was judged against; a different active model at apply time makes the result stale. */
+	readonly model: Model;
+	/** Same-model policy changes invalidate a classification as well. */
+	readonly policyKey: string;
+	/** The classified effort, or `undefined` when the judge call failed, timed out, or was aborted. Never rejects. */
+	readonly result: Promise<Effort | undefined>;
+	/** Cancels the in-flight judge call when the turn no longer needs its result. */
+	readonly cancel: () => void;
 }
 
 /**
@@ -163,6 +199,7 @@ export interface ModelControlsHost {
 	sessionManager: SessionManager;
 	providerSessionState: Map<string, ProviderSessionState>;
 	model(): Model | undefined;
+	modelRole?(): string | undefined;
 	sessionId(): string;
 	promptGeneration(): number;
 	resolveActiveEditMode(): EditModeSetting;
@@ -182,9 +219,10 @@ export class ModelControls {
 	#scopedModels: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
 	#thinkingLevel: ThinkingLevel | undefined;
 	/** Hard per-session effort ceiling (e.g. a task spawn's `task.maxEffort` cap); recovery paths re-clamp to it. */
-	readonly #thinkingLevelCeiling: Effort | undefined;
+	#thinkingLevelCeiling: Effort | undefined;
 	#autoThinking = false;
 	#autoResolvedLevel: Effort | undefined;
+	readonly #stepThinking = new AutoThinkingStepController();
 	#serviceTierByFamily: ServiceTierByFamily;
 
 	constructor(
@@ -200,22 +238,7 @@ export class ModelControls {
 		this.#scopedModels = options.scopedModels ?? [];
 		this.#serviceTierByFamily = options.serviceTierByFamily ?? {};
 		this.#thinkingLevelCeiling = options.thinkingLevelCeiling;
-		if (options.thinkingLevel === AUTO_THINKING) {
-			// Keep auto pending until the first turn while exposing a valid wire effort.
-			this.#autoThinking = true;
-			this.#thinkingLevel = clampThinkingLevelToCeiling(
-				this.#model,
-				resolveProvisionalAutoLevel(this.#model),
-				this.#thinkingLevelCeiling,
-			);
-		} else {
-			this.#thinkingLevel = clampThinkingLevelToCeiling(
-				this.#model,
-				options.thinkingLevel,
-				this.#thinkingLevelCeiling,
-			);
-		}
-		this.#applyThinkingLevelToAgent(this.#thinkingLevel);
+		this.restoreThinkingLevel(options.thinkingLevel);
 	}
 
 	get #model(): Model | undefined {
@@ -232,6 +255,11 @@ export class ModelControls {
 		return this.#thinkingLevelCeiling;
 	}
 
+	/** Restore the recorded session bound before restoring its thinking selector. */
+	restoreThinkingLevelCeiling(ceiling: Effort | undefined): void {
+		this.#thinkingLevelCeiling = ceiling;
+	}
+
 	/** Configured selector, preserving `auto` while classification is active. */
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined {
 		return this.#autoThinking ? AUTO_THINKING : this.#thinkingLevel;
@@ -242,16 +270,78 @@ export class ModelControls {
 		return this.#autoThinking;
 	}
 
+	/** Strict auto policies classify at the actual stream boundary, not twice on the initial user turn. */
+	get usesStepAutoThinking(): boolean {
+		const model = this.#model;
+		return (
+			this.#autoThinking &&
+			model !== undefined &&
+			modelPresetAllowedEfforts(this.#host.settings, model, this.#host.modelRole?.()) !== undefined
+		);
+	}
+
+	async applyAutoThinkingStep(
+		model: Model,
+		context: Context,
+		signal?: AbortSignal,
+		toolChoice?: unknown,
+	): Promise<Effort | undefined> {
+		if (!this.usesStepAutoThinking || !this.#takesAutoThinkingLevel(model)) return undefined;
+		const generation = this.#host.promptGeneration();
+		const usageOwner = {
+			sessionId: this.#host.sessionManager.getSessionId(),
+			parentId: this.#host.sessionManager.getLeafId(),
+		};
+		const effort = await this.#stepThinking.resolve(
+			context,
+			{
+				...this.#autoPolicyDeps(model),
+				registry: this.#host.modelRegistry,
+				sessionId: this.#host.sessionId(),
+				signal,
+				metadataResolver: provider => this.#host.agent.metadataForProvider(provider),
+				onUsage: usage => {
+					const entryId = this.#host.sessionManager.appendModelUsage(usage, usageOwner);
+					if (entryId) usageOwner.parentId = entryId;
+				},
+				telemetry: this.#host.agent.telemetry,
+			},
+			message => this.#host.emitNotice("warning", message, "auto-thinking"),
+			toolChoice,
+		);
+		signal?.throwIfAborted();
+		if (generation !== this.#host.promptGeneration() || !modelsAreEqual(model, this.#model)) {
+			throw new Error("Auto-thinking step superseded before model dispatch");
+		}
+		if (!this.#autoThinking) return toReasoningEffort(this.#thinkingLevel);
+		if (effort !== undefined) {
+			const decision = this.#stepThinking.lastDecision;
+			logger.debug("auto-thinking: step effort", { effort, source: decision?.source, kind: decision?.kind });
+			this.#resolveAutoThinkingLevel(effort, true);
+		}
+		return effort;
+	}
+
 	/** Last concrete effort selected by automatic classification. */
 	get autoResolvedThinkingLevel(): Effort | undefined {
 		return this.#autoResolvedLevel;
 	}
 
-	/** Models explicitly scoped to the session's cycle command, minus currently disabled providers. */
+	/** Models explicitly scoped to the session's cycle command, minus currently disabled providers and preset-denied models. */
 	get scopedModels(): ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }> {
 		const disabledProviders = cfgDisabledProviders.get(this.#host.settings);
-		if (disabledProviders.length === 0) return this.#scopedModels;
-		return this.#scopedModels.filter(scoped => !disabledProviders.includes(scoped.model.provider));
+		const presetScope = getModelPresetExecutionScope(this.#host.settings);
+		if (disabledProviders.length === 0 && !presetScope?.active) return this.#scopedModels;
+		return this.#scopedModels.filter(
+			scoped =>
+				!disabledProviders.includes(scoped.model.provider) &&
+				(!presetScope?.active || presetScope.allowsModel(scoped.model)),
+		);
+	}
+
+	/** Models explicitly scoped to the session (`--models`/`enabledModels`), before provider and preset filtering. */
+	get rawScopedModels(): ReadonlyArray<{ model: Model; thinkingLevel?: ThinkingLevel }> {
+		return this.#scopedModels;
 	}
 
 	/**
@@ -271,24 +361,39 @@ export class ModelControls {
 
 	/** Restores thinking state from a transcript without persisting a new entry. */
 	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
-		this.#autoThinking = level === AUTO_THINKING;
-		this.#autoResolvedLevel = undefined;
-		this.#thinkingLevel =
+		if (level === undefined && this.#model)
+			level = fixedPresetThinkingLevel(this.#host.settings, this.#model, this.#host.modelRole?.());
+		assertPresetThinkingSelection(this.#host.settings, this.#model, level, this.#host.modelRole?.());
+		const effective =
 			level === AUTO_THINKING
-				? clampThinkingLevelToCeiling(
-						this.#model,
-						resolveProvisionalAutoLevel(this.#model),
-						this.#thinkingLevelCeiling,
-					)
+				? this.#provisionalAutoThinkingLevel()
 				: resolveThinkingLevelForModel(
 						this.#model,
 						clampThinkingLevelToCeiling(this.#model, level, this.#thinkingLevelCeiling),
 					);
+		if (level !== AUTO_THINKING)
+			assertPresetThinkingSelection(this.#host.settings, this.#model, effective, this.#host.modelRole?.());
+		this.#autoThinking = level === AUTO_THINKING;
+		this.#autoResolvedLevel = undefined;
+		this.#thinkingLevel = effective;
 		this.#applyThinkingLevelToAgent(this.#thinkingLevel);
 	}
 
 	/** Restores an exact thinking snapshot after a failed session switch. */
 	restoreThinkingSnapshot(level: ThinkingLevel | undefined, auto: boolean, resolved: Effort | undefined): void {
+		assertPresetThinkingSelection(
+			this.#host.settings,
+			this.#model,
+			auto ? AUTO_THINKING : level,
+			this.#host.modelRole?.(),
+		);
+		if (auto && this.#model) {
+			const pool = autoThinkingPool(this.#autoPolicyDeps(this.#model));
+			if (level !== undefined && !pool.includes(level as Effort)) {
+				level = pool[pool.length - 1];
+				resolved = level as Effort | undefined;
+			}
+		}
 		this.#thinkingLevel = level;
 		this.#autoThinking = auto;
 		this.#autoResolvedLevel = resolved;
@@ -300,11 +405,13 @@ export class ModelControls {
 		this.#serviceTierByFamily = tiers;
 	}
 	resolveRoleModel(role: string): Model | undefined {
+		getModelPresetExecutionScope(this.#host.settings)?.assertRole(role);
 		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model)
 			.model;
 	}
 
 	resolveRoleModelWithThinking(role: string): ResolvedModelRoleValue {
+		getModelPresetExecutionScope(this.#host.settings)?.assertRole(role);
 		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model);
 	}
 
@@ -321,6 +428,8 @@ export class ModelControls {
 			persist?: boolean;
 		},
 	): Promise<{ switched: boolean }> {
+		getModelPresetExecutionScope(this.#host.settings)?.assertModel(model);
+		getModelPresetExecutionScope(this.#host.settings)?.tier(model);
 		const previousEditMode = this.#host.resolveActiveEditMode();
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
@@ -559,6 +668,25 @@ export class ModelControls {
 		this.#host.agent.setDisableReasoning(shouldDisableReasoning(level));
 	}
 
+	#autoPolicyDeps(model: Model) {
+		return {
+			settings: this.#host.settings,
+			model,
+			thinkingLevelCeiling: this.#thinkingLevelCeiling,
+			role: this.#host.modelRole?.(),
+		};
+	}
+
+	#provisionalAutoThinkingLevel(): Effort | undefined {
+		const model = this.#model;
+		if (!model) return undefined;
+		// Strict profiles must never dispatch an unqualified default during fallback/continuation.
+		if (modelPresetAllowedEfforts(this.#host.settings, model, this.#host.modelRole?.()) !== undefined) {
+			return autoThinkingFallbackEffort(this.#autoPolicyDeps(model));
+		}
+		return clampThinkingLevelToCeiling(model, resolveProvisionalAutoLevel(model), this.#thinkingLevelCeiling);
+	}
+
 	/**
 	 * Set the thinking level. `auto` enables per-turn classification. Entering
 	 * auto writes its provisional level plus `configured: "auto"` immediately,
@@ -566,12 +694,9 @@ export class ModelControls {
 	 * user turn. Later classifications persist only changed concrete resolutions.
 	 */
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist: boolean = false): void {
+		assertPresetThinkingSelection(this.#host.settings, this.#model, level, this.#host.modelRole?.());
 		if (level === AUTO_THINKING) {
-			const provisional = clampThinkingLevelToCeiling(
-				this.#model,
-				resolveProvisionalAutoLevel(this.#model),
-				this.#thinkingLevelCeiling,
-			);
+			const provisional = this.#provisionalAutoThinkingLevel();
 			const wasAuto = this.#autoThinking;
 			const previousLevel = this.#thinkingLevel;
 			this.#autoThinking = true;
@@ -593,12 +718,13 @@ export class ModelControls {
 		}
 
 		const wasAuto = this.#autoThinking;
-		this.#autoThinking = false;
-		this.#autoResolvedLevel = undefined;
 		const effectiveLevel = resolveThinkingLevelForModel(
 			this.#model,
 			clampThinkingLevelToCeiling(this.#model, level, this.#thinkingLevelCeiling),
 		);
+		assertPresetThinkingSelection(this.#host.settings, this.#model, effectiveLevel, this.#host.modelRole?.());
+		this.#autoThinking = false;
+		this.#autoResolvedLevel = undefined;
 		// Leaving auto must persist even when the resolved effort is unchanged (e.g.
 		// auto resolved to medium, then the user pins medium): otherwise the latest
 		// session entry keeps `configured: "auto"` and resume re-enables auto.
@@ -623,6 +749,13 @@ export class ModelControls {
 	 * preferred default or the current effective level.
 	 */
 	#reapplyThinkingLevel(preferredDefault?: ThinkingLevel): void {
+		const fixed = this.#model
+			? fixedPresetThinkingLevel(this.#host.settings, this.#model, this.#host.modelRole?.())
+			: undefined;
+		if (fixed !== undefined) {
+			this.setThinkingLevel(fixed);
+			return;
+		}
 		this.setThinkingLevel(
 			this.#autoThinking
 				? AUTO_THINKING
@@ -633,6 +766,8 @@ export class ModelControls {
 	/** All selectable effort selectors for the active model, in cycle order. */
 	getAvailableEffortSelectors(): ConfiguredThinkingLevel[] {
 		if (!this.#model?.reasoning) return [];
+		const fixed = fixedPresetThinkingLevel(this.#host.settings, this.#model, this.#host.modelRole?.());
+		if (fixed !== undefined) return [fixed];
 		const efforts = this.getAvailableThinkingLevels();
 		const ceiling = this.#thinkingLevelCeiling;
 		const selectable =
@@ -640,8 +775,12 @@ export class ModelControls {
 				? efforts
 				: efforts.filter(level => THINKING_EFFORTS.indexOf(level) <= THINKING_EFFORTS.indexOf(ceiling));
 		// Auto never opts an unverified model into thinking; only a concrete pick does.
-		if (this.#model.thinking?.unverified) return [ThinkingLevel.Off, ...selectable];
-		return [ThinkingLevel.Off, AUTO_THINKING, ...selectable];
+		const allowed = modelPresetAllowedEfforts(this.#host.settings, this.#model, this.#host.modelRole?.());
+		const off = allowed === undefined || allowed.includes("off") ? [ThinkingLevel.Off] : [];
+		if (this.#model.thinking?.unverified) return [...off, ...selectable];
+		// A fixed preset never offers auto, also for a model it admits only because the operator picked it.
+		if (modelPresetThinkingPolicy(this.#host.settings)?.mode === "fixed") return [...off, ...selectable];
+		return [...off, AUTO_THINKING, ...selectable];
 	}
 
 	/**
@@ -663,71 +802,191 @@ export class ModelControls {
 	}
 
 	/** Timeout (ms) for per-turn auto-thinking classification before falling back. */
-	static readonly #AUTO_THINKING_TIMEOUT_MS = 4000;
+	static readonly #AUTO_THINKING_TIMEOUT_MS = AUTO_THINKING_TIMEOUT_MS;
+
+	/**
+	 * Whether the active model takes a per-turn auto level at all: it must reason, be
+	 * verified, and expose a controllable effort surface (devin-agent Cascade routes
+	 * effort via sibling model ids, not a wire param, so it has nothing to pick).
+	 */
+	#takesAutoThinkingLevel(model: Model | undefined): model is Model {
+		if (!model?.reasoning || model.thinking?.unverified) return false;
+		return getSupportedEfforts(model).length > 0;
+	}
+
+	/** Whether {@link applyChillax} will settle this turn's effort, so classification must not run. */
+	#chillaxApplies(promptText: string, model: Model): boolean {
+		return (
+			this.#host.magicKeywordEnabled("chillax") &&
+			containsMagicKeyword(promptText, "chillax") &&
+			takesPerMessageEffort(model)
+		);
+	}
+
+	/**
+	 * Start classifying this user turn ahead of the rest of prompt setup, so the judge
+	 * call overlaps memory recall and `before_agent_start` instead of following them.
+	 * The result is applied later by {@link applyAutoThinkingLevel}. Returns `undefined`
+	 * when the turn needs no classification (model takes no auto level, `chillax`
+	 * settles the effort, `ultrathink` bypasses the classifier); `applyAutoThinkingLevel`
+	 * then re-derives the same decision. `signal` cancels the judge call alongside
+	 * the classifier timeout.
+	 */
+	startAutoThinkingClassification(
+		promptText: string,
+		solutionSpace: string | undefined,
+		signal: AbortSignal | undefined,
+	): AutoThinkingClassification | undefined {
+		const model = this.#model;
+		if (!this.#takesAutoThinkingLevel(model) || this.#chillaxApplies(promptText, model)) return undefined;
+		if (this.#host.magicKeywordEnabled("ultrathink") && containsMagicKeyword(promptText, "ultrathink"))
+			return undefined;
+		return this.#classifyAutoThinking(promptText, solutionSpace, model, signal);
+	}
+
+	/**
+	 * Judge the turn's difficulty against `model`. The returned promise never rejects:
+	 * a failed, timed-out, or aborted call resolves `undefined` so the caller falls
+	 * back to the last classified or the provisional level.
+	 */
+	#classifyAutoThinking(
+		promptText: string,
+		solutionSpace: string | undefined,
+		model: Model,
+		signal: AbortSignal | undefined,
+	): AutoThinkingClassification {
+		// Admission errors must not be swallowed as transient Jev failures.
+		const policyKey = autoThinkingPolicyKey(this.#autoPolicyDeps(model));
+		const controller = new AbortController();
+		const cancel = () => controller.abort();
+		const timer = setTimeout(cancel, ModelControls.#AUTO_THINKING_TIMEOUT_MS);
+		if (signal?.aborted) cancel();
+		else signal?.addEventListener("abort", cancel, { once: true });
+		const usageOwner = {
+			sessionId: this.#host.sessionManager.getSessionId(),
+			parentId: this.#host.sessionManager.getLeafId(),
+		};
+		const result = classifyDifficulty(
+			{
+				request: promptText,
+				solutionSpace,
+				// Task-spawned turns classify the delegator's solution space alone: no transcript context.
+				// `agent.state.messages` holds only committed turns here, as it did after setup.
+				context: solutionSpace?.trim()
+					? undefined
+					: buildAutoThinkingContext(this.#host.agent.state.messages, this.#autoResolvedLevel),
+			},
+			{
+				settings: this.#host.settings,
+				registry: this.#host.modelRegistry,
+				model,
+				thinkingLevelCeiling: this.#thinkingLevelCeiling,
+				role: this.#host.modelRole?.(),
+				sessionId: this.#host.sessionId(),
+				signal: controller.signal,
+				metadataResolver: provider => this.#host.agent.metadataForProvider(provider),
+				onUsage: usage => {
+					const entryId = this.#host.sessionManager.appendModelUsage(usage, usageOwner);
+					if (entryId) usageOwner.parentId = entryId;
+				},
+				telemetry: this.#host.agent.telemetry,
+			},
+		)
+			.catch((error: unknown) => {
+				logger.debug("auto-thinking: classification failed; using fallback level", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return undefined;
+			})
+			.finally(() => {
+				clearTimeout(timer);
+				signal?.removeEventListener("abort", cancel);
+			});
+		return { model, policyKey, result, cancel };
+	}
 
 	/**
 	 * Classify the current user turn and set the effective thinking level for it.
 	 * `solutionSpace` is a delegator's open-endedness description (task-spawned turns
 	 * only); when non-blank it is classified instead of `promptText`.
-	 * Bounded by a timeout + abort; on failure it preserves the last classified
-	 * level, or uses the provisional concrete level before the first resolution.
-	 * Never throws into the turn, and never clears `#autoThinking`.
+	 * `started` is a classification of the same input begun earlier by
+	 * {@link startAutoThinkingClassification}; it is consumed here instead of a second
+	 * judge call, unless the active model changed meanwhile (its result then belongs to
+	 * another ladder and the turn is classified again). Bounded by a timeout + abort;
+	 * on failure it preserves the last classified level, or uses the provisional
+	 * concrete level before the first resolution. Never throws into the turn, and
+	 * never clears `#autoThinking`.
 	 */
-	async applyAutoThinkingLevel(promptText: string, generation: number, solutionSpace?: string): Promise<void> {
+	async applyAutoThinkingLevel(
+		promptText: string,
+		generation: number,
+		solutionSpace?: string,
+		started?: AutoThinkingClassification,
+	): Promise<void> {
 		const model = this.#model;
-		if (!model?.reasoning || model.thinking?.unverified) return;
-		// Models with reasoning but no controllable effort surface (devin-agent
-		// Cascade routes effort via sibling model ids, not a wire param) have
-		// nothing to pick — skip classification rather than discard its result.
-		if (getSupportedEfforts(model).length === 0) return;
+		if (!this.#takesAutoThinkingLevel(model)) {
+			started?.cancel();
+			return;
+		}
+		const policyKey = autoThinkingPolicyKey(this.#autoPolicyDeps(model));
 
 		let resolved: Effort | undefined;
 		if (this.#host.magicKeywordEnabled("ultrathink") && containsMagicKeyword(promptText, "ultrathink")) {
 			// The user explicitly asked for maximum thinking; bypass the classifier
 			// (and the `providers.autoThinkingMaxEffort` ceiling) and jump straight
 			// to the highest supported level for this model.
-			resolved = clampAutoThinkingEffort(model, Effort.Max);
+			started?.cancel();
+			resolved =
+				modelPresetAllowedEfforts(this.#host.settings, model, this.#host.modelRole?.()) === undefined
+					? clampAutoThinkingEffort(model, Effort.Max)
+					: resolveAutoThinkingEffort(this.#autoPolicyDeps(model));
 		} else {
-			const controller = new AbortController();
-			const timer = setTimeout(() => controller.abort(), ModelControls.#AUTO_THINKING_TIMEOUT_MS);
-			const usageOwner = {
-				sessionId: this.#host.sessionManager.getSessionId(),
-				parentId: this.#host.sessionManager.getLeafId(),
-			};
-			try {
-				resolved = await classifyDifficulty(
-					{ request: promptText, solutionSpace },
-					{
-						settings: this.#host.settings,
-						registry: this.#host.modelRegistry,
-						model,
-						sessionId: this.#host.sessionId(),
-						signal: controller.signal,
-						metadataResolver: provider => this.#host.agent.metadataForProvider(provider),
-						onUsage: usage => {
-							const entryId = this.#host.sessionManager.appendModelUsage(usage, usageOwner);
-							if (entryId) usageOwner.parentId = entryId;
-						},
-						telemetry: this.#host.agent.telemetry,
-					},
-				);
-			} catch (error) {
-				logger.debug("auto-thinking: classification failed; using fallback level", {
-					error: error instanceof Error ? error.message : String(error),
-				});
-			} finally {
-				clearTimeout(timer);
+			let classification = started;
+			if (classification && (classification.model !== model || classification.policyKey !== policyKey)) {
+				classification.cancel();
+				classification = undefined;
 			}
+			classification ??= this.#classifyAutoThinking(promptText, solutionSpace, model, undefined);
+			resolved = await classification.result;
 		}
 
 		// Drop the result if the turn was aborted/superseded while classifying.
 		if (this.#host.promptGeneration() !== generation || !this.#autoThinking) return;
+		if (this.#model !== model || autoThinkingPolicyKey(this.#autoPolicyDeps(model)) !== policyKey) {
+			const active = this.#model;
+			if (this.#takesAutoThinkingLevel(active)) {
+				const safe = autoThinkingFallbackEffort(this.#autoPolicyDeps(active), this.#autoResolvedLevel);
+				if (safe !== undefined) {
+					this.#resolveAutoThinkingLevel(safe);
+					this.#host.emitNotice(
+						"warning",
+						`Auto-thinking policy changed during classification; using ${safe} from the current permitted pool.`,
+						"auto-thinking",
+					);
+				}
+			}
+			return;
+		}
 
-		const effort = clampThinkingLevelToCeiling(
-			model,
-			resolved ?? this.#autoResolvedLevel ?? resolveProvisionalAutoLevel(model),
-			this.#thinkingLevelCeiling,
-		);
+		const strict = modelPresetAllowedEfforts(this.#host.settings, model, this.#host.modelRole?.()) !== undefined;
+		const fallback = strict
+			? autoThinkingFallbackEffort(this.#autoPolicyDeps(model), this.#autoResolvedLevel)
+			: (this.#autoResolvedLevel ?? resolveProvisionalAutoLevel(model));
+		if (resolved === undefined && fallback !== undefined) {
+			this.#host.emitNotice(
+				"warning",
+				`Auto-thinking controller unavailable; using ${fallback} (previous or configured effort) for this turn.`,
+				"auto-thinking",
+			);
+		}
+		const floored = resolved ?? fallback;
+		const effort = strict
+			? resolveAutoThinkingEffort(this.#autoPolicyDeps(model), floored)
+			: clampThinkingLevelToCeiling(
+					model,
+					floored === undefined ? undefined : applyAutoEffortFloor(floored, this.#autoPolicyDeps(model)),
+					this.#thinkingLevelCeiling,
+				);
 		if (effort === undefined) return;
 		this.#resolveAutoThinkingLevel(effort);
 	}
@@ -742,10 +1001,20 @@ export class ModelControls {
 	 * @returns Whether the keyword applied, so auto classification must not run for the turn.
 	 */
 	applyChillax(promptText: string): boolean {
-		if (!this.#host.magicKeywordEnabled("chillax") || !containsMagicKeyword(promptText, "chillax")) return false;
 		const model = this.#model;
-		if (!model?.reasoning || model.thinking?.unverified || !takesPerMessageEffort(model)) return false;
-		const floor = getSupportedEfforts(model)[0];
+		if (!model?.reasoning || model.thinking?.unverified || !this.#chillaxApplies(promptText, model)) return false;
+		if (fixedPresetThinkingLevel(this.#host.settings, model, this.#host.modelRole?.()) !== undefined) {
+			this.#host.emitNotice(
+				"info",
+				"The selected model preset fixes thinking effort; chillax did not change it.",
+				"auto-thinking",
+			);
+			return true;
+		}
+		const floor =
+			modelPresetAllowedEfforts(this.#host.settings, model, this.#host.modelRole?.()) === undefined
+				? getSupportedEfforts(model)[0]
+				: autoThinkingPool(this.#autoPolicyDeps(model))[0];
 		if (floor === undefined) return false;
 		if (this.#autoThinking) {
 			this.#resolveAutoThinkingLevel(floor);
@@ -758,9 +1027,15 @@ export class ModelControls {
 		return true;
 	}
 
-	/** Publish `effort` as the turn's auto resolution; the transcript records only a changed level. */
-	#resolveAutoThinkingLevel(effort: Effort): void {
-		const shouldPersistResolution = this.#thinkingLevel !== effort;
+	/**
+	 * Publish `effort` as the turn's auto resolution. A per-turn resolution records only a changed level; a
+	 * per-step resolution (`step`) is recorded every step, so the transcript shows the effort each step ran at.
+	 */
+	#resolveAutoThinkingLevel(effort: Effort, step = false): void {
+		assertPresetThinkingSelection(this.#host.settings, this.#model, effort, this.#host.modelRole?.());
+		// A strict step's first resolution records auto intent even at the provisional effort.
+		const shouldPersistResolution =
+			step || this.#thinkingLevel !== effort || (this.usesStepAutoThinking && this.#autoResolvedLevel === undefined);
 		this.#autoResolvedLevel = effort;
 		this.#thinkingLevel = effort;
 		this.#applyThinkingLevelToAgent(effort);
@@ -842,9 +1117,22 @@ export class ModelControls {
 	 * is `"priority"` (and never for `-fast` variants, whose Fast serving path is
 	 * mutually exclusive with Priority). Every other model resolves the live
 	 * per-family tier map down to the entry for its family.
+	 *
+	 * An active model policy owns a family's tier only when its execution sets that
+	 * family explicitly (`none` included). AA admission alone leaves the session's
+	 * live `/fast` and `tier.*` selection in force.
 	 */
 	effectiveServiceTier(model: Model | undefined = this.#model): ServiceTier | undefined {
-		return model ? serviceTierForModel(this.#host.settings, model, this.#serviceTierByFamily) : undefined;
+		if (!model) return undefined;
+		const scope = getModelPresetExecutionScope(this.#host.settings);
+		if (scope?.active) {
+			// `tier` doubles as the admission check: a model the policy denies fails here, not at the provider.
+			const owned = scope.tier(model);
+			if (scope.ownsServiceTier(model)) return owned;
+			// Typed (image/speech) runners expose no serving-tier knob under a policy.
+			if (modelKind(model) !== "chat") return undefined;
+		}
+		return serviceTierForModel(this.#host.settings, model, this.#serviceTierByFamily);
 	}
 
 	/** The live per-family tier map, or `null` when empty (for session persistence). */
@@ -854,6 +1142,9 @@ export class ModelControls {
 
 	/** Set one family's tier (or clear it with `undefined`); persists the change. */
 	setServiceTierFamily(family: ServiceTierFamily, tier: ServiceTier | undefined): void {
+		const scope = getModelPresetExecutionScope(this.#host.settings);
+		if (scope?.ownsServiceTierFamily(family) && presetServiceTiers(scope.execution)[family] !== tier)
+			throw new Error("The active model preset owns service tiers; switch or edit the preset first");
 		if (this.#serviceTierByFamily[family] === tier) return;
 		const next: ServiceTierByFamily = { ...this.#serviceTierByFamily };
 		if (tier) next[family] = tier;
@@ -941,6 +1232,8 @@ export class ModelControls {
 	 */
 	getAvailableThinkingLevels(): ReadonlyArray<Effort> {
 		if (!this.#model) return [];
-		return getSupportedEfforts(this.#model);
+		const allowed = modelPresetAllowedEfforts(this.#host.settings, this.#model, this.#host.modelRole?.());
+		const supported = getSupportedEfforts(this.#model);
+		return allowed === undefined ? supported : supported.filter(effort => allowed.includes(effort));
 	}
 }

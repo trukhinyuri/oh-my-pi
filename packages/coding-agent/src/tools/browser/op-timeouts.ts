@@ -69,6 +69,25 @@ export function resolveWaitTimeout(cellTimeoutMs: number, explicit?: number): nu
 }
 
 /**
+ * Per-code-point allowance for `tab.type`, which sends one key down/up round trip per character.
+ * About 20 ms covers a relay tab's per-key cost; a fixed ceiling let ~400 characters exhaust
+ * `ACTION_OP_TIMEOUT_MS`.
+ */
+export const TYPE_PER_CHAR_MS = 20;
+
+/**
+ * Deadline for `tab.type(text)`: the action ceiling plus a per-character allowance, clamped to
+ * the cell budget. Text is measured in code points, the unit `tab.type` sends keys in.
+ */
+export function resolveTypeTimeout(cellTimeoutMs: number, text: string): number {
+	const { budgetBound, actionOpMs } = resolveOpTimeouts(cellTimeoutMs);
+	let codePoints = 0;
+	// A non-string reaches the per-key typer as an empty sequence; give it the plain ceiling.
+	if (typeof text === "string") for (const _ of text) codePoints++;
+	return Math.min(budgetBound, actionOpMs + TYPE_PER_CHAR_MS * codePoints);
+}
+
+/**
  * Wait for `pending` under `signal`. An abort does not stop the call behind it, so a result that arrives after the
  * abort is handed to `release`.
  */

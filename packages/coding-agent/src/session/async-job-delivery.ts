@@ -12,10 +12,10 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobType } from "../async";
 import asyncResultTemplate from "../prompts/tools/async-result.md" with { type: "text" };
 import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
+import { type BlockerRecord, inspectToolBlocker } from "../tools/blocker";
 import { escapeHarnessTags } from "./harness-tags";
 import type { CustomMessage } from "./messages";
 import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { truncateMiddle } from "@oh-my-pi/pi-tui/tools/streaming-output";
 
 /**
  * `customType` of the injected async-result follow-up message. The task
@@ -33,9 +33,18 @@ export const ASYNC_PREVIEW_MAX_CHARS = 4_000;
  */
 export const ASYNC_PREVIEW_TAIL_CHARS = 1_000;
 
+export function resolveAsyncInlineResultMaxChars(): number {
+	if (process.env.NODE_ENV === "test" || process.env.BUN_ENV === "test") return ASYNC_INLINE_RESULT_MAX_CHARS;
+	const raw = process.env.PI_ASYNC_INLINE_RESULT_MAX_CHARS;
+	if (!raw) return ASYNC_INLINE_RESULT_MAX_CHARS;
+	const parsed = Number.parseInt(raw, 10);
+	return Number.isFinite(parsed) && parsed > 500 ? parsed : ASYNC_INLINE_RESULT_MAX_CHARS;
+}
+
 export interface AsyncResultEntry {
 	jobId: string;
 	result: string;
+	structuredJson?: string;
 	job: AsyncJob | undefined;
 	durationMs: number | undefined;
 	/**
@@ -59,18 +68,20 @@ type AsyncResultJobDetails = {
 	meta?: OutputMeta;
 	/** Full structured payload (source/mode/status/data/error), when the job used an output schema. */
 	schema?: StructuredSubagentOutput;
+	blocker?: BlockerRecord;
 };
 
 export type AsyncResultDetails = {
 	jobs: AsyncResultJobDetails[];
 	meta?: OutputMeta;
+	blocker?: BlockerRecord;
 };
 
 /**
- * Compact, size-capped JSON block for the delivery text, used only for
- * schema-invalid/error results (valid results point to `agent://<jobId>`
- * instead, since the sidecar's `<output>` block already carries the full
- * JSON — no need to duplicate it here).
+ * Full JSON block for the delivery text, used only for schema-invalid/error
+ * results (valid results point to `agent://<jobId>` instead, since the
+ * sidecar's `<output>` block already carries the full JSON — no need to
+ * duplicate it here).
  */
 export function renderStructuredJson(structured: StructuredSubagentOutput): string | undefined {
 	if (!Object.hasOwn(structured, "data")) return undefined;
@@ -80,7 +91,7 @@ export function renderStructuredJson(structured: StructuredSubagentOutput): stri
 	} catch {
 		return undefined;
 	}
-	return truncateMiddle(serialized, { maxBytes: ASYNC_PREVIEW_MAX_CHARS }).content;
+	return serialized;
 }
 
 /**
@@ -126,7 +137,9 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 	const jobs = entries.map(entry => {
 		const structured = entry.job?.structured;
 		const hasStructuredData = structured ? Object.hasOwn(structured, "data") : false;
-		const structuredJson = structured && structured.status !== "valid" ? renderStructuredJson(structured) : undefined;
+		const structuredJson =
+			entry.structuredJson ??
+			(structured && structured.status !== "valid" ? renderStructuredJson(structured) : undefined);
 		// The job manager disambiguates a requested job id when it collides
 		// with another live job (e.g. a task job reusing a vibe turn's job
 		// id), suffixing `jobId` — but the task's artifacts are still
@@ -159,6 +172,15 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 			namedByCommand: command !== undefined,
 			durationMs: entry.durationMs,
 			meta: entry.job?.latestDetails?.meta,
+			blocker: inspectToolBlocker({
+				toolName: entry.job?.type ?? "bash",
+				isError: entry.job?.status === "failed",
+				text:
+					entry.job?.status === "failed"
+						? (entry.job.errorText ?? entry.job.resultText ?? entry.result)
+						: (entry.job?.resultText ?? entry.result),
+				details: { details: entry.job?.latestDetails, response: entry.job?.latestDetails?.evalResult },
+			}),
 			structured,
 			structuredJson: structuredJson === undefined ? undefined : escapeHarnessTags(structuredJson),
 			hasStructuredData,
@@ -179,8 +201,11 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 			durationMs: job.durationMs,
 			...(job.meta ? { meta: job.meta } : {}),
 			...(job.structured ? { schema: job.structured } : {}),
+			...(job.blocker ? { blocker: job.blocker } : {}),
 		})),
 	};
+	const blocker = jobs.find(job => job.blocker)?.blocker;
+	if (blocker) details.blocker = blocker;
 	const text = prompt.render(asyncResultTemplate, {
 		multiple: jobs.length > 1,
 		jobs,

@@ -197,13 +197,14 @@ describe("read truncation metadata", () => {
 
 		expect(textOutput(result)).toBe(line.slice(0, DEFAULT_MAX_BYTES));
 		expect(result.details?.displayContent?.text).toBe(line.slice(0, DEFAULT_MAX_BYTES));
+		// Same contract as an oversized line read from disk: the line's size and the preview's bytes.
 		expect(result.details?.truncation).toMatchObject({
 			firstLineExceedsLimit: true,
 			lastLinePartial: false,
 			totalLines: 2,
-			totalBytes: DEFAULT_MAX_BYTES + 6,
-			outputLines: 0,
-			outputBytes: 0,
+			totalBytes: DEFAULT_MAX_BYTES + 1,
+			outputLines: 1,
+			outputBytes: Buffer.byteLength(textOutput(result), "utf-8"),
 		});
 		expect(result.details?.meta?.truncation).toMatchObject({ partialLine: true, shownRange: { start: 1, end: 1 } });
 	});

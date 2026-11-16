@@ -4,9 +4,10 @@ import * as ai from "@oh-my-pi/pi-ai";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { classifyDifficulty } from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
+import { applyAutoEffortFloor, classifyDifficulty } from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgProvidersAutoThinkingMinEffort } from "@oh-my-pi/pi-coding-agent/session/settings";
 import {
 	AUTO_THINKING,
 	clampAutoThinkingEffort,
@@ -19,6 +20,8 @@ import {
 import type { TinyMemoryLocalModelKey } from "@oh-my-pi/pi-coding-agent/tiny/models";
 import { tinyModelClient } from "@oh-my-pi/pi-coding-agent/tiny/title-client";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import * as presets from "@oh-my-pi/pi-coding-agent/config/model-preset-execution";
+import { AutoThinkingStepController } from "@oh-my-pi/pi-coding-agent/auto-thinking/steps";
 
 describe("auto thinking classifier helpers", () => {
 	afterEach(() => {
@@ -87,15 +90,11 @@ describe("auto thinking classifier helpers", () => {
 		).toBe(expected);
 	});
 
-	it("keeps the local classifier capped at xhigh even when opted in to max", async () => {
-		// The local backend only ever emits trivial/moderate/hard, so a sparse
-		// ladder must not let the opt-in ceiling snap `hard` up to a tier the
-		// on-device model never selected. `max` is the model's only tier at or
-		// above Low, and the local ceiling hides it, so nothing is eligible —
-		// falling through to `minimal` would breach the Low floor.
+	it("resolves a permitted max-only pool without consulting the local classifier", async () => {
+		// There is no decision to classify when the explicit ceiling admits just Max.
 		const fixture = createLocalClassifierFixture("qwen3-1.7b");
 		const sparse = buildLadderModel("mock-minimal-max", [Effort.Minimal, Effort.Max]);
-		vi.spyOn(tinyModelClient, "complete").mockResolvedValue("hard");
+		const complete = vi.spyOn(tinyModelClient, "complete").mockResolvedValue("hard");
 		const settings = Settings.isolated({
 			modelRoles: { judge: "local/qwen3-1.7b" },
 			"providers.autoThinkingMaxEffort": "max",
@@ -110,7 +109,8 @@ describe("auto thinking classifier helpers", () => {
 					model: sparse,
 				},
 			),
-		).toBeUndefined();
+		).toBe(Effort.Max);
+		expect(complete).not.toHaveBeenCalled();
 	});
 
 	it("uses a larger local non-reasoning classifier floor", async () => {
@@ -183,12 +183,18 @@ describe("auto thinking classifier helpers", () => {
 		expect(options?.maxTokens).toBeGreaterThan(1024);
 	});
 
-	function createOnlineFixture(targetModel: Model, answer: string, maxEffort: "xhigh" | "max" = "xhigh") {
+	function createOnlineFixture(
+		targetModel: Model,
+		answer: string,
+		maxEffort: "high" | "xhigh" | "max" = "xhigh",
+		minEffort: "low" | "medium" | "high" | "xhigh" = "low",
+	) {
 		const classifierModel = getBundledModel("anthropic", "claude-sonnet-4-6");
 		if (!classifierModel) throw new Error("Expected bundled Claude Sonnet 4.6 model");
 		const settings = Settings.isolated({
 			modelRoles: { judge: `${classifierModel.provider}/${classifierModel.id}` },
 			"providers.autoThinkingMaxEffort": maxEffort,
+			...(minEffort === "low" ? {} : { "providers.autoThinkingMinEffort": minEffort }),
 		});
 		const registry = createRegistry([classifierModel], { [classifierModel.provider]: "test-key" });
 		const usage = {
@@ -234,6 +240,12 @@ describe("auto thinking classifier helpers", () => {
 
 	const MAX_LADDER = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
 	const XHIGH_LADDER = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh];
+
+	it("honors the configured high ceiling without offering xhigh", async () => {
+		const fixture = createOnlineFixture(buildLadderModel("mock-high-ceiling", MAX_LADDER), "high", "high");
+		expect(await classifyDifficulty({ request: "inspect the retry policy" }, fixture.deps)).toBe(Effort.High);
+		expect(JSON.stringify(fixture.completeSimpleMock.mock.calls[0]?.[1])).not.toContain("xhigh");
+	});
 
 	it("classifies a delegated turn from its solution space alone, falling back to the request when blank", async () => {
 		const fixture = createOnlineFixture(buildLadderModel("mock-xhigh", XHIGH_LADDER), "xhigh");
@@ -352,6 +364,229 @@ describe("auto thinking classifier helpers", () => {
 
 		const optedIn = createOnlineFixture(buildLadderModel("mock-max-only", [Effort.Max]), "max", "max");
 		expect(await classifyDifficulty({ request: "cut over the storage layer" }, optedIn.deps)).toBe(Effort.Max);
+	});
+
+	describe("conversation context", () => {
+		const judgeState = (
+			fixture: { completeSimpleMock: { mock: { calls: Array<[unknown, { messages: unknown }, ...unknown[]]> } } },
+			call = 0,
+		) => JSON.stringify(fixture.completeSimpleMock.mock.calls[call]?.[1].messages);
+
+		it("reaches the judge as previous request, previous agent message, and mid-task flag", async () => {
+			const fixture = createOnlineFixture(buildLadderModel("mock-xhigh", XHIGH_LADDER), "high");
+
+			await classifyDifficulty(
+				{
+					request: "yes, go ahead and apply that change",
+					context: {
+						previousUser: "fix the pagination test",
+						previousAssistantTail: "I changed the cursor logic. Should I apply it to the other endpoints?",
+						previousLevel: Effort.High,
+						toolActivity: false,
+					},
+				},
+				fixture.deps,
+			);
+
+			const state = judgeState(fixture);
+			expect(state).toContain("<request>yes, go ahead and apply that change</request>");
+			expect(state).toContain("<previous_request>fix the pagination test</previous_request>");
+			expect(state).toContain(
+				"<previous_agent_message>I changed the cursor logic. Should I apply it to the other endpoints?</previous_agent_message>",
+			);
+			expect(state).toContain("<agent_mid_task>no</agent_mid_task>");
+		});
+
+		it("marks the agent mid-task and bounds the previous texts to 400 and 600 characters", async () => {
+			const fixture = createOnlineFixture(buildLadderModel("mock-xhigh", XHIGH_LADDER), "high");
+
+			await classifyDifficulty(
+				{
+					request: "carry on with the plan we agreed",
+					context: {
+						previousUser: `HEAD ${"u ".repeat(750)}TAIL`,
+						previousAssistantTail: `HEAD ${"w ".repeat(750)}TAIL`,
+						toolActivity: true,
+					},
+				},
+				fixture.deps,
+			);
+
+			// JSON escapes the marker's newlines; measure the text the judge reads.
+			const state = judgeState(fixture).replaceAll("\\n", "\n");
+			const field = (name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(state)?.[1] ?? "";
+			expect(state).toContain("<agent_mid_task>yes</agent_mid_task>");
+			expect(field("previous_request").length).toBeLessThanOrEqual(400);
+			expect(field("previous_request")).toContain("chars omitted");
+			expect(field("previous_agent_message").length).toBeLessThanOrEqual(600);
+			expect(field("previous_agent_message")).toContain("chars omitted");
+		});
+
+		it("sends no context fields when the turn has none, or when it is a delegated solution space", async () => {
+			const fixture = createOnlineFixture(buildLadderModel("mock-xhigh", XHIGH_LADDER), "high");
+			const context = {
+				previousUser: "earlier request",
+				previousAssistantTail: "earlier reply",
+				toolActivity: true,
+			};
+
+			await classifyDifficulty({ request: "refactor the retry handler for backoff" }, fixture.deps);
+			await classifyDifficulty(
+				{ request: "refactor the retry handler", solutionSpace: "deadlock cause open", context },
+				fixture.deps,
+			);
+
+			for (const call of [0, 1]) {
+				expect(judgeState(fixture, call)).not.toContain("previous_request");
+				expect(judgeState(fixture, call)).not.toContain("previous_agent_message");
+				expect(judgeState(fixture, call)).not.toContain("agent_mid_task");
+			}
+		});
+	});
+
+	describe("continuation guard", () => {
+		const context = (overrides: { toolActivity?: boolean; previousLevel?: Effort | undefined } = {}) => ({
+			previousUser: "diagnose the flaky deadlock",
+			previousAssistantTail: "Narrowed it to the lock ordering in the scheduler.",
+			toolActivity: true,
+			previousLevel: Effort.XHigh,
+			...overrides,
+		});
+
+		it("keeps the previous level for a short follow-up mid-task without calling the judge", async () => {
+			const fixture = createOnlineFixture(buildLadderModel("mock-xhigh", XHIGH_LADDER), "low");
+			// No judge credential: the guard must not need one.
+			const keyless = { ...fixture.deps, registry: createRegistry([fixture.classifierModel]) };
+
+			expect(await classifyDifficulty({ request: "продолжи", context: context() }, keyless)).toBe(Effort.XHigh);
+			expect(await classifyDifficulty({ request: "yes", context: context() }, fixture.deps)).toBe(Effort.XHigh);
+			expect(fixture.completeSimpleMock).not.toHaveBeenCalled();
+		});
+
+		it("measures the cleaned request: 25 characters continue, 26 go to the judge", async () => {
+			const fixture = createOnlineFixture(buildLadderModel("mock-xhigh", XHIGH_LADDER), "low");
+
+			expect(await classifyDifficulty({ request: "x".repeat(25), context: context() }, fixture.deps)).toBe(
+				Effort.XHigh,
+			);
+			expect(fixture.completeSimpleMock).not.toHaveBeenCalled();
+			// ANSI noise and padding are cleaned away before measuring.
+			expect(
+				await classifyDifficulty(
+					{ request: `  \u001b[31m${"x".repeat(25)}\u001b[0m  `, context: context() },
+					fixture.deps,
+				),
+			).toBe(Effort.XHigh);
+			expect(fixture.completeSimpleMock).not.toHaveBeenCalled();
+
+			expect(await classifyDifficulty({ request: "x".repeat(26), context: context() }, fixture.deps)).toBe(
+				Effort.Low,
+			);
+			expect(fixture.completeSimpleMock).toHaveBeenCalledTimes(1);
+		});
+
+		it("does not apply without tool activity, without a previous level, or for a solution space", async () => {
+			const fixture = createOnlineFixture(buildLadderModel("mock-xhigh", XHIGH_LADDER), "low");
+
+			expect(
+				await classifyDifficulty({ request: "continue", context: context({ toolActivity: false }) }, fixture.deps),
+			).toBe(Effort.Low);
+			expect(
+				await classifyDifficulty(
+					{ request: "continue", context: context({ previousLevel: undefined }) },
+					fixture.deps,
+				),
+			).toBe(Effort.Low);
+			expect(
+				await classifyDifficulty(
+					{ request: "continue", solutionSpace: "one obvious fix", context: context() },
+					fixture.deps,
+				),
+			).toBe(Effort.Low);
+			expect(fixture.completeSimpleMock).toHaveBeenCalledTimes(3);
+		});
+
+		it("clamps the kept level to the ceiling, then to the model's ladder", async () => {
+			const fixture = createOnlineFixture(buildLadderModel("mock-max", MAX_LADDER), "low");
+			// A previous ultrathink turn resolved max; the default ceiling holds the follow-up at xhigh.
+			expect(
+				await classifyDifficulty(
+					{ request: "continue", context: context({ previousLevel: Effort.Max }) },
+					fixture.deps,
+				),
+			).toBe(Effort.XHigh);
+
+			const sparse = createOnlineFixture(buildLadderModel("mock-low-high", [Effort.Low, Effort.High]), "low");
+			expect(
+				await classifyDifficulty(
+					{ request: "continue", context: context({ previousLevel: Effort.XHigh }) },
+					sparse.deps,
+				),
+			).toBe(Effort.High);
+			expect(fixture.completeSimpleMock).not.toHaveBeenCalled();
+		});
+	});
+
+	describe("auto thinking floor", () => {
+		type MinEffort = "low" | "medium" | "high" | "xhigh";
+		function withFloor(model: Model, answer: string, minEffort: MinEffort) {
+			return createOnlineFixture(model, answer, "xhigh", minEffort);
+		}
+
+		it("registers providers.autoThinkingMinEffort with the unchanged default low", () => {
+			expect(cfgProvidersAutoThinkingMinEffort.id).toBe("providers.autoThinkingMinEffort");
+			expect(cfgProvidersAutoThinkingMinEffort.get(Settings.isolated({}))).toBe("low");
+			expect(
+				cfgProvidersAutoThinkingMinEffort.get(Settings.isolated({ "providers.autoThinkingMinEffort": "high" })),
+			).toBe("high");
+		});
+
+		it("leaves the judge's answer untouched at the default low floor", async () => {
+			const fixture = createOnlineFixture(buildLadderModel("mock-xhigh", XHIGH_LADDER), "low");
+			expect(await classifyDifficulty({ request: "rename a helper" }, fixture.deps)).toBe(Effort.Low);
+		});
+
+		it("lifts a judge answer below the floor and leaves one above it", async () => {
+			const lifted = withFloor(buildLadderModel("mock-xhigh", XHIGH_LADDER), "low", "medium");
+			expect(await classifyDifficulty({ request: "rename a helper" }, lifted.deps)).toBe(Effort.Medium);
+
+			const above = withFloor(buildLadderModel("mock-xhigh", XHIGH_LADDER), "xhigh", "medium");
+			expect(await classifyDifficulty({ request: "untangle this race" }, above.deps)).toBe(Effort.XHigh);
+		});
+
+		it("lifts the continuation guard's kept level too", async () => {
+			const fixture = withFloor(buildLadderModel("mock-xhigh", XHIGH_LADDER), "low", "high");
+			const context = { previousLevel: Effort.Low, toolActivity: true };
+			expect(await classifyDifficulty({ request: "continue", context }, fixture.deps)).toBe(Effort.High);
+			expect(fixture.completeSimpleMock).not.toHaveBeenCalled();
+		});
+
+		it("snaps up to the lowest supported tier at or above the floor", async () => {
+			const fixture = withFloor(buildLadderModel("mock-low-high", [Effort.Low, Effort.High]), "low", "medium");
+			expect(await classifyDifficulty({ request: "rename a helper" }, fixture.deps)).toBe(Effort.High);
+		});
+
+		it("never exceeds what the model offers under the ceiling", async () => {
+			// Floor xhigh on a ladder that stops at high: high is the most it can resolve.
+			const short = withFloor(
+				buildLadderModel("mock-lmh", [Effort.Low, Effort.Medium, Effort.High]),
+				"low",
+				"xhigh",
+			);
+			expect(await classifyDifficulty({ request: "rename a helper" }, short.deps)).toBe(Effort.High);
+
+			// Floor xhigh with the default ceiling on a max ladder resolves xhigh, not max.
+			const capped = withFloor(buildLadderModel("mock-max", MAX_LADDER), "low", "xhigh");
+			expect(await classifyDifficulty({ request: "rename a helper" }, capped.deps)).toBe(Effort.XHigh);
+		});
+
+		it("applyAutoEffortFloor leaves a result at or above the floor, including max, unchanged", () => {
+			const settings = Settings.isolated({ "providers.autoThinkingMinEffort": "high" });
+			const model = buildLadderModel("mock-max", MAX_LADDER);
+			expect(applyAutoEffortFloor(Effort.Max, { settings, model })).toBe(Effort.Max);
+			expect(applyAutoEffortFloor(Effort.High, { settings, model })).toBe(Effort.High);
+			expect(applyAutoEffortFloor(Effort.Medium, { settings, model })).toBe(Effort.High);
+		});
 	});
 
 	it("has no provisional level on a max-only ladder", () => {
@@ -521,5 +756,73 @@ describe("auto thinking classifier helpers", () => {
 			expect(parseThinkingLevel(selector)).toBeUndefined();
 			expect(parseConfiguredThinkingLevel(selector)).toBeUndefined();
 		}
+	});
+
+	describe("strict AA policy controller availability", () => {
+		function strictFixture(judgeRole?: string) {
+			// Opus 4.5 supports both permitted efforts, so the controller has a real choice to make.
+			const chat = getBundledModel("anthropic", "claude-opus-4-5");
+			if (!chat) throw new Error("Expected bundled Claude Opus 4.5 model");
+			vi.spyOn(presets, "modelPresetAllowedEfforts").mockReturnValue([Effort.High, Effort.XHigh]);
+			const settings = Settings.isolated(judgeRole ? { modelRoles: { judge: judgeRole } } : {});
+			// Only the chat model has a credential: any configured native judge is unusable.
+			const registry = createRegistry([chat], { anthropic: "test-key" });
+			const answered = vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
+				const response = {
+					api: chat.api,
+					provider: chat.provider,
+					model: chat.id,
+					usage: {
+						input: 1,
+						output: 1,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 2,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					content: [{ type: "text", text: "high" }],
+				} as never;
+				options?.onAttempt?.(response);
+				return response;
+			});
+			return { deps: { settings, registry, model: chat }, answered };
+		}
+
+		it("reports the controller unavailable when the configured native judge is gone, never asking the chat model", async () => {
+			const { deps, answered } = strictFixture("typesafe/jev-1.14.0");
+			await expect(classifyDifficulty({ request: "untangle this cross-service race" }, deps)).rejects.toThrow(
+				"no judge model available",
+			);
+			const notices: string[] = [];
+			const effort = await new AutoThinkingStepController().resolve({ messages: [] }, deps, message =>
+				notices.push(message),
+			);
+			// An unavailable controller keeps the configured provisional effort, not the pool's top.
+			expect(effort).toBe(Effort.High);
+			expect(notices.join("\n")).toContain("controller unavailable");
+			expect(answered).not.toHaveBeenCalled();
+		});
+
+		it("reports the controller unavailable when the configured judge version left the catalog", async () => {
+			const { deps, answered } = strictFixture("typesafe/jev-0.0.0-removed");
+			await expect(classifyDifficulty({ request: "untangle this cross-service race" }, deps)).rejects.toThrow(
+				"no judge model available",
+			);
+			expect(answered).not.toHaveBeenCalled();
+		});
+
+		it("keeps the session-model judge when no native judge is configured", async () => {
+			const { deps, answered } = strictFixture();
+			expect(await classifyDifficulty({ request: "untangle this cross-service race" }, deps)).toBe(Effort.High);
+			expect(answered).toHaveBeenCalledTimes(1);
+		});
+
+		it("keeps the session-model judge outside a strict policy even when a native judge is configured", async () => {
+			const { deps, answered } = strictFixture("typesafe/jev-1.14.0");
+			vi.spyOn(presets, "modelPresetAllowedEfforts").mockReturnValue(undefined);
+			expect(await classifyDifficulty({ request: "untangle this cross-service race" }, deps)).toBe(Effort.High);
+			expect(answered).toHaveBeenCalledTimes(1);
+		});
 	});
 });

@@ -714,12 +714,12 @@ describe("AgentSession payload-rejection 413 handling", () => {
 
 	it("blocks a payload-only 413 with no context window when a usable method is configured but reclaims nothing (#11482)", async () => {
 		// `shake` is statically usable for reason "overflow" (unlike `handoff`),
-		// so it passes `hasUsableCompactionMethod` and `runRecoveryCompactionWithRollback`
+		// so it passes `hasUsableCompactionMethod` and `runRecoveryCompaction`
 		// is attempted. With no seeded heavy tool output there is nothing to elide,
 		// so shake reclaims 0 tokens, the method list is exhausted, and the
 		// underlying `runAutoCompaction` returns a plain no-op. Without converting
 		// that no-progress outcome back into the payload dead end, the failed turn
-		// would be silently restored with neither a notice nor a block, letting
+		// would remain with neither a notice nor a block, letting
 		// the next auto-continue resubmit the same oversized history.
 		await createSession(null, undefined, { extraSettings: { "compaction.methodOrder": ["shake"] } });
 		const checkSpy = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");
@@ -744,10 +744,9 @@ describe("AgentSession payload-rejection 413 handling", () => {
 		);
 		expect(checkResults.some(r => r.automaticContinuationBlocked === true)).toBe(true);
 
-		// `runRecoveryCompactionWithRollback`'s no-rewrite path re-appends the
-		// failed turn to active context before the no-progress conversion runs;
-		// the block must remove it again so the next prompt's pre-prompt
-		// maintenance doesn't find the same error and repeat this whole cycle.
+		// A no-op staged compaction retains the failed turn. The terminal
+		// payload branch discards that exact turn through the confirmed journal
+		// operation so pre-prompt maintenance cannot repeat this cycle.
 		const lastActiveMessage = session.agent.state.messages.at(-1);
 		expect(lastActiveMessage?.role === "assistant" && lastActiveMessage.stopReason === "error").toBe(false);
 	});
@@ -815,15 +814,10 @@ describe("AgentSession payload-rejection 413 handling", () => {
 		expect(checkResults.some(r => r.automaticContinuationBlocked === true)).toBe(true);
 	});
 
-	it("removes the restored turn when runAutoCompaction itself blocks without rewriting history (#11482)", async () => {
-		// Reproduces `prepareCompaction` finding nothing to summarize (a single
-		// oversized latest turn) with nothing seeded for the tiered rescue to elide
-		// either — `runAutoCompaction` returns `automaticContinuationBlocked: true`
-		// directly (its own compaction-dead-end notice), with no history rewrite.
-		// `runRecoveryCompactionWithRollback` still restores the failed turn into
-		// active context before returning that result; the immediate/no-method
-		// dead ends clean that restoration up, but this already-blocked shape
-		// used to skip the cleanup entirely.
+	it("confirms terminal cleanup when staged recovery cannot rewrite history (#11482)", async () => {
+		// A single oversized latest turn has no summarizable prefix. Recovery
+		// preparation leaves its original history untouched; the payload dead
+		// end then confirms cleanup and blocks automatic continuation.
 		vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
 		await createSession(200_000, undefined, { extraSettings: { "compaction.methodOrder": ["soft"] } });
 		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);

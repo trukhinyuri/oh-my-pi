@@ -53,6 +53,16 @@ describe("hosted web search follows model lineage and transport", () => {
 		expect(model.webSearchModel).toBe("claude-haiku-4-5");
 	});
 
+	it("grants Mistral grounding to a first-party Mistral row", () => {
+		const model = buildModel({
+			...proxyModel("mistral-medium-latest", "openai-completions"),
+			provider: "mistral",
+			baseUrl: "https://api.mistral.ai/v1",
+		});
+
+		expect(model.webSearch).toBe("mistral");
+	});
+
 	it.each([
 		["gpt-5.6-sol", "openai-completions"],
 		["gpt-4o", "openai-responses"],

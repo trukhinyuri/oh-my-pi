@@ -100,8 +100,11 @@ async fn glob_at(
 /// [`GrepOptions::compile`].
 pub(crate) async fn grep(fs: &Fs, root: &Path, opts: &GrepOptions) -> Option<GrepResult> {
 	// Streaming and type filters stay native, as do a stop flag the daemon
-	// cannot see and zero limits, which mean "unlimited" to it.
+	// cannot see and zero limits, which mean "unlimited" to it. The daemon
+	// reports no source-limit provenance, so a provenance page cursor stays
+	// native too.
 	if opts.source.is_none()
+		|| opts.source_limits_after.is_some()
 		|| opts.sink.is_some()
 		|| opts.file_type.is_some()
 		|| opts.walk.stop.is_some()
@@ -116,7 +119,11 @@ pub(crate) async fn grep(fs: &Fs, root: &Path, opts: &GrepOptions) -> Option<Gre
 	if !std::fs::metadata(&dir).ok()?.is_dir() {
 		return None;
 	}
-	grep_at(&socket, &dir, opts).await
+	// Oversized files the daemon skipped have no provenance entry in its
+	// reply; the native walk reports each one instead of dropping it silently.
+	grep_at(&socket, &dir, opts)
+		.await
+		.filter(|result| result.skipped_oversized == 0)
 }
 
 /// [`grep`] on the daemon at `socket`, for the canonical directory `dir`.
@@ -173,6 +180,7 @@ async fn grep_at(socket: &Path, dir: &Path, opts: &GrepOptions) -> Option<GrepRe
 		limit_reached:      reply.limit_reached,
 		skipped_oversized:  reply.skipped_oversized,
 		binary_matches:     Vec::new(),
+		..GrepResult::default()
 	})
 }
 
@@ -748,6 +756,7 @@ mod tests {
 				limit_reached:      true,
 				skipped_oversized:  1,
 				binary_matches:     Vec::new(),
+				..GrepResult::default()
 			})
 		);
 	}

@@ -5,10 +5,11 @@
  * facades in scope. Guest promise rejections are attributed to the run whose
  * guest file appears in their stack.
  */
-import { logger, postmortem } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
 import { callSessionTool } from "../../eval/js/tool-bridge";
+import { type BlockerRecord, inspectToolBlocker } from "../blocker";
 import type { ToolSession } from "../index";
 import {
 	bindRunFacade,
@@ -140,6 +141,7 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 	);
 	const runEndedError = postmortem.markExpectedCleanupError(new ToolAbortError("Browser run ended"));
 	const output = new RunOutput();
+	let blocker: BlockerRecord | undefined;
 	const screenshots: ScreenshotResult[] = [];
 	const runId = crypto.randomUUID();
 	const filename = `${tab.runLabel}-${runId}.js`;
@@ -234,7 +236,14 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 			},
 			callTool: (name, args) => {
 				throwIfAborted(signal);
-				return callSessionTool(name, args, { session: opts.session, signal });
+				return callSessionTool(name, args, {
+					session: opts.session,
+					signal,
+					emitStatus: event => {
+						if (!event.blocker || blocker) return;
+						blocker = inspectToolBlocker({ toolName: name, isError: event.hasError === true, details: event });
+					},
+				});
 			},
 		};
 		// Like the inline worker fallback, in-process runs execute user JS here: awaited
@@ -276,7 +285,18 @@ export async function runInProcessTab(tab: InProcessRunTab, opts: RunInProcessOp
 				rejections: activeRun.floatingRejections,
 			});
 		}
-		return { displays: output.finish(), returnValue: cloneSafe(returnValue), screenshots };
+		return {
+			displays: output.finish(),
+			returnValue: cloneSafe(returnValue),
+			screenshots,
+			...(blocker ? { blocker } : {}),
+		};
+	} catch (error) {
+		if (blocker && error instanceof Error) {
+			const details = "details" in error && isRecord(error.details) ? error.details : undefined;
+			Object.assign(error, { details: { ...details, blocker: details?.blocker ?? blocker } });
+		}
+		throw error;
 	} finally {
 		runActive = false;
 		uninstallRejectionInterceptor();

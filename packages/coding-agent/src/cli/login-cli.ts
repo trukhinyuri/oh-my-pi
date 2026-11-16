@@ -6,7 +6,6 @@
  * contributed by extensions, then re-runs that provider's model discovery so
  * the next session sees the models the credential unlocked.
  */
-import * as readline from "node:readline";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai";
 import { APP_NAME, getAgentDbPath, getProjectDir } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
@@ -14,7 +13,7 @@ import { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { resolveAuthBrokerConfig } from "../session/auth-broker-config";
-import { formatLoginIdentity, pickOAuthProvider, runTerminalOAuthLogin } from "./oauth-terminal";
+import { createLoginReadline, formatLoginIdentity, pickOAuthProvider, runTerminalOAuthLogin } from "./oauth-terminal";
 
 /**
  * Log in to `provider`, or to one picked interactively when omitted.
@@ -26,7 +25,7 @@ export async function runLoginCommand(provider: string | undefined): Promise<voi
 	const cwd = getProjectDir();
 	const settings = await Settings.init({ cwd });
 	const authStorage = await discoverAuthStorage(undefined, { settings });
-	const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+	const rl = createLoginReadline();
 	try {
 		const modelRegistry = new ModelRegistry(authStorage);
 		// Extensions may register OAuth providers; load them so they are listed.

@@ -4,7 +4,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import { validateAgentAccountPools } from "../config/account-pools";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { assertModelSupportsEffortCeiling } from "@oh-my-pi/pi-tui/thinking";
+import { assertModelSupportsEffortCeiling, clampThinkingLevelToCeiling, parseEffort } from "@oh-my-pi/pi-tui/thinking";
 import type { ModelRegistry } from "../config/model-registry";
 import {
 	formatModelStringWithRouting,
@@ -431,6 +431,14 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const mcpFollower = mcpManager ? followMCPTools(mcpManager, { scope: reopened.getSessionId() }) : undefined;
 	const mcpProxyTools = mcpFollower?.proxyTools() ?? [];
 
+	// The captured child bound survives revival; a stricter live task cap still wins.
+	const liveCeiling = cfgTaskMaxEffort.get(spec.settings);
+	const savedCeiling = parseEffort(init.thinkingLevelCeiling);
+	const thinkingLevelCeiling = clampThinkingLevelToCeiling(
+		undefined,
+		savedCeiling ?? (assertApprovedModel ? liveCeiling : undefined),
+		liveCeiling,
+	);
 	let session: AgentSession;
 	try {
 		({ session } = await createAgentSession({
@@ -444,6 +452,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			...(perCallModel ? { model: perCallModel, thinkingLevel: init.perCallThinkingLevel ?? undefined } : {}),
 			...(persistedModelPattern ? { modelPattern: persistedModelPattern } : {}),
 			modelPatternAuthFallback: restoredSeance || init.perCallModel ? undefined : init.resolvedModel,
+			modelPatternRole: init.modelRole,
 			settings: subagentSettings,
 			sessionManager: reopened,
 			agentId: ref.id,
@@ -454,11 +463,11 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			asyncJobManager: spec.asyncJobManager,
 			parentAgentId: ref.parentId,
 			oauthAccountPools,
+			thinkingLevelCeiling,
 			// A per-call model is held to the operator's current grants, not the transcript's,
 			// never switches models, and keeps the live task.maxEffort ceiling the spawn ran under.
 			...(assertApprovedModel
 				? {
-						thinkingLevelCeiling: cfgTaskMaxEffort.get(spec.settings),
 						disableModelFallback: true,
 						disableServerSideFallback: true,
 						assertDispatchModel: (model: Model) => {

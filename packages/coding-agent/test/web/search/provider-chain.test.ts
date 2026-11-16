@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resolveModelRoleValue, resolveRoleChain } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { roleCandidatePool } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { getSearchProvider } from "@oh-my-pi/pi-coding-agent/web/search/provider";
+import { runSearchQuery } from "@oh-my-pi/pi-coding-agent/web/search";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
 
 const originalPerplexityApiKey = process.env.PERPLEXITY_API_KEY;
@@ -39,6 +40,47 @@ describe("web model role resolution", () => {
 		const resolved = resolveModelRoleValue("web/duckduckgo", pool, { settings });
 
 		expect(resolved.model).toMatchObject({ provider: "web", id: "duckduckgo", kind: "search" });
+	});
+
+	it("admits explicit and implicit web specialist selection without a chat exemption", async () => {
+		const { authStorage, modelRegistry, settings, pool } = createRuntime({
+			modelRoles: { web: "web/duckduckgo" },
+			modelAAEligibility: {
+				version: 1,
+				minimumExclusive: 50,
+				snapshot: {
+					id: "web-role-fixture",
+					fetchedAt: 1,
+					sourceUrl: "https://artificialanalysis.ai/models",
+					rawSha256: "b".repeat(64),
+					rawArtifact: "fixture.json",
+					methodology: "fixture",
+					referenceLabel: "fixture",
+				},
+				models: {},
+				specialists: [{ selector: "web/duckduckgo", kind: "search", roles: ["web"] }],
+			},
+		});
+		const provider = await getSearchProvider("duckduckgo");
+		const search = spyOn(provider, "search").mockResolvedValue({
+			provider: "duckduckgo",
+			answer: "fixture result",
+			sources: [],
+		});
+		try {
+			for (const selector of [undefined, "web/duckduckgo"]) {
+				const result = await runSearchQuery(
+					{ query: "fixture search", ...(selector ? { model: selector } : {}) },
+					{ authStorage, modelRegistry, settings },
+				);
+				expect(result.details.error).toBeUndefined();
+				expect(result.details.response.provider).toBe("duckduckgo");
+			}
+			expect(search).toHaveBeenCalledTimes(2);
+			expect(resolveModelRoleValue("web/duckduckgo", pool, { settings, role: "default" }).model).toBeUndefined();
+		} finally {
+			search.mockRestore();
+		}
 	});
 
 	it("resolves authenticated OpenRouter chat models with web grounding", () => {

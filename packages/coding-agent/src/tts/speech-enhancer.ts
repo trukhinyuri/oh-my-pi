@@ -15,8 +15,10 @@
  *   mechanical {@link SpeakableStream} cleanup — speech never blocks on the
  *   model.
  */
-import { type AssistantMessage, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { isPartialScopeDirectiveLine } from "@oh-my-pi/pi-tui/chat/partial-scope";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { createPolicyCompletion } from "../auto-thinking/completion";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { roleCandidatePool } from "../config/model-roles";
@@ -89,13 +91,14 @@ export class SpeechEnhancer {
 			if (!apiKey) return null;
 			// Resolve metadata after getApiKey so the session-sticky credential is recorded first.
 			const metadata = this.#deps.metadataResolver?.(model.provider);
+			const complete = createPolicyCompletion({ registry, settings, role: "tiny" });
 			const response = await retryTransientCompletion(
 				() => {
 					if (cfgOffline.get(settings) && model.provider !== this.#deps.getSessionProvider?.()) {
 						throw new Error("Speech rewrite provider no longer matches the active session provider.");
 					}
 					const timeout = AbortSignal.timeout(REWRITE_TIMEOUT_MS);
-					return completeSimple(
+					return complete(
 						model,
 						{
 							systemPrompt: [SYSTEM_PROMPT],
@@ -172,7 +175,9 @@ export class BlockAccumulator {
 	 */
 	flush(): string | null {
 		if (this.#partial.length > 0) {
-			this.#lines.push(this.#partial);
+			if (!isPartialScopeDirectiveLine(this.#partial, false)) {
+				this.#lines.push(this.#partial);
+			}
 			this.#partial = "";
 		}
 		if (this.#fence !== null) {
@@ -190,7 +195,7 @@ export class BlockAccumulator {
 	 */
 	flushPartial(): string | null {
 		if (this.#fence !== null) return null;
-		if (this.#partial.length > 0) {
+		if (this.#partial.length > 0 && !isPartialScopeDirectiveLine(this.#partial, true)) {
 			this.#lines.push(this.#partial);
 			this.#partial = "";
 		}
@@ -205,6 +210,7 @@ export class BlockAccumulator {
 		} else if (this.#fence !== null && fence?.startsWith(this.#fence)) {
 			this.#fence = null;
 		}
+		if (this.#fence === null && isPartialScopeDirectiveLine(line, false)) return;
 		if (this.#fence === null && fence === undefined && line.trim().length === 0) {
 			const block = this.#take();
 			if (block !== null) out.push(block);

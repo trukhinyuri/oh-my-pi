@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Opening the ANSI model selector (`/model`) with a `Recent` section and an active model-preset execution policy no longer throws `Model preset execution policy denies /separator` when computing row performance metrics.
 ## [18.20.1] - 2026-11-14
 
 ### Added

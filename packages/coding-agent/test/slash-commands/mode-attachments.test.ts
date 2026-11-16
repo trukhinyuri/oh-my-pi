@@ -11,6 +11,7 @@ function createHarness(
 	const oldImage: ImageContent = { type: "image", data: "b2xk", mimeType: "image/png" };
 	const handlePlanModeCommand = vi.fn(async (_prompt?: string, _input?: Attachments) => true);
 	const handleVibeModeCommand = vi.fn(async (_prompt?: string, _input?: Attachments) => true);
+	const handleMultitaskModeCommand = vi.fn(async (_prompt?: string, _input?: Attachments) => true);
 	const handleGoalModeCommand = vi.fn(async (_prompt?: string, _input?: Attachments) => true);
 	const handleGuidedGoalCommand = vi.fn(async (_prompt?: string, _input?: Attachments) => true);
 	let editorText = "";
@@ -42,6 +43,7 @@ function createHarness(
 		planModeEnabled: false,
 		planModePaused: false,
 		vibeModeEnabled: false,
+		multitaskModeEnabled: false,
 		goalModeEnabled: false,
 		goalModePaused: false,
 		skillCommands: new Map(),
@@ -71,6 +73,7 @@ function createHarness(
 		showError,
 		handlePlanModeCommand,
 		handleVibeModeCommand,
+		handleMultitaskModeCommand,
 		handleGoalModeCommand,
 		handleGuidedGoalCommand,
 	} as unknown as InteractiveModeContext;
@@ -81,6 +84,7 @@ function createHarness(
 		showError,
 		handlePlanModeCommand,
 		handleVibeModeCommand,
+		handleMultitaskModeCommand,
 		handleGoalModeCommand,
 		handleGuidedGoalCommand,
 	};
@@ -185,6 +189,8 @@ describe("mode command attachments", () => {
 	it.each([
 		["/plan", "handlePlanModeCommand"],
 		["/vibe", "handleVibeModeCommand"],
+		["/multitask", "handleMultitaskModeCommand"],
+		["/mt", "handleMultitaskModeCommand"],
 		["/goal", "handleGoalModeCommand"],
 		["/guided-goal", "handleGuidedGoalCommand"],
 	] as const)("restores a failed %s beside a later draft, remapping its image markers", async (command, handler) => {

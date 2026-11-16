@@ -276,7 +276,7 @@ export function prepareRetentionTranscript(
 	return formatRetentionMessages(targetMessages, options?.includeTimestamps === true);
 }
 
-/** Format all retention messages without protocol markers for embedding, FTS, and recall display. */
+/** Format messages without protocol markers for embedding and FTS only, never recall display. */
 export function prepareEmbeddableRetentionTranscript(messages: HindsightMessage[]): RetentionTranscript {
 	return formatEmbeddableRetentionMessages(messages);
 }

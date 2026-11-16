@@ -9,6 +9,7 @@ import {
 	pruneHttpRequestDumps,
 	type RawHttpRequestDump,
 	rewriteClinePassError,
+	sanitizeToolErrorDetails,
 	shouldDumpRejectedRequest,
 } from "@oh-my-pi/pi-ai/utils/http-inspector";
 
@@ -279,5 +280,101 @@ describe("pruneHttpRequestDumps", () => {
 		await pruneHttpRequestDumps(dir, { now, maxAgeMs: 7 * DAY_MS, maxTotalBytes: 1_000, keep: "just-written.json" });
 
 		expect(await fs.readdir(dir)).toEqual(["just-written.json"]);
+	});
+});
+
+describe("sanitizeToolErrorDetails", () => {
+	it("clones classes and shared children without invoking accessors or toJSON", () => {
+		class Metadata {
+			status = 429;
+			get danger() {
+				throw new Error("getter ran");
+			}
+			toJSON() {
+				throw new Error("toJSON ran");
+			}
+		}
+		const shared = { count: 1 };
+		const source = {
+			metadata: new Metadata(),
+			date: new Date(0),
+			first: shared,
+			second: shared,
+			omit: () => "not data",
+			symbol: Symbol("not data"),
+			bigint: 42n,
+			infinite: Number.POSITIVE_INFINITY,
+			items: [undefined, () => "not data", Symbol("not data"), 7],
+			toJSON() {
+				throw new Error("own toJSON ran");
+			},
+		};
+		const result = sanitizeToolErrorDetails(source);
+		expect(JSON.parse(JSON.stringify(result))).toEqual({
+			metadata: { status: 429 },
+			date: "[object Date]",
+			first: { count: 1 },
+			second: { count: 1 },
+			bigint: "42",
+			infinite: null,
+			items: [7],
+		});
+		expect(result.first).not.toBe(shared);
+	});
+
+	it("redacts Headers instances with the HTTP dump policy and retains retry headers", () => {
+		const result = sanitizeToolErrorDetails({
+			headers: new Headers({
+				Authorization: "test-auth",
+				"X-Goog-Api-Key": "test-provider",
+				"retry-after": "60",
+				"ratelimit-name": "unauthenticated_traffic_per_ip",
+			}),
+		});
+		expect(result.headers).toEqual({
+			authorization: "[redacted]",
+			"x-goog-api-key": "[redacted]",
+			"retry-after": "60",
+			"ratelimit-name": "unauthenticated_traffic_per_ip",
+		});
+	});
+
+	it("bounds depth, field count and aggregate string length", () => {
+		let deep: Record<string, unknown> = { end: "unreachable" };
+		for (let index = 0; index < 100; index++) deep = { child: deep };
+		expect(JSON.stringify(sanitizeToolErrorDetails(deep))).not.toContain("unreachable");
+		expect(JSON.stringify(sanitizeToolErrorDetails(deep))).toContain("[truncated]");
+		const wide = sanitizeToolErrorDetails({ values: Array.from({ length: 10_000 }, (_, i) => i) });
+		expect((wide.values as unknown[]).length).toBeLessThanOrEqual(513);
+		const large = sanitizeToolErrorDetails({ body: "x".repeat(100_000) });
+		expect(JSON.stringify(large).length).toBeLessThan(33_000);
+		expect(large.truncated).toBe(true);
+		// A key that exhausts the remaining budget must not make the next string budget negative.
+		const boundary = sanitizeToolErrorDetails({ first: "x".repeat(32_760), longField: "y".repeat(100_000) });
+		expect(JSON.stringify(boundary).length).toBeLessThan(33_000);
+	});
+
+	it("does not retain transport objects under any request, req or socket spelling", () => {
+		const result = sanitizeToolErrorDetails({
+			request: { body: "private body", url: "https://example.test/?code=private" },
+			Req: { rawHeaders: ["Authorization", "private auth"] },
+			nested: { SOCKET: { data: "private data" }, status: 429 },
+		});
+		expect(result).toEqual({ nested: { status: 429 } });
+	});
+
+	it("keeps prototype keys as data and contains opaque objects", () => {
+		const proxy = Proxy.revocable({}, {});
+		proxy.revoke();
+		const source = JSON.parse('{"__proto__":{"polluted":true},"constructor":"data"}');
+		source.proxy = proxy.proxy;
+		const result = sanitizeToolErrorDetails(source);
+		expect(JSON.parse(JSON.stringify(result))).toEqual({
+			["__proto__"]: { polluted: true },
+			constructor: "data",
+			proxy: "[unavailable]",
+		});
+		expect(Object.hasOwn(result, "__proto__")).toBe(true);
+		expect(Object.getPrototypeOf(result)).toBeNull();
 	});
 });

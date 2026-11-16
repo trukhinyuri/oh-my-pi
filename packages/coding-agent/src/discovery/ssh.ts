@@ -27,6 +27,10 @@ interface SSHConfigFile {
 			key?: string;
 			keyPath?: string;
 			description?: string;
+			slots?: number;
+			labels?: string[];
+			worker?: boolean;
+			command?: string;
 		}
 	>;
 }
@@ -72,6 +76,14 @@ function normalizeHost(
 	const keyValue = raw.keyPath ?? raw.key;
 	const keyPath = keyValue ? expandTilde(keyValue, home) : undefined;
 
+	const slots =
+		typeof raw.slots === "number" && Number.isSafeInteger(raw.slots) && raw.slots > 0 ? raw.slots : undefined;
+	const labels = Array.isArray(raw.labels)
+		? raw.labels.filter((label): label is string => typeof label === "string" && label.trim().length > 0)
+		: undefined;
+	const worker = typeof raw.worker === "boolean" ? raw.worker : undefined;
+	const command = typeof raw.command === "string" && raw.command.trim().length > 0 ? raw.command.trim() : undefined;
+
 	return {
 		name,
 		host: raw.host,
@@ -80,6 +92,10 @@ function normalizeHost(
 		keyPath,
 		description: raw.description,
 		compat,
+		...(slots !== undefined ? { slots } : {}),
+		...(labels !== undefined ? { labels } : {}),
+		...(worker !== undefined ? { worker } : {}),
+		...(command !== undefined ? { command } : {}),
 		_source: source,
 	};
 }

@@ -113,8 +113,11 @@ describe("model merge reuse", () => {
 			),
 		);
 		const cachePath = path.join(tempDir.path(), "models.db");
+		// Startup reads native caches only from a provenance-scoped namespace (legacy unscoped
+		// rows are quarantined); before any account binding exists that is the public one.
+		const cacheProviderId = `openai:public-v1:config:${Bun.SHA256.hash(JSON.stringify([undefined, undefined, undefined]), "hex")}`;
 		writeModelCache(
-			"openai",
+			cacheProviderId,
 			Date.now(),
 			[
 				{ ...fixtureModel("fallback"), contextWindow: null, maxTokens: null },
@@ -130,7 +133,7 @@ describe("model merge reuse", () => {
 			fingerprintStaticModels(existing, { additive: true }),
 			cachePath,
 		);
-		const cached = readModelCache("openai", 60_000, Date.now, cachePath);
+		const cached = readModelCache(cacheProviderId, 60_000, Date.now, cachePath);
 		expect(cached?.models.map(model => model.id)).toEqual(["fallback", "explicit"]);
 		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
 

@@ -80,14 +80,18 @@ describe("ModelRegistry runtime source cleanup", () => {
 			"ext://kept",
 		);
 
-		const clearConfig = vi.spyOn(registry.authStorage.keys, "clearConfig");
+		// Every catalog rebuild republishes the configured usage providers once. (Rebuilds no
+		// longer clear every config-sourced key: unchanged entries stay, removed ones are
+		// reconciled, so a harmless reload never publishes a false logout.)
+		const rebuilds = vi.spyOn(registry.authStorage.usage, "replaceConfiguredProviders");
 		registry.clearSourceRegistrations(sources);
 
-		// Every catalog rebuild clears the config-sourced keys first.
-		expect(clearConfig).toHaveBeenCalledTimes(1);
+		expect(rebuilds).toHaveBeenCalledTimes(1);
 		for (let index = 0; index < sources.length; index++) {
 			expect(registry.find(`batch-provider-${index}`, "runtime-model")).toBeUndefined();
+			expect(registry.authStorage.keys.source(`batch-provider-${index}`)).toBeUndefined();
 		}
+		expect(registry.authStorage.keys.source("kept-provider")).toBeDefined();
 		expect(registry.find("kept-provider", "runtime-model")).toBeDefined();
 	});
 

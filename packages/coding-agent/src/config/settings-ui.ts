@@ -6,6 +6,8 @@ import { orderedSettings } from "./all-settings";
 import { type AnySetting, lookup } from "./registry";
 
 import { cfgPlanAutosave, cfgPlanEnabled } from "../plan-mode/settings";
+import { cfgMultitaskEnabled } from "../multitask-mode/settings";
+import { cfgPsiEnabled } from "../psi-mode/settings";
 import {
 	cfgRetryUsageAwareFallback,
 	cfgDefaultThinkingLevel,
@@ -40,6 +42,8 @@ const CONDITIONS: Record<string, () => boolean> = {
 	usageAwareFallbackEnabled: whenSettings(s => cfgRetryUsageAwareFallback.get(s) === true),
 	planModeEnabled: whenSettings(s => cfgPlanEnabled.get(s)),
 	planAutosaveEnabled: whenSettings(s => cfgPlanEnabled.get(s) && cfgPlanAutosave.get(s)),
+	multitaskModeEnabled: whenSettings(s => cfgMultitaskEnabled.get(s)),
+	psiModeEnabled: whenSettings(s => cfgPsiEnabled.get(s)),
 	// These editors write the global layer; hide them so a project-supplied list is never promoted to global.
 	contextFilesExtraNotProject: whenSettings(s => cfgContextFilesExtra.provenance(s) !== "project"),
 	restrictedFoldersNotProject: whenSettings(s => cfgToolsRestrictedFolders.provenance(s) !== "project"),

@@ -13,17 +13,12 @@ import {
 	openArchive,
 	parseArchivePathCandidates,
 } from "@oh-my-pi/pi-utils/ar";
-import { getEditStore, NO_FULL_LINE, recordFullySeenRows } from "../edit/store";
+import { getEditStore, recordFullySeenRows } from "../edit/store";
 import { sessionResolveContext } from "../internal-urls/context";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import grepDescription from "../prompts/tools/grep.md" with { type: "text" };
-import {
-	DEFAULT_MAX_BYTES,
-	DEFAULT_MAX_COLUMN,
-	type TruncationResult,
-	truncateHead,
-} from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { DEFAULT_MAX_COLUMN } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { sessionDelegationBias } from "../task/prompt-policy";
 import { isScoutSpawnable } from "../task/spawn-policy";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
@@ -66,7 +61,16 @@ import { formatCodeFrameLine } from "@oh-my-pi/pi-tui/render/render-utils";
 import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
 import { toolResult } from "./tool-result";
 
-import { cfgGrepContextAfter, cfgGrepContextBefore } from "./settings";
+import { resolveArtifactSpillThreshold, resolveOutputMaxColumns } from "./output-meta";
+import {
+	cfgGrepContextAfter,
+	cfgGrepContextBefore,
+	cfgGrepFileLimit,
+	cfgGrepPerFileMatches,
+	cfgGrepSingleFileMatches,
+	cfgGrepTotalCap,
+	cfgToolsOutputMaxColumns,
+} from "./settings";
 import { cfgTaskDisabledAgents } from "../task/settings";
 
 const searchSchema = type({
@@ -75,6 +79,8 @@ const searchSchema = type({
 	"case?": "boolean",
 	"gitignore?": "boolean",
 	"skip?": type("number").or("null"),
+	"offset?": type("number").or("null"),
+	"sourceLimitsAfter?": "string",
 });
 
 export type GrepToolInput = typeof searchSchema.infer;
@@ -84,10 +90,10 @@ export type GrepToolInput = typeof searchSchema.infer;
 export const DEFAULT_FILE_LIMIT = 20;
 /** Per-file match cap for multi-file searches — keeps a single hot file
  * from crowding out diverse hits. Applied in JS after grep returns. */
-export const MULTI_FILE_PER_FILE_MATCHES = 10;
+export const MULTI_FILE_PER_FILE_MATCHES = 20;
 /** Per-file match cap for single-file searches — there's no diversity
  * concern when the scope is one file. */
-export const SINGLE_FILE_MATCHES = 50;
+export const SINGLE_FILE_MATCHES = 200;
 /** Hard safety ceiling on how many matches we fetch from native grep
  * before JS-side grouping. Sized to comfortably cover the file window
  * (DEFAULT_FILE_LIMIT files × MULTI_FILE_PER_FILE_MATCHES matches) plus
@@ -654,7 +660,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 		_onUpdate?: AgentToolUpdateCallback<GrepToolDetails>,
 		_toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<GrepToolDetails>> {
-		const { pattern, path: rawPath, case: caseSensitive, gitignore, skip } = params;
+		const { pattern, path: rawPath, case: caseSensitive, gitignore, skip, offset, sourceLimitsAfter } = params;
 
 		return untilAborted(signal, async () => {
 			// Preserve the pattern verbatim — leading/trailing whitespace is
@@ -668,6 +674,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				skip === undefined || skip === null ? 0 : Number.isFinite(skip) ? Math.floor(skip) : Number.NaN;
 			if (normalizedSkip < 0 || !Number.isFinite(normalizedSkip)) {
 				throw new ToolError("Skip must be a non-negative number");
+			}
+			const nativeOffset = offset == null ? 0 : Math.floor(offset);
+			if (!Number.isSafeInteger(nativeOffset) || nativeOffset < 0 || nativeOffset > 0xffffffff) {
+				throw new ToolError("Offset must be a non-negative 32-bit match offset");
 			}
 			const scopedPaths = toPathList(rawPath);
 			const effectivePaths = scopedPaths.length > 0 ? scopedPaths : ["."];
@@ -794,7 +804,30 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 
 				const effectiveOutputMode = GrepOutputMode.Content;
 				const isMultiScope = isDirectory || Boolean(exactFilePaths) || Boolean(multiTargets);
-				const perFileMatchCap = isMultiScope ? MULTI_FILE_PER_FILE_MATCHES : SINGLE_FILE_MATCHES;
+				const configuredFileLimit = Math.max(
+					1,
+					Math.floor(cfgGrepFileLimit.get(this.session.settings) || DEFAULT_FILE_LIMIT),
+				);
+				const configuredMultiPerFileMatches = Math.max(
+					1,
+					Math.floor(cfgGrepPerFileMatches.get(this.session.settings) || MULTI_FILE_PER_FILE_MATCHES),
+				);
+				const configuredSingleFileMatches = Math.max(
+					1,
+					Math.floor(cfgGrepSingleFileMatches.get(this.session.settings) || SINGLE_FILE_MATCHES),
+				);
+				const configuredTotalCap = Math.max(
+					1,
+					Math.floor(cfgGrepTotalCap.get(this.session.settings) || INTERNAL_TOTAL_CAP),
+				);
+				const configuredMaxCols = resolveOutputMaxColumns(this.session.settings);
+				const effectiveMaxColumns =
+					configuredMaxCols === 0
+						? undefined
+						: configuredMaxCols !== cfgToolsOutputMaxColumns.default
+							? configuredMaxCols
+							: DEFAULT_MAX_COLUMN;
+				const perFileMatchCap = isMultiScope ? configuredMultiPerFileMatches : configuredSingleFileMatches;
 				// Range filtering happens in JS after the native fetch, so out-of-range
 				// matches consume fetch budget. Widen the per-file budget just enough
 				// that filtering can still yield `perFileMatchCap` in-range hits, and
@@ -805,8 +838,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					? Math.max(perFileMatchCap + 1, lineRangeFetchCap(pathSpecs, perFileMatchCap + 1))
 					: perFileMatchCap + 1;
 				const nativeMaxCount = hasLineRangeFilters
-					? Math.ceil(INTERNAL_TOTAL_CAP / (perFileMatchCap + 1)) * nativeMaxCountPerFile
-					: INTERNAL_TOTAL_CAP;
+					? Math.ceil(configuredTotalCap / (perFileMatchCap + 1)) * nativeMaxCountPerFile
+					: configuredTotalCap;
 
 				// Run grep
 				let result: GrepResult = {
@@ -821,6 +854,27 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// Native sets `limitReached` for the per-file cap too; only the total cap
 				// stops the walk before every file has been surfaced.
 				let totalCapReached = false;
+				const nativeSourceLimits: NonNullable<GrepResult["sourceLimits"]> = [];
+				let nativeSourceLimitsNext: string | undefined;
+				let nativeCoverageAvailable = true;
+				let nativeIncompleteSources = false;
+				const collectSourceCoverage = (native: GrepResult, root: string): void => {
+					if (native.sourceLimits === undefined) nativeCoverageAvailable = false;
+					if ((native.sourceLimitsTotal ?? native.sourceLimits?.length ?? 0) > 0) nativeIncompleteSources = true;
+					for (const limit of native.sourceLimits ?? []) {
+						nativeSourceLimits.push({ ...limit, path: resolveSearchResultPath(root, limit.path) });
+					}
+					// Rust orders path cursors by UTF-8 bytes, not JS UTF-16.
+					// Repeating every target from the earliest unfinished cursor
+					// may duplicate provenance, but cannot skip another target's page.
+					if (
+						native.sourceLimitsNext !== undefined &&
+						(nativeSourceLimitsNext === undefined ||
+							Buffer.compare(Buffer.from(native.sourceLimitsNext), Buffer.from(nativeSourceLimitsNext)) < 0)
+					) {
+						nativeSourceLimitsNext = native.sourceLimitsNext;
+					}
+				};
 				// Only a glob spelled without a directory prefix matches at any depth.
 				// The parsed base alone cannot distinguish `*.ts` from `./*.ts`.
 				try {
@@ -849,9 +903,11 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 									hidden: true,
 									gitignore: useGitignore,
 									maxCount: nativeMaxCount,
+									offset: nativeOffset,
 									contextBefore: normalizedContextBefore,
 									contextAfter: normalizedContextAfter,
-									maxColumns: DEFAULT_MAX_COLUMN,
+									sourceLimitsAfter,
+									maxColumns: effectiveMaxColumns,
 									mode: effectiveOutputMode,
 									maxCountPerFile: nativeMaxCountPerFile,
 									exclude: exclusionsForRoot(exclusions, this.session.cwd, target.basePath),
@@ -861,6 +917,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								},
 								undefined,
 							);
+							collectSourceCoverage(targetResult, target.basePath);
 							skippedOversizedCount += targetResult.skippedOversized ?? 0;
 							for (const binaryPath of targetResult.binaryMatches ?? []) {
 								const absolute = resolveSearchResultPath(target.basePath, binaryPath);
@@ -903,9 +960,11 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								hidden: true,
 								gitignore: useGitignore,
 								maxCount: nativeMaxCount,
+								offset: nativeOffset,
 								contextBefore: normalizedContextBefore,
 								contextAfter: normalizedContextAfter,
-								maxColumns: DEFAULT_MAX_COLUMN,
+								sourceLimitsAfter,
+								maxColumns: effectiveMaxColumns,
 								mode: effectiveOutputMode,
 								maxCountPerFile: nativeMaxCountPerFile,
 								exclude: exclusionsForRoot(exclusions, this.session.cwd, searchPath),
@@ -915,6 +974,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 							},
 							undefined,
 						);
+						collectSourceCoverage(result, searchPath);
 						skippedOversizedCount = result.skippedOversized ?? 0;
 						binaryMatches = result.binaryMatches ?? [];
 						totalCapReached = result.matches.length >= nativeMaxCount;
@@ -990,7 +1050,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// clipped — and only reading that extra file distinguishes the two.
 				// The cap below then does the trimming and records that it bit, so
 				// `match_limit_reached` reaches the frame set.
-				const fileWindow = this.#totalMatchLimit !== undefined ? this.#totalMatchLimit + 1 : DEFAULT_FILE_LIMIT;
+				const fileWindow = this.#totalMatchLimit !== undefined ? this.#totalMatchLimit + 1 : configuredFileLimit;
 				const windowStart = canPaginate ? normalizedSkip : 0;
 				const windowEnd = canPaginate ? normalizedSkip + fileWindow : Number.POSITIVE_INFINITY;
 				// Group matches by file in encounter order. Every file is counted so
@@ -1108,10 +1168,49 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				const missingPathsForNote = missingPaths.filter(p => !archiveUnreadablePaths.has(p));
 				const missingPathsNote =
 					missingPathsForNote.length > 0 ? `Skipped missing paths: ${missingPathsForNote.join(", ")}` : undefined;
-				const warningNote =
-					[missingPathsNote, archiveNote, oversizedNote, oversizedScanNote, binaryMatchNote]
+				// Sources the search could not cover. Matching binaries were searched and are
+				// named in the body with their continuation, so they stay out of the coverage
+				// manifest instead of repeating as an "unreadable" source.
+				const coverageNote =
+					[missingPathsNote, archiveNote, oversizedNote, oversizedScanNote]
 						.filter((s): s is string => Boolean(s))
 						.join("\n") || undefined;
+				const warningNote = [coverageNote, binaryMatchNote].filter(Boolean).join("\n") || undefined;
+				const nativeCoverage: NonNullable<NonNullable<GrepToolDetails["meta"]>["sourceCoverage"]>["limits"] = [];
+				for (const limit of nativeSourceLimits) {
+					const displayPath =
+						archiveDisplayMap.get(limit.path) ?? formatPath(relativeSearchResultPath(searchPath, limit.path));
+					const selector = `${displayPath}:raw:${limit.nextLine ?? 1}-`;
+					nativeCoverage.push({
+						kind: limit.kind === "bytes" ? "native" : "unreadable",
+						continuation:
+							limit.kind === "bytes"
+								? `read ${JSON.stringify(selector)}; native searched only byte window [0,${limit.searchedBytes})`
+								: `Restore access to ${JSON.stringify(displayPath)}, then repeat grep ${JSON.stringify(params)}; native could not read this source`,
+					});
+				}
+				if (nativeSourceLimitsNext !== undefined)
+					nativeCoverage.push({
+						kind: "native",
+						continuation: `grep ${JSON.stringify({ ...params, sourceLimitsAfter: nativeSourceLimitsNext })}`,
+					});
+				if (nativeIncompleteSources && nativeCoverage.length === 0)
+					nativeCoverage.push({
+						kind: "native",
+						continuation: `Source omissions remain on earlier provenance pages; grep ${JSON.stringify({ ...params, sourceLimitsAfter: undefined })}`,
+					});
+				if (result.limitReached && !totalCapReached && !perFileLimitReached && hasLineRangeFilters) {
+					for (const spec of pathSpecs)
+						nativeCoverage.push({
+							kind: "match",
+							continuation: `read ${JSON.stringify(`${spec.original}:raw`)} for the original range beyond the native match budget`,
+						});
+				}
+				if (!nativeCoverageAvailable && (isMultiScope || effectiveMultiline))
+					nativeCoverage.push({
+						kind: "native",
+						continuation: `Native source coverage is not checked by this bridge version; update the native bridge, then repeat grep ${JSON.stringify(params)}`,
+					});
 				if (selectedMatches.length === 0) {
 					const details: GrepToolDetails = {
 						scopePath,
@@ -1129,13 +1228,37 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						? `No more results (${totalFilesLabel} files total; skip=${normalizedSkip} is past the end)`
 						: oversizedNote
 							? `No matches in searched content (multiline search limited large files to their first ${limitMb}MB)`
-							: binaryMatchNote
-								? "No matches in text files"
-								: "No matches found";
+							: nativeCoverage.length > 0
+								? "No matches in searched content (source coverage incomplete)"
+								: binaryMatchNote
+									? "No matches in text files"
+									: "No matches found";
 					const text = warningNote ? `${noMatchText}\n${warningNote}` : noMatchText;
-					// Zero matches is useless regardless of warnings: by the time
-					// compaction runs, the follow-up call has already corrected course.
-					return toolResult(details).text(text).useless().done();
+					const builder = toolResult(details).text(text);
+					await builder.boundedSourceCoverage(
+						{
+							complete: !coverageNote && !totalCapReached && nativeCoverage.length === 0,
+							limits: [
+								...nativeCoverage,
+								...(totalCapReached
+									? [
+											{
+												kind: "native" as const,
+												continuation: `grep ${JSON.stringify({ ...params, offset: nativeOffset + nativeMaxCount, skip: 0 })}`,
+											},
+										]
+									: []),
+								...(coverageNote ? [{ kind: "unreadable" as const, continuation: coverageNote }] : []),
+							],
+						},
+						{
+							maxBytes: resolveArtifactSpillThreshold(this.session.settings) / 4,
+							toolName: this.name,
+							allocateArtifact: this.session.allocateOutputArtifact,
+							retry: `grep ${JSON.stringify(params)}`,
+						},
+					);
+					return builder.useless(!warningNote && !totalCapReached && nativeCoverage.length === 0).done();
 				}
 				const outputLines: string[] = [];
 				let linesTruncated = false;
@@ -1150,6 +1273,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				}
 				const displayLines: string[] = [];
 				const hashContexts = new Map<string, { tag: string; path: string }>();
+				const renderedRows = new Map<string, { lines: string[]; cutLines?: Set<number> }>();
 				if (baseDisplayMode.hashLines) {
 					const candidates = fileList.filter(relativePath => !archiveDisplaySet.has(relativePath));
 					// Immutable schemes get no host file; mutable URLs (`local://`) bind to their backing file.
@@ -1174,14 +1298,6 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						if (tag) hashContexts.set(editable[index].relativePath, { tag, path: editable[index].snapshotPath });
 					}
 				}
-				// Rows count as seen only once the byte cap below has kept them.
-				const seenSections: Array<{
-					relativePath: string;
-					path: string;
-					tag: string;
-					rows: string[];
-					cutLines: Set<number> | undefined;
-				}> = [];
 				const renderMatchesForFile = (relativePath: string): FileMatchSection => {
 					const modelOut: string[] = [];
 					const displayOut: string[] = [];
@@ -1211,8 +1327,14 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 								displayOut.push(`${gutterPad}│...`);
 							}
 							modelOut.push(formatMatchLine(lineNumber, line, isMatch, { useHashLines }));
-							if (!isMatch && line.endsWith("...") && Buffer.byteLength(line) >= DEFAULT_MAX_COLUMN - 6) {
+							if (
+								!isMatch &&
+								effectiveMaxColumns !== undefined &&
+								line.endsWith("...") &&
+								Buffer.byteLength(line) >= effectiveMaxColumns - 6
+							) {
 								(cutLines ??= new Set()).add(lineNumber);
+								linesTruncated = true;
 							}
 							displayOut.push(formatCodeFrameLine(isMatch ? "*" : " ", lineNumber, line, lineNumberWidth));
 							lastEmittedLine = lineNumber;
@@ -1244,15 +1366,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						}
 						fileMatchCounts.set(relativePath, (fileMatchCounts.get(relativePath) ?? 0) + 1);
 					}
-					if (hashContext?.tag) {
-						seenSections.push({
-							relativePath,
-							path: hashContext.path,
-							tag: hashContext.tag,
-							rows: modelOut,
-							cutLines,
-						});
-					}
+					renderedRows.set(relativePath, { lines: modelOut, cutLines });
 					return { model: modelOut, display: displayOut, tag: hashContext?.tag };
 				};
 				const matchOutput = formatFileMatches(fileList, isDirectory || isMultiScope, renderMatchesForFile);
@@ -1263,58 +1377,26 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						shownCapped.length === 0
 							? ""
 							: isMultiScope
-								? `More than ${perFileMatchCap} matches in ${formatCappedFiles(shownCapped)}; grep keeps the first ${perFileMatchCap} per file when searching several. Search one file alone for up to ${SINGLE_FILE_MATCHES}.`
+								? `More than ${perFileMatchCap} matches in ${formatCappedFiles(shownCapped)}; grep keeps the first ${perFileMatchCap} per file when searching several. Search one file alone for up to ${configuredSingleFileMatches}.`
 								: `More than ${perFileMatchCap} matches; grep keeps the first ${perFileMatchCap} in a file. Add a line range (\`path:N-M\`) or narrow the pattern for the rest.`;
 					return [limitMessage, warningNote, capNotice]
 						.filter(Boolean)
 						.map(note => `\n\n${note}`)
 						.join("");
 				};
-				// The page, warning and cap notices sit past the byte cap so a long result
-				// cannot cut them off. A multi-file notice names only files the kept text
-				// shows with a full cap's worth of matches: a smaller total limit (`pi_grep`)
-				// can leave a capped file short, and the byte cap can drop its section. A
-				// single file's notice names no file, so it stays when the byte cap cuts it.
+				// Keep source continuations outside the preview budget. Captured
+				// result bytes are persisted before boundedText clips this body.
 				const rawOutput = outputLines.join("\n");
 				const cappedCandidates = cappedFiles
 					.map(formatPath)
 					.filter(relativePath => fileMatchCounts.get(relativePath) === perFileMatchCap);
-				let suffix = trailer(cappedCandidates);
-				let truncation: TruncationResult;
-				let keptLines: number;
-				for (;;) {
-					const reserved = Buffer.byteLength(suffix);
-					truncation = truncateHead(rawOutput, {
-						maxLines: Number.MAX_SAFE_INTEGER,
-						maxBytes: DEFAULT_MAX_BYTES - reserved,
-					});
-					keptLines = truncation.truncated ? (truncation.outputLines ?? 0) : outputLines.length;
-					const shownCapped = isMultiScope
-						? cappedCandidates.filter(
-								relativePath => (matchOutput.modelEnds.get(relativePath) ?? Infinity) <= keptLines,
-							)
-						: cappedCandidates;
-					suffix = trailer(shownCapped);
-					// Fewer files named can still mean longer names; re-cut until the notice fits its room.
-					if (Buffer.byteLength(suffix) <= reserved) break;
-				}
-				// The byte cap keeps whole lines from the top: record only the rows of each file it kept.
-				const editStore = getEditStore(this.session);
-				for (const section of seenSections) {
-					const end = matchOutput.modelEnds.get(section.relativePath);
-					if (end === undefined) continue;
-					const firstRow = end - section.rows.length;
-					// Dropped with its header: this output never showed the tag.
-					if (keptLines < firstRow) continue;
-					const keptRows = section.rows.slice(0, keptLines - firstRow);
-					if (keptRows.length === 0) {
-						// Only the header survived: it shows the tag, so record provenance that anchors no line.
-						editStore.recordSeenLines(section.path, section.tag, [NO_FULL_LINE]);
-					} else {
-						recordFullySeenRows(editStore, section.path, section.tag, keptRows.join("\n"), section.cutLines);
-					}
-				}
-				const output = truncation.content + suffix;
+				// Match the canonical wrapper's threshold before recording seen
+				// rows; a larger producer floor would authorize rows a later spill hides.
+				const maxOutputBytes = resolveArtifactSpillThreshold(this.session.settings);
+				const legacySuffix = trailer(cappedCandidates);
+				// Large warning/path lists live losslessly in the structured
+				// continuation index instead of bypassing the inline byte limit.
+				const suffix = Buffer.byteLength(legacySuffix) <= maxOutputBytes / 4 ? legacySuffix : "";
 				const displayText = displayLines.join("\n");
 				let displayTargets: Record<string, string> | undefined;
 				// Only grouped headers start with `#`; code-frame rows start with their gutter.
@@ -1331,7 +1413,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					perFileLimitReached ||
 					totalMatchLimitReached ||
 					result.limitReached ||
-					truncation.truncated ||
+					Buffer.byteLength(rawOutput) + Buffer.byteLength(suffix) > maxOutputBytes ||
 					linesTruncated,
 				);
 				const details: GrepToolDetails = {
@@ -1357,13 +1439,98 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					displayTargets,
 					missingPaths: missingPaths.length > 0 ? missingPaths : undefined,
 				};
-				if (truncation.truncated) details.truncation = truncation;
 				if (linesTruncated) details.linesTruncated = true;
-				const resultBuilder = toolResult(details)
-					.text(output)
-					.limits({ columnMax: linesTruncated ? DEFAULT_MAX_COLUMN : undefined, columnUnit: "bytes" });
-				if (truncation.truncated) {
-					resultBuilder.truncation(truncation, { direction: "head" });
+				const sourceLimits: NonNullable<NonNullable<GrepToolDetails["meta"]>["sourceCoverage"]>["limits"] = [
+					...nativeCoverage,
+				];
+				const repeat = (changes: Record<string, unknown>): string =>
+					`grep ${JSON.stringify({ ...params, ...changes })}`;
+				if (fileLimitReached) sourceLimits.push({ kind: "file", continuation: repeat({ skip: nextSkip }) });
+				if (totalCapReached)
+					sourceLimits.push({
+						kind: "native",
+						continuation: repeat({ offset: nativeOffset + nativeMaxCount, skip: 0 }),
+					});
+				for (const relativePath of cappedCandidates) {
+					const matches = matchesByFile.get(relativePath)!;
+					const nextLine = Math.max(...matches.map(match => match.lineNumber)) + 1;
+					sourceLimits.push({
+						kind: "match",
+						continuation: `read ${JSON.stringify(`${relativePath}:raw:${nextLine}-`)}`,
+					});
+				}
+				if (totalMatchLimitReached) {
+					for (const relativePath of new Set(
+						windowLists.flatMap(matches => matches.map(match => formatPath(match.path))),
+					)) {
+						sourceLimits.push({ kind: "match", continuation: `read ${JSON.stringify(`${relativePath}:raw`)}` });
+					}
+				}
+				if (linesTruncated) {
+					for (const [relativePath, rows] of renderedRows) {
+						const lines = [...(rows.cutLines ?? [])];
+						if (lines.length > 0)
+							sourceLimits.push({
+								kind: "column",
+								continuation: `read ${JSON.stringify(`${relativePath}:raw:${lines.join(",")}`)}`,
+							});
+					}
+				}
+				if (coverageNote)
+					sourceLimits.push({
+						kind: "unreadable",
+						continuation: coverageNote,
+					});
+				const resultBuilder = toolResult(details).limits({
+					columnMax: linesTruncated ? (effectiveMaxColumns ?? DEFAULT_MAX_COLUMN) : undefined,
+					columnUnit: "bytes",
+				});
+				await resultBuilder.boundedSourceCoverage(
+					{ complete: sourceLimits.length === 0, limits: sourceLimits },
+					{
+						maxBytes: resolveArtifactSpillThreshold(this.session.settings) / 4,
+						toolName: this.name,
+						allocateArtifact: this.session.allocateOutputArtifact,
+						retry: `grep ${JSON.stringify(params)}`,
+					},
+				);
+				const truncation = await resultBuilder.boundedText(rawOutput, {
+					maxBytes: maxOutputBytes,
+					suffix,
+					toolName: this.name,
+					allocateArtifact: this.session.allocateOutputArtifact,
+				});
+				if (truncation.truncated) details.truncation = truncation;
+				// Artifact storage does not mean the model has read those rows.
+				// Grant edit authority only for complete inline rows actually shown.
+				const shownLines = truncation.truncated ? (truncation.outputLines ?? 0) : outputLines.length;
+				const shownCapped = isMultiScope
+					? cappedCandidates.filter(
+							relativePath => (matchOutput.modelEnds.get(relativePath) ?? Infinity) <= shownLines,
+						)
+					: cappedCandidates;
+				const shownSuffix = trailer(shownCapped);
+				if (Buffer.byteLength(shownSuffix) <= Buffer.byteLength(suffix)) {
+					resultBuilder.text(truncation.content + shownSuffix);
+				}
+				for (const [relativePath, rows] of renderedRows) {
+					const hashContext = hashContexts.get(relativePath);
+					if (!hashContext) continue;
+					const end = matchOutput.modelEnds.get(relativePath)!;
+					const start = end - rows.lines.length;
+					const count = Math.max(0, Math.min(rows.lines.length, shownLines - start));
+					if (count === 0) {
+						// Empty provenance would grant unrestricted write authority.
+						getEditStore(this.session).recordSeenLines(hashContext.path, hashContext.tag, [0]);
+						continue;
+					}
+					recordFullySeenRows(
+						getEditStore(this.session),
+						hashContext.path,
+						hashContext.tag,
+						rows.lines.slice(0, count).join("\n"),
+						rows.cutLines,
+					);
 				}
 				return resultBuilder.done();
 			} finally {

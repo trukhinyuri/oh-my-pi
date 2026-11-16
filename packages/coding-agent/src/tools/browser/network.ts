@@ -160,17 +160,27 @@ interface HarSession {
 	startedAt: number;
 }
 
+/** Only main-document response metadata relevant to external blockers. */
+export interface MainDocumentResponse {
+	url: string;
+	status: number;
+	headers: Record<string, string>;
+}
+
 /** Persistent per-tab routing, request logging, HAR capture, and host allowlisting. */
 export class BrowserNetworkManager {
 	readonly #page: Page;
 	readonly #allowedDomains: string[];
 	readonly #routes: StoredRoute[] = [];
+	/** Set when the page's connection runs without the Network domain, where interception would silently do nothing. */
+	readonly #interceptionRefusal: string | undefined;
 	readonly #records: StoredRequest[] = [];
 	readonly #recordsById = new Map<string, StoredRequest>();
 	#nextSeq = 1;
 	#interceptionEnabled = false;
 	#started = false;
 	#harSession?: HarSession;
+	#mainDocumentResponse?: MainDocumentResponse;
 	/** Main-frame document requests that have neither a response nor a final failure/finish yet. */
 	readonly #pendingNavigations = new Set<HTTPRequest>();
 
@@ -178,6 +188,7 @@ export class BrowserNetworkManager {
 		const record = this.#rememberRequest(request);
 		if (request.isNavigationRequest() && request.frame() === this.#page.mainFrame()) {
 			this.#pendingNavigations.add(request);
+			this.#mainDocumentResponse = undefined;
 		}
 		if (!this.hasPersistentInterception()) return;
 		try {
@@ -216,6 +227,22 @@ export class BrowserNetworkManager {
 
 	readonly #onResponse = (response: HTTPResponse): void => {
 		this.#pendingNavigations.delete(response.request());
+		const request = response.request();
+		if (request.isNavigationRequest() && request.frame() === this.#page.mainFrame()) {
+			const headers: Record<string, string> = {};
+			for (const [key, value] of Object.entries(response.headers())) {
+				const name = key.toLowerCase();
+				if (
+					name === "retry-after" ||
+					name.startsWith("ratelimit-") ||
+					name.startsWith("x-ratelimit-") ||
+					name === "cf-mitigated"
+				) {
+					headers[name] = value;
+				}
+			}
+			this.#mainDocumentResponse = { url: response.url(), status: response.status(), headers };
+		}
 		const record = (response.request() as RequestWithRecord)[REQUEST_RECORD];
 		if (!record) return;
 		record.response = response;
@@ -241,9 +268,10 @@ export class BrowserNetworkManager {
 		record.durationMs = Math.max(0, Date.now() - record.ts);
 	};
 
-	constructor(page: Page, allowedDomains: readonly string[] = []) {
+	constructor(page: Page, allowedDomains: readonly string[] = [], interceptionRefusal?: string) {
 		this.#page = page;
 		this.#allowedDomains = normalizeAllowedDomains(allowedDomains);
+		this.#interceptionRefusal = interceptionRefusal;
 	}
 
 	/** Install request/response observers and any required interception. */
@@ -280,6 +308,12 @@ export class BrowserNetworkManager {
 	/** Whether a main-frame navigation request is still waiting for its response. */
 	hasPendingMainFrameNavigation(): boolean {
 		return this.#pendingNavigations.size > 0;
+	}
+
+	/** No subresources, iframe documents, or response from a page since navigated away from. */
+	mainDocumentResponse(): MainDocumentResponse | undefined {
+		const response = this.#mainDocumentResponse;
+		return response?.url.split("#", 1)[0] === this.#page.url().split("#", 1)[0] ? response : undefined;
 	}
 
 	/** Restore the interception state after raw page interception used by one run. */
@@ -394,6 +428,8 @@ export class BrowserNetworkManager {
 
 	async #setInterception(enabled: boolean, signal?: AbortSignal, force = false): Promise<void> {
 		if (!force && this.#interceptionEnabled === enabled) return;
+		// Routes and allowed_domains must not look enforced when nothing intercepts.
+		if (enabled && this.#interceptionRefusal) throw new ToolError(this.#interceptionRefusal);
 		await untilAborted(signal, () => this.#page.setRequestInterception(enabled));
 		this.#interceptionEnabled = enabled;
 	}

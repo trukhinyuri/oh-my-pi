@@ -1,6 +1,10 @@
 import { describe, expect, it } from "bun:test";
 import { convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
-import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import {
+	isSurvivingAssistant,
+	shouldDropTruncatedThinkingOnlyAssistant,
+	transformMessages,
+} from "@oh-my-pi/pi-ai/providers/transform-messages";
 import type { AssistantMessage, Message, Model, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 
@@ -154,7 +158,52 @@ describe("transformMessages drops thinking-only assistant turns", () => {
 		expect(transformed.filter(m => m.role === "developer").length).toBe(0);
 	});
 
-	it("keeps assistant turns that have a `text` block even when stopped at length", () => {
+	for (const stopReason of ["length", "error", "aborted", "stop"] as const) {
+		for (const text of ["", "  \n", "\t\r\n", "\u00a0"]) {
+			it(`ignores whitespace-only text when deciding whether ${stopReason} thinking survives: ${JSON.stringify(text)}`, () => {
+				const user: UserMessage = { role: "user", content: "continue", timestamp: 1 };
+				const turn = makeThinkingOnlyAssistant("partial reasoning", "sig_whitespace", stopReason);
+				turn.content.push({ type: "text", text });
+				const shouldDrop = stopReason !== "stop";
+				expect(shouldDropTruncatedThinkingOnlyAssistant(turn)).toBe(shouldDrop);
+				expect(isSurvivingAssistant(turn, model)).toBe(!shouldDrop);
+				const transformed = transformMessages([user, turn], model);
+				expect(transformed.some(message => message.role === "assistant")).toBe(!shouldDrop);
+				const wire = convertAnthropicMessages([user, turn], model, false);
+				expect(JSON.stringify(wire).includes("sig_whitespace")).toBe(!shouldDrop);
+			});
+		}
+	}
+
+	it("preserves a valid tool call/result pair despite whitespace-only text at a length stop", () => {
+		const user: UserMessage = { role: "user", content: "read the file", timestamp: 1 };
+		const turn = makeThinkingOnlyAssistant("partial reasoning", "sig_tool", "length");
+		turn.content.push(
+			{ type: "text", text: " \n" },
+			{ type: "toolCall", id: "toolu_keep", name: "read", arguments: { path: "x" } },
+		);
+		const result: Message = {
+			role: "toolResult",
+			toolCallId: "toolu_keep",
+			toolName: "read",
+			content: [{ type: "text", text: "result" }],
+			isError: false,
+			timestamp: 3,
+		};
+		expect(shouldDropTruncatedThinkingOnlyAssistant(turn)).toBe(false);
+		expect(isSurvivingAssistant(turn, model)).toBe(true);
+		const transformed = transformMessages([user, turn, result], model);
+		expect(
+			transformed.some(
+				message => message.role === "assistant" && message.content.some(block => block.type === "toolCall"),
+			),
+		).toBe(true);
+		expect(transformed.some(message => message.role === "toolResult" && message.toolCallId === "toolu_keep")).toBe(
+			true,
+		);
+	});
+
+	it("keeps assistant turns that have non-whitespace text even when stopped at length", () => {
 		// A length-truncation mid-`text` is a recoverable continuation: the partial
 		// answer carries real content, and providers can either continue or surface it
 		// to the user. We must NOT drop those.

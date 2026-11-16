@@ -8,9 +8,17 @@
  * - Prompt-style (ask): Enter submits, Shift+Enter inserts newline, legacy ask chrome
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { compactImageMarkers, formatVisionMarker, PLACEHOLDER_REGEX } from "../prompt/composer-attachments";
+import { parseImageMetadata } from "@oh-my-pi/pi-utils";
+import {
+	compactImageMarkers,
+	formatVisionMarker,
+	PLACEHOLDER_REGEX,
+	renderPlaceholders,
+} from "../prompt/composer-attachments";
 import { extractImagePastePathsFromText } from "../prompt/custom-editor";
 import {
+	type AutocompleteProvider,
+	type Component,
 	Editor,
 	Ellipsis,
 	type Focusable,
@@ -24,7 +32,13 @@ import {
 } from "../index";
 import { BracketedPasteHandler } from "../bracketed-paste";
 import { getEditorTheme, theme } from "../theme/theme";
-import { matchesAppExternalEditor, matchesAppFollowUp, matchesAppInterrupt } from "../keybinding-matchers";
+import {
+	matchesAppExternalEditor,
+	matchesAppFollowUp,
+	matchesAppInterrupt,
+	matchesSelectCancel,
+} from "../keybinding-matchers";
+import { getKeybindings } from "../keybindings";
 import { formTheme } from "../chrome/form-theme";
 import { OverlayPanel } from "../chrome/overlay-box";
 import { FormField } from "../components/form";
@@ -99,6 +113,14 @@ export interface HookEditorOptions {
 	 * hint out of view.
 	 */
 	maxHeight?: number;
+	/** Called when pressing Shift+Up (or Up on line 0 in promptStyle) to return to the AskDialog options list while preserving the typed draft. */
+	onReturnToOptions?: (currentDraft: string) => void;
+	/** Near-realtime outcome probability & proactive gray ghost-text suggestion provider (accepted via Tab). */
+	ghostSuggestionProvider?: (
+		currentText: string,
+	) => { probabilityLine: string; grayGhostLine: string; suggestedText: string } | undefined;
+	/** Optional autocomplete provider for `/skill:...`, slash commands, and `@path` references. */
+	autocompleteProvider?: AutocompleteProvider;
 }
 
 /** Interactive multiline dialog used by hooks and the ask tool's Other response. */
@@ -114,6 +136,8 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 	#externalEditor: HookEditorOptions["externalEditor"];
 	#onPasteImage: HookEditorOptions["onPasteImage"];
 	#onPasteImagePath: HookEditorOptions["onPasteImagePath"];
+	#onReturnToOptions: HookEditorOptions["onReturnToOptions"];
+	#ghostSuggestionProvider: HookEditorOptions["ghostSuggestionProvider"];
 	#pasteHandler = new BracketedPasteHandler();
 	#pendingPastes: { settled: boolean; text: string | undefined }[] = [];
 	#submitQueued = false;
@@ -149,6 +173,8 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 		this.#externalEditor = options?.externalEditor;
 		this.#onPasteImage = options?.onPasteImage;
 		this.#onPasteImagePath = options?.onPasteImagePath;
+		this.#onReturnToOptions = options?.onReturnToOptions;
+		this.#ghostSuggestionProvider = options?.ghostSuggestionProvider;
 
 		// Editor
 		this.#editor = new Editor(getEditorTheme());
@@ -157,8 +183,25 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 			this.#editor.setPromptGutter("> ");
 			this.#editor.disableSubmit = true;
 		}
-		// Image markers delete as a unit, like the main editor's attachment tokens.
-		if (options?.acceptImages) this.#editor.atomicTokenPattern = PLACEHOLDER_REGEX;
+		// Image markers delete as a unit and render as crisp attachment chips.
+		if (options?.acceptImages) {
+			this.#editor.atomicTokenPattern = PLACEHOLDER_REGEX;
+			this.#editor.decorateText = text =>
+				renderPlaceholders(
+					text,
+					{
+						renderText: value => value,
+						renderReference: value => theme.bold(theme.fg("accent", value)),
+						renderSkill: label => label,
+						renderMention: label => label,
+					},
+					PLACEHOLDER_REGEX,
+				);
+		}
+		this.#editor.onAutocompleteUpdate = () => this.#tui.requestRender();
+		if (options?.autocompleteProvider) {
+			this.#editor.setAutocompleteProvider(options.autocompleteProvider);
+		}
 		// Bound the editor so long content scrolls instead of pushing the
 		// submit hint off-screen. Caller may override via options.maxHeight.
 		const termRows = this.#tui.terminal?.rows ?? process.stdout.rows ?? 40;
@@ -174,12 +217,38 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 		const hint = this.#promptStyle
 			? `${formatKeyHint("enter")} or ${formatKeyHint(primaryFollowUpKey)} submit  ${formatKeyHint("escape")} cancel  ${externalEditorKey} external editor`
 			: `${formatKeyHints(followUpKeys)} submit  ${interruptKey()} cancel  ${externalEditorKey} external editor`;
+		const ghostSummaryComponent: Component | undefined = this.#ghostSuggestionProvider
+			? {
+					render: (w: number): readonly string[] => {
+						const suggestion = this.#ghostSuggestionProvider?.(this.#editor.getExpandedText());
+						if (!suggestion) return [];
+						const out: string[] = [];
+						if (suggestion.probabilityLine) {
+							out.push(
+								truncateToWidth(
+									theme.fg("accent", suggestion.probabilityLine),
+									Math.max(1, w),
+									Ellipsis.Unicode,
+								),
+							);
+						}
+						if (suggestion.grayGhostLine) {
+							out.push(
+								truncateToWidth(theme.fg("dim", suggestion.grayGhostLine), Math.max(1, w), Ellipsis.Unicode),
+							);
+						}
+						return out;
+					},
+					invalidate: () => {},
+				}
+			: undefined;
 		this.#field = new FormField(this.#editor, {
 			theme: formTheme,
 			details:
 				detailLines.length > 0
 					? [new Spacer(1), ...detailLines.map(line => new Text(theme.fg("accent", line), 0, 0))]
 					: undefined,
+			summary: ghostSummaryComponent ? [ghostSummaryComponent] : undefined,
 			hint,
 		});
 		this.addChild(this.#field);
@@ -288,6 +357,11 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 		this.#field.setUseTerminalCursor(useTerminalCursor);
 	}
 
+	/** Attach or replace the inner editor's autocomplete provider. */
+	setAutocompleteProvider(provider: AutocompleteProvider): void {
+		this.#editor.setAutocompleteProvider(provider);
+	}
+
 	/** Render the dialog after forwarding its focus state to the nested editor. */
 	override render(width: number): readonly string[] {
 		this.#field.focused = this.focused;
@@ -350,6 +424,11 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 		return this.#acceptImages && !this.#disposed;
 	}
 
+	/** True when this editor already carries its own empty-bracketed-paste callback (`onPasteImage`). */
+	get hasPasteImageCallback(): boolean {
+		return typeof this.#onPasteImage === "function";
+	}
+
 	/** Attach an image; returns its `[Image #N, WxH]` marker for the caller to deliver. */
 	attachImage(image: ImageContent, dims?: { width: number; height: number }): string | undefined {
 		if (!this.acceptsImages) return undefined;
@@ -408,6 +487,33 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 		else this.#editor.pasteText(text);
 	}
 
+	/** Load and attach an image from a local file path, or forward to the host's image-path paste handler. */
+	async pasteImagePath(path: string): Promise<boolean> {
+		if (this.#disposed) return false;
+		if (!this.acceptsImages) {
+			this.pasteText(path);
+			return false;
+		}
+		if (this.#onPasteImagePath) {
+			await this.#onPasteImagePath(path);
+			return true;
+		}
+		const finish = this.beginPaste();
+		try {
+			const bytes = await Bun.file(path).bytes();
+			const meta = parseImageMetadata(bytes);
+			if (!meta) return finish(path);
+			const dims = meta.width && meta.height ? { width: meta.width, height: meta.height } : undefined;
+			const marker = this.attachImage({ type: "image", data: bytes.toBase64(), mimeType: meta.mimeType }, dims);
+			const accepted = finish(marker);
+			this.#tui.requestRender();
+			return accepted;
+		} catch {
+			finish(undefined);
+			return false;
+		}
+	}
+
 	/** Replace the draft, as Ctrl+R history search does for the main composer. */
 	setText(text: string): void {
 		if (this.#disposed) return;
@@ -421,7 +527,58 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 	 * here and Windows Terminal — which can't deliver a distinct Ctrl+Enter
 	 * event (#1903) — still has a working chord via Ctrl+Q (#3353).
 	 */
+	/**
+	 * Delegate navigation, completion, and Escape to the inner Editor whenever its
+	 * autocomplete popup is open so popup keys never cancel or prematurely submit the overlay.
+	 */
+	#handleAutocompleteInput(keyData: string): boolean {
+		if (!this.#editor.isShowingAutocomplete()) return false;
+		if (
+			matchesSelectCancel(keyData) ||
+			matchesKey(keyData, "escape") ||
+			matchesKey(keyData, "esc") ||
+			matchesAppInterrupt(keyData)
+		) {
+			const primaryCancel = getKeybindings().getKeys("tui.select.cancel")[0];
+			const cancelKey = matchesSelectCancel(keyData)
+				? keyData
+				: primaryCancel === "ctrl+g"
+					? "\x07"
+					: primaryCancel === "ctrl+c"
+						? "\x03"
+						: "\x1b";
+			this.#editor.handleInput(cancelKey);
+			return true;
+		}
+		if (
+			matchesKey(keyData, "up") ||
+			matchesKey(keyData, "down") ||
+			matchesKey(keyData, "pageUp") ||
+			matchesKey(keyData, "pageDown") ||
+			matchesKey(keyData, "right")
+		) {
+			this.#editor.handleInput(keyData);
+			return true;
+		}
+		if (
+			matchesKey(keyData, "tab") ||
+			keyData === "\t" ||
+			matchesKey(keyData, "enter") ||
+			matchesKey(keyData, "return") ||
+			keyData === "\r" ||
+			keyData === "\n"
+		) {
+			this.#editor.handleInput("\t");
+			return true;
+		}
+		return false;
+	}
+
 	#handlePromptStyleInput(keyData: string): void {
+		if (this.#handleAutocompleteInput(keyData)) {
+			return;
+		}
+
 		// Submit on the follow-up chord first so it wins over Editor's own
 		// Ctrl+Enter newline handling. Mirrors #handleHookStyleInput.
 		if (matchesAppFollowUp(keyData)) {
@@ -433,6 +590,25 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 		if (matchesKey(keyData, "escape") || matchesKey(keyData, "esc") || matchesAppInterrupt(keyData)) {
 			this.#cancel();
 			return;
+		}
+		// Shift+Up or Up on line 0 in prompt-style mode returns to AskDialog options without losing typed text
+		if (
+			this.#onReturnToOptions &&
+			(matchesKey(keyData, "shift+up") || (matchesKey(keyData, "up") && this.#editor.getCursor().line === 0))
+		) {
+			this.#onReturnToOptions(this.#editor.getExpandedText());
+			this.#cancel();
+			return;
+		}
+
+		// Tab accepts the proactive gray ghost-text suggestion when available
+		if ((matchesKey(keyData, "tab") || keyData === "\t") && this.#ghostSuggestionProvider) {
+			const suggestion = this.#ghostSuggestionProvider(this.#editor.getExpandedText());
+			if (suggestion?.suggestedText) {
+				this.#editor.setText(suggestion.suggestedText);
+				this.#tui.requestRender();
+				return;
+			}
 		}
 
 		// Ctrl+G for external editor
@@ -453,6 +629,10 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 
 	/** Hook-style: Enter=newline, app.message.followUp chord (Ctrl+Q/Ctrl+Enter) submits. */
 	#handleHookStyleInput(keyData: string): void {
+		if (this.#handleAutocompleteInput(keyData)) {
+			return;
+		}
+
 		// Submit on the follow-up chord. Uses the shared keybinding so Ctrl+Q works
 		// on Windows Terminal (#1903) and any user remap of `app.message.followUp`
 		// applies here too.
@@ -461,14 +641,20 @@ export class HookEditorComponent extends OverlayPanel implements Focusable {
 			return;
 		}
 
-		// Plain Enter inserts a new line in hook editor
-		if (matchesKey(keyData, "enter") || matchesKey(keyData, "return") || keyData === "\n") {
+		// Plain Enter or Shift+Enter inserts a new line in hook editor
+		if (
+			matchesKey(keyData, "enter") ||
+			matchesKey(keyData, "return") ||
+			keyData === "\n" ||
+			matchesKey(keyData, "shift+enter") ||
+			keyData === "\x1b[13;2~"
+		) {
 			this.#editor.handleInput("\n");
 			return;
 		}
 
 		// Escape to cancel
-		if (matchesAppInterrupt(keyData)) {
+		if (matchesKey(keyData, "escape") || matchesKey(keyData, "esc") || matchesAppInterrupt(keyData)) {
 			this.#cancel();
 			return;
 		}

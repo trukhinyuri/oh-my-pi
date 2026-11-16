@@ -489,6 +489,8 @@ export type OpenAIResponseInclude =
 	| "message.output_text.logprobs";
 
 export interface StreamOptions {
+	/** Fail rather than silently retry without a required serving tier. */
+	requireServiceTier?: boolean;
 	temperature?: number;
 	topP?: number;
 	topK?: number;
@@ -733,6 +735,12 @@ export interface StreamOptions {
 	 * Optional retry delay hook for tests and transports that need custom scheduling.
 	 */
 	providerRetryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
+	/**
+	 * Predicate returning `true` when the active provider has at least one other
+	 * usable credential (not blocked or depleted for this model) that can take over
+	 * on a 429 or usage-limit / rate-limit response without burning in-provider retries.
+	 */
+	hasSiblingCredential?: (signal?: AbortSignal) => boolean | Promise<boolean>;
 	/**
 	 * Accept a normal provider stop with no visible text or tool call as a
 	 * successful completion. Passive callers and zero-output cache refreshes use
@@ -1182,6 +1190,22 @@ export interface AnthropicCompactionPayload {
 	 * turn), since later thinking was signed against those bytes.
 	 */
 	exactTail?: true;
+	/**
+	 * Controls live requests sent inside the retained tail. The summary shifts
+	 * the tail's recorded indices, so the provider replays these instead of
+	 * re-planning them; harness metadata outside the signed block.
+	 */
+	retainedControls?: AnthropicRetainedControls;
+}
+
+/** Request controls inside a natively compacted conversation's retained tail. */
+export interface AnthropicRetainedControls {
+	/** Retained message count; the tail's own records are not re-planned. */
+	length: number;
+	/** Each control goes before the retained message at `offset` (never 0: nothing precedes the first kept turn). */
+	inserts: { offset: number; toolChanges: AnthropicToolChange[]; effort?: AnthropicOutputEffort }[];
+	/** Source tool names active after the tail; absent without mid-conversation tool changes. */
+	active?: string[];
 }
 
 /** File metadata replayed at a fixed point of a natively compacted conversation. */

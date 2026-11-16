@@ -27,6 +27,7 @@ import { MessageChannel } from "node:worker_threads";
 import { getProjectDir, logger, postmortem } from "@oh-my-pi/pi-utils";
 import { workerHostEntry } from "@oh-my-pi/pi-utils/worker-host";
 import { SUBAGENT_WORKER_ARG } from "../cli/worker-selectors";
+import { unwrapScopedModelRegistry } from "../config/account-pools";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import { cfgTaskWorkerThreads } from "../task/settings";
@@ -596,7 +597,7 @@ export function subagentWorkerPool(settings: Settings): SubagentWorkerPool | und
 export function prewarmSubagentWorker(settings: Settings, modelRegistry: ModelRegistry, expectedSpawns: number): void {
 	const pool = subagentWorkerPool(settings);
 	if (!pool) return;
-	processPoolRegistry = modelRegistry;
+	processPoolRegistry = unwrapScopedModelRegistry(modelRegistry);
 	pool.prewarm(expectedSpawns);
 }
 

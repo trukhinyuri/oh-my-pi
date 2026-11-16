@@ -919,4 +919,97 @@ describe("anthropic retry-after cap (maxRetryDelayMs)", () => {
 		expect(result.stopReason).toBe("error");
 		expect(result.errorStatus).toBe(429);
 	});
+
+	it("surfaces 429 after the first attempt when hasSiblingCredential is true, while preserving no-sibling and 529 retry counts", async () => {
+		const rateLimit429 = () =>
+			new Response('{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}', {
+				status: 429,
+				headers: { "retry-after-ms": "10" },
+			});
+
+		const siblingResponses = Array.from({ length: 12 }, rateLimit429);
+		const { calls: siblingCalls, client: siblingClient } = createResponseClient(siblingResponses);
+		const siblingWait = vi.fn(async () => {});
+		const siblingResult = await streamAnthropic(model, context, {
+			client: siblingClient,
+			providerRetryWait: siblingWait,
+			hasSiblingCredential: () => true,
+		}).result();
+		expect(siblingCalls.count).toBe(1);
+		expect(siblingWait).not.toHaveBeenCalled();
+		expect(siblingResult.stopReason).toBe("error");
+		expect(siblingResult.errorStatus).toBe(429);
+
+		const noSiblingResponses = Array.from({ length: 12 }, rateLimit429);
+		const { calls: noSiblingCalls, client: noSiblingClient } = createResponseClient(noSiblingResponses);
+		const noSiblingWait = vi.fn(async () => {});
+		const noSiblingResult = await streamAnthropic(model, context, {
+			client: noSiblingClient,
+			providerRetryWait: noSiblingWait,
+			hasSiblingCredential: () => false,
+		}).result();
+		expect(noSiblingCalls.count).toBe(11);
+		expect(noSiblingWait).toHaveBeenCalledTimes(10);
+		expect(noSiblingResult.stopReason).toBe("error");
+		expect(noSiblingResult.errorStatus).toBe(429);
+
+		const overloaded529 = () =>
+			new Response('{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}', {
+				status: 529,
+				headers: { "retry-after-ms": "10" },
+			});
+		const overloadedResponses = Array.from({ length: 12 }, overloaded529);
+		const { calls: overloadedCalls, client: overloadedClient } = createResponseClient(overloadedResponses);
+		const overloadedWait = vi.fn(async () => {});
+		const overloadedResult = await streamAnthropic(model, context, {
+			client: overloadedClient,
+			providerRetryWait: overloadedWait,
+			hasSiblingCredential: () => true,
+		}).result();
+		expect(overloadedCalls.count).toBe(11);
+		expect(overloadedWait).toHaveBeenCalledTimes(10);
+		expect(overloadedResult.stopReason).toBe("error");
+		expect(overloadedResult.errorStatus).toBe(529);
+	});
+
+	it("does not replay an HTTP error as stream truncation when its bounded body carries the 64 KiB marker", async () => {
+		const oversizedError = (type: string, status: number, headers?: Record<string, string>) => () =>
+			new Response(`{"type":"error","error":{"type":"${type}","message":"${"x".repeat(70 * 1024)}"}}`, {
+				status,
+				headers,
+			});
+		const run = async (
+			response: () => Response,
+			hasSiblingCredential: boolean,
+		): Promise<{ calls: number; waits: number; errorStatus?: number; errorMessage?: string }> => {
+			const { calls, client } = createResponseClient(Array.from({ length: 12 }, response));
+			const wait = vi.fn(async () => {});
+			const result = await streamAnthropic(model, context, {
+				client,
+				providerRetryWait: wait,
+				hasSiblingCredential: () => hasSiblingCredential,
+			}).result();
+			expect(result.stopReason).toBe("error");
+			return {
+				calls: calls.count,
+				waits: wait.mock.calls.length,
+				errorStatus: result.errorStatus,
+				errorMessage: result.errorMessage,
+			};
+		};
+
+		// A deterministic 400 stays terminal on the first fetch.
+		const badRequest = await run(oversizedError("invalid_request_error", 400), false);
+		expect(badRequest.errorMessage).toContain("[Response body truncated after 64 KiB]");
+		expect(badRequest).toMatchObject({ calls: 1, waits: 0, errorStatus: 400 });
+
+		// An eligible sibling keeps the normal first-429 handoff.
+		const rateLimit = oversizedError("rate_limit_error", 429, { "retry-after-ms": "10" });
+		expect(await run(rateLimit, true)).toMatchObject({ calls: 1, waits: 0, errorStatus: 429 });
+
+		// Technical 429/529 retries still run through provider backoff.
+		expect(await run(rateLimit, false)).toMatchObject({ calls: 11, waits: 10, errorStatus: 429 });
+		const overloaded = oversizedError("overloaded_error", 529, { "retry-after-ms": "10" });
+		expect(await run(overloaded, true)).toMatchObject({ calls: 11, waits: 10, errorStatus: 529 });
+	});
 });

@@ -184,7 +184,7 @@ describe("grepToolRenderer", () => {
 		expect(lines[1]).toContain("Invalid regex pattern: unclosed group");
 	});
 
-	it("keeps truncation status in the header without a bottom notice", async () => {
+	it("distinguishes a source page and match limit and shows their recovery", async () => {
 		const theme = await getThemeByName("dark");
 		expect(theme).toBeDefined();
 		const uiTheme = theme!;
@@ -211,11 +211,10 @@ describe("grepToolRenderer", () => {
 		const renderedLines = sanitizeText(collapsed.render(200).join("\n")).split("\n");
 		const bodyLines = renderedLines.slice(1);
 
-		expect(renderedLines[0]).toContain("truncated");
-		expect(bodyLines).toHaveLength(6);
-		expect(renderedLines.join("\n")).not.toContain("truncated:");
-		expect(renderedLines.join("\n")).not.toContain("skip to paginate");
-		expect(renderedLines.join("\n")).not.toContain("matches per file");
+		expect(renderedLines[0]).toContain("source page");
+		expect(renderedLines[0]).toContain("match limit");
+		expect(renderedLines.join("\n")).toContain("use skip=3");
+		expect(renderedLines.join("\n")).toContain("narrow the path or pattern");
 		expect(bodyLines.some(line => line.includes("gamma:1"))).toBe(true);
 	});
 
@@ -252,10 +251,11 @@ describe("grepToolRenderer", () => {
 		const bodyLines = renderedLines.slice(1);
 
 		// first.ts and second.ts with their matches, then the summary: third.ts's row would fit, its match would not.
-		expect(bodyLines).toHaveLength(5);
+		expect(bodyLines).toHaveLength(6);
 		expect(bodyLines.some(line => line.includes("const firstFlag = true;"))).toBe(true);
 		expect(bodyLines.some(line => line.includes("const secondFlag = true;"))).toBe(true);
-		expect(bodyLines.at(-1)).toContain("2 more matches");
+		expect(bodyLines.some(line => line.includes("2 more matches"))).toBe(true);
+		expect(bodyLines.at(-1)).toContain("/copy");
 		expect(bodyLines.some(line => line.includes("before"))).toBe(false);
 		expect(bodyLines.some(line => line.includes("third"))).toBe(false);
 	});
@@ -492,9 +492,9 @@ describe("grepToolRenderer", () => {
 				.renderResult(result as never, { expanded, isPartial: false }, uiTheme, { pattern })
 				.render(width);
 			const plain = sanitizeText(lines.join("\n"));
-			expect(plain).toContain("8 matches · 3 files · truncated");
+			expect(plain).toContain("8 matches · 3 files · incomplete");
 			expect(lines.every(line => Bun.stringWidth(line) <= width)).toBe(true);
-			// Body rows stay single-row truncated: the long match line is clipped, not wrapped.
+			// Body rows wrap without silently clipping; the viewport stays bounded.
 			expect(plain).not.toContain("x".repeat(200));
 			expect(plain.split("\n").filter(line => line.includes("12│"))).toHaveLength(1);
 		}

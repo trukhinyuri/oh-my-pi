@@ -65,12 +65,17 @@ import {
 	createAssistantMessageComponent,
 	refreshAssistantMessageLinkTargets,
 } from "@oh-my-pi/pi-tui/prompt/interactive-context-helpers";
+import { stripPartialScopeDirectives } from "@oh-my-pi/pi-tui/chat/partial-scope";
 import {
 	assistantHasVisibleContent,
+	assistantHasVisibleProse,
 	assistantUsageIsBilled,
+	isSilentCoverageContinuationTurn,
+	isTurnRecoveryDeveloperMessage,
 	splitAssistantMessageToolTimeline,
 } from "@oh-my-pi/pi-tui/chat/transcript-render-helpers";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
+import { AdvisorReviewStatus } from "../utils/advisor-review-status";
 import { ComposerPredictionController } from "./composer-prediction-controller";
 import { StreamingRevealController } from "./streaming-reveal";
 import { streamingStringKeysForTool, ToolArgsRevealController } from "./tool-args-reveal";
@@ -202,6 +207,7 @@ export class EventController {
 	readonly #turnUsage = new TurnUsageTally();
 	/** When the last completed run ended; stale `#turnStartedAt` anchors are cleared against it. */
 	#lastAgentEndAt: number | undefined = undefined;
+	#advisorReviewMessage: AssistantMessage | undefined;
 	// Count of visible assistant content blocks (rendered non-empty text/thinking)
 	// already seen in the current streaming message. A newly appearing one breaks
 	// the read run: the rendered reasoning/answer is a visual separator, so reads
@@ -309,6 +315,10 @@ export class EventController {
 	#prevHideThinking = false;
 	#handlers: AgentSessionEventHandlers;
 	#terminalProgressActive = false;
+	#inCoverageContinuation = false;
+	#lastVisibleProseComponent: AssistantMessageComponent | undefined = undefined;
+	#coverageAnchorComponent: AssistantMessageComponent | undefined = undefined;
+	#priorAdvisorReviewMessage: AssistantMessage | undefined = undefined;
 	/**
 	 * Whether the running auto-compaction turned terminal progress on itself.
 	 * Only then does its end turn progress off: a compaction inside a live turn
@@ -455,6 +465,7 @@ export class EventController {
 				this.ctx.statusLine.invalidate();
 				this.ctx.ui.requestRender();
 			},
+			advisor_review: async e => this.#handleAdvisorReview(e),
 			advisor_yielded: async () => {
 				// The advisor finished reviewing the yielded primary turn (no more
 				// comments coming) — repaint so the closed-eye state lands.
@@ -515,7 +526,7 @@ export class EventController {
 		this.#pendingMessageRestart = false;
 		this.#streamingReveal.stop();
 		this.#toolArgsReveal.stop();
-		this.composerPrediction.cancel();
+		this.composerPrediction.dispose();
 		this.#setTerminalProgress(false);
 		for (const timer of this.#ircExpiryTimers.values()) {
 			clearTimeout(timer);
@@ -1064,9 +1075,11 @@ export class EventController {
 	 * Clear every transcript-anchored/turn-scoped piece of state. Used by the
 	 * session focus proxy when re-pointing the transcript at another session:
 	 * components, timers, and stream-reveal state all reference the previous
-	 * session's transcript and must not bleed into the new one.
+	 * session's transcript and must not bleed into the new one. A view switch
+	 * passes `keepComposerPrediction`: the main session's prediction is only
+	 * hidden, so returning to it does not pay for another.
 	 */
-	resetTranscriptAnchors(): void {
+	resetTranscriptAnchors(options: { keepComposerPrediction?: boolean } = {}): void {
 		if (this.#messageUpdateTimer) {
 			clearTimeout(this.#messageUpdateTimer);
 			this.#messageUpdateTimer = undefined;
@@ -1092,6 +1105,11 @@ export class EventController {
 		this.#readToolCallArgs.clear();
 		this.#readToolCallAssistantComponents.clear();
 		this.#lastAssistantComponent = undefined;
+		this.#advisorReviewMessage = undefined;
+		this.#inCoverageContinuation = false;
+		this.#lastVisibleProseComponent = undefined;
+		this.#coverageAnchorComponent = undefined;
+		this.#priorAdvisorReviewMessage = undefined;
 		this.#turnStartedAt = undefined;
 		this.#turnUsage.reset();
 		this.#lastAgentEndAt = undefined;
@@ -1099,7 +1117,8 @@ export class EventController {
 		this.#pinnedErrorMessage = undefined;
 		this.#restorePinnedErrorInline = true;
 		this.#retryPending = this.ctx.viewSession.isRetrying;
-		this.composerPrediction.cancel();
+		if (options.keepComposerPrediction) this.composerPrediction.hide();
+		else this.composerPrediction.cancel();
 		for (const timer of this.#ircExpiryTimers.values()) {
 			clearTimeout(timer);
 		}
@@ -1210,6 +1229,7 @@ export class EventController {
 	}
 
 	async #handleAgentStart(_event: Extract<AgentSessionEvent, { type: "agent_start" }>): Promise<void> {
+		this.#advisorReviewMessage = undefined;
 		this.#runEpoch += 1;
 		// A run with no user prompt in it (synthetic-only: `/goal` kickoff,
 		// approved-plan execution) must not measure prompt→yield from an unrelated
@@ -1276,9 +1296,37 @@ export class EventController {
 		this.ctx.ui.requestRender();
 	}
 
+	#handleAdvisorReview(event: Extract<AgentSessionEvent, { type: "advisor_review" }>): void {
+		const message = this.#advisorReviewMessage;
+		if (!message) return;
+		this.ctx.advisorReviewStates.set(message, event);
+		const status = this.ctx.chatContainer.children.find(
+			(child): child is AdvisorReviewStatus => child instanceof AdvisorReviewStatus && child.message === message,
+		);
+		if (status) status.update(event);
+		else this.ctx.chatContainer.addChild(new AdvisorReviewStatus(message, event));
+		if (event.phase === "end") this.#advisorReviewMessage = undefined;
+		this.ctx.ui.requestRender();
+	}
+
+	/** A display rebuild replays the message-owned row while its review is in flight. */
+	inheritAdvisorReviewMessage(message: AssistantMessage): void {
+		this.#advisorReviewMessage = message;
+	}
+
 	async #handleMessageStart(event: Extract<AgentSessionEvent, { type: "message_start" }>): Promise<void> {
 		this.#ensureWorkingLoaderWhileStreaming();
 		if (event.message.role === "hookMessage" || event.message.role === "custom") {
+			if (event.message.role === "custom" && event.message.customType === "partial-output-continuation") {
+				if (this.#lastVisibleProseComponent) {
+					this.#inCoverageContinuation = true;
+					this.#coverageAnchorComponent = this.#lastVisibleProseComponent;
+				}
+			} else {
+				this.#inCoverageContinuation = false;
+				this.#lastVisibleProseComponent = undefined;
+				this.#coverageAnchorComponent = undefined;
+			}
 			if (event.message.role === "custom" && !this.ctx.initialChatRendered && !this.ctx.viewSession.isStreaming) {
 				// Idle custom append while no transcript render has committed (e.g. a startup
 				// display:true sendMessage before renderInitialMessages): AgentSession persists the
@@ -1302,6 +1350,9 @@ export class EventController {
 			if (event.message.role === "custom" && isUserTurnInitiator(event.message)) {
 				this.#turnStartedAt = event.message.timestamp;
 				this.#turnUsage.reset();
+				this.#inCoverageContinuation = false;
+				this.#lastVisibleProseComponent = undefined;
+				this.#coverageAnchorComponent = undefined;
 			}
 			const taskJobToast = isNativeRendering() ? nativeTaskJobToast(event.message) : undefined;
 			if (
@@ -1331,6 +1382,9 @@ export class EventController {
 			vocalizer.clear();
 			// Only genuinely user-attributed prompts anchor the delta; a mid-run
 			// agent-attributed `user` message (advisor tool-loop redirect) must not.
+			this.#inCoverageContinuation = false;
+			this.#lastVisibleProseComponent = undefined;
+			this.#coverageAnchorComponent = undefined;
 			if (event.message.attribution !== "agent") {
 				this.#turnStartedAt = event.message.timestamp;
 				this.#turnUsage.reset();
@@ -1386,6 +1440,13 @@ export class EventController {
 			// queued follow-up drained inside the current run — plan approval, /goal)
 			// starts fresh work without a new agent_start: clear the preceding user
 			// prompt's anchor so its rows don't inherit the old turn's span.
+			if (this.#coverageAnchorComponent && isTurnRecoveryDeveloperMessage(event.message)) {
+				this.#inCoverageContinuation = true;
+			} else {
+				this.#inCoverageContinuation = false;
+				this.#lastVisibleProseComponent = undefined;
+				this.#coverageAnchorComponent = undefined;
+			}
 			if (event.message.synthetic) {
 				// A deliberate operator action (`.`, `c` continue shortcut) is the
 				// turn's own prompt: anchor the delta to it instead of clearing.
@@ -1398,6 +1459,9 @@ export class EventController {
 			this.ctx.addMessageToChat(event.message);
 			this.ctx.ui.requestRender();
 		} else if (event.message.role === "assistant") {
+			// A revision gets its own status below its own answer, not the old draft.
+			this.#priorAdvisorReviewMessage = this.#advisorReviewMessage;
+			this.#advisorReviewMessage = undefined;
 			// A streaming component left over from an attempt that never saw its
 			// message_end (a mid-stream throw the loop could not pair) must not stay
 			// live: one unfinalized block at the transcript frontier blocks history
@@ -1568,6 +1632,20 @@ export class EventController {
 		if (turnStartedAt !== undefined) this.#turnStartedAt = turnStartedAt;
 	}
 
+	inheritCoverageContinuation(
+		active: boolean,
+		anchorComponent: AssistantMessageComponent | undefined,
+		lastVisibleProseComponent: AssistantMessageComponent | undefined,
+		priorAdvisorReview: AssistantMessage | undefined,
+	): void {
+		this.#lastVisibleProseComponent = lastVisibleProseComponent;
+		this.#coverageAnchorComponent = anchorComponent;
+		this.#inCoverageContinuation = active && anchorComponent !== undefined;
+		if (priorAdvisorReview) {
+			this.#priorAdvisorReviewMessage = priorAdvisorReview;
+		}
+	}
+
 	/**
 	 * Re-register parked background cards after a transcript rebuild so a
 	 * background job's replayed and live progress frames keep routing to the
@@ -1622,7 +1700,7 @@ export class EventController {
 		}
 		if (event.message.role !== "assistant") return;
 		if (event.message.stopReason === "aborted") return; // interrupted: never speak the aborted partial
-		const text = extractTextContent(event.message);
+		const text = stripPartialScopeDirectives(extractTextContent(event.message)).trim();
 		if (text) vocalizer.speak(text);
 	}
 
@@ -1858,6 +1936,7 @@ export class EventController {
 	}
 
 	async #handleMessageEnd(event: Extract<AgentSessionEvent, { type: "message_end" }>): Promise<void> {
+		if (event.message.role === "assistant") this.#advisorReviewMessage = event.message;
 		// The persistence slot exists before message_end notification, unlike
 		// tool_execution_end. Resolve HUD identity only after canonical append.
 		if (event.message.role === "toolResult" && event.message.toolName === "todo" && !event.message.isError) {
@@ -2011,40 +2090,62 @@ export class EventController {
 				component?.markTranscriptBlockFinalized();
 				if (component) lastPostToolAssistantComponent = component;
 			}
-			this.#lastAssistantComponent = lastPostToolAssistantComponent ?? this.ctx.streamingComponent;
-			const turnUsage = this.#turnUsage.add(event.message, this.#turnStartedAt);
-			if (turnUsage) this.#lastAssistantComponent.setTurnUsage(turnUsage);
-			if (cfgDisplayShowTokenUsage.get(settings) && assistantUsageIsBilled(event.message.usage)) {
-				const readCallIds = groupedReadUsageCallIds(event.message);
-				const turnElapsed = cfgDisplayShowTurnTime.get(settings)
-					? turnElapsedMs(this.#turnStartedAt, event.message)
-					: undefined;
-				const usageAttached =
-					readCallIds !== undefined &&
-					(this.#lastReadGroup?.attachUsage(
-						readCallIds,
-						event.message.usage,
-						event.message.duration,
-						event.message.ttft,
-						event.message.timestamp,
-						turnElapsed,
-					) ??
-						false);
-				if (!usageAttached) {
-					this.#resetReadGroup();
-					this.ctx.chatContainer.addChild(
-						createUsageRowBlock(
+			const silentContinuation = isSilentCoverageContinuationTurn(event.message, this.#inCoverageContinuation);
+			const activeCoverageAnchor = this.#coverageAnchorComponent;
+			if (event.message.stopReason !== "toolUse") {
+				this.#inCoverageContinuation = false;
+				if (!silentContinuation) {
+					this.#coverageAnchorComponent = undefined;
+				}
+			}
+			if (silentContinuation) {
+				this.ctx.chatContainer.removeChild(this.ctx.streamingComponent);
+				this.#advisorReviewMessage = this.#priorAdvisorReviewMessage;
+				const turnUsage = this.#turnUsage.add(event.message, this.#turnStartedAt);
+				if (turnUsage) activeCoverageAnchor?.setTurnUsage(turnUsage);
+			} else {
+				this.#lastAssistantComponent = lastPostToolAssistantComponent ?? this.ctx.streamingComponent;
+				if (
+					event.message.stopReason === "stop" &&
+					!event.message.errorMessage &&
+					assistantHasVisibleProse(event.message)
+				) {
+					this.#lastVisibleProseComponent = this.#lastAssistantComponent;
+				}
+				const turnUsage = this.#turnUsage.add(event.message, this.#turnStartedAt);
+				if (turnUsage) this.#lastAssistantComponent.setTurnUsage(turnUsage);
+				if (cfgDisplayShowTokenUsage.get(settings) && assistantUsageIsBilled(event.message.usage)) {
+					const readCallIds = groupedReadUsageCallIds(event.message);
+					const turnElapsed = cfgDisplayShowTurnTime.get(settings)
+						? turnElapsedMs(this.#turnStartedAt, event.message)
+						: undefined;
+					const usageAttached =
+						readCallIds !== undefined &&
+						(this.#lastReadGroup?.attachUsage(
+							readCallIds,
 							event.message.usage,
 							event.message.duration,
 							event.message.ttft,
 							event.message.timestamp,
 							turnElapsed,
-						),
-					);
+						) ??
+							false);
+					if (!usageAttached) {
+						this.#resetReadGroup();
+						this.ctx.chatContainer.addChild(
+							createUsageRowBlock(
+								event.message.usage,
+								event.message.duration,
+								event.message.ttft,
+								event.message.timestamp,
+								turnElapsed,
+							),
+						);
+					}
 				}
-			}
-			if (displayMessage === event.message) {
-				this.ctx.transcriptMessageComponents.set(event.message, this.ctx.streamingComponent);
+				if (displayMessage === event.message) {
+					this.ctx.transcriptMessageComponents.set(event.message, this.ctx.streamingComponent);
+				}
 			}
 			this.ctx.streamingComponent = undefined;
 			this.ctx.streamingMessage = undefined;
@@ -2601,6 +2702,7 @@ export class EventController {
 		event: Extract<AgentSessionEvent, { type: "agent_end" }>,
 		options?: { interrupted?: boolean },
 	): Promise<void> {
+		this.#advisorReviewMessage = undefined;
 		this.#asyncWaitEnd = undefined;
 		this.#setTerminalProgress(false);
 		this.ctx.statusLine.markActivityEnd();
@@ -2611,6 +2713,9 @@ export class EventController {
 			this.ctx.loadingAnimation.stop();
 			this.ctx.loadingAnimation = undefined;
 			this.ctx.statusContainer.disposeChildren();
+		}
+		if (this.ctx.activeQuestionContainer && this.ctx.activeQuestionContainer.children.length > 0) {
+			this.ctx.updateActiveQuestionBanner?.(undefined, false);
 		}
 		// A stale end landing after the viewed session started a new turn must
 		// not mark that live turn idle.
@@ -2698,7 +2803,9 @@ export class EventController {
 	async #handleAutoCompactionStart(
 		event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>,
 	): Promise<void> {
-		this.composerPrediction.cancel();
+		// Idle maintenance leaves the conversation the user returns to as it was: keep its prediction.
+		if (event.reason === "idle") this.composerPrediction.holdForCompaction();
+		else this.composerPrediction.cancel();
 		if (!this.#terminalProgressActive) {
 			this.#setTerminalProgress(true);
 			this.#compactionOwnsProgress = this.#terminalProgressActive;
@@ -2828,6 +2935,7 @@ export class EventController {
 			this.ctx.showWarning("Auto context-full maintenance failed; continuing without maintenance");
 		}
 		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
+		this.composerPrediction.compactionEnded();
 		this.#ensureWorkingLoaderWhileStreaming();
 		this.ctx.ui.requestRender();
 	}
@@ -3029,8 +3137,8 @@ export class EventController {
 		// Read the turn's own outcome from `agent_end.messages`, not the mutable
 		// active context: a classifier-refusal failure is final (stopReason ===
 		// "error") but gets pruned from `viewSession`'s active context before this
-		// handler runs (see `#removeAssistantMessageFromActiveContext` in
-		// agent-session.ts), so `getLastAssistantMessage()` would see a stale or
+		// handler runs (see `TurnRecovery.discardAssistantTurn`), so active context
+		// alone can contain a stale or
 		// absent assistant and silently drop the notification.
 		const last = event.messages.findLast((message): message is AssistantMessage => message.role === "assistant");
 		if (last?.stopReason !== "error") return;

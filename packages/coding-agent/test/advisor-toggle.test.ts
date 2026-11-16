@@ -741,6 +741,20 @@ describe("AgentSession advisor toggle", () => {
 			subscriptionSpy.mockRestore();
 		}
 	});
+	it("attributes restored Mistral Vibe login-key spend to a subscription", async () => {
+		await authStorage.credentials.set("mistral", {
+			type: "api_key",
+			key: "test-login-key",
+			source: "login",
+		});
+		try {
+			session.restoreInitialAdvisorCosts(new Map([["", 0.5]]), new Map(), new Map([["", new Set(["mistral"])]]));
+			expect(session.getAdvisorCost()).toBeCloseTo(0.5, 8);
+			expect(session.isAdvisorUsingSubscription()).toBe(true);
+		} finally {
+			await authStorage.credentials.remove("mistral");
+		}
+	});
 	it("does not attribute restored advisor spend to a subscription without subscription credentials", () => {
 		const subscriptionSpy = vi.spyOn(authStorage.credentials, "hasSubscription").mockReturnValue(false);
 		try {
@@ -1297,5 +1311,47 @@ describe("AgentSession advisor toggle", () => {
 			advisorConfigs: roster,
 		});
 		expect(subSession.getAdvisorStats().advisors.map(a => a.name)).toEqual(["Subagent Verifier", "Universal Guard"]);
+	});
+
+	it("skips roster advisors listed in advisor.disabledAdvisors by name or slug", () => {
+		const roster = [
+			{ name: "Premise Guard" },
+			{ name: "Edge-case Recall" },
+			{ name: "Ideas & Architecture" },
+			{ name: "Final gate" },
+		];
+		const settings = Settings.isolated({
+			"compaction.enabled": false,
+			"advisor.enabled": true,
+			// Untyped overlay values (numbers, null) are ignored instead of aborting the build.
+			"advisor.disabledAdvisors": ["edge-case recall", 42, null, "ideas-architecture"],
+		});
+		settings.setModelRole("advisor", `${model.provider}/${model.id}`);
+		const filtered = new AgentSession({
+			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
+			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
+			settings,
+			modelRegistry,
+			advisorConfigs: roster,
+		});
+		try {
+			const stats = filtered.getAdvisorStats().advisors.map(a => [a.name, a.status === "paused"]);
+			expect(stats).toEqual([
+				["Premise Guard", false],
+				["Edge-case Recall", true],
+				["Ideas & Architecture", true],
+				["Final gate", false],
+			]);
+			// Only the two enabled entries get a runtime; a disabled entry never reviews.
+			expect(filtered.applyAdvisorConfigs(roster, undefined)).toBe(2);
+			expect(filtered.getAdvisorStats().advisors.map(a => [a.name, a.status])).toEqual([
+				["Premise Guard", "running"],
+				["Edge-case Recall", "paused"],
+				["Ideas & Architecture", "paused"],
+				["Final gate", "running"],
+			]);
+		} finally {
+			void filtered.dispose();
+		}
 	});
 });

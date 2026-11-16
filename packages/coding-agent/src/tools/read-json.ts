@@ -7,7 +7,6 @@ import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
 import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
-	truncateHead,
 	truncateMiddle,
 	truncateTail,
 } from "@oh-my-pi/pi-tui/tools/streaming-output";
@@ -32,6 +31,7 @@ import {
 	type SuffixMatchCache,
 } from "./read-path-resolution";
 import { parseSel } from "./read-selector";
+import { isClientRasterText, rejectClientBinaryRead, routeReadThroughBridge } from "./read-source";
 import { throwIfAborted } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
@@ -391,6 +391,10 @@ export async function executeJsonQuery(
 /** A JSON file path with its parsed selector, ready for {@link readJson}. */
 export interface ResolvedJsonReadPath {
 	absolutePath: string;
+	/** The `?`-suffix as written (`q=.&limit=8`): a page of the output is addressed by path plus query. */
+	queryString: string;
+	/** Client-authoritative input, acquired during admission; never reopen its path. */
+	content?: string;
 	selector: JsonSelector;
 	suffixResolution?: { from: string; to: string };
 }
@@ -409,44 +413,45 @@ export async function resolveJsonReadPath(
 	readPath: string,
 	suffixCache: SuffixMatchCache,
 	signal?: AbortSignal,
+	owned = false,
 ): Promise<ResolvedJsonReadPath | null> {
 	const target = splitJsonQueryTarget(readPath);
 	if (!target) return null;
 	const selector = parseJsonSelector(target.queryString);
 	if (!selector) return null;
 
-	const absolutePath = resolveReadPath(target.jsonPath, session.cwd);
-	// A `.json`/`.jsonl`/`.ndjson` name always admits; any other name (a backup, an
-	// extensionless file) admits only when it opens like JSON, so `?q=` on a video,
-	// SVG, PDF or raster image keeps its vision-question route.
-	const resolved = async (filePath: string): Promise<boolean> => {
-		const stat = await Bun.file(filePath).stat();
-		if (!stat.isFile()) return false;
-		const jsonName = JSON_FILE_PATTERN.test(filePath);
-		return peekFile(filePath, IMAGE_METADATA_HEADER_BYTES, header => {
-			if (parseImageMetadata(header) || parseHeifImageMimeType(header)) return false;
-			return jsonName || opensLikeJson(header);
-		});
-	};
+	let absolutePath = resolveReadPath(target.jsonPath, session.cwd);
+	let suffixResolution: { from: string; to: string } | undefined;
+	// Only metadata failures participate in suffix resolution. A client's denial,
+	// including an ENOENT-shaped one, must never become another path or disk read.
 	try {
-		return (await resolved(absolutePath)) ? { absolutePath, selector } : null;
+		if (!(await Bun.file(absolutePath).stat()).isFile()) return null;
 	} catch (error) {
-		if (!isNotFoundError(error) || isRemoteMountPath(absolutePath)) return null;
+		if (!isNotFoundError(error)) throw error;
+		if (isRemoteMountPath(absolutePath)) return null;
+		const match = await findSuffixMatchCached(session, suffixCache, target.jsonPath, signal);
+		if (!match) return null;
+		absolutePath = match.absolutePath;
+		suffixResolution = { from: target.jsonPath, to: match.displayPath };
+		try {
+			if (!(await Bun.file(absolutePath).stat()).isFile()) return null;
+		} catch (retryError) {
+			if (isNotFoundError(retryError)) return null;
+			throw retryError;
+		}
 	}
-
-	const suffixMatch = await findSuffixMatchCached(session, suffixCache, target.jsonPath, signal);
-	if (!suffixMatch) return null;
-	try {
-		if (!(await resolved(suffixMatch.absolutePath))) return null;
-	} catch (error) {
-		if (isNotFoundError(error)) return null;
-		throw error;
-	}
-	return {
-		absolutePath: suffixMatch.absolutePath,
-		selector,
-		suffixResolution: { from: target.jsonPath, to: suffixMatch.displayPath },
-	};
+	const clientRead = owned ? undefined : routeReadThroughBridge(session, absolutePath);
+	const content = clientRead === undefined ? undefined : await clientRead;
+	const header =
+		content === undefined
+			? await peekFile(absolutePath, IMAGE_METADATA_HEADER_BYTES, bytes => bytes)
+			: Buffer.from(content.slice(0, IMAGE_METADATA_HEADER_BYTES), "utf-8");
+	// A decoded raster lost its magic bytes; refusing here keeps `?q=` off the vision
+	// route, which would need bytes the client cannot supply.
+	if (content !== undefined && isClientRasterText(content, absolutePath)) rejectClientBinaryRead();
+	if (parseImageMetadata(header) || parseHeifImageMimeType(header)) return null;
+	if (!JSON_FILE_PATTERN.test(absolutePath) && !opensLikeJson(header)) return null;
+	return { absolutePath, queryString: target.queryString, selector, suffixResolution, content };
 }
 
 /** Runs a resolved JSON query and renders it as a read result; `lineSelector` slices the output. */
@@ -466,38 +471,44 @@ export async function readJson(
 	};
 
 	let queryOutput: string;
-	if ("content" in resolvedJsonPath) {
+	if (resolvedJsonPath.content !== undefined) {
 		await using scratch = await TempDir.create("@omp-read-json-");
 		const inputPath = scratch.join("input.json");
 		await Bun.write(inputPath, resolvedJsonPath.content);
 		queryOutput = await executeJsonQuery(inputPath, resolvedJsonPath.selector, signal);
 	} else {
-		queryOutput = await executeJsonQuery(resolvedJsonPath.absolutePath, resolvedJsonPath.selector, signal);
+		queryOutput = await executeJsonQuery(file!.absolutePath, resolvedJsonPath.selector, signal);
 	}
 
 	const output = prependSuffixResolutionNotice(queryOutput, file?.suffixResolution);
+	// The output exists only as this query's result: its continuations re-run the query,
+	// so they must name the file together with the query (a resource URL already carries it).
+	const sourcePath = file ? `${file.absolutePath}?${file.queryString}` : undefined;
 
 	if (lineSelector) {
 		const parsedSel = parseSel(lineSelector);
 		if (parsedSel.kind !== "none") {
 			return buildInMemorySelectorResult(session, output, parsedSel, {
 				details,
-				sourcePath: file?.absolutePath,
+				sourcePath,
 				sourceInternal: resource?.url,
 				entityLabel: "JSON query output",
 				immutable: true,
+				persistClippedText: true,
 			});
 		}
 	}
 
-	const truncation = truncateHead(output, { maxLines: DEFAULT_MAX_LINES });
+	const resultBuilder = toolResult<ReadToolDetails>(details);
+	const truncation = await resultBuilder.boundedText(output, {
+		maxBytes: DEFAULT_MAX_BYTES,
+		maxLines: DEFAULT_MAX_LINES,
+		toolName: "read",
+		allocateArtifact: session.allocateOutputArtifact,
+	});
 	details.truncation = truncation.truncated ? toReadTruncationStats(truncation) : undefined;
-	const resultBuilder = toolResult<ReadToolDetails>(details).text(truncation.content);
 	if (resource) resultBuilder.sourceInternal(resource.url);
-	else if (file) resultBuilder.sourcePath(file.absolutePath);
-	if (truncation.truncated) {
-		resultBuilder.truncation(truncation, { direction: "head", maxBytes: DEFAULT_MAX_BYTES });
-	}
+	else if (sourcePath) resultBuilder.sourcePath(sourcePath);
 
 	return resultBuilder.done();
 }

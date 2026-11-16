@@ -15,7 +15,7 @@ import {
 	shouldUseProviderNativeCompaction,
 	withAnthropicCompactionPreserveData,
 } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import * as ai from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type {
@@ -448,6 +448,10 @@ describe("compact() Anthropic native lane", () => {
 		).toBe(2);
 		expect(findAnthropicCompactionCut([user("old"), user("same")], 1)).toBe(2);
 		expect(findAnthropicCompactionCut([user("old"), call, result], 2)).toBe(3);
+		// A real developer message is a user-side turn on the wire; only provider control markers are looked through.
+		expect(
+			findAnthropicCompactionCut([done, { role: "developer", content: "note", timestamp: 2 }, user("next")], 1),
+		).toBe(3);
 	});
 
 	test("persists the advanced cut and summarizes everything when no safe tail exists", async () => {
@@ -670,13 +674,80 @@ describe("compact() Anthropic native lane", () => {
 			remoteSystemPrompt: ["stale prompt"],
 			buildProviderContext: async (summarized, retained) => {
 				built.push(text(summarized), text(retained));
-				return liveContext;
+				return { ...liveContext, retainedMessages: retained as Context["messages"] };
 			},
 		});
 		// The host sees the summarized range and the retained tail, and its
-		// result is sent as built.
+		// prompt, tools and messages are sent as built.
 		expect(built).toEqual([["long history"], ["assistant"]]);
-		expect(calls[0]?.ctx).toBe(liveContext);
+		expect(calls[0]?.ctx.systemPrompt).toBe(liveContext.systemPrompt);
+		expect(calls[0]?.ctx.tools).toBe(liveContext.tools);
+		expect(calls[0]?.ctx.messages).toEqual(liveContext.messages);
+	});
+
+	test("budgets native compaction against the effective provider context, not oversized raw history", async () => {
+		// Catalog limits pin Fable's 1M window at build time; a smaller runtime window
+		// (user override or long-context cap) is applied to the built model.
+		const model: Model<"anthropic-messages"> = { ...makeAnthropicModel(), contextWindow: 32_000, maxTokens: 8_192 };
+		const raw: AgentMessage[] = [{ role: "user", content: "raw history ".repeat(40_000), timestamp: 1 }];
+		expect(new Tokenizer(model).countMessages(raw)).toBeGreaterThan(32_000);
+		const effective = [{ role: "user" as const, content: "effective live context", timestamp: 1 }];
+		const { calls, completeImpl } = recordingCompleteImpl(() =>
+			assistantMessage(model, {
+				providerPayload: {
+					type: "anthropicCompaction",
+					provider: "anthropic",
+					content: "summary",
+					signature: "sig",
+				},
+				stopDetails: { type: "compaction" },
+			}),
+		);
+		const result = await compact(
+			makePreparation({
+				messagesToSummarize: raw,
+				settings: { ...DEFAULT_COMPACTION_SETTINGS, reserveTokens: 2_048 },
+			}),
+			model,
+			"sk-ant-test",
+			undefined,
+			undefined,
+			{
+				completeImpl,
+				buildProviderContext: async (summarized, retained) => {
+					expect(summarized).toEqual(raw);
+					return { systemPrompt: [], messages: effective, retainedMessages: retained as Message[] };
+				},
+			},
+		);
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.ctx.messages).toEqual(effective);
+		expect(result.preserveData?.anthropicCompaction).toMatchObject({ signature: "sig" });
+	});
+
+	test("retains an oversized effective-context failure instead of silently skipping the native method", async () => {
+		const model: Model<"anthropic-messages"> = { ...makeAnthropicModel(), contextWindow: 32_000, maxTokens: 8_192 };
+		const { calls, completeImpl } = recordingCompleteImpl(() => {
+			throw new Error("An over-budget effective context must not be dispatched");
+		});
+		await expect(
+			compact(
+				makePreparation({ settings: { ...DEFAULT_COMPACTION_SETTINGS, reserveTokens: 2_048 } }),
+				model,
+				"sk-ant-test",
+				undefined,
+				undefined,
+				{
+					completeImpl,
+					buildProviderContext: async (_summarized, retained) => ({
+						systemPrompt: [],
+						messages: [{ role: "user", content: "effective history ".repeat(40_000), timestamp: 1 }],
+						retainedMessages: retained as Message[],
+					}),
+				},
+			),
+		).rejects.toThrow("Anthropic compaction prompt is too long");
+		expect(calls).toHaveLength(0);
 	});
 
 	test("drops earlier file metadata whose replay point precedes the retained tail", async () => {

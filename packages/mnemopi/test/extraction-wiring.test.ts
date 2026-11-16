@@ -35,13 +35,13 @@ describe("remember(extract) wires the LLM fact extractor", () => {
 			},
 		});
 
-		const id = memory.remember("I love coffee, especially dark roast.", {
+		const id = await memory.remember("I love coffee, especially dark roast.", {
 			source: "test",
 			extract: true,
 		});
 		expect(id).toBeTruthy();
 
-		// Extraction is fired-and-forgotten by the synchronous `remember`; drain it.
+		// Persistence is complete; drain the separately scheduled extraction.
 		await memory.flushExtractions();
 
 		expect(calls).toBe(1);
@@ -53,7 +53,7 @@ describe("remember(extract) wires the LLM fact extractor", () => {
 		const lines = Array.from({ length: 8 }, (_, index) => `Runbook step ${index + 1} restarts the gateway`);
 		const memory = makeMemory({ complete: () => lines.join("\n") });
 
-		const id = memory.remember("A long runbook memory with eight steps.", { source: "test", extract: true });
+		const id = await memory.remember("A long runbook memory with eight steps.", { source: "test", extract: true });
 		await memory.flushExtractions();
 
 		expect(memory.conn.query("SELECT object FROM facts WHERE source_msg_id = ? ORDER BY rowid").all(id)).toEqual(
@@ -76,7 +76,7 @@ describe("remember(extract) wires the LLM fact extractor", () => {
 			},
 		});
 
-		memory.remember("Ada works at Example Corp and dislikes blur fades.", {
+		await memory.remember("Ada works at Example Corp and dislikes blur fades.", {
 			source: "test",
 			extract: true,
 		});
@@ -203,7 +203,7 @@ describe("remember(extract) wires the LLM fact extractor", () => {
 			});
 			instances.push(memory);
 
-			memory.remember("I prefer deterministic tests.", { source: "test", extract: true });
+			await memory.remember("I prefer deterministic tests.", { source: "test", extract: true });
 			await memory.flushExtractions();
 
 			expect(fetchSpy).toHaveBeenCalledTimes(1);
@@ -232,7 +232,7 @@ describe("remember(extract) wires the LLM fact extractor", () => {
 
 		const stored =
 			"[role: user]\nI prefer tabs.\n[user:end]\n\n[role: assistant]\nThe parser never initializes when reorder never activates.\n[assistant:end]";
-		memory.remember(stored, {
+		await memory.remember(stored, {
 			source: "test",
 			extract: true,
 			extractText: "[role: user]\nI prefer tabs.\n[user:end]",
@@ -254,7 +254,7 @@ describe("remember(extract) wires the LLM fact extractor", () => {
 			},
 		});
 
-		memory.remember("I love coffee, especially dark roast.", { source: "test" });
+		await memory.remember("I love coffee, especially dark roast.", { source: "test" });
 		await memory.flushExtractions();
 
 		expect(calls).toBe(0);
@@ -264,7 +264,7 @@ describe("remember(extract) wires the LLM fact extractor", () => {
 	it("stores the memory without throwing when extraction has no LLM", async () => {
 		const memory = makeMemory(false);
 
-		const id = memory.remember("Some opaque payload with no extractable facts: zzz qqq.", {
+		const id = await memory.remember("Some opaque payload with no extractable facts: zzz qqq.", {
 			source: "test",
 			extract: true,
 		});

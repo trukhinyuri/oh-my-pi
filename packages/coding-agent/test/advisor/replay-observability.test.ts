@@ -151,3 +151,70 @@ describe("advisor context reset observability", () => {
 		}
 	});
 });
+
+// The main model and every advisor write to the same log file, so a failure
+// record that does not name the advisor's model cannot be attributed (#8942).
+describe("advisor failure log records", () => {
+	const advisorModel = "mock-provider/advisor-model";
+	const cases: Array<{ outcome: string; error: string; records: string[] }> = [
+		{
+			outcome: "a drop and a halt",
+			error: "400 The model `advisor-model` does not exist (code=model_not_found)",
+			records: [
+				"advisor turn failed",
+				"advisor turn failed",
+				"advisor turn failed",
+				"advisor failed consecutively 3 times; dropping backlog to prevent stall",
+				"advisor halted after repeated failures; use /advisor or reload config to re-enable",
+			],
+		},
+		{
+			outcome: "a quota pause",
+			error: "429 usage_limit_reached",
+			records: ["advisor turn failed", "advisor quota exhausted"],
+		},
+		{
+			outcome: "an update too large for a fresh context",
+			error: "400 prompt is too long: 250000 tokens > 200000 maximum",
+			records: ["advisor turn failed", "advisor update overflowed a fresh context; dropping bounded batch"],
+		},
+	];
+
+	it.each(cases)("names the advisor model when a review ends in $outcome", async ({ error, records }) => {
+		const logged: Array<{ message: string; model: unknown }> = [];
+		const record = (message: string, details?: Record<string, unknown>) => {
+			if (records.includes(message)) logged.push({ message, model: details?.model });
+		};
+		const debugSpy = vi.spyOn(logger, "debug").mockImplementation(record);
+		const warnSpy = vi.spyOn(logger, "warn").mockImplementation(record);
+		try {
+			const settled = Promise.withResolvers<void>();
+			const agent: AdvisorAgent = {
+				prompt: async () => {
+					throw new Error(error);
+				},
+				abort: () => {},
+				reset: () => {},
+				state: { messages: [] },
+			};
+			const runtime = new AdvisorRuntime(
+				agent,
+				{
+					snapshotMessages: () => [userMessage("turn body", 1)],
+					getModelIdentity: () => advisorModel,
+					notifyFailure: () => settled.resolve(),
+					notifyQuotaExhausted: () => settled.resolve(),
+				},
+				0,
+			);
+
+			runtime.onTurnEnd();
+			await settled.promise;
+
+			expect(logged).toEqual(records.map(message => ({ message, model: advisorModel })));
+		} finally {
+			debugSpy.mockRestore();
+			warnSpy.mockRestore();
+		}
+	});
+});

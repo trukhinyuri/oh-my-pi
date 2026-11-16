@@ -9,6 +9,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { formatBytes, getWorktreeDir, isEnoent, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { SettingValueOf } from "../config/registry";
 
+import { canonicalizeGitPatchPrefixes, validateNestedRepoRelativePath, validatePatchPaths } from "../remote/run-spec";
 import { patchSectionPaths, splitPatchSections } from "../utils/git-diff-paths";
 import { withRepoLock } from "../utils/repo-lock";
 import { needsNativeTeardown, writeIsolationOwner, writeRetainedBackend } from "./isolation-ownership";
@@ -453,11 +454,27 @@ export async function applyNestedPatches(
 	}
 
 	for (const [relativePath, repoPatches] of byRepo) {
+		const relViolation = validateNestedRepoRelativePath(relativePath, repoRoot);
+		if (relViolation) {
+			throw new Error(`Refused unsafe nested repo relativePath "${relativePath}": ${relViolation}`);
+		}
 		const nestedDir = path.join(repoRoot, relativePath);
 		try {
-			await fs.access(path.join(nestedDir, ".git"));
-		} catch {
-			continue;
+			const gitStat = await fs.lstat(path.join(nestedDir, ".git"));
+			if (gitStat.isSymbolicLink()) {
+				throw new Error(`Refused symlinked .git in nested repo "${relativePath}"`);
+			}
+		} catch (error) {
+			if (isEnoent(error)) continue;
+			throw error;
+		}
+		for (const p of repoPatches) {
+			p.patch = canonicalizeGitPatchPrefixes(p.patch);
+			// Remote nested patches were validated strictly on receipt; this is the local worktree's own diff.
+			const patchViolation = validatePatchPaths(p.patch, nestedDir, { localDiff: true });
+			if (patchViolation) {
+				throw new Error(`Refused unsafe nested repo patch for "${relativePath}": ${patchViolation}`);
+			}
 		}
 		const combinedDiff = repoPatches.map(p => p.patch).join("\n");
 		const touchedFiles = [...new Set(repoPatches.flatMap(p => patchTouchedFiles(p.patch)))];

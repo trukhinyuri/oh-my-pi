@@ -258,6 +258,18 @@ describe("focused subagent view slash commands", () => {
 		}
 	});
 
+	it("surfaces a failing viewer command and gives the command back", async () => {
+		const focused = createFocusedContext();
+		focused.raw.handleExportCommand.mockRejectedValueOnce(new Error("export failed"));
+		const controller = new InputController(focused.ctx);
+		controller.setupEditorSubmitHandler();
+		// The real Editor clears its text before calling onSubmit, which runs fire-and-forget.
+		await expect(focused.ctx.editor.onSubmit?.("/export")).resolves.toBeUndefined();
+		expect(focused.raw.showError).toHaveBeenCalledWith("export failed");
+		expect(focused.editor.getText()).toBe("/export");
+		expect(focused.prompt).not.toHaveBeenCalled();
+	});
+
 	it("exports the viewed (focused) session rather than the main session", async () => {
 		const mainExport = vi.fn(async () => "main.html");
 		const viewExport = vi.fn(async () => "worker.html");

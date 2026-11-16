@@ -47,6 +47,16 @@ function extractPaperId(url: string): string | null {
 export const handleSemanticScholar: SpecialHandler = async (url: string, timeout: number, signal?: AbortSignal) => {
 	if (!url.includes("semanticscholar.org")) return null;
 
+	// api.semanticscholar.org is the JSON API, not a paper page: search, graph and
+	// dataset URLs carry no 40-hex paper id, so intercepting them turned a valid
+	// request into an "Invalid URL format" result instead of fetching it
+	// (grievances 167-173). Hand those back to the ordinary loader.
+	try {
+		if (new URL(url).hostname.toLowerCase() === "api.semanticscholar.org") return null;
+	} catch {
+		// A malformed URL falls through to the paper-id path, which reports it.
+	}
+
 	const paperId = extractPaperId(url);
 	if (!paperId) {
 		return buildResult("Failed to extract paper ID from Semantic Scholar URL", {

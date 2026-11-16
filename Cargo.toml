@@ -17,6 +17,7 @@ members = [
    "crates/pi-voice",
    "crates/pi-walker",
    "crates/vendor/cfg_aliases",
+   "crates/vendor/flume",
    "crates/vendor/grep-searcher",
    "crates/vendor/jaq-core",
    "crates/vendor/jaq-json",
@@ -39,6 +40,9 @@ repository = "https://github.com/can1357/oh-my-pi"
 # portable-pty 0.9.0 pins nix 0.28, whose cfg_aliases 0.1.1 expansion emits
 # future-incompatible trailing semicolons.
 cfg_aliases = { path = "crates/vendor/cfg_aliases" }
+# flume 0.12.0 can miss async receiver wakeups; backport upstream #177/#189
+# without changing sender waker semantics (see the vendored README).
+flume = { path = "crates/vendor/flume" }
 # grep-searcher 0.1.17 (latest release) searches either a blocking `io::Read`
 # or a whole slice; the vendored copy adds the chunk-fed `search_push` (see its
 # README.md).

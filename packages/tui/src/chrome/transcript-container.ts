@@ -65,6 +65,8 @@ export interface AppendOnlyTranscriptBlock {
 
 interface FinalizableBlock {
 	isTranscriptBlockFinalized?(): boolean;
+	/** Changes to a committed block invalidate a replay prepared across frames. */
+	getTranscriptBlockVersion?(): number;
 	/**
 	 * A finalized block whose rows still wait on async work (an SVG figure's
 	 * raster). Retirement holds until it lands: committed rows can never be
@@ -362,6 +364,9 @@ export class TranscriptContainer extends Container {
 	#offered: Offered | undefined;
 	#replayPending = false;
 	#replayRequested = false;
+	#replayPreparation:
+		| { width: number; end: number; rows: string[]; above: RowsAbove; versions: (number | undefined)[] }
+		| undefined;
 	#toolActivityVisible = true;
 	#lastFrame: AnimationFrame = { tick: 0, now: 0 };
 	// Start rows from the last full render(), keyed by child component (transcript deep-links).
@@ -466,9 +471,15 @@ export class TranscriptContainer extends Container {
 		this.#childStartRows.clear();
 		this.#pinnedFrontier = undefined;
 		this.#replayPending = false;
+		this.#replayPreparation = undefined;
 		this.#replayRequested = false;
 		this.#lastViewportSpans = [];
 		this.#historyEnd = undefined;
+	}
+
+	override invalidate(): void {
+		this.#replayPreparation = undefined;
+		super.invalidate();
 	}
 
 	setToolActivityVisible(visible: boolean): void {
@@ -603,7 +614,13 @@ export class TranscriptContainer extends Container {
 	 */
 	cancelReplay(): void {
 		this.#replayPending = false;
+		this.#replayPreparation = undefined;
 		this.#replayRequested = false;
+	}
+
+	/** A replay is being prepared but is not yet safe to write or acknowledge. */
+	get isReplayPending(): boolean {
+		return this.#replayPending;
 	}
 
 	/**
@@ -925,7 +942,7 @@ export class TranscriptContainer extends Container {
 		return this.#peekBatch(width, capacity, "pressure");
 	}
 
-	/** Returns only a prepared complete replay, never a normal retirement offer. */
+	/** Prepare a bounded slice; return only a complete atomic replay, never a partial ledger. */
 	peekReplayBatch(width: number): HistoryBatch | undefined {
 		this.#syncEntries();
 		this.#settleFinalized();
@@ -937,15 +954,21 @@ export class TranscriptContainer extends Container {
 			return this.#offered.kind === "replay" ? this.#offered.batch : undefined;
 		}
 		if (!this.#replayPending) return undefined;
-		// The one path that must compose the whole ledger in a single frame; the
-		// phase label attributes any watchdog block here instead of "unknown".
+		// Prepare the ledger across scheduled frames, but offer it atomically.
+		// No retirement or terminal reset may overtake an incomplete replay.
 		pushLoopPhase("ui.transcript-replay");
-		let replay: { rows: readonly string[]; historyEnd: RowsAbove };
+		let replay: { rows: readonly string[]; historyEnd: RowsAbove } | undefined;
 		try {
-			replay = this.#renderReplay(width);
+			// Image budgets own a complete display-order pass. A preparation
+			// slice may measure them, but cannot claim part of that pass. Keep
+			// image-bearing replays on the existing synchronous path.
+			const prepared = measureRender(() => this.#prepareReplay(width));
+			replay = prepared.images ? this.#renderReplay(width) : prepared.value;
 		} finally {
 			popLoopPhase();
 		}
+		if (replay === undefined) return undefined;
+		this.#replayPreparation = undefined;
 		this.#replayPending = false;
 		if (replay.rows.length === 0) {
 			// The cleared history holds no transcript rows.
@@ -1024,6 +1047,7 @@ export class TranscriptContainer extends Container {
 		if (this.#offered !== undefined) return this.#offered.batch;
 		const replay = this.#peekReplayBatch(width);
 		if (replay !== undefined) return replay;
+		if (this.#replayPending) return undefined;
 
 		this.#completeFullyEmittedHeads(width);
 		const room = Math.max(0, Math.trunc(capacity));
@@ -1098,7 +1122,7 @@ export class TranscriptContainer extends Container {
 			return batch;
 		}
 
-		if (appendHead !== undefined && keep > 0) {
+		if (appendHead !== undefined && !appendHead.stableFrozen && keep > 0) {
 			// Emit as many finished rows as the overflow needs, in one batch. A
 			// fast stream adds finished rows quicker than one per pressure cycle,
 			// and the live region has to fall back under `room` to stay readable:
@@ -1271,6 +1295,7 @@ export class TranscriptContainer extends Container {
 			// zero with the offer still live) must not move it backwards.
 			if (entry === undefined || offered.entry !== this.#frontier || offered.emittedEnd <= entry.emitted) return;
 			entry.emitted = offered.emittedEnd;
+			if (entry.stableFrozen) this.#freezeEmittedSeam(entry);
 			this.#historyEnd = undefined;
 		} else if (offered.kind === "commit") {
 			for (let index = this.#frontier; index < offered.end; index++) {
@@ -1467,15 +1492,27 @@ export class TranscriptContainer extends Container {
 
 	/**
 	 * Demote a drifting append-only publication: rows already written to native
-	 * scrollback cannot be retracted, so keep the last good stable state for
-	 * emitted-row slicing and stop mid-stream emission for this block. The block
-	 * still renders and retires whole on finalization; worst case is the old
-	 * finalize-time behavior plus a possible stale-byte seam in scrollback.
+	 * scrollback cannot be retracted. Relocate the emitted seam by its last
+	 * verified content, as for a settled row split, rather than slicing changed
+	 * rows by the old count. Displaced content may repeat but new rows must
+	 * remain live. Stop mid-stream emission and retire the rest on finalization.
 	 */
 	#freezeStableRows(entry: TranscriptEntry, rendered: readonly string[], reason: string): readonly string[] {
 		entry.stableFrozen = true;
 		logger.warn("Append-only transcript block frozen", { reason, emitted: entry.emitted });
+		if (entry.split === undefined) this.#freezeEmittedSeam(entry);
 		return rendered;
+	}
+
+	/** Keep acknowledged history non-removable and relocate its last verified prefix. */
+	#freezeEmittedSeam(entry: TranscriptEntry): void {
+		if (entry.emitted === 0) return;
+		for (const [width, stable] of entry.renderedStableByWidth) {
+			const rows = entry.stableRowCountByWidth.get(width)?.get(entry.emitted);
+			if (rows === undefined) continue;
+			entry.split = rowSplit(stable, rows, width);
+			return;
+		}
 	}
 
 	#renderStablePrefix(entry: TranscriptEntry, count: number, width: number): readonly string[] {
@@ -1652,6 +1689,16 @@ export class TranscriptContainer extends Container {
 			after = next;
 			emittedEnd += 1;
 		}
+		if (emittedEnd > entry.emitted) {
+			// This may be an intermediate count not measured by #renderEntry.
+			// Preserve the actual offered cut for a later freeze or append ack.
+			let counts = entry.stableRowCountByWidth.get(width);
+			if (counts === undefined) {
+				counts = new Map();
+				entry.stableRowCountByWidth.set(width, counts);
+			}
+			counts.set(emittedEnd, after.length);
+		}
 		return { rows: emittedEnd > entry.emitted ? after.slice(before.length) : EMPTY_ROWS, emittedEnd };
 	}
 
@@ -1749,9 +1796,47 @@ export class TranscriptContainer extends Container {
 		return undefined;
 	}
 
+	#prepareReplay(width: number): { rows: readonly string[]; historyEnd: RowsAbove } | undefined {
+		let prepared = this.#replayPreparation;
+		if (prepared === undefined || prepared.width !== width) {
+			prepared = { width, end: 0, rows: [], above: undefined, versions: [] };
+			this.#replayPreparation = prepared;
+		}
+		const start = prepared.end;
+		const range = this.#renderRange(start, this.#frontier, width, prepared.above, RETIREMENT_BUDGET_MS);
+		for (let index = start; index < range.end; index++) {
+			prepared.versions.push((this.#entries[index]!.component as FinalizableBlock).getTranscriptBlockVersion?.());
+		}
+		for (const row of range.rows) prepared.rows.push(row);
+		prepared.end = range.end;
+		prepared.above = range.above;
+		if (prepared.end < this.#frontier) return undefined;
+		// Async result settlement or expansion may change a committed card while
+		// input runs between slices. Never publish a stale mixed-version ledger.
+		for (let index = 0; index < prepared.end; index++) {
+			if (
+				prepared.versions[index] !==
+				(this.#entries[index]!.component as FinalizableBlock).getTranscriptBlockVersion?.()
+			) {
+				// A playing shell trace can keep changing a committed card.
+				// Finish once synchronously instead of restarting indefinitely.
+				this.#replayPreparation = undefined;
+				return this.#renderReplay(width);
+			}
+		}
+		return this.#finishReplay(width, prepared);
+	}
+
 	/** The committed ledger and the head rows already in history, and what that history ends with. */
 	#renderReplay(width: number): { rows: readonly string[]; historyEnd: RowsAbove } {
 		const range = this.#renderRange(0, this.#frontier, width, undefined);
+		return this.#finishReplay(width, range);
+	}
+
+	#finishReplay(
+		width: number,
+		range: { rows: string[]; above: RowsAbove },
+	): { rows: readonly string[]; historyEnd: RowsAbove } {
 		const head = this.#entries[this.#frontier];
 		let headRows: readonly string[] = EMPTY_ROWS;
 		if (head?.split !== undefined) {
@@ -1775,11 +1860,13 @@ export class TranscriptContainer extends Container {
 		while (this.#frontier < this.#entries.length) {
 			const entry = this.#entries[this.#frontier]!;
 			if (entry.state !== "settled") return;
+			if (entry.split === undefined && entry.mode !== "appendOnly") return;
+			// Measuring can freeze a drifting publication into a content split.
+			// Decide which seam owns retirement only after that transition.
+			const rendered = this.#measure(entry, width).rows;
 			if (entry.split !== undefined) {
-				if (this.#splitRowCount(entry, entry.split, width) < this.#measure(entry, width).rows.length) return;
+				if (this.#splitRowCount(entry, entry.split, width) < rendered.length) return;
 			} else {
-				if (entry.mode !== "appendOnly") return;
-				const rendered = this.#measure(entry, width).rows;
 				if (entry.emitted !== entry.stableRows.length) return;
 				if (this.#renderStablePrefix(entry, entry.emitted, width).length !== rendered.length) return;
 			}
@@ -1821,6 +1908,7 @@ export class TranscriptContainer extends Container {
 	}
 
 	#startReplay(): void {
+		this.#replayPreparation = undefined;
 		const head = this.#entries[this.#frontier];
 		this.#replayPending =
 			this.#frontier > 0 || head?.split !== undefined || (head?.mode === "appendOnly" && head.emitted > 0);
@@ -1998,6 +2086,7 @@ export class TranscriptContainer extends Container {
 		this.#entriesUnverified = false;
 		this.#syncedChildren = children;
 		if (this.#entriesMatch(children, 0)) return;
+		this.#replayPreparation = undefined;
 		const existing = new Map(this.#entries.map(entry => [entry.component, entry]));
 		this.#entries = this.children.map(
 			component =>

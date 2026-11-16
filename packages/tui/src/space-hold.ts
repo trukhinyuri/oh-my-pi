@@ -13,9 +13,17 @@ export function getSpaceHoldText(data: string, canonical: string | undefined): s
 	return text && (base !== "space" || text === " ") ? text : undefined;
 }
 
+/** Minimum gap (ms) between two configured-key presses for a repeat to be real OS auto-repeat rather
+ *  than a batched stdin chunk or event-loop stall flushing multiple spaces at `dt ≈ 0..1` ms. */
+export const SPACE_REPEAT_MIN_GAP_MS = 8;
 /** Max gap (ms) between two configured-key presses for a later one to count as OS key auto-repeat
  *  rather than a deliberate press. OS auto-repeat is fast; a deliberate tap (even a fast one) is slower. */
 export const SPACE_REPEAT_MAX_GAP_MS = 120;
+/** Upper bound (ms) on the initial OS key `repeat_delay` before fast auto-repeat begins (e.g. 250 ms
+ *  on Hyprland/Wayland, up to ~650 ms on macOS/X11/Windows). When a press is followed within this
+ *  window by a sustained mechanical auto-repeat run, the initial press belongs to the hold and is
+ *  rolled back along with the ensuing repeat characters. */
+export const SPACE_REPEAT_DELAY_MAX_MS = 650;
 /** Two consecutive inter-key gaps are "mechanical" (machine-driven auto-repeat) when both are
  *  within {@link SPACE_REPEAT_MAX_GAP_MS} and differ by no more than this — an absolute jitter floor
  *  or, for slower repeat rates, {@link SPACE_REPEAT_JITTER_RATIO} of the smaller gap. OS key-repeat
@@ -39,6 +47,7 @@ export const SPACE_HOLD_STALL_SLACK_MS = 100;
  *  its successive deltas match closely; human smashing is fast but irregular and deliberate taps are
  *  too slow, so neither passes. */
 function gapsAreMechanical(gap: number, prevGap: number): boolean {
+	if (gap < SPACE_REPEAT_MIN_GAP_MS || prevGap < SPACE_REPEAT_MIN_GAP_MS) return false;
 	if (gap > SPACE_REPEAT_MAX_GAP_MS || prevGap > SPACE_REPEAT_MAX_GAP_MS) return false;
 	const tolerance = Math.max(SPACE_REPEAT_JITTER_MS, Math.min(gap, prevGap) * SPACE_REPEAT_JITTER_RATIO);
 	return Math.abs(gap - prevGap) <= tolerance;
@@ -93,6 +102,8 @@ export class SpaceHoldGesture {
 	#mechanicalRun = 0;
 	/** Inter-key gap (ms) of the previous pair, compared against the next to judge steadiness. */
 	#prevGap: number | undefined;
+	/** Consecutive matching slow-tap intervals; distinguishes steady human tapping from a hold's `repeat_delay`. */
+	#slowTapRun = 0;
 	/** Monotonic timestamp (ms) of the last configured keypress. */
 	#lastKeyAt = Number.NEGATIVE_INFINITY;
 	/** Canonical key while a recognized push-to-talk recording is in progress. */
@@ -117,6 +128,17 @@ export class SpaceHoldGesture {
 		if (parsedKey === undefined) return false;
 		const key = canonicalKeyId(parsedKey);
 		return this.#keyAliases.has(key) && getSpaceHoldText(data, key) === undefined;
+	}
+
+	/** True while a hold is active or `data` is one of the configured push-to-talk keys (printable or not),
+	 *  used by non-typing overlays (e.g. a single-select AskDialog option row) to let push-to-talk reach
+	 *  the composer draft beneath them. */
+	matchesInput(data: string): boolean {
+		if (this.#active) return true;
+		if (!(this.handler?.enabled() && this.#allowed())) return false;
+		const parsedKey = parseKey(data);
+		if (parsedKey === undefined) return false;
+		return this.#keyAliases.has(canonicalKeyId(parsedKey));
 	}
 
 	/** Feed one canonical keypress and, when safely printable, its decoded text length. The host
@@ -158,6 +180,17 @@ export class SpaceHoldGesture {
 
 		if (!hasPreviousKey) {
 			this.#mechanicalRun = 0;
+			this.#slowTapRun = 0;
+			this.#typed = 0;
+			this.#lastTypedLength = 0;
+			return printable ? "type" : "swallow";
+		}
+
+		if (gap < SPACE_REPEAT_MIN_GAP_MS) {
+			// Sub-millisecond / event-loop stall burst: never treat flushed bytes as mechanical OS repeat.
+			this.#mechanicalRun = 0;
+			this.#slowTapRun = 0;
+			this.#prevGap = gap;
 			this.#typed = 0;
 			this.#lastTypedLength = 0;
 			return printable ? "type" : "swallow";
@@ -165,10 +198,12 @@ export class SpaceHoldGesture {
 
 		this.#prevGap = gap;
 		if (prevGap === undefined) {
-			// The second event establishes the first interval. A fast gap keeps earlier literal
-			// typing eligible for rollback; a slow gap makes that first tap final.
+			// The second event establishes the first interval. A fast gap or OS `repeat_delay` keeps
+			// the initial press eligible for rollback if sustained mechanical repeat follows; a pause
+			// beyond `SPACE_REPEAT_DELAY_MAX_MS` makes that first tap final.
 			this.#mechanicalRun = 0;
-			if (gap > SPACE_REPEAT_MAX_GAP_MS) {
+			this.#slowTapRun = 0;
+			if (gap > SPACE_REPEAT_DELAY_MAX_MS) {
 				this.#typed = 0;
 				this.#lastTypedLength = 0;
 			}
@@ -176,18 +211,37 @@ export class SpaceHoldGesture {
 		}
 
 		if (!gapsAreMechanical(gap, prevGap)) {
-			// A fast interval after a slow gap may roll back the previous event and this one.
-			// Slow current gaps and jitter breaks keep prior text final.
+			// A fast interval after an OS `repeat_delay` keeps both the initial press and first repeat
+			// eligible for rollback; after a longer pause only the press starting the fast run rolls back.
+			// A `repeat_delay` interval keeps the preceding press eligible unless it continues a sustained
+			// steady slow-tapping series. Slow pauses and jitter breaks keep prior text final.
 			this.#mechanicalRun = 0;
+			const gapInDelayBand = gap > SPACE_REPEAT_MAX_GAP_MS && gap <= SPACE_REPEAT_DELAY_MAX_MS;
+			const prevGapInDelayBand = prevGap > SPACE_REPEAT_MAX_GAP_MS && prevGap <= SPACE_REPEAT_DELAY_MAX_MS;
 			if (gap <= SPACE_REPEAT_MAX_GAP_MS && prevGap > SPACE_REPEAT_MAX_GAP_MS) {
-				this.#typed = this.#lastTypedLength;
+				this.#slowTapRun = 0;
+				if (!prevGapInDelayBand) {
+					this.#typed = this.#lastTypedLength;
+				}
+			} else if (gapInDelayBand) {
+				if (
+					prevGapInDelayBand &&
+					Math.abs(gap - prevGap) <= Math.max(SPACE_REPEAT_JITTER_MS, Math.min(gap, prevGap) * 0.15)
+				) {
+					this.#slowTapRun++;
+				} else {
+					this.#slowTapRun = 0;
+				}
+				this.#typed = this.#slowTapRun >= 2 ? 0 : this.#lastTypedLength;
 			} else {
+				this.#slowTapRun = 0;
 				this.#typed = 0;
 				this.#lastTypedLength = 0;
 			}
 			return printable ? "type" : "swallow";
 		}
 
+		this.#slowTapRun = 0;
 		// Steady fast repeat: swallow it. Once the cadence confirms a held key, remove only the
 		// literal candidate text from the current uninterrupted run and start recording.
 		if (++this.#mechanicalRun >= SPACE_HOLD_MECHANICAL_RUN) {
@@ -213,6 +267,7 @@ export class SpaceHoldGesture {
 		this.#typed = 0;
 		this.#runKey = undefined;
 		this.#mechanicalRun = 0;
+		this.#slowTapRun = 0;
 		this.#prevGap = undefined;
 		this.#lastKeyAt = Number.NEGATIVE_INFINITY;
 	}

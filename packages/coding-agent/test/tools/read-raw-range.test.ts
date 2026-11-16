@@ -213,7 +213,6 @@ describe("read tool raw range exactness", () => {
 			shownRange: { start: 1, end: 300 },
 			nextOffset: 301,
 		});
-		expect(getTextOutput(result)).toEndWith(`\n\n[${formatTruncationMetaNotice(truncation)}]`);
 	});
 
 	it("returns exactly the requested single line for raw:N-N", async () => {

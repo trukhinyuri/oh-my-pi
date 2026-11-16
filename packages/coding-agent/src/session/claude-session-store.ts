@@ -11,6 +11,7 @@ import type {
 	Usage,
 	UserMessage,
 } from "@oh-my-pi/pi-ai";
+import { classifyModel } from "@oh-my-pi/pi-catalog/identity";
 import { isRecord, parseJsonlLenient, sanitizeText } from "@oh-my-pi/pi-utils";
 import { resolveClaudePaths } from "../config/claude-paths";
 import { collectForeignJsonRecords, type ForeignJsonRecord, readForeignJsonRecords } from "./foreign-session-jsonl";
@@ -269,6 +270,22 @@ function stopReason(value: unknown): AssistantMessage["stopReason"] {
 	return value == null ? "stop" : "error";
 }
 
+/**
+ * Provider of imported turns whose model is not a Claude model. Claude Code
+ * speaks Anthropic's Messages API to whatever endpoint it is configured with,
+ * so another vendor's model there was served by a gateway the transcript does
+ * not name. Attributing those turns to Anthropic would replay the gateway's
+ * thinking signatures to Anthropic as its own.
+ */
+const CLAUDE_CODE_GATEWAY_PROVIDER = "claude-code-gateway";
+
+/** The provider an imported Claude Code turn of `model` is attributed to. */
+function claudeTurnProvider(model: string): string {
+	return classifyModel("anthropic", model, { lenient: true }).class === "anthropic"
+		? "anthropic"
+		: CLAUDE_CODE_GATEWAY_PROVIDER;
+}
+
 function convertRecord(
 	record: Record<string, unknown>,
 	fallbackTimestamp: number,
@@ -292,7 +309,7 @@ function convertRecord(
 			role: "assistant",
 			content,
 			api: "anthropic-messages",
-			provider: "anthropic",
+			provider: claudeTurnProvider(model),
 			model,
 			usage: claudeUsage(record.message.usage),
 			// An API-error record still carries a completed stop_reason, so the flag
@@ -465,7 +482,7 @@ export class ClaudeSessionStore implements ForeignSessionStore {
 						id,
 						parentId,
 						timestamp,
-						model: `anthropic/${model}`,
+						model: `${claudeTurnProvider(model)}/${model}`,
 					};
 					manager.ingestReplicatedEntry(entry);
 					parentId = id;

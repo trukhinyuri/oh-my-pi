@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import * as collapseModule from "@oh-my-pi/pi-catalog/compat/collapse";
 import { litellmModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -164,6 +165,62 @@ describe("ModelRegistry lazy bundled composition", () => {
 		expect(after.contextWindow).toBe(16384);
 		expect(after).not.toBe(before);
 		expect(registry.find("refresh-fixture", "fixture")).toBe(after);
+	});
+
+	test("repeated multi-provider availability lookups reuse one composition until invalidated", async () => {
+		const tempDir = TempDir.createSync("@model-registry-provider-set-snapshot-");
+		tempDirs.push(tempDir);
+		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		authStorage.keys.setRuntime("openai", "test-key");
+		const registry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+			settings: Settings.isolated(),
+		});
+		const compositions = spyOn(collapseModule, "collapseBuiltVariants");
+		spies.push(compositions);
+
+		const first = registry.getAvailable();
+		expect(first.some(model => model.provider === "anthropic")).toBe(true);
+		expect(first.some(model => model.provider === "openai")).toBe(true);
+		const composed = compositions.mock.calls.length;
+		expect(composed).toBeGreaterThan(0);
+
+		const second = registry.getAvailable();
+		expect(compositions.mock.calls.length).toBe(composed);
+		expect(second).not.toBe(first);
+		expect(modelKeys(second)).toEqual(modelKeys(first));
+		for (let index = 0; index < first.length; index += 1) expect(second[index]).toBe(first[index]);
+
+		const allKinds = registry.getAvailable("all");
+		const allKindsCount = allKinds.length;
+		allKinds.length = 0;
+		expect(registry.getAvailable("all")).toHaveLength(allKindsCount);
+
+		registry.registerProvider("provider-set-fixture", {
+			api: "openai-completions",
+			baseUrl: "https://example.invalid/v1",
+			apiKey: "test-key",
+			models: [
+				{
+					id: "fixture",
+					name: "Fixture",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 8192,
+					maxTokens: 1024,
+				},
+			],
+		});
+		const afterRegistration = registry.getAvailable();
+		expect(compositions.mock.calls.length).toBeGreaterThan(composed);
+		expect(afterRegistration.find(model => model.provider === "provider-set-fixture")?.id).toBe("fixture");
+
+		// Unregistering materializes the full snapshot: its availability view matches the memoized lazy one.
+		registry.unregisterProvider("provider-set-fixture");
+		expect(registry.getAvailable().some(model => model.provider === "provider-set-fixture")).toBe(false);
+		expect(modelKeys(registry.getAvailable())).toEqual(modelKeys(first));
 	});
 
 	test("query order preserves ordering, snapshots, and model identity", async () => {

@@ -1174,7 +1174,9 @@ mod tests {
 				continue;
 			}
 			if used + len > budget {
-				break;
+				// Later stride entries may still fit; a large file must not
+				// truncate the corpus to an arbitrary prefix of the tree.
+				continue;
 			}
 			used += len;
 			picked.push(path.clone());

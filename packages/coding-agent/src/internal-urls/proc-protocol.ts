@@ -202,7 +202,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 				}),
 				...runningAgentsOutsideJobs(session).map(
 					agent =>
-						`${agent.id} [task] running up ${formatDuration(agent.ageMs)} — ${agent.activity ?? "agent"}${agentStaleNote(agent)}`,
+						`${agent.id} [task${agent.home ? ` ${agent.home}` : ""}] running up ${formatDuration(agent.ageMs)} — ${agent.activity ?? "agent"}${agentStaleNote(agent)}`,
 				),
 				...services.map(service => serviceStatus(service)),
 				...(servicesError ? [`Services unavailable (daemon broker): ${servicesError}`] : []),
@@ -255,7 +255,7 @@ export class ProcProtocolHandler implements ProtocolHandler {
 		if (agent)
 			return textResource(
 				url,
-				`${agent.id} [task] — running — ${agent.activity ?? "agent"}${agentStaleNote(agent)}\nhistory://${agent.id}`,
+				`${agent.id} [task${agent.home ? ` ${agent.home}` : ""}] — running — ${agent.activity ?? "agent"}${agentStaleNote(agent)}\nhistory://${agent.id}`,
 				undefined,
 				false,
 				{ agents: [agent] },

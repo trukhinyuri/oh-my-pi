@@ -81,9 +81,10 @@ export class SkillMessageComponent extends Container {
 			const name = details?.name?.trim() || "unknown";
 			const token = skillToken(name);
 			const prompt = details?.prompt ?? (details?.args ? `${token} ${details.args}` : token);
+			const invoked = [name, ...(details?.additional?.map(skill => skill.name) ?? [])];
 			const display = collapseSkillTokens(
 				prompt,
-				candidate => candidate === name,
+				candidate => invoked.includes(candidate),
 				() => {},
 			);
 			const label = skillChipLabel(name);
@@ -92,9 +93,7 @@ export class SkillMessageComponent extends Container {
 			const head: TspSpan[] = [
 				span(label, "customMessageLabel strong", details?.path ? { href: tryFileUri(details.path) } : undefined),
 			];
-			if (typeof details?.lineCount === "number") {
-				head.push(span(`  ${details.lineCount} ${details.lineCount === 1 ? "line" : "lines"}`, "muted"));
-			}
+			for (const part of skillMeta(details)) head.push(span(`  ${part}`, "muted"));
 			const children: NativeChild[] = [];
 			if (draft) children.push(md(draft));
 			const promptText = this.#expanded ? this.#extractText() : "";
@@ -152,18 +151,20 @@ export class SkillMessageComponent extends Container {
 		const name = details?.name?.trim() || "unknown";
 		const token = skillToken(name);
 		const prompt = details?.prompt ?? (details?.args ? `${token} ${details.args}` : token);
-		// Display-only collapse: only the invoked skill becomes a chip; a second `/skill:` token the
+		// Display-only collapse: only the skills this message loaded become chips; a `/skill:` token the
 		// dispatcher ignored stays literal so the transcript never claims a skill that never loaded.
+		const invoked = [name, ...(details?.additional?.map(skill => skill.name) ?? [])];
 		const display = collapseSkillTokens(
 			prompt,
-			candidate => candidate === name,
+			candidate => invoked.includes(candidate),
 			() => {},
 		);
 		const label = skillChipLabel(name);
 		const leading = display.startsWith(label) && /^\s*$/.test(display.charAt(label.length));
 		const bubble: UserBubbleOptions = {
 			imageLinks: this.#imageLinks,
-			skillPath: candidate => (candidate === name ? details?.path : undefined),
+			skillPath: candidate =>
+				candidate === name ? details?.path : details?.additional?.find(skill => skill.name === candidate)?.path,
 		};
 
 		if (!leading) {
@@ -215,13 +216,11 @@ export class SkillMessageComponent extends Container {
 		return md;
 	}
 
-	/** Chip linked to its SKILL.md, then the muted prompt size. */
+	/** Chip linked to its SKILL.md, then the muted further-skill count and prompt size. */
 	#header(label: string, details: SkillPromptDetails | undefined): string {
 		const chip = skillChipStyle(label, bubbleReset());
 		const parts = [details?.path ? fileHyperlink(details.path, chip, { line: 1 }) : chip];
-		if (typeof details?.lineCount === "number") {
-			parts.push(theme.fg("muted", `${details.lineCount} ${details.lineCount === 1 ? "line" : "lines"}`));
-		}
+		for (const part of skillMeta(details)) parts.push(theme.fg("muted", part));
 		return parts.join("  ");
 	}
 
@@ -241,6 +240,18 @@ export class SkillMessageComponent extends Container {
 			.map(c => c.text)
 			.join("\n");
 	}
+}
+
+/** Muted header parts: `+N` further skills, then the loaded prompt size across every skill. */
+function skillMeta(details: SkillPromptDetails | undefined): string[] {
+	const parts: string[] = [];
+	const additional = details?.additional ?? [];
+	if (additional.length > 0) parts.push(`+${additional.length}`);
+	if (typeof details?.lineCount === "number") {
+		const lines = additional.reduce((sum, skill) => sum + skill.lineCount, details.lineCount);
+		parts.push(`${lines} ${lines === 1 ? "line" : "lines"}`);
+	}
+	return parts;
 }
 
 /** Bubble foreground + background to re-arm after an inline chip. */

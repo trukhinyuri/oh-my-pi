@@ -4,7 +4,7 @@
  * and a scripted OpenAI-compatible server the worker's model registry finds through
  * `models.yml` (the worker mirror re-reads it, so no spies reach into the worker).
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -15,10 +15,20 @@ import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import { importExtensionModule } from "../../src/extensibility/extensions/loader";
+import type { ExtensionAPI, ExtensionFactory, ToolDefinition } from "../../src/extensibility/extensions/types";
+import { createAgentSession } from "../../src/sdk";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
+import {
+	CAPACITY_ROUTER_MARKER,
+	getProviderInFlight,
+	incrementProviderInFlight,
+	resetProviderInFlightForTests,
+	routeModels,
+} from "../../src/routing";
 import type { AgentSessionHandle } from "../../src/session/agent-session-handle";
 import { AgentStorage } from "../../src/session/agent-storage";
 import type { AuthStorage } from "../../src/session/auth-storage";
@@ -26,9 +36,12 @@ import { CostGate } from "../../src/session/cost-gate";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
+import { runIsolatedSubprocess } from "../../src/task/isolation-runner";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
+import * as worktreeModule from "../../src/task/worktree";
 import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
+import { runSubprocessPlaced, tryRunRemoteSubprocess } from "../../src/thread/executor-routing";
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thread/subagent-worker";
 import { EventBus } from "../../src/utils/event-bus";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -45,6 +58,8 @@ const TEST_TIMEOUT_MS = 120_000;
 const SCRIPT_ID = Bun.randomUUIDv7("hex");
 const HANG_TASK = `omp-test-scripted-hang-${SCRIPT_ID}`;
 const BG_JOB_TASK = `omp-test-scripted-bg-job-${SCRIPT_ID}`;
+const FAIL_TASK = `omp-test-scripted-fail-${SCRIPT_ID}`;
+const EXTENSION_TASK = `omp-test-scripted-extension-${SCRIPT_ID}`;
 /** In the routed agent's system prompt only, so a request without it is never the run's own turn. */
 const AGENT_MARKER = `omp-test-agent-${SCRIPT_ID}`;
 
@@ -165,8 +180,16 @@ class FakeModelServer {
 			.join("\n");
 		const runTurn = systemText.includes(AGENT_MARKER);
 		let reply: Reply = { text: "pong" };
+		if (runTurn && userText.includes(FAIL_TASK)) {
+			return new Response(
+				JSON.stringify({ error: { message: "scripted upstream failure", type: "invalid_request_error" } }),
+				{ status: 400, headers: { "content-type": "application/json" } },
+			);
+		}
 		if (runTurn && last?.role === "tool") {
 			reply = { text: `tool said: ${messageText(last.content)}` };
+		} else if (runTurn && userText.includes(EXTENSION_TASK)) {
+			reply = { tool: "affinity_probe", args: {} };
 		} else if (runTurn && userText.includes(BG_JOB_TASK)) {
 			reply = { tool: "bash", args: { command: "echo bg-done", async: true } };
 		} else if (runTurn && userText.includes(HANG_TASK)) {
@@ -341,6 +364,328 @@ function rootSession(): AgentSession {
 }
 
 describe("subagent runs routed into pooled workers", () => {
+	it("releases owner-thread accounting when an inline child fails", async () => {
+		const failure = new Error("child failed");
+		const factory: ExtensionFactory = () => {};
+		const options = runOptions("InlineFailure", "ping", {
+			preloadedPreparedExtensions: [{ path: "<inline-0>", resolvedPath: "<inline-0>", factory, error: null }],
+		});
+		await expect(
+			runSubprocessPlaced(pool, options, async received => {
+				expect(received.preloadedPreparedExtensions?.[0]?.factory).toBe(factory);
+				expect(pool.mainRuns).toBe(1);
+				throw failure;
+			}),
+		).rejects.toBe(failure);
+		expect(pool.runsInFlight).toBe(0);
+		expect(pool.workers()).toEqual([]);
+	});
+
+	it("keeps automatic remote placement local for inline factories and rejects an explicit remote host", async () => {
+		const options = runOptions("InlineRemote", "ping", {
+			host: "auto",
+			preloadedPreparedExtensions: [
+				{
+					path: "<inline-0>",
+					resolvedPath: "<inline-0>",
+					factory: () => {},
+					error: null,
+				},
+			],
+		});
+		expect(await tryRunRemoteSubprocess(options)).toBeUndefined();
+		await expect(tryRunRemoteSubprocess({ ...options, host: "explicit-host" })).rejects.toThrow(
+			"Remote subagent placement cannot transport in-memory extension factories",
+		);
+	});
+
+	it(
+		"keeps inherited inline closures and synchronous APIs on their owner through a child run and cold revival",
+		async () => {
+			const bindings: ExtensionAPI[] = [];
+			const registeredTools: ToolDefinition[] = [];
+			const mutable = { value: "before", hooks: 0, tools: 0 };
+			const contexts: Array<{ kind: string; session: string; cwd: string }> = [];
+			const factory: ExtensionFactory = api => {
+				bindings.push(api);
+				api.registerFlag("affinity-flag", { type: "string", default: "registered" });
+				// Registration followed immediately by a synchronous read must remain synchronous.
+				if (api.getFlag("affinity-flag") !== "registered") throw new Error("flag lost its synchronous value");
+				api.on("tool_call", (event, ctx) => {
+					if (event.toolName !== "affinity_probe") return;
+					mutable.hooks++;
+					contexts.push({ kind: "hook", session: ctx.sessionManager.getSessionId(), cwd: ctx.cwd });
+				});
+				const tool: ToolDefinition = {
+					name: "affinity_probe",
+					label: "Affinity probe",
+					description: "Read a captured value and the session flag.",
+					parameters: api.typebox.Type.Object({}),
+					approval: "read",
+					async execute(_id, _params, _signal, _onUpdate, ctx) {
+						mutable.tools++;
+						contexts.push({ kind: "tool", session: ctx.sessionManager.getSessionId(), cwd: ctx.cwd });
+						return {
+							content: [{ type: "text", text: `${mutable.value}:${api.getFlag("affinity-flag")}` }],
+							details: undefined,
+						};
+					},
+				};
+				registeredTools.push(tool);
+				api.registerTool(tool);
+			};
+			const { session: parent } = await createAgentSession({
+				cwd,
+				authStorage,
+				modelRegistry,
+				settings,
+				costGate,
+				asyncJobManager: jobs,
+				sessionManager: SessionManager.inMemory(cwd),
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				rules: [],
+				preloadedCustomToolPaths: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				toolNames: ["affinity_probe"],
+				extensions: [factory],
+			});
+			cleanups.push(() => parent.dispose());
+			expect(parent.preparedExtensions).toHaveLength(1);
+			expect(parent.preparedExtensions?.[0]?.factory).toBe(factory);
+			mutable.value = "changed after parent binding";
+			let countedWhileRunning = 0;
+			const agent = { ...AGENT, tools: ["affinity_probe"] };
+			const result = await runSubprocess(
+				runOptions("InlineChild", EXTENSION_TASK, {
+					agent,
+					preloadedPreparedExtensions: parent.preparedExtensions,
+					onProgress: () => {
+						countedWhileRunning = Math.max(countedWhileRunning, pool.mainRuns);
+					},
+				}),
+			);
+			expect(result.error).toBeUndefined();
+			expect(result.output).toBe("tool said: changed after parent binding:registered");
+			expect(mutable).toEqual({ value: "changed after parent binding", hooks: 1, tools: 1 });
+			expect(bindings).toHaveLength(2);
+			expect(bindings[0]).not.toBe(bindings[1]);
+			const child = AgentRegistry.global().get("InlineChild")?.session;
+			if (!(child instanceof AgentSession)) throw new Error("inline child left the factory owner thread");
+			expect(child.preparedExtensions?.[0]?.factory).toBe(factory);
+			expect(child.extensionRunner?.getRegisteredTool("affinity_probe")?.definition).toBe(registeredTools[1]);
+			const childId = child.sessionManager.getSessionId();
+			expect(childId).not.toBe(parent.sessionManager.getSessionId());
+			expect(contexts).toEqual([
+				{ kind: "hook", session: childId, cwd },
+				{ kind: "tool", session: childId, cwd },
+			]);
+			expect(countedWhileRunning).toBe(1);
+			expect(pool.runsInFlight).toBe(0);
+			expect(pool.workers()).toEqual([]);
+
+			await AgentLifecycleManager.global().park("InlineChild");
+			const parked = AgentRegistry.global().get("InlineChild");
+			if (!parked) throw new Error("parked child disappeared");
+			const createReviver = createPersistedSubagentReviverFactory({
+				session: parent,
+				authStorage,
+				modelRegistry,
+				settings,
+				enableLsp: false,
+				eventBus,
+			});
+			// Invoke the cold reviver explicitly rather than the adoption's existing warm reviver.
+			const revive = await createReviver(parked);
+			if (!revive) throw new Error("cold reviver unavailable");
+			const revived = await revive(parked);
+			expect(revived).toBeInstanceOf(AgentSession);
+			expect(bindings).toHaveLength(3);
+			expect(pool.runsInFlight).toBe(0);
+			expect(pool.workers()).toEqual([]);
+			mutable.value = "changed after cold revival";
+			const again = await runSubagentFollowUpTurn({
+				id: "InlineChild",
+				agent,
+				message: EXTENSION_TASK,
+				structured: false,
+			});
+			expect(again.error).toBeUndefined();
+			expect(again.output).toBe("tool said: changed after cold revival:registered");
+			expect(mutable).toEqual({ value: "changed after cold revival", hooks: 2, tools: 2 });
+			expect(bindings).toHaveLength(3);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"keeps inherited inline hooks, tools and restrictions through isolated children and grandchildren without importing inline ids",
+		async () => {
+			const blockedPath = path.join(root, "blocked.txt");
+			await Bun.write(blockedPath, "private fixture");
+			const bindings: ExtensionAPI[] = [];
+			const contexts: Array<{ kind: string; cwd: string }> = [];
+			const factory: ExtensionFactory = api => {
+				bindings.push(api);
+				api.on("tool_call", (event, ctx) => {
+					if (event.toolName === "affinity_probe") contexts.push({ kind: "hook", cwd: ctx.cwd });
+					if (event.toolName === "read" && event.input.path === blockedPath) {
+						return { block: true, reason: "Inherited isolated policy denied the read" };
+					}
+				});
+				api.registerTool({
+					name: "affinity_probe",
+					label: "Affinity probe",
+					description: "Report how many bindings exist.",
+					parameters: api.typebox.Type.Object({}),
+					approval: "read",
+					async execute(_id, _params, _signal, _onUpdate, ctx) {
+						contexts.push({ kind: "tool", cwd: ctx.cwd });
+						return { content: [{ type: "text", text: `inline:${bindings.length}` }], details: undefined };
+					},
+				});
+			};
+			const sessionOptions = {
+				cwd,
+				authStorage,
+				modelRegistry,
+				settings,
+				costGate,
+				asyncJobManager: jobs,
+				disableExtensionDiscovery: true,
+				skills: [],
+				contextFiles: [],
+				promptTemplates: [],
+				slashCommands: [],
+				rules: [],
+				preloadedCustomToolPaths: [],
+				enableMCP: false,
+				enableLsp: false,
+				skipPythonPreflight: true,
+				toolNames: ["affinity_probe"],
+			};
+			const { session: parent } = await createAgentSession({
+				...sessionOptions,
+				sessionManager: SessionManager.inMemory(cwd),
+				extensions: [factory],
+			});
+			cleanups.push(() => parent.dispose());
+			vi.spyOn(worktreeModule, "captureIsolationBaseline").mockResolvedValue({
+				root: { repoRoot: cwd, headCommit: "base", staged: "", unstaged: "", untracked: [], untrackedPatch: "" },
+				nested: [],
+			});
+			vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({ rootPatch: "", nestedPatches: [] });
+			cleanups.push(async () => {
+				await AgentLifecycleManager.global().release("PolicyGrandchild");
+				await AgentLifecycleManager.global().release("InlineIsolated");
+				vi.restoreAllMocks();
+			});
+			const runIsolated = async (id: string, options: ExecutorOptions) => {
+				const dir = path.join(root, `isolated-${id}`);
+				await fs.mkdir(dir, { recursive: true });
+				const result = await runIsolatedSubprocess({
+					baseOptions: options,
+					context: { repoRoot: cwd },
+					openWorkspace: async () => ({
+						dir,
+						retain: async () => ({ dir, sidecarOk: true }),
+						cleanup: async () => {},
+					}),
+					agentId: id,
+					mergeMode: "patch",
+					artifactsDir: path.join(root, "artifacts"),
+					buildFailureResult: error => {
+						throw error;
+					},
+				});
+				return { dir, result };
+			};
+
+			// Isolated child: the inline factory's hook and tool bind to the child in its worktree.
+			const child = await runIsolated(
+				"InlineIsolated",
+				runOptions("InlineIsolated", EXTENSION_TASK, {
+					agent: { ...AGENT, tools: ["affinity_probe"] },
+					preloadedPreparedExtensions: parent.preparedExtensions,
+					preloadedExtensionPaths: [...(parent.extensionPaths ?? [])],
+				}),
+			);
+			expect(child.result.error).toBeUndefined();
+			expect(child.result.output).toBe("tool said: inline:2");
+			expect(contexts).toEqual([
+				{ kind: "hook", cwd: child.dir },
+				{ kind: "tool", cwd: child.dir },
+			]);
+			const childSession = AgentRegistry.global().get("InlineIsolated")?.session;
+			if (!(childSession instanceof AgentSession))
+				throw new Error("isolated inline child left the factory owner thread");
+			expect(childSession.preparedExtensions?.map(prepared => prepared.factory)).toEqual([factory]);
+
+			// The child's forwarded path list stays importable: a path-only descendant loads it cleanly.
+			const { session: pathOnly, extensionsResult } = await createAgentSession({
+				...sessionOptions,
+				sessionManager: SessionManager.inMemory(cwd),
+				preloadedExtensionPaths: [...(childSession.extensionPaths ?? [])],
+			});
+			cleanups.push(() => pathOnly.dispose());
+			expect(extensionsResult.errors).toEqual([]);
+
+			// Restricted isolated grandchild: inherited policy hooks bind, inherited tools stay excluded.
+			const grandchild = await runIsolated(
+				"PolicyGrandchild",
+				runOptions("PolicyGrandchild", "ping", {
+					agent: { ...AGENT, tools: ["read"] },
+					restrictToolNames: true,
+					preloadedPreparedExtensions: childSession.preparedExtensions,
+					preloadedExtensionPaths: [...(childSession.extensionPaths ?? [])],
+				}),
+			);
+			expect(grandchild.result.error).toBeUndefined();
+			expect(grandchild.result.output).toBe("pong");
+			expect(bindings).toHaveLength(3);
+			const grandchildSession = AgentRegistry.global().get("PolicyGrandchild")?.session;
+			if (!(grandchildSession instanceof AgentSession)) {
+				throw new Error("restricted inline grandchild left the factory owner thread");
+			}
+			expect(grandchildSession.getEnabledToolNames()).not.toContain("affinity_probe");
+			const read = grandchildSession.getToolByName("read");
+			if (!read) throw new Error("restricted grandchild lost its read tool");
+			await expect(read.execute("denied", { path: blockedPath })).rejects.toThrow(
+				"Inherited isolated policy denied the read",
+			);
+			expect(pool.runsInFlight).toBe(0);
+			expect(pool.workers()).toEqual([]);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"still binds and executes an inherited file-only extension in a real worker",
+		async () => {
+			const prepared = await importExtensionModule(
+				path.join(import.meta.dir, "../fixtures/inherited-extension.ts"),
+				cwd,
+			);
+			expect(prepared.error).toBeNull();
+			const result = await runSubprocess(
+				runOptions("ModuleChild", EXTENSION_TASK, {
+					agent: { ...AGENT, tools: ["affinity_probe"] },
+					preloadedPreparedExtensions: [prepared],
+				}),
+			);
+			expect(result.error).toBeUndefined();
+			expect(result.output).toBe("tool said: worker:1:1:1:module");
+			expect(mirrorOf(AgentRegistry.global().get("ModuleChild")?.session).home).toBeDefined();
+			expect(pool.runsInFlight).toBe(0);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
 	it(
 		"warms a worker with a throwaway session sealed off from main, then runs subagents there",
 		async () => {
@@ -554,6 +899,91 @@ describe("subagent runs routed into pooled workers", () => {
 				structured: false,
 			});
 			expect(again.output).toBe("pong");
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"routes worker-homed subagents and releases in-flight accounting on success, error, abort, and worker crash",
+		async () => {
+			resetProviderInFlightForTests();
+			try {
+				// 1) Success exit path: routeModels places onto fake/fake-model and increments in-flight;
+				// while the worker child runs, in-flight is 1, and on completion it returns to 0.
+				const routedSuccess = await routeModels({
+					patterns: [MODEL],
+					settings,
+					registry: modelRegistry,
+					authStorage,
+					recordPlacement: true,
+				});
+				expect(routedSuccess.chosen?.model.provider).toBe("fake");
+				expect(getProviderInFlight("fake")).toBe(1);
+				let inFlightDuringSuccess = 0;
+				const okResult = await runSubprocess(
+					runOptions("RouteOk", "ping", {
+						modelOverride: routedSuccess.patterns,
+						modelRoute: `${CAPACITY_ROUTER_MARKER}: test success route`,
+						onRoutingPlacementEnd: routedSuccess.releasePlacement,
+						onProgress: () => {
+							inFlightDuringSuccess = Math.max(inFlightDuringSuccess, getProviderInFlight("fake"));
+						},
+					}),
+				);
+				expect(okResult.exitCode).toBe(0);
+				expect(okResult.resolvedModelRoute).toContain(CAPACITY_ROUTER_MARKER);
+				expect(inFlightDuringSuccess).toBe(1);
+				expect(getProviderInFlight("fake")).toBe(0);
+
+				// 2) Error exit path: model request returns HTTP 400; in-flight is released to 0.
+				const releaseError = incrementProviderInFlight("fake");
+				expect(getProviderInFlight("fake")).toBe(1);
+				const errResult = await runSubprocess(
+					runOptions("RouteErr", FAIL_TASK, {
+						modelRoute: `${CAPACITY_ROUTER_MARKER}: test error route`,
+						onRoutingPlacementEnd: releaseError,
+					}),
+				);
+				expect(errResult.exitCode).toBe(1);
+				expect(getProviderInFlight("fake")).toBe(0);
+
+				// 3) Abort exit path: main's AbortController aborts while worker is in-flight; count returns to 0.
+				const abortController = new AbortController();
+				const releaseAbort = incrementProviderInFlight("fake");
+				const abortRun = runSubprocess(
+					runOptions("RouteAbort", HANG_TASK, {
+						signal: abortController.signal,
+						modelRoute: `${CAPACITY_ROUTER_MARKER}: test abort route`,
+						onRoutingPlacementEnd: releaseAbort,
+					}),
+				);
+				await server.hung();
+				expect(getProviderInFlight("fake")).toBe(1);
+				abortController.abort(new Error("abort worker route"));
+				const abortResult = await abortRun;
+				expect(abortResult.aborted).toBe(true);
+				expect(getProviderInFlight("fake")).toBe(0);
+
+				// 4) Worker crash exit path: worker terminates mid-run; in-flight returns to 0 and resolvedModelRoute is preserved.
+				const releaseCrash = incrementProviderInFlight("fake");
+				const crashRun = runSubprocess(
+					runOptions("RouteCrash", HANG_TASK, {
+						modelRoute: `${CAPACITY_ROUTER_MARKER}: test crash route`,
+						onRoutingPlacementEnd: releaseCrash,
+					}),
+				);
+				await server.hung();
+				expect(getProviderInFlight("fake")).toBe(1);
+				const [worker] = pool.workers();
+				if (!worker) throw new Error("expected pooled worker");
+				worker.terminate("worker crashed during routed run");
+				const crashResult = await crashRun;
+				expect(crashResult.exitCode).toBe(1);
+				expect(crashResult.resolvedModelRoute).toContain(CAPACITY_ROUTER_MARKER);
+				expect(getProviderInFlight("fake")).toBe(0);
+			} finally {
+				resetProviderInFlightForTests();
+			}
 		},
 		TEST_TIMEOUT_MS,
 	);

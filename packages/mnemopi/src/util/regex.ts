@@ -105,6 +105,35 @@ export function matchesWordForm(left: string, right: string): boolean {
 	return false;
 }
 
+/**
+ * Every token `other` for which {@link matchesWordForm}(`token`, `other`) holds: the longer
+ * forms built from `token` and the shorter bases `token` is built from. A set lookup per
+ * neighbor replaces a scan of every candidate token with {@link matchesWordForm}.
+ */
+export function wordFormNeighbors(token: string): string[] {
+	const neighbors: string[] = [];
+	if (token.length >= 4) {
+		for (const ending of WORD_FORM_ENDINGS) neighbors.push(token + ending);
+		const stem = token.slice(0, -1);
+		const replacing = token.endsWith("e") ? SILENT_E_ENDINGS : token.endsWith("y") ? FINAL_Y_ENDINGS : [];
+		for (const ending of replacing) neighbors.push(stem + ending);
+	}
+	for (const ending of WORD_FORM_ENDINGS) {
+		if (token.length - ending.length >= 4 && token.endsWith(ending)) neighbors.push(token.slice(0, -ending.length));
+	}
+	for (const ending of SILENT_E_ENDINGS) {
+		if (token.length - ending.length + 1 >= 4 && token.endsWith(ending)) {
+			neighbors.push(`${token.slice(0, -ending.length)}e`);
+		}
+	}
+	for (const ending of FINAL_Y_ENDINGS) {
+		if (token.length - ending.length + 1 >= 4 && token.endsWith(ending)) {
+			neighbors.push(`${token.slice(0, -ending.length)}y`);
+		}
+	}
+	return neighbors;
+}
+
 export function recallTokens(text: string): string[] {
 	RECALL_TOKEN_RE.lastIndex = 0;
 	const tokens: string[] = [];

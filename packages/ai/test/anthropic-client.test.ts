@@ -207,6 +207,195 @@ describe("AnthropicMessagesClient retries", () => {
 		expect(response.status).toBe(200);
 		expect(calls.length).toBe(2);
 	});
+
+	it("declines 429 retries after the first occurrence when a sibling credential is available, keeping 529 and no-sibling retries unchanged", async () => {
+		const withSibling = createFetchMock([
+			new Response('{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}', {
+				status: 429,
+				headers: { "retry-after-ms": "1" },
+			}),
+			new Response("{}", { status: 200 }),
+		]);
+		const siblingClient = new AnthropicMessagesClient({
+			apiKey: "sk-test",
+			maxRetries: 3,
+			fetch: withSibling.fetch,
+			hasSiblingCredential: () => true,
+		});
+		const siblingError = await siblingClient.messages
+			.create(params)
+			.asResponse()
+			.catch(err => err);
+		expect(siblingError).toBeInstanceOf(AIError.AnthropicApiError);
+		expect((siblingError as AIError.AnthropicApiError).status).toBe(429);
+		expect(withSibling.calls.length).toBe(1);
+
+		const withoutSibling = createFetchMock([
+			new Response('{"type":"error","error":{"type":"rate_limit_error","message":"Rate limit exceeded"}}', {
+				status: 429,
+				headers: { "retry-after-ms": "1" },
+			}),
+		]);
+		const noSiblingClient = new AnthropicMessagesClient({
+			apiKey: "sk-test",
+			maxRetries: 3,
+			fetch: withoutSibling.fetch,
+			hasSiblingCredential: () => false,
+		});
+		const noSiblingError = await noSiblingClient.messages
+			.create(params)
+			.asResponse()
+			.catch(err => err);
+		expect(noSiblingError).toBeInstanceOf(AIError.AnthropicApiError);
+		expect(withoutSibling.calls.length).toBe(4);
+
+		const overloaded = createFetchMock([
+			new Response('{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}', {
+				status: 529,
+				headers: { "retry-after-ms": "1" },
+			}),
+			new Response("{}", { status: 200 }),
+		]);
+		const overloadedClient = new AnthropicMessagesClient({
+			apiKey: "sk-test",
+			maxRetries: 3,
+			fetch: overloaded.fetch,
+			hasSiblingCredential: () => true,
+		});
+		const overloadedResponse = await overloadedClient.messages.create(params).asResponse();
+		expect(overloadedResponse.status).toBe(200);
+		expect(overloaded.calls.length).toBe(2);
+	});
+
+	it.each([429, 529])(
+		"fails closed on a retryable %i safety refusal before any retry or sibling probe",
+		async status => {
+			const safetyBody =
+				'{"type":"error","error":{"type":"rate_limit_error","message":"Blocked by content_filter (code=cyber_policy)"}}';
+			const { calls, fetch } = createFetchMock([
+				new Response(safetyBody, {
+					status,
+					headers: { "retry-after-ms": "1", "request-id": `req_safety_${status}` },
+				}),
+				new Response("{}", { status: 200 }),
+			]);
+			let siblingProbes = 0;
+			const client = new AnthropicMessagesClient({
+				apiKey: "sk-test",
+				maxRetries: 3,
+				fetch,
+				hasSiblingCredential: () => {
+					siblingProbes += 1;
+					return true;
+				},
+			});
+
+			const error = await client.messages
+				.create(params)
+				.asResponse()
+				.catch(err => err);
+			if (!(error instanceof AIError.AnthropicApiError)) throw new Error(`Expected AnthropicApiError for ${status}`);
+
+			expect(error.status).toBe(status);
+			expect(error.message).toBe(`${status} ${safetyBody}`);
+			expect(error.requestId).toBe(`req_safety_${status}`);
+			expect(AIError.hasSafetyRefusalEvidence(error)).toBe(true);
+			expect(calls.length).toBe(1);
+			expect(siblingProbes).toBe(0);
+		},
+	);
+
+	it.each([429, 529])(
+		"declines a retryable %i whose error body is cut at the 64 KiB cap, without a sibling probe or safety label",
+		async status => {
+			// Refusal text past the cap is never read: unknown, so neither retried nor labelled.
+			const cutBody = `{"type":"error","error":{"type":"rate_limit_error","message":"${"x".repeat(70 * 1024)} Blocked by content_filter (code=cyber_policy)"}}`;
+			const { calls, fetch } = createFetchMock([
+				new Response(cutBody, { status, headers: { "retry-after-ms": "1" } }),
+				new Response("{}", { status: 200 }),
+			]);
+			let siblingProbes = 0;
+			const client = new AnthropicMessagesClient({
+				apiKey: "sk-test",
+				maxRetries: 3,
+				fetch,
+				hasSiblingCredential: () => {
+					siblingProbes += 1;
+					return true;
+				},
+			});
+
+			const error = await client.messages
+				.create(params)
+				.asResponse()
+				.catch(err => err);
+			if (!(error instanceof AIError.AnthropicApiError)) throw new Error(`Expected AnthropicApiError for ${status}`);
+
+			expect(error.status).toBe(status);
+			expect(error.bodyComplete).toBe(false);
+			expect(error.message).toEndWith("\n[Response body truncated after 64 KiB]");
+			expect(AIError.hasSafetyRefusalEvidence(error)).toBe(false);
+			expect(calls.length).toBe(1);
+			expect(siblingProbes).toBe(0);
+		},
+	);
+
+	it.each([
+		["still open at the read deadline", true],
+		["errored mid-read", false],
+	] as const)(
+		"declines a retryable 429 whose error body is %s, without a sibling probe or safety label",
+		async (_kind, stalls) => {
+			const prefix = '{"type":"error","error":{"type":"rate_limit_error","message":"Blocked by';
+			let bodyCancelled = false;
+			let calls = 0;
+			let siblingProbes = 0;
+			const client = new AnthropicMessagesClient({
+				apiKey: "sk-test",
+				maxRetries: 3,
+				fetch: async () => {
+					calls += 1;
+					if (calls > 1) return new Response("{}", { status: 200 });
+					const body = new ReadableStream<Uint8Array>({
+						start(streamController) {
+							streamController.enqueue(new TextEncoder().encode(prefix));
+						},
+						pull(streamController) {
+							if (stalls) return new Promise<void>(() => {});
+							streamController.error(new Error("socket closed"));
+						},
+						cancel() {
+							bodyCancelled = true;
+						},
+					});
+					return new Response(body, { status: 429, headers: { "retry-after-ms": "1" } });
+				},
+				hasSiblingCredential: () => {
+					siblingProbes += 1;
+					return true;
+				},
+			});
+
+			AIError.__anthropicApiErrorForTesting.setBodyReadTimeoutMs(5);
+			try {
+				const error = await client.messages
+					.create(params)
+					.asResponse()
+					.catch(err => err);
+				if (!(error instanceof AIError.AnthropicApiError)) throw new Error("Expected AnthropicApiError");
+
+				expect(error.status).toBe(429);
+				expect(error.bodyComplete).toBe(false);
+				expect(error.message).toBe(`429 ${prefix}`);
+				expect(AIError.hasSafetyRefusalEvidence(error)).toBe(false);
+				expect(bodyCancelled).toBe(stalls);
+				expect(calls).toBe(1);
+				expect(siblingProbes).toBe(0);
+			} finally {
+				AIError.__anthropicApiErrorForTesting.setBodyReadTimeoutMs(undefined);
+			}
+		},
+	);
 });
 
 describe("AnthropicMessagesClient timeout and abort", () => {

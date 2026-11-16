@@ -1,4 +1,5 @@
 import type { PlanGate, UsageReport } from "../usage";
+import type { WindowDrainUrgency } from "./usage-report";
 import type { AuthCredential, ApiKeyCredential, OAuthCredential } from "./types";
 
 /** Selected stored credential and its pool index. */
@@ -29,6 +30,17 @@ export type UsageCandidate<T extends AuthCredential> = {
 	accountPriority?: number;
 	/** Present after policy-aware ranking: unblocked and measured at or above its `reclaimAbovePct`. */
 	reclaimReady?: boolean;
+	/** Present after ranking: at least one ranking window of the account had a usage measurement. */
+	usageMeasured?: boolean;
+	/** Present after ranking: the primary (short) window is at or above the hot fraction. */
+	primaryHot?: boolean;
+	/**
+	 * Present after ranking when measured: drain urgency of the provider's
+	 * model-independent (umbrella) long window, with its reset clock (see
+	 * `windowDrainUrgency`). Always the same window for every model of a
+	 * session, so a pin and its sibling compare on one meter.
+	 */
+	drainUrgency?: WindowDrainUrgency;
 };
 
 /** OAuth credential eligible for usage ranking. */
@@ -53,8 +65,14 @@ export type UsageRankedCandidate<T extends AuthCredential> = UsageCandidate<T> &
 	planPriority: number;
 	secondaryUsed: number;
 	secondaryRequiredDrain: number;
+	umbrellaDrainUrgency: WindowDrainUrgency | undefined;
 	primaryUsed: number;
 	primaryRequiredDrain: number;
+	/**
+	 * Other active sessions on this credential (this process and peers), for a
+	 * session being placed; 0 when load balancing is off or the session is pinned.
+	 */
+	load?: number;
 	orderPos: number;
 };
 /** OAuth candidate with complete ranking metrics. */
@@ -68,7 +86,7 @@ const USAGE_RANKING_METRIC_EPSILON = 1e-9;
  * is demoted behind cooler siblings during ranking: a nearly exhausted short
  * window means an imminent mid-session block, so drain urgency defers to it.
  */
-const PRIMARY_WINDOW_HOT_FRACTION = 0.85;
+export const PRIMARY_WINDOW_HOT_FRACTION = 0.85;
 
 /** Rank accounts by model-plan eligibility when a plan gate applies. */
 export function planPriority(gate: PlanGate | undefined, report: UsageReport | null): number {
@@ -121,6 +139,13 @@ function compareUsageRankedCandidatePriority(
 	const leftMeasured = left.usageMeasured;
 	const rightMeasured = right.usageMeasured;
 	if (leftMeasured !== rightMeasured) return leftMeasured ? -1 : 1;
+	// Parallel sessions spread: among healthy accounts of equal standing the one
+	// serving the fewest active sessions wins, and drain urgency (remaining
+	// window) breaks the tie. Per-account rate limits and prompt-cache pins make
+	// one account serving every concurrent session the slowest way to use a pool.
+	const leftLoad = left.load ?? 0;
+	const rightLoad = right.load ?? 0;
+	if (leftLoad !== rightLoad) return leftLoad - rightLoad;
 	// Required drain, descending: the account whose remaining quota must
 	// burn fastest to avoid expiring unused at its reset comes first, so
 	// staggered resets land at ~100% utilization instead of stranding
@@ -160,5 +185,8 @@ export function orderUsageRankedCandidates<T extends AuthCredential>(
 		allowanceSpent: candidate.allowanceSpent,
 		accountPriority: candidate.accountPriority,
 		reclaimReady: candidate.reclaimReady,
+		usageMeasured: candidate.usageMeasured,
+		primaryHot: candidate.primaryUsed >= PRIMARY_WINDOW_HOT_FRACTION,
+		drainUrgency: candidate.umbrellaDrainUrgency,
 	}));
 }

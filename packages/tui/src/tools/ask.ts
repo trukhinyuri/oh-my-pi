@@ -281,6 +281,18 @@ function describeAskResult(result: ToolRenderResult<AskToolDetails>, args: AskRe
 const askCallMemo = new OwnerMemo<NativeToolView | undefined>();
 const askResultMemo = new OwnerMemo<NativeToolView | undefined>();
 
+/** Click target that lets the transcript jump to the question a card asks (`@omp:ask-question:<text>`). */
+export const ASK_QUESTION_CLICK_PREFIX = "@omp:ask-question:";
+
+function attachAskQuestionClickTarget(component: Component, questionText: string | undefined): Component {
+	const cleaned = (questionText ?? "").replace(/\s+/g, " ").trim();
+	if (!cleaned) return component;
+	const targetId = `${ASK_QUESTION_CLICK_PREFIX}${cleaned}`;
+	(component as Component & { getClickAgentAtRow?: (row: number) => string | undefined }).getClickAgentAtRow = () =>
+		targetId;
+	return component;
+}
+
 /** Render HTML question forms and their submitted answers. */
 export const askToolRenderer = {
 	describeCall(args: AskRenderArgs): NativeToolView | undefined {
@@ -300,13 +312,18 @@ export const askToolRenderer = {
 		const questions = form ? fieldQuestions(form) : undefined;
 		const named = form?.fields.filter(field => field.name).length ?? 0;
 		const footerMeta = named > 0 ? uiTheme.fg("dim", formatCount("field", named)) : undefined;
-		return framedToolCard(uiTheme, ({ contentWidth }) => ({
+		const card = framedToolCard(uiTheme, ({ contentWidth }) => ({
 			header: formatTitle("Ask", uiTheme),
 			sections: form && questions ? formSections(uiTheme, form, questions, contentWidth, options.expanded) : [],
 			footerMeta,
 			phase: "pending",
 			borderColor: "borderMuted",
 		}));
+		const firstField = form?.fields.find(field => field.name);
+		return attachAskQuestionClickTarget(
+			card,
+			firstField ? (questions?.get(firstField) ?? firstField.name) : undefined,
+		);
 	},
 
 	renderResult(
@@ -332,7 +349,7 @@ export const askToolRenderer = {
 				: { iconOverride: uiTheme.styledSymbol("tool.ask", "accent"), title: "Ask" },
 			uiTheme,
 		);
-		return framedToolCard(uiTheme, ({ contentWidth }) => {
+		const card = framedToolCard(uiTheme, ({ contentWidth }) => {
 			const notes = detailsNotes(result.details);
 			const content = answers.flatMap((answer, index) => {
 				const base = [
@@ -371,5 +388,6 @@ export const askToolRenderer = {
 				borderColor: "borderMuted",
 			};
 		});
+		return attachAskQuestionClickTarget(card, answers[0]?.question);
 	},
 } satisfies ToolRenderer<AskRenderArgs, AskToolDetails>;

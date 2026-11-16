@@ -311,12 +311,10 @@ describe("relayExtensionNotice", () => {
 		expect(notice).toContain(UPDATE_RELAY_EXTENSION);
 	});
 
-	it("flags an extension installed before omp stamped its version", async () => {
+	it.each([undefined, ""])("says nothing when the extension has not reported its version (%s)", async ompVersion => {
 		const port = await startRelay();
-		await connectExtension(port, EXTENSION_HELLO);
-		const notice = await relayExtensionNotice(`http://127.0.0.1:${port}`);
-		expect(notice).toContain("installed by an older omp");
-		expect(notice).toContain(UPDATE_RELAY_EXTENSION);
+		await connectExtension(port, { ...EXTENSION_HELLO, ompVersion });
+		expect(await relayExtensionNotice(`http://127.0.0.1:${port}`)).toBeNull();
 	});
 
 	it("still fails a stamped extension that lacks the relay protocol instead of only noting it", async () => {
@@ -337,12 +335,14 @@ describe("relayExtensionNotice", () => {
 	});
 
 	it.each([
-		{ order: "the stale browser said hello first", stale: "first" },
-		{ order: "the stale browser said hello last", stale: "last" },
-	])("names a stale extension beside one whose stamp is not a version ($order)", async ({ stale }) => {
+		{ order: "unreported first", stale: "last", stamp: "" },
+		{ order: "unreported last", stale: "first", stamp: "" },
+		{ order: "custom first", stale: "last", stamp: "build rc2" },
+		{ order: "custom last", stale: "first", stamp: "build rc2" },
+	])("names a stale extension beside one of unknown age ($order)", async ({ stale, stamp }) => {
 		const port = await startRelay();
 		const old = { ...EXTENSION_HELLO, instanceId: "old-browser", ompVersion: "18.6.1" };
-		const custom = { ...EXTENSION_HELLO, instanceId: "custom-browser", ompVersion: "build rc2" };
+		const custom = { ...EXTENSION_HELLO, instanceId: "custom-browser", ompVersion: stamp };
 		for (const hello of stale === "first" ? [old, custom] : [custom, old]) await connectExtension(port, hello);
 		expect(await relayExtensionNotice(`http://127.0.0.1:${port}`)).toContain("installed by omp 18.6.1");
 	});

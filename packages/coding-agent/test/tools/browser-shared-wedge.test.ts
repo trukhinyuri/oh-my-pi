@@ -38,7 +38,14 @@ import type { BrowserHandle } from "@oh-my-pi/pi-coding-agent/tools/browser/regi
 import * as sharedDaemon from "@oh-my-pi/pi-coding-agent/tools/browser/shared-daemon";
 import { stopSharedBrowserIfUnreachable } from "@oh-my-pi/pi-coding-agent/tools/browser/shared-daemon";
 import type { WorkerInbound } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
-import { getTabsMapForTest, releaseTab, runInTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
+import {
+	dropHeadlessTabs,
+	getTabsMapForTest,
+	releaseAllTabs,
+	releaseTab,
+	releaseTabsForOwner,
+	runInTab,
+} from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { WorkerTabSession } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
@@ -85,11 +92,11 @@ async function ownedTargets(scope: SharedTargetScope): Promise<string[]> {
 	return Array.isArray(targets) ? targets.filter((id): id is string => typeof id === "string") : [];
 }
 
-/** How the stub's CDP close behaves: never answers, fails fast, or fails after a gate. */
+/** How the stub's CDP close behaves: hangs, fails, waits for a gate, or confirms absence. */
 interface WedgeOptions {
 	/** Whether the handle carries the shared-daemon scope (`false` = private launch). */
 	shared?: boolean;
-	close?: "hang" | "fail" | "gate";
+	close?: "hang" | "fail" | "gate" | "absent";
 	/** Held by a `gate` close until the test releases it. */
 	gate?: Promise<void>;
 	/** Fires when a `gate` close starts, so the test can interleave a release. */
@@ -102,7 +109,9 @@ interface WedgeOptions {
 function makeWedgeHandle(scope: SharedTargetScope, options: WedgeOptions = {}): BrowserHandle {
 	const { shared = true, close = "hang", gate, entered } = options;
 	const connection = {
-		send: async (): Promise<never> => {
+		send: async (): Promise<unknown> => {
+			// `Target.closeTarget` reports no success and `Target.getTargets` no longer lists the target.
+			if (close === "absent") return { success: false, targetInfos: [] };
 			if (close === "fail") throw new Error("Protocol error (Target.closeTarget): root connection send failed");
 			if (close === "gate") {
 				entered?.();
@@ -261,7 +270,9 @@ describe("browser cleanup — timed-out target close in a shared browser", () =>
 		await recordSharedTarget(scope, TARGET_ID);
 		getTabsMapForTest().set("logos-b2b", makeWedgeTab(scope, { close: "fail" }));
 
-		await expect(releaseTab("logos-b2b", { timeoutMs: 60 })).resolves.toBe(true);
+		await expect(releaseTab("logos-b2b", { timeoutMs: 60 })).rejects.toThrow(
+			'Could not confirm closure of tab "logos-b2b"',
+		);
 
 		expect(healthCheck).toHaveBeenCalledTimes(1);
 		expect(await ownedTargets(scope)).toEqual([]);
@@ -517,11 +528,73 @@ describe("browser cleanup — timed-out target close in a shared browser", () =>
 		await recordSharedTarget(scope, TARGET_ID);
 		getTabsMapForTest().set("logos-b2b", makeWedgeTab(scope, { close: "fail" }));
 
-		await expect(releaseTab("logos-b2b", { timeoutMs: 60 })).resolves.toBe(true);
+		await expect(releaseTab("logos-b2b", { timeoutMs: 60 })).rejects.toThrow(
+			'Could not confirm closure of tab "logos-b2b"',
+		);
 
 		expect(await ownedTargets(scope)).toEqual([TARGET_ID]);
 		expect(healthCheck).toHaveBeenCalledTimes(1);
 	});
+
+	it("reports an unconfirmed non-shared close instead of a successful release", async () => {
+		const scope = trackedScope();
+		const healthCheck = spyOn(sharedDaemon, "stopSharedBrowserIfUnreachable").mockResolvedValue(false);
+		getTabsMapForTest().set("logos-b2b", makeWedgeTab(scope, { shared: false, close: "fail" }));
+
+		await expect(releaseTab("logos-b2b", { timeoutMs: 60 })).rejects.toThrow(
+			'Could not confirm closure of tab "logos-b2b"; its browser page may still be open',
+		);
+
+		expect(getTabsMapForTest().has("logos-b2b")).toBe(false);
+		expect(healthCheck).not.toHaveBeenCalled();
+	});
+
+	for (const batch of ["all", "owner", "headless"] as const) {
+		it(`${batch} cleanup attempts later tabs before reporting the first unconfirmed close`, async () => {
+			const scope = trackedScope();
+			spyOn(sharedDaemon, "stopSharedBrowserIfUnreachable").mockResolvedValue(false);
+			const terminated: string[] = [];
+			const tabs = getTabsMapForTest();
+			const first = makeWedgeTab(scope, { close: "fail" });
+			const later = {
+				...makeWedgeTab(scope, { close: "absent", onTerminate: () => terminated.push("later") }),
+				name: "later",
+				targetId: "later-target",
+			};
+			const persist = {
+				...makeWedgeTab(scope, { shared: false, close: "absent" }),
+				name: "persist",
+				kindTag: "relay" as const,
+				persist: true,
+			};
+			const foreign = {
+				...makeWedgeTab(scope, { shared: false, close: "absent" }),
+				name: "foreign",
+				kindTag: "relay" as const,
+				ownerSessionId: "another-owner",
+			};
+			tabs.set(first.name, first);
+			tabs.set(later.name, later);
+			tabs.set(persist.name, persist);
+			tabs.set(foreign.name, foreign);
+			await recordSharedTarget(scope, TARGET_ID);
+
+			const closing =
+				batch === "owner"
+					? releaseTabsForOwner("session-wedge", { timeoutMs: 60 })
+					: batch === "all"
+						? releaseAllTabs({ timeoutMs: 60 })
+						: dropHeadlessTabs();
+			await expect(closing).rejects.toThrow('Could not confirm closure of tab "logos-b2b"');
+
+			expect(terminated).toContain("later");
+			expect(tabs.has(first.name)).toBe(false);
+			expect(tabs.has(later.name)).toBe(false);
+			expect(tabs.has(foreign.name)).toBe(batch !== "all");
+			expect(tabs.has(persist.name)).toBe(batch === "headless");
+			expect(await ownedTargets(scope)).toEqual([TARGET_ID]);
+		});
+	}
 });
 
 describe("shared browser reachability check", () => {

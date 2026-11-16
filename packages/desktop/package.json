@@ -1,0 +1,22 @@
+{
+	"name": "@oh-my-pi/omp-desktop",
+	"version": "18.13.3",
+	"private": true,
+	"description": "Clean-room Codex Desktop GUI for omp over Agent Client Protocol (ACP)",
+	"main": "electron/main.mjs",
+	"scripts": {
+		"build": "bun run scripts/build.ts",
+		"check:types": "bun check --no-script -p tsconfig.json",
+		"start": "bun run scripts/launch.ts",
+		"test": "bun test"
+	},
+	"dependencies": {
+		"@pixiv/three-vrm": "3.5.5",
+		"three": "0.181.2"
+	},
+	"devDependencies": {
+		"@playwright/test": "1.64.1",
+		"@types/three": "0.181.0",
+		"axe-core": "4.14.0"
+	}
+}

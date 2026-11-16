@@ -1,6 +1,7 @@
 const DEFAULT_MODEL_PROVIDER_ORDER = [
 	// First-party / native account providers. Prefer these over relays when the
 	// same upstream model is available in more than one place.
+	"google-antigravity",
 	"openai-codex",
 	"anthropic",
 	"openai",
@@ -31,7 +32,6 @@ const DEFAULT_MODEL_PROVIDER_ORDER = [
 	// explicitly, but should not win ambiguous automatic role selection.
 	"alibaba-coding-plan",
 	"umans",
-	"google-antigravity",
 	"opencode-zen",
 	"gitlab-duo",
 	"opencode-go",

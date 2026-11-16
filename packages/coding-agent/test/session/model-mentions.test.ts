@@ -26,6 +26,8 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { getBundledAgent } from "@oh-my-pi/pi-coding-agent/task/agents";
+import { resolveEffectiveSubagentPolicy } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
 function model(provider: string, id: string, name: string, efforts?: readonly Effort[]): Model {
@@ -332,7 +334,9 @@ describe("model mentions", () => {
 		expect(agents[0].systemPrompt).toBe(task.systemPrompt);
 	});
 
-	test("registers a tagged effort as its own pseudonym under one canonical spelling", () => {
+	test("registers a tagged effort as its own pseudonym under one canonical spelling", async () => {
+		const task = getBundledAgent("task");
+		if (!task) throw new Error("Missing bundled task agent");
 		expect(mentions.expandMentions("^d/r:hi ^d/r ^d/r:auto ^d/r:high")).toBe(
 			'<model agent="m1" name="R One · high"/> <model agent="m2" name="R One"/> ' +
 				'<model agent="m2" name="R One"/> <model agent="m1" name="R One · high"/>',
@@ -341,10 +345,44 @@ describe("model mentions", () => {
 			{ agent: "m1", selector: "d/r:high", name: "R One · high", thinkingLevel: Effort.High },
 			{ agent: "m2", selector: "d/r", name: "R One" },
 		]);
-		expect(mentions.sessionAgents().map(agent => [agent.name, agent.model, agent.thinkingLevel])).toEqual([
+		const agents = mentions.sessionAgents();
+		expect(agents.map(agent => [agent.name, agent.model, agent.thinkingLevel])).toEqual([
 			["m1", ["d/r:high"], Effort.High],
-			["m2", ["d/r"], "auto"],
+			["m2", ["d/r"], task.thinkingLevel],
 		]);
+		expect(agents[0]?.description).toContain("The user chose its effort:");
+		expect(agents[1]?.description).not.toContain("The user chose its effort:");
+
+		const policySession: ToolSession = {
+			cwd: session.getCwd(),
+			hasUI: false,
+			getSessionFile: () => null,
+			settings: Settings.isolated(),
+			getSessionSpawns: () => "*",
+			getSessionAgents: () => agents,
+			modelRegistry: registry,
+			getActiveModel: () => models[0],
+			getActiveModelString: () => "a/x",
+			sessionManager: session,
+		};
+		const taggedPolicy = await resolveEffectiveSubagentPolicy({
+			session: policySession,
+			agent: "m1",
+			effort: "lo",
+			invocationKind: "task",
+			assignment: "Inspect the target.",
+		});
+		const untaggedPolicy = await resolveEffectiveSubagentPolicy({
+			session: policySession,
+			agent: "m2",
+			effort: "lo",
+			invocationKind: "task",
+			assignment: "Inspect the target.",
+		});
+		expect(taggedPolicy.effectiveAgent.thinkingLevel).toBe(Effort.High);
+		expect(taggedPolicy.effort).toBeUndefined();
+		expect(untaggedPolicy.effectiveAgent.thinkingLevel).toBe(task.thinkingLevel);
+		expect(untaggedPolicy.effort).toBe("lo");
 	});
 
 	test("leaves levels a model cannot run literal and lets exact colon ids win", () => {

@@ -56,7 +56,7 @@ export function formatBackgroundNotice(jobId: string, timeoutSec: number | undef
 		timeoutSec === undefined
 			? " (no deadline)"
 			: ` (killed once it has run ${timeoutSec}s in total; \`timeout: 0\` disables the deadline)`;
-	return `Backgrounded as job ${jobId}${deadline}; its output is injected into the conversation as a follow-up the moment it finishes. Do NOT poll for it (no \`sleep\`, \`ps\`, \`pgrep\`, \`top\`, \`pidwait\`, log tailing): every poll is a wasted turn. Do other work, or end your reply and wait to be woken.`;
+	return `Backgrounded as job ${jobId}${deadline}; its output is injected into the conversation as a follow-up the moment it finishes. Do NOT poll for it (no \`sleep\`, \`ps\`, \`pgrep\`, \`top\`, \`pidwait\`, log tailing): every poll is a wasted turn. Do other work, or use \`wait\` when blocked. End your reply only if this host can wake the session afterward. If only a timer or cooldown remains, use \`wait\` with \`delayMs\`: end the turn only if it confirms a wake was scheduled; otherwise it holds short delays inside this turn.`;
 }
 
 /**
@@ -71,6 +71,8 @@ function isBackgroundNotice(line: string, jobId: string): boolean {
 /** Shell execution metadata used by transcript rendering. */
 export interface BashToolDetails {
 	meta?: OutputMeta;
+	/** External blocker observed before output notices or truncation. */
+	blocker?: unknown;
 	timeoutSeconds?: number;
 	requestedTimeoutSeconds?: number;
 	timeoutDisabled?: boolean;

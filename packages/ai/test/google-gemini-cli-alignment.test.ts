@@ -1,4 +1,5 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { scheduler } from "node:timers/promises";
 import {
 	buildRequest,
 	parseGeminiCliCredentials,
@@ -778,6 +779,88 @@ describe("Google Gemini CLI alignment", () => {
 			expect(fetchCalls).toBe(1);
 			expect(result.stopReason).toBe("error");
 			expect(result.errorMessage).toContain("Cloud Code Assist API error (503)");
+		});
+
+		// `retry.maxDelayMs: 0` reaches the provider as `maxRetryDelayMs: 0`: the caller sets no cap.
+		describe("with maxRetryDelayMs 0", () => {
+			afterEach(() => {
+				vi.restoreAllMocks();
+			});
+
+			function recordRetryWaits(): number[] {
+				const waits: number[] = [];
+				vi.spyOn(scheduler, "wait").mockImplementation(async delay => {
+					waits.push(delay);
+				});
+				return waits;
+			}
+
+			function rateLimited(retryDelay: string): Response {
+				return new Response(
+					JSON.stringify({
+						error: {
+							code: 429,
+							message: "Resource has been exhausted (e.g. check quota).",
+							status: "RESOURCE_EXHAUSTED",
+							details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay }],
+						},
+					}),
+					{ status: 429 },
+				);
+			}
+
+			async function streamAfterFailure(failure: Response) {
+				let fetchCalls = 0;
+				const fetchMock: FetchImpl = async () => {
+					fetchCalls += 1;
+					if (fetchCalls === 1) return failure;
+					const chunk = {
+						response: { candidates: [{ content: { parts: [{ text: "Recovered." }] }, finishReason: "STOP" }] },
+					};
+					return new Response(`data: ${JSON.stringify(chunk)}\n\n`, {
+						status: 200,
+						headers: { "Content-Type": "text/event-stream" },
+					});
+				};
+				const result = await streamGoogleGeminiCli(createModel("google-gemini-cli"), createContext(), {
+					apiKey: JSON.stringify({ token: "token", projectId: "proj-123" }),
+					maxRetryDelayMs: 0,
+					fetch: fetchMock,
+				}).result();
+				return { result, fetchCalls };
+			}
+
+			it("keeps the backoff before retrying a 503 that has no retry hint", async () => {
+				const waits = recordRetryWaits();
+				const { result, fetchCalls } = await streamAfterFailure(
+					new Response('{"error":{"code":503,"status":"UNAVAILABLE"}}', { status: 503 }),
+				);
+
+				expect(fetchCalls).toBe(2);
+				expect(result.stopReason).toBe("stop");
+				expect(waits).toHaveLength(1);
+				expect(waits[0]).toBeGreaterThanOrEqual(1000);
+			});
+
+			it("retries a 429 whose retry hint fits the transport budget", async () => {
+				const waits = recordRetryWaits();
+				const { result, fetchCalls } = await streamAfterFailure(rateLimited("2s"));
+
+				expect(fetchCalls).toBe(2);
+				expect(result.stopReason).toBe("stop");
+				expect(result.content).toEqual([{ type: "text", text: "Recovered." }]);
+				expect(waits).toEqual([2000]);
+			});
+
+			it("returns a 429 whose retry hint exceeds the transport budget instead of sleeping it out", async () => {
+				const waits = recordRetryWaits();
+				const { result, fetchCalls } = await streamAfterFailure(rateLimited("3600s"));
+
+				expect(fetchCalls).toBe(1);
+				expect(result.stopReason).toBe("error");
+				expect(result.errorMessage).toContain("Cloud Code Assist API error (429)");
+				expect(waits).toEqual([]);
+			});
 		});
 	});
 

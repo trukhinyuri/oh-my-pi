@@ -354,6 +354,76 @@ describe("AgentSession owner-routed async delivery", () => {
 		expect(delivered).not.toContain("Output truncated");
 	});
 
+	it("uses the session inline limit for structured errors and spills oversized JSON", async () => {
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const manager = new AsyncJobManager({});
+		AsyncJobManager.setInstance(manager);
+		const temp = TempDir.createSync("@structured-delivery");
+		const store = SessionManager.inMemory();
+		const artifacts = new ArtifactManager(path.join(temp.path(), "artifacts"));
+		store.adoptArtifactManager(artifacts);
+		session = new AgentSession({
+			agent,
+			sessionManager: store,
+			settings: Settings.isolated({ "async.inlineResultMaxChars": 100000 }),
+			modelRegistry: new ModelRegistry(authStorage),
+			agentId: "Lead",
+			asyncJobManager: manager,
+		});
+		const payload = "large-value".repeat(2000) + "FINAL-VALUE";
+		manager.register(
+			"task",
+			"structured",
+			async () => ({
+				text: "done",
+				structured: { source: "caller", mode: "strict", status: "invalid", data: { payload } },
+			}),
+			{ id: "schema-full", ownerId: "Lead" },
+		);
+		await session.settleAsyncWork();
+		const first = agent.state.messages.find(
+			message => message.role === "custom" && message.customType === "async-result",
+		);
+		if (first?.role !== "custom") throw new Error("Expected first async delivery message");
+		expect(first?.content).toContain("FINAL-VALUE");
+		expect(first?.content).not.toContain("Output truncated");
+		const huge = "z".repeat(110000) + "OVERSIZE-END";
+		manager.register(
+			"task",
+			"oversized",
+			async () => ({
+				text: "done",
+				structured: { source: "caller", mode: "strict", status: "invalid", data: { payload: huge } },
+			}),
+			{ id: "schema-large", ownerId: "Lead" },
+		);
+		await session.settleAsyncWork();
+		const delivered = agent.state.messages
+			.filter(message => message.role === "custom" && message.customType === "async-result")
+			.at(-1);
+		if (delivered?.role !== "custom") throw new Error("Expected oversized async delivery message");
+		expect(delivered?.content).toContain("Full output: artifact://");
+		expect(delivered?.content).not.toContain("OVERSIZE-END");
+		const id =
+			typeof delivered?.content === "string"
+				? delivered.content.match(/Full output: artifact:\/\/(\d+)/)?.[1]
+				: undefined;
+		const artifactPath = id === undefined ? null : await artifacts.getPath(id);
+		expect(artifactPath).not.toBeNull();
+		expect(await Bun.file(artifactPath!).text()).toBe(JSON.stringify({ payload: huge }, null, 2));
+		await temp.remove();
+	});
+
 	it("does not spill an incomplete background capture as full output during follow-up delivery", async () => {
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });

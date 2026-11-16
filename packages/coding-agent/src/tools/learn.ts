@@ -7,6 +7,7 @@ import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config"
 import { localBackend } from "../memory-backend/local-backend";
 import learnDescription from "../prompts/tools/learn.md" with { type: "text" };
 import type { ToolSession } from ".";
+import { getOrInitializeMnemopiSessionState } from "./mnemopi-state";
 
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
@@ -84,7 +85,7 @@ export class LearnTool implements AgentTool<LearnSchema> {
 		}
 		let memoryMessage = "Lesson stored";
 		if (backend === "mnemopi") {
-			const state = this.session.getMnemopiSessionState?.();
+			const state = await getOrInitializeMnemopiSessionState(this.session);
 			if (!state) {
 				throw new Error("Mnemopi backend is not initialised for this session.");
 			}
@@ -94,7 +95,7 @@ export class LearnTool implements AgentTool<LearnSchema> {
 			// cause rather than reporting (and minting a skill for) a lesson that was
 			// never stored.
 			try {
-				state.rememberScoped(
+				await state.rememberScoped(
 					params.memory,
 					{
 						source: "coding-agent-learn",

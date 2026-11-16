@@ -8,6 +8,8 @@
 import { APP_NAME, getAgentDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { orderedSettings } from "../config/all-settings";
+import { getModelPreset, writePresetRoles } from "../config/model-presets";
+import { cfgModelPreset } from "../config/model-settings";
 import { type AnySetting, lookup } from "../config/registry";
 import { Settings, settings } from "../config/settings";
 import { theme } from "@oh-my-pi/pi-tui/theme";
@@ -338,7 +340,16 @@ async function handleSet(key: string | undefined, value: string | undefined, fla
 	}
 
 	try {
-		def.setting.set(settings, def.setting.parse(value));
+		const parsedValue = def.setting.parse(value);
+		if (def.setting === cfgModelPreset && typeof parsedValue === "string" && parsedValue.trim()) {
+			const lookupPreset = getModelPreset(settings, parsedValue.trim());
+			if (lookupPreset.kind === "missing") throw new Error(`Preset not found: ${parsedValue}`);
+			if (lookupPreset.kind === "invalid")
+				throw new Error(`Preset "${parsedValue}" is malformed: ${lookupPreset.reason}`);
+			if (lookupPreset.preset.availability) throw new Error(lookupPreset.preset.availability.reason);
+			writePresetRoles(settings, lookupPreset.preset);
+		}
+		def.setting.set(settings, parsedValue);
 		await settings.flush();
 	} catch (err) {
 		console.error(chalk.red(String(err)));

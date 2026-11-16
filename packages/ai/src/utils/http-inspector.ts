@@ -305,6 +305,102 @@ export function redactHeaders<T>(headers: Record<string, T> | undefined): Record
 	return redacted;
 }
 
+type ErrorDetailValue = null | boolean | number | string | ErrorDetailValue[] | { [key: string]: ErrorDetailValue };
+
+/**
+ * Clone thrown metadata for tool results, never the exception used for blocker recognition.
+ * Bounds: eight object levels, 512 visited fields/items and 32 Ki UTF-16 units of
+ * keys/string values. No getters or toJSON hooks run; raw transport objects are omitted.
+ * Uses the same credential-name policy as HTTP dumps, including provider-specific headers.
+ */
+export function sanitizeToolErrorDetails(details: Record<string, unknown>): Record<string, unknown> {
+	const ancestors = new WeakSet<object>();
+	let remainingNodes = 512;
+	let remainingChars = 32_768;
+
+	function text(value: string): string {
+		const length = Math.min(value.length, remainingChars);
+		remainingChars -= length;
+		return length === value.length ? value : `${value.slice(0, length)}[truncated]`;
+	}
+
+	function visit(value: unknown, depth: number): ErrorDetailValue | undefined {
+		if (value === null || typeof value === "boolean") return value;
+		if (typeof value === "number") return Number.isFinite(value) ? value : null;
+		if (typeof value === "string") return text(value);
+		if (typeof value === "bigint") return text(String(value));
+		if (typeof value !== "object") return undefined;
+		if (ancestors.has(value)) return "[circular]";
+		if (depth >= 8) return "[truncated]";
+		try {
+			if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer || value instanceof SharedArrayBuffer) {
+				return { binaryBytes: value.byteLength };
+			}
+			ancestors.add(value);
+			if (Array.isArray(value)) {
+				const result: ErrorDetailValue[] = [];
+				for (let index = 0; index < value.length; index++) {
+					if (remainingNodes-- <= 0 || remainingChars <= 0) {
+						result.push("[truncated]");
+						break;
+					}
+					const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+					if (!descriptor || !("value" in descriptor)) continue;
+					const child = visit(descriptor.value, depth + 1);
+					if (child !== undefined) result.push(child);
+				}
+				return result;
+			}
+			const result: Record<string, ErrorDetailValue> = Object.create(null);
+			let fields = 0;
+			function field(key: string, child: unknown): void {
+				// Dropping these avoids persisting request bodies, URL credentials and socket internals.
+				if (/^(request|req|socket)$/i.test(key) || key.length > 256) return;
+				if (key.length > remainingChars) {
+					remainingChars = 0;
+					return;
+				}
+				remainingChars -= key.length;
+				const sanitized = SENSITIVE_HEADER_PATTERN.test(key) ? "[redacted]" : visit(child, depth + 1);
+				if (sanitized !== undefined) {
+					result[key] = sanitized;
+					fields++;
+				}
+			}
+			if (value instanceof Headers) {
+				for (const [key, child] of Headers.prototype.entries.call(value)) {
+					if (remainingNodes-- <= 0 || remainingChars <= 0) break;
+					field(key, child);
+				}
+			} else {
+				for (const key in value) {
+					if (remainingNodes-- <= 0 || remainingChars <= 0) break;
+					const descriptor = Object.getOwnPropertyDescriptor(value, key);
+					if (descriptor?.enumerable && "value" in descriptor) field(key, descriptor.value);
+				}
+			}
+			if (remainingNodes <= 0 || remainingChars <= 0) result.truncated = true;
+			if (fields === 0 && !result.truncated) {
+				const prototype = Object.getPrototypeOf(value);
+				if (prototype !== null && prototype !== Object.prototype) {
+					const constructor = Object.getOwnPropertyDescriptor(prototype, "constructor")?.value;
+					const name = typeof constructor === "function" ? constructor.name : "Object";
+					return text(`[object ${name}]`);
+				}
+			}
+			return result;
+		} catch {
+			// Opaque/revoked proxies and detached buffers must not break the failure path itself.
+			return "[unavailable]";
+		} finally {
+			ancestors.delete(value);
+		}
+	}
+
+	const result = visit(details, 0);
+	return isRecord(result) ? result : {};
+}
+
 interface CapturedHttpErrorText {
 	/** Provider-supplied message with the envelope's structured fields removed. */
 	core: string;

@@ -6,6 +6,7 @@ import { formatCurrentTime, formatMemories } from "../hindsight/content";
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
 import { sessionMemoryToolRefs } from "../memory-backend/tool-names";
 import type { ToolSession } from ".";
+import { getOrInitializeMnemopiSessionState } from "./mnemopi-state";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
 
@@ -42,12 +43,12 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 		return untilAborted(signal, async () => {
 			const backend = cfgMemoryBackend.get(this.session.settings);
 			if (backend === "mnemopi") {
-				const state = this.session.getMnemopiSessionState?.();
+				const state = await getOrInitializeMnemopiSessionState(this.session);
 				if (!state) {
 					throw new Error("Mnemopi backend is not initialised for this session.");
 				}
 				try {
-					const results = await state.recallResultsScoped(params.query);
+					const results = await state.recallResultsScoped(params.query, signal);
 					if (results.length === 0) {
 						return {
 							content: [{ type: "text", text: "No relevant memories found." }],

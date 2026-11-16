@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -106,5 +106,56 @@ describe("tiny runtime CUDA provider repair", () => {
 		expect(diagnostic).toContain("ONNX Runtime CUDA provider install failed");
 		expect(diagnostic).toContain("ENETUNREACH");
 		expect(diagnostic).toContain("CPU inference remained available");
+	});
+
+	it("links linux-arm64 ORT CUDA bridge files, backs up a stock lib, and honors wasm and OMP_ORT_CUDA=0", async () => {
+		if (process.platform !== "linux" || process.arch !== "arm64") return;
+		const bridgeFiles = [
+			"libonnxruntime.so.1",
+			"libonnxruntime.so.1.31.1",
+			"libonnxruntime_providers_cuda.so",
+			"libonnxruntime_providers_shared.so",
+		];
+		const homeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-arm64-ort-home-"));
+		tempDirs.push(homeDir);
+		const patchLibDir = path.join(homeDir, ".omp", "local-patches", "ort-cuda-arm64", "lib");
+		await fs.mkdir(patchLibDir, { recursive: true });
+		for (const file of bridgeFiles) {
+			await Bun.write(path.join(patchLibDir, file), `bridge:${file}`);
+		}
+
+		const runtimeDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-arm64-ort-rt-"));
+		tempDirs.push(runtimeDir);
+		const packageDir = path.join(runtimeDir, "node_modules", "onnxruntime-node");
+		const binDir = path.join(packageDir, "bin", "napi-v6", "linux", "arm64");
+		await fs.mkdir(binDir, { recursive: true });
+		await Bun.write(
+			path.join(packageDir, "package.json"),
+			JSON.stringify({ name: "onnxruntime-node", version: "1.24.3", main: "dist/index.js" }),
+		);
+		await Bun.write(path.join(packageDir, "dist", "index.js"), "module.exports = {};\n");
+		await Bun.write(path.join(binDir, "libonnxruntime.so.1"), Buffer.alloc(1_100_000, 0x55));
+
+		const homedirSpy = vi.spyOn(os, "homedir").mockReturnValue(homeDir);
+		const prevOrtCuda = process.env.OMP_ORT_CUDA;
+		try {
+			process.env.OMP_ORT_CUDA = "0";
+			await ensureOnnxRuntimeCudaProviders(runtimeDir, "cuda");
+			expect(await Bun.file(path.join(binDir, "libonnxruntime_providers_cuda.so")).exists()).toBe(false);
+
+			delete process.env.OMP_ORT_CUDA;
+			await ensureOnnxRuntimeCudaProviders(runtimeDir, "wasm");
+			expect(await Bun.file(path.join(binDir, "libonnxruntime_providers_cuda.so")).exists()).toBe(false);
+
+			await ensureOnnxRuntimeCudaProviders(runtimeDir, "cuda");
+			expect((await fs.stat(path.join(binDir, "libonnxruntime.so.1.cpu-stock"))).size).toBe(1_100_000);
+			for (const file of bridgeFiles) {
+				expect(await Bun.file(path.join(binDir, file)).text()).toBe(`bridge:${file}`);
+			}
+		} finally {
+			homedirSpy.mockRestore();
+			if (prevOrtCuda === undefined) delete process.env.OMP_ORT_CUDA;
+			else process.env.OMP_ORT_CUDA = prevOrtCuda;
+		}
 	});
 });

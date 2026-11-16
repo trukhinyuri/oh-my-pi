@@ -25,6 +25,7 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { createSessionDefaults } from "./helpers/session-defaults";
 
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgTierOpenai } from "@oh-my-pi/pi-coding-agent/session/settings";
 
 function model(provider: string, id: string): Model<Api> {
 	return buildModel({
@@ -231,6 +232,90 @@ describe("subagent runtime model resolution", () => {
 		expect(candidates).toEqual(["fallback/working-model"]);
 	});
 
+	for (const { authFallback, roleEmpty } of [
+		{ authFallback: false, roleEmpty: false },
+		{ authFallback: true, roleEmpty: false },
+		{ authFallback: false, roleEmpty: true },
+	]) {
+		it(`bounds a preset child's ${roleEmpty ? "empty role" : authFallback ? "credential" : "multi-model"} fallback targets`, async () => {
+			const id = `preset-${roleEmpty ? "role" : authFallback ? "auth" : "list"}`;
+			const sol = model("openai-codex", "gpt-6.1-sol");
+			const terra = model("openai-codex", "gpt-6.1-terra");
+			const luna = model("openai-codex", "gpt-6.1-luna");
+			const pool = [sol, terra, luna];
+			const policy = {
+				default: ["openai-codex/gpt-6.1-sol:auto", "openai-codex/gpt-6.1-terra:auto"],
+				reviewer: [],
+			};
+			const roles = { default: "openai-codex/gpt-6.1-sol:auto", reviewer: "openai-codex/gpt-6.1-sol:auto" };
+			let actualCandidates: string[] = [];
+			let saved: RetryFallbackRole | undefined;
+			vi.spyOn(sdkModule, "createAgentSession").mockImplementation(async options => {
+				if (!options?.settings || !options.model || !options.sessionManager)
+					throw new Error("Expected child routing");
+				const recovery = new TurnRecovery({
+					model: () => options.model,
+					thinkingLevel: () => undefined,
+					settings: options.settings,
+					sessionManager: options.sessionManager,
+					modelRegistry: {
+						find: (provider: string, id: string) =>
+							pool.find(model => model.provider === provider && model.id === id),
+						hasProvider: () => true,
+						getAvailable: () => pool,
+					},
+					configWarnings: [],
+				} as unknown as TurnRecoveryHost);
+				const selector = `${options.model.provider}/${options.model.id}`;
+				actualCandidates = recovery
+					.retryFallbackChainKeys(selector, options.model, { roleHint: `subagent:${id}` })
+					.flatMap(key => recovery.findRetryFallbackCandidates(key, selector).map(candidate => candidate.raw));
+				expect(cfgTierOpenai.get(options.settings)).toBe("priority");
+				expect(options.model.id).toBe(authFallback ? terra.id : sol.id);
+				const session = createYieldingSession("none");
+				vi.spyOn(session.sessionManager, "appendSessionInit").mockImplementation(init => {
+					saved = init.retryFallback;
+					return "preset-policy-init";
+				});
+				return { session, extensionsResult: {}, setToolUIContext: () => {} } as never;
+			});
+			await runSubprocess({
+				cwd: "/tmp",
+				agent: { name: "task", description: "test", systemPrompt: "test", source: "bundled" },
+				task: "work",
+				index: 0,
+				id,
+				modelOverride: roleEmpty
+					? ["@reviewer"]
+					: authFallback
+						? ["openai-codex/gpt-6.1-sol"]
+						: ["openai-codex/gpt-6.1-sol", "openai-codex/gpt-6.1-luna"],
+				parentActiveModelPattern: "openai-codex/gpt-6.1-luna",
+				settings: Settings.isolated({
+					modelRoles: roles,
+					modelPresets: { fast: { modelRoles: roles, fallbackChains: policy } },
+					activeModelPreset: "fast",
+					"tier.openai": "priority",
+					"tier.subagent": "inherit",
+					"retry.fallbackChains": {
+						default: ["openai-codex/gpt-6.1-luna"],
+						"openai-codex/gpt-6.1-terra": ["openai-codex/gpt-6.1-luna"],
+					},
+				}),
+				modelRegistry: {
+					refresh: async () => {},
+					getAvailable: () => pool,
+					getApiKey: async (model: Model) => (authFallback && model.id === sol.id ? undefined : "test-key"),
+				} as never,
+				enableLsp: false,
+			});
+			expect(actualCandidates).toEqual(
+				roleEmpty ? [] : [authFallback ? "openai-codex/gpt-6.1-sol:auto" : "openai-codex/gpt-6.1-terra:auto"],
+			);
+			expect(saved?.policy).toMatchObject(policy);
+		});
+	}
+
 	it("passes ordered subagent candidates as a child retry fallback chain", async () => {
 		const primary = model("primary", "bad-runtime-model");
 		const fallback = model("fallback", "working-model");
@@ -316,7 +401,11 @@ describe("subagent runtime model resolution", () => {
 			} as never,
 			enableLsp: false,
 		});
-		expect(persisted).toEqual({ primary: "primary/bad-runtime-model", chain: ["fallback/working-model"] });
+		expect(persisted).toEqual({
+			primary: "primary/bad-runtime-model",
+			chain: ["fallback/working-model"],
+			policy: null,
+		});
 	});
 
 	it("does not attribute the run to a fallback that never served a turn", async () => {

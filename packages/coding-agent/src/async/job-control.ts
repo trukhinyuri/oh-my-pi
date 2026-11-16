@@ -20,6 +20,7 @@ import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
 import { parseConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
 
 import type { ToolSession } from "../tools";
+import { inspectToolBlocker } from "../tools/blocker";
 
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-tui/render/render-utils";
 import type {
@@ -106,6 +107,7 @@ export function runningAgentsOutsideJobs(session: ToolSession): AgentActivitySna
 		out.push({
 			id: ref.id,
 			...(ref.parentId ? { parentId: ref.parentId } : {}),
+			...(ref.home ? { home: ref.home } : {}),
 			...(ref.activity ? { activity: ref.activity } : {}),
 			ageMs: Math.max(0, now - ref.createdAt),
 			live: registry.isRunning(ref),
@@ -135,8 +137,11 @@ function describeAgents(agents: AgentActivitySnapshot[]): string[] {
 	const lines = [`## Running Agents (${agents.length}) — not job-backed\n`];
 	for (const agent of agents) {
 		const parent = agent.parentId ? ` (spawned by \`${agent.parentId}\`)` : "";
+		const home = agent.home ? ` [${agent.home}]` : "";
 		const activity = agent.activity ? ` — ${agent.activity}` : "";
-		lines.push(`- \`${agent.id}\`${parent} — up ${formatDuration(agent.ageMs)}${activity}${agentStaleNote(agent)}`);
+		lines.push(
+			`- \`${agent.id}\`${parent}${home} — up ${formatDuration(agent.ageMs)}${activity}${agentStaleNote(agent)}`,
+		);
 	}
 	lines.push(
 		"",
@@ -220,6 +225,15 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobS
 		}
 		const running = latest.status === "running";
 		const widget = current ? session.asyncJobManager?.widgets?.view(current) : undefined;
+		const blocker =
+			!resultConsumed && !running
+				? inspectToolBlocker({
+						toolName: latest.type,
+						isError: latest.status === "failed",
+						text: latest.status === "failed" ? latest.errorText : latest.resultText,
+						details: { details: latest.latestDetails, response: latest.latestDetails?.evalResult },
+					})
+				: undefined;
 		return {
 			id: latest.id,
 			type: latest.type,
@@ -229,6 +243,7 @@ export function snapshotJobs(session: ToolSession, jobs: TrackedJobLike[]): JobS
 			durationMs: Math.max(0, (latest.endTime ?? now) - latest.startTime),
 			...(latest.endTime !== undefined ? { settledAtMs: latest.endTime } : {}),
 			...(exitCode !== undefined ? { exitCode } : {}),
+			...(blocker ? { blocker } : {}),
 			...(resolvedModel ? { resolvedModel } : {}),
 			...(resolvedModelIdentity ? { resolvedModelIdentity } : {}),
 			...(resolvedThinkingLevel !== undefined ? { resolvedThinkingLevel } : {}),
@@ -494,6 +509,8 @@ export function buildJobResult(
 		...(cancelOutcomes.length ? { cancelled: cancelOutcomes.map(({ id, status }) => ({ id, status })) } : {}),
 		...(agents.length ? { agents } : {}),
 	};
+	const blocker = jobResults.find(job => job.blocker)?.blocker;
+	if (blocker) details.blocker = blocker;
 	return {
 		content: [{ type: "text", text: lines.join("\n").trimEnd() }],
 		details,

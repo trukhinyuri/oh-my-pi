@@ -11,7 +11,7 @@ import {
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import type { ToolSession } from "../sdk";
 import { convertBufferWithMarkit } from "../utils/markit";
-import { truncateHead } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { DEFAULT_MAX_BYTES } from "@oh-my-pi/pi-tui/tools/streaming-output";
 import { applyListLimit } from "@oh-my-pi/pi-tui/tools/list-limit";
 import { resolveReadPath } from "./path-utils";
 import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
@@ -155,6 +155,7 @@ export async function resolveArchiveReadPath(
 	return null;
 }
 async function readArchiveDirectory(
+	session: ToolSession,
 	archive: ArchiveReader,
 	archivePath: string,
 	subPath: string,
@@ -181,13 +182,16 @@ async function readArchiveDirectory(
 
 	const output = results.length > 0 ? results.join("\n") : "(empty archive directory)";
 	const text = prependSuffixResolutionNotice(output, details.suffixResolution);
-	const truncation = truncateHead(text, { maxLines: Number.MAX_SAFE_INTEGER });
 	const directoryDetails: ReadToolDetails = { ...details, isDirectory: true };
-	const resultBuilder = toolResult<ReadToolDetails>(directoryDetails).text(truncation.content);
+	const resultBuilder = toolResult<ReadToolDetails>(directoryDetails);
+	const truncation = await resultBuilder.boundedText(text, {
+		maxBytes: DEFAULT_MAX_BYTES,
+		toolName: "read",
+		allocateArtifact: session.allocateOutputArtifact,
+	});
 	resultBuilder.sourcePath(archivePath).limits({ resultLimit: limitMeta.resultLimit?.reached });
 	if (truncation.truncated) {
 		directoryDetails.truncation = toReadTruncationStats(truncation);
-		resultBuilder.truncation(truncation, { direction: "head" });
 	}
 	return resultBuilder.done();
 }
@@ -255,7 +259,15 @@ export async function readArchive(
 		if (isMultiRange(sel)) {
 			throw new ToolError("Multi-range line selectors are not supported for archive directory listings.");
 		}
-		return readArchiveDirectory(archive, resolvedArchivePath.absolutePath, archiveSubPath, sel, details, signal);
+		return readArchiveDirectory(
+			session,
+			archive,
+			resolvedArchivePath.absolutePath,
+			archiveSubPath,
+			sel,
+			details,
+			signal,
+		);
 	}
 
 	const entry = await archive.readFile(archiveSubPath);
@@ -332,6 +344,7 @@ export async function readArchive(
 			session,
 			{
 				absolutePath: `${resolvedArchivePath.absolutePath}:${entry.path}`,
+				queryString: jsonTarget?.queryString ?? "",
 				content: text,
 				selector: jsonSelector,
 				suffixResolution: resolvedArchivePath.suffixResolution,

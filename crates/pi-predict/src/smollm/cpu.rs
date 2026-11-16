@@ -26,11 +26,11 @@ use super::{
 };
 
 /// Row-major matrix of 8-bit blocks with one f32 scale per block.
-struct Q8 {
-	rows:   usize,
-	cols:   usize,
-	quants: Vec<[i8; BLOCK]>,
-	scales: Vec<f32>,
+pub(super) struct Q8 {
+	pub(super) rows: usize,
+	pub(super) cols: usize,
+	quants:          Vec<[i8; BLOCK]>,
+	scales:          Vec<f32>,
 }
 
 impl Q8 {
@@ -54,24 +54,54 @@ impl Q8 {
 		let quants = &self.quants[j * per..(j + 1) * per];
 		let scales = &self.scales[j * per..(j + 1) * per];
 		let (xs, _) = x.as_chunks::<BLOCK>();
-		// Lane-wise accumulators keep the reduction order fixed per lane, so
-		// the compiler vectorizes without reassociating float adds.
-		let mut acc = [0f32; 8];
-		for ((q, x), &scale) in quants.iter().zip(xs).zip(scales) {
-			let mut block = [0f32; 8];
-			for (qc, xc) in q.as_chunks::<8>().0.iter().zip(x.as_chunks::<8>().0) {
-				for k in 0..8 {
-					block[k] += f32::from(qc[k]) * xc[k];
+		#[cfg(target_arch = "aarch64")]
+		{
+			use core::arch::aarch64::*;
+			// SAFETY: NEON is baseline on aarch64 and each block is 32 elements.
+			unsafe {
+				let mut acc0 = vdupq_n_f32(0.0);
+				let mut acc1 = vdupq_n_f32(0.0);
+				for ((q, x), &scale) in quants.iter().zip(xs).zip(scales) {
+					let mut b0 = vdupq_n_f32(0.0);
+					let mut b1 = vdupq_n_f32(0.0);
+					let qp = q.as_ptr();
+					let xp = x.as_ptr();
+					for chunk in 0..4 {
+						let offset = chunk * 8;
+						let q16 = vmovl_s8(vld1_s8(qp.add(offset)));
+						let qf0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16)));
+						let qf1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q16)));
+						b0 = vfmaq_f32(b0, qf0, vld1q_f32(xp.add(offset)));
+						b1 = vfmaq_f32(b1, qf1, vld1q_f32(xp.add(offset + 4)));
+					}
+					let s = vdupq_n_f32(scale);
+					acc0 = vfmaq_f32(acc0, b0, s);
+					acc1 = vfmaq_f32(acc1, b1, s);
 				}
-			}
-			for k in 0..8 {
-				acc[k] += scale * block[k];
+				vaddvq_f32(vaddq_f32(acc0, acc1))
 			}
 		}
-		acc.iter().sum()
+		#[cfg(not(target_arch = "aarch64"))]
+		{
+			// Lane-wise accumulators keep the reduction order fixed per lane, so
+			// the compiler vectorizes without reassociating float adds.
+			let mut acc = [0f32; 8];
+			for ((q, x), &scale) in quants.iter().zip(xs).zip(scales) {
+				let mut block = [0f32; 8];
+				for (qc, xc) in q.as_chunks::<8>().0.iter().zip(x.as_chunks::<8>().0) {
+					for k in 0..8 {
+						block[k] += f32::from(qc[k]) * xc[k];
+					}
+				}
+				for k in 0..8 {
+					acc[k] += scale * block[k];
+				}
+			}
+			acc.iter().sum()
+		}
 	}
 
-	fn dequantize_row(&self, j: usize, out: &mut [f32]) {
+	pub(super) fn dequantize_row(&self, j: usize, out: &mut [f32]) {
 		let per = self.blocks_per_row();
 		for (b, chunk) in out.as_chunks_mut::<BLOCK>().0.iter_mut().enumerate() {
 			let scale = self.scales[j * per + b];
@@ -88,14 +118,35 @@ impl Q8 {
 	clippy::suboptimal_flops,
 	reason = "mul_add is a libm call without target FMA (x86-64-v2 builds)"
 )]
-fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-	let mut acc = [0f32; 8];
-	for (x, y) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
-		for k in 0..8 {
-			acc[k] += x[k] * y[k];
+pub(super) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+	#[cfg(target_arch = "aarch64")]
+	{
+		use core::arch::aarch64::*;
+		let (a_chunks, _) = a.as_chunks::<8>();
+		let (b_chunks, _) = b.as_chunks::<8>();
+		// SAFETY: NEON is baseline on aarch64 and each chunk has 8 f32 elements.
+		unsafe {
+			let mut acc0 = vdupq_n_f32(0.0);
+			let mut acc1 = vdupq_n_f32(0.0);
+			for (x, y) in a_chunks.iter().zip(b_chunks) {
+				let xp = x.as_ptr();
+				let yp = y.as_ptr();
+				acc0 = vfmaq_f32(acc0, vld1q_f32(xp), vld1q_f32(yp));
+				acc1 = vfmaq_f32(acc1, vld1q_f32(xp.add(4)), vld1q_f32(yp.add(4)));
+			}
+			vaddvq_f32(vaddq_f32(acc0, acc1))
 		}
 	}
-	acc.iter().sum()
+	#[cfg(not(target_arch = "aarch64"))]
+	{
+		let mut acc = [0f32; 8];
+		for (x, y) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+			for k in 0..8 {
+				acc[k] += x[k] * y[k];
+			}
+		}
+		acc.iter().sum()
+	}
 }
 
 /// `a · b[t]` for four rows of `b` at once: independent accumulator chains
@@ -110,15 +161,43 @@ fn dot4(a: &[f32], b: [&[f32]; 4]) -> [f32; 4] {
 	let (a, _) = a.as_chunks::<8>();
 	let b = b.map(|row| row.as_chunks::<8>().0);
 	assert!(b.iter().all(|row| row.len() == a.len()));
-	let mut acc = [[0f32; 8]; 4];
-	for (i, x) in a.iter().enumerate() {
-		for (acc, row) in acc.iter_mut().zip(&b) {
-			for k in 0..8 {
-				acc[k] += x[k] * row[i][k];
+	#[cfg(target_arch = "aarch64")]
+	{
+		use core::arch::aarch64::*;
+		// SAFETY: NEON is baseline on aarch64 and each chunk has 8 f32 elements.
+		unsafe {
+			let mut acc0 = [vdupq_n_f32(0.0); 4];
+			let mut acc1 = [vdupq_n_f32(0.0); 4];
+			for (i, x) in a.iter().enumerate() {
+				let xp = x.as_ptr();
+				let x0 = vld1q_f32(xp);
+				let x1 = vld1q_f32(xp.add(4));
+				for ((a0, a1), row) in acc0.iter_mut().zip(&mut acc1).zip(&b) {
+					let yp = row[i].as_ptr();
+					*a0 = vfmaq_f32(*a0, x0, vld1q_f32(yp));
+					*a1 = vfmaq_f32(*a1, x1, vld1q_f32(yp.add(4)));
+				}
 			}
+			[
+				vaddvq_f32(vaddq_f32(acc0[0], acc1[0])),
+				vaddvq_f32(vaddq_f32(acc0[1], acc1[1])),
+				vaddvq_f32(vaddq_f32(acc0[2], acc1[2])),
+				vaddvq_f32(vaddq_f32(acc0[3], acc1[3])),
+			]
 		}
 	}
-	acc.map(|lanes| lanes.iter().sum())
+	#[cfg(not(target_arch = "aarch64"))]
+	{
+		let mut acc = [[0f32; 8]; 4];
+		for (i, x) in a.iter().enumerate() {
+			for (acc, row) in acc.iter_mut().zip(&b) {
+				for k in 0..8 {
+					acc[k] += x[k] * row[i][k];
+				}
+			}
+		}
+		acc.map(|lanes| lanes.iter().sum())
+	}
 }
 
 /// `w_j · input[l]` for every token row `l < n` of `input`, reported through
@@ -245,40 +324,40 @@ impl<'a> Shared<'a> {
 	}
 }
 
-struct Layer {
-	attn_norm: Vec<f32>,
+pub(super) struct Layer {
+	pub(super) attn_norm: Vec<f32>,
 	/// `[q; k; v]` fused.
-	qkv:       Q8,
-	out:       Q8,
-	mlp_norm:  Vec<f32>,
-	gate:      Q8,
-	up:        Q8,
-	down:      Q8,
+	pub(super) qkv:       Q8,
+	pub(super) out:       Q8,
+	pub(super) mlp_norm:  Vec<f32>,
+	pub(super) gate:      Q8,
+	pub(super) up:        Q8,
+	pub(super) down:      Q8,
 }
 
 /// The immutable model: weights and tables.
-struct Weights {
-	config: LlamaConfig,
+pub(super) struct Weights {
+	pub(super) config: LlamaConfig,
 	/// Token embedding, also the tied LM head.
-	embed:  Q8,
-	layers: Vec<Layer>,
-	norm:   Vec<f32>,
-	cos:    Vec<f32>,
-	sin:    Vec<f32>,
+	pub(super) embed:  Q8,
+	pub(super) layers: Vec<Layer>,
+	pub(super) norm:   Vec<f32>,
+	pub(super) cos:    Vec<f32>,
+	pub(super) sin:    Vec<f32>,
 }
 
 /// `SmolLM2` on the CPU.
 pub struct CpuLlama {
-	weights: Weights,
-	pool:    rayon::ThreadPool,
-	threads: usize,
+	pub(super) weights: Weights,
+	pub(super) pool:    rayon::ThreadPool,
+	pub(super) threads: usize,
 	/// Per layer `[position][kv_head][head_dim]`.
-	keys:    Vec<Vec<f32>>,
-	values:  Vec<Vec<f32>>,
-	len:     usize,
+	pub(super) keys:    Vec<Vec<f32>>,
+	pub(super) values:  Vec<Vec<f32>>,
+	pub(super) len:     usize,
 }
 
-fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+pub(super) fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
 	let mean = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
 	let inv = 1.0 / (mean + eps).sqrt();
 	for ((d, &v), &w) in out.iter_mut().zip(x).zip(weight) {
@@ -292,7 +371,7 @@ fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
 	clippy::suboptimal_flops,
 	reason = "mul_add is a libm call without target FMA (x86-64-v2 builds)"
 )]
-fn rope(x: &mut [f32], head_dim: usize, cos: &[f32], sin: &[f32]) {
+pub(super) fn rope(x: &mut [f32], head_dim: usize, cos: &[f32], sin: &[f32]) {
 	let half = head_dim / 2;
 	for head in x.chunks_mut(head_dim) {
 		let (a, b) = head.split_at_mut(half);
@@ -307,12 +386,65 @@ fn rope(x: &mut [f32], head_dim: usize, cos: &[f32], sin: &[f32]) {
 /// Dimensions of one forward pass.
 #[derive(Clone, Copy)]
 struct Pass {
-	pos:       usize,
-	n:         usize,
-	keep_from: usize,
-	threads:   usize,
+	pos:          usize,
+	n:            usize,
+	keep_from:    usize,
+	threads:      usize,
+	skip_lm_head: bool,
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn detect_performance_cpus() -> Vec<usize> {
+	let mut freqs = Vec::new();
+	for cpu in 0..256 {
+		if let Ok(online) =
+			std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/online"))
+			&& online.trim() == "0"
+		{
+			continue;
+		}
+		let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+		if let Ok(text) = std::fs::read_to_string(path)
+			&& let Ok(freq) = text.trim().parse::<u64>()
+		{
+			freqs.push((cpu, freq));
+		}
+	}
+	let Some(&(_, min_freq)) = freqs.iter().min_by_key(|&&(_, f)| f) else {
+		return Vec::new();
+	};
+	let Some(&(_, max_freq)) = freqs.iter().max_by_key(|&&(_, f)| f) else {
+		return Vec::new();
+	};
+	if max_freq <= min_freq {
+		return Vec::new();
+	}
+	let threshold = max_freq.saturating_mul(95) / 100;
+	freqs
+		.into_iter()
+		.filter_map(|(cpu, freq)| (freq >= threshold).then_some(cpu))
+		.collect()
+}
+
+#[cfg(target_os = "linux")]
+fn pin_thread_to_cpu(cpu: usize) {
+	unsafe extern "C" {
+		fn sched_setaffinity(
+			pid: core::ffi::c_int,
+			cpusetsize: usize,
+			mask: *const core::ffi::c_void,
+		) -> core::ffi::c_int;
+	}
+	if cpu < 1024 {
+		let mut mask = [0u64; 16];
+		mask[cpu / 64] |= 1u64 << (cpu % 64);
+		// SAFETY: `pid = 0` pins the calling worker thread and `mask` is a
+		// valid 128-byte (1024-CPU) `cpu_set_t` buffer.
+		unsafe {
+			let _ = sched_setaffinity(0, core::mem::size_of_val(&mask), mask.as_ptr().cast());
+		}
+	}
+}
 /// Buffers of one forward pass, shared by its workers.
 struct Buffers<'a> {
 	/// Residual stream `[n][hidden]`.
@@ -363,13 +495,30 @@ impl CpuLlama {
 		let (cos, sin) = c.rope_tables();
 		// Batch-1 mat-vecs saturate memory bandwidth well before all cores,
 		// and every barrier waits for the slowest worker (efficiency cores).
+		#[cfg(target_os = "linux")]
+		let perf_cpus = detect_performance_cpus();
+		#[cfg(target_os = "linux")]
+		let threads = if perf_cpus.is_empty() {
+			std::thread::available_parallelism()
+				.map_or(4, usize::from)
+				.clamp(1, 8)
+		} else {
+			perf_cpus.len().clamp(1, 10)
+		};
+		#[cfg(not(target_os = "linux"))]
 		let threads = std::thread::available_parallelism()
 			.map_or(4, usize::from)
 			.clamp(1, 8);
-		let pool = rayon::ThreadPoolBuilder::new()
+		let mut builder = rayon::ThreadPoolBuilder::new()
 			.num_threads(threads)
-			.thread_name(|i| format!("pi-smollm-{i}"))
-			.build()?;
+			.thread_name(|i| format!("pi-smollm-{i}"));
+		#[cfg(target_os = "linux")]
+		if threads > 1 && !perf_cpus.is_empty() {
+			builder = builder.start_handler(move |idx| {
+				pin_thread_to_cpu(perf_cpus[idx % perf_cpus.len()]);
+			});
+		}
+		let pool = builder.build()?;
 		let count = c.num_hidden_layers;
 		Ok(Self {
 			weights: Weights { config, embed, layers, norm, cos, sin },
@@ -421,7 +570,7 @@ impl CpuLlama {
 			keys:     self.keys.iter_mut().map(|k| Shared::new(k)).collect(),
 			values:   self.values.iter_mut().map(|v| Shared::new(v)).collect(),
 		};
-		let pass = Pass { pos, n, keep_from, threads };
+		let pass = Pass { pos, n, keep_from, threads, skip_lm_head: false };
 		let barrier = Barrier::new(threads);
 		let weights = &self.weights;
 		self
@@ -431,6 +580,63 @@ impl CpuLlama {
 		self.len = pos + n;
 		Ok(logits)
 	}
+
+	#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "x86_64")))]
+	pub(super) fn forward_hidden(
+		&mut self,
+		tokens: &[u32],
+		keep_from: usize,
+	) -> anyhow::Result<Vec<f32>> {
+		let c = &self.weights.config;
+		let (pos, n) = (self.len, tokens.len());
+		anyhow::ensure!(
+			pos + n <= c.max_position_embeddings,
+			"sequence exceeds {} positions",
+			c.max_position_embeddings
+		);
+		let (hidden, inter, vocab) = (c.hidden_size, c.intermediate_size, c.vocab_size);
+		let kv_width = c.num_key_value_heads * c.head_dim();
+		let kept = n - keep_from;
+		let threads = self.threads;
+
+		let mut x = vec![0f32; n * hidden];
+		for (row, &token) in x.chunks_mut(hidden).zip(tokens) {
+			anyhow::ensure!((token as usize) < vocab, "token {token} out of range");
+			self.weights.embed.dequantize_row(token as usize, row);
+		}
+		let mut h = vec![0f32; n * hidden];
+		let mut qkv = vec![0f32; n * (hidden + 2 * kv_width)];
+		let mut attended = vec![0f32; n * hidden];
+		let mut proj = vec![0f32; n * hidden];
+		let mut act = vec![0f32; n * inter];
+		let mut logits = [];
+		let mut partial = [];
+		for cache in self.keys.iter_mut().chain(self.values.iter_mut()) {
+			cache.resize((pos + n) * kv_width, 0.0);
+		}
+		let buffers = Buffers {
+			x:        Shared::new(&mut x),
+			h:        Shared::new(&mut h),
+			qkv:      Shared::new(&mut qkv),
+			attended: Shared::new(&mut attended),
+			proj:     Shared::new(&mut proj),
+			act:      Shared::new(&mut act),
+			logits:   Shared::new(&mut logits),
+			partial:  Shared::new(&mut partial),
+			keys:     self.keys.iter_mut().map(|k| Shared::new(k)).collect(),
+			values:   self.values.iter_mut().map(|v| Shared::new(v)).collect(),
+		};
+		let pass = Pass { pos, n, keep_from, threads, skip_lm_head: true };
+		let barrier = Barrier::new(threads);
+		let weights = &self.weights;
+		self
+			.pool
+			.broadcast(|ctx| weights.work(ctx.index(), pass, &buffers, &barrier));
+		drop(buffers);
+		self.len = pos + n;
+		h.truncate(kept * hidden);
+		Ok(h)
+	}
 }
 
 impl Weights {
@@ -438,7 +644,7 @@ impl Weights {
 	#[allow(clippy::many_single_char_names, reason = "q/k/v/n/c follow the transformer notation")]
 	fn work(&self, tid: usize, pass: Pass, b: &Buffers<'_>, barrier: &Barrier) {
 		let c = &self.config;
-		let Pass { pos, n, keep_from, threads } = pass;
+		let Pass { pos, n, keep_from, threads, skip_lm_head } = pass;
 		let (hidden, inter, vocab) = (c.hidden_size, c.intermediate_size, c.vocab_size);
 		let (heads, kv_heads, head_dim) =
 			(c.num_attention_heads, c.num_key_value_heads, c.head_dim());
@@ -584,6 +790,9 @@ impl Weights {
 			unsafe { rms_norm(b.x.get(src), &self.norm, eps, b.h.get_mut(dst)) };
 		}
 		barrier.wait();
+		if skip_lm_head {
+			return;
+		}
 		// LM head over this worker's vocab rows, with a partial log-sum-exp.
 		let rows = share(vocab, tid, threads);
 		for l in 0..kept {

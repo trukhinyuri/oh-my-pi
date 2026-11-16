@@ -1,4 +1,8 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+	collections::{HashMap, hash_map::DefaultHasher},
+	hash::{Hash, Hasher},
+	time::Duration,
+};
 
 use atspi::{
 	CoordType, Layer, ObjectRefOwned, Role, State, StateSet,
@@ -15,7 +19,8 @@ use crate::desktop::{
 	backend::AxBackend,
 	control::cancellable,
 	error::{CoreResult, DesktopError, ErrorCode},
-	types::DesktopWindow,
+	text_range::{TextSelectRequest, utf16_slice},
+	types::{AxTextSelection, DesktopWindow},
 };
 
 mod menus;
@@ -721,6 +726,12 @@ impl AtSpiAx {
 				Err(_) => Vec::new(),
 			};
 			let child_count = proxy.child_count().await.unwrap_or(0).max(0) as u32;
+			let identity = element_identity(
+				&native_role,
+				title.as_deref(),
+				description.as_deref(),
+				value.as_deref(),
+			);
 			Ok(AxProps {
 				role: normalize_role_atspi(&native_role, multiline),
 				native_role,
@@ -734,7 +745,7 @@ impl AtSpiAx {
 				bounds,
 				actions,
 				child_count,
-				identity: None,
+				identity,
 				partial: false,
 				label_complete: false,
 				selected: false,
@@ -1113,6 +1124,7 @@ async fn write_text(
 		.destination(name.clone())
 		.and_then(|b| b.path(object.path().clone()))
 		.map_err(|err| DesktopError::ax_failed(err.to_string()))?
+		.cache_properties(CacheProperties::No)
 		.build()
 		.await
 		.map_err(|err| DesktopError::ax_failed(format!("AT-SPI editable text: {err}")))?;
@@ -1127,8 +1139,44 @@ async fn write_text(
 		}
 		CoreResult::Ok(read().await)
 	};
+	// Some toolkits refuse `SetTextContents` or leave the old text while
+	// accepting it, yet take the same text typed in through `DeleteText` and
+	// `InsertText`; true once the field then reads back `value`.
+	let rewrite = async || {
+		let Some(old) = read().await else {
+			return false;
+		};
+		let (Ok(old_len), Ok(len)) =
+			(i32::try_from(old.chars().count()), i32::try_from(value.chars().count()))
+		else {
+			return false;
+		};
+		if editable.delete_text(0, old_len).await.is_err()
+			|| !editable.insert_text(0, value, len).await.unwrap_or(false)
+		{
+			return false;
+		}
+		read().await.as_deref() == Some(value)
+	};
+	// A role that cannot be read counts as a password field's, so what such a
+	// field reads never enters an error, and it is never rewritten piecewise.
+	let secure = async || {
+		accessible
+			.get_role()
+			.await
+			.ok()
+			.is_none_or(|role| role == Role::PasswordText)
+	};
 	let old = read().await;
-	let actual = replace(value).await?;
+	let actual = match replace(value).await {
+		Ok(actual) => actual,
+		Err(error) => {
+			if !secure().await && rewrite().await {
+				return Ok(());
+			}
+			return Err(error);
+		},
+	};
 	if actual.as_deref() == Some(value) {
 		return Ok(());
 	}
@@ -1151,13 +1199,10 @@ async fn write_text(
 		}
 		return text_readback(value, value, None, true);
 	}
-	// A role that cannot be read counts as a password field's, so what such a
-	// field reads never enters an error.
-	let secure = accessible
-		.get_role()
-		.await
-		.ok()
-		.is_none_or(|role| role == Role::PasswordText);
+	let secure = secure().await;
+	if !secure && rewrite().await {
+		return Ok(());
+	}
 	text_readback(value, value, actual.as_deref(), secure)
 }
 
@@ -1317,6 +1362,103 @@ async fn resolve_action(
 	let index = index
 		.ok_or_else(|| DesktopError::ax_failed(format!("AT-SPI action '{action}' is unavailable")))?;
 	i32::try_from(index).map_err(|err| DesktopError::ax_failed(err.to_string()))
+}
+
+/// The element's [`AxProps::identity`]: its role and the labels and value it
+/// shows. `None` for an element with none of them, which nothing in its window
+/// tells apart from its siblings.
+fn element_identity(
+	native_role: &str,
+	title: Option<&str>,
+	description: Option<&str>,
+	value: Option<&str>,
+) -> Option<u64> {
+	let title = title.unwrap_or("");
+	let description = description.unwrap_or("");
+	let value = value.unwrap_or("");
+	if title.is_empty() && description.is_empty() && value.is_empty() {
+		return None;
+	}
+	let mut hasher = DefaultHasher::new();
+	(native_role, title, description, value).hash(&mut hasher);
+	Some(hasher.finish())
+}
+
+/// Unicode scalar offsets of a UTF-16 range in `text`: AT-SPI's `Text`
+/// interface counts characters, while selections are located in UTF-16 units.
+/// `None` when the range runs past the end or splits a surrogate pair.
+fn utf16_range_to_char_range(text: &str, utf16_start: u32, utf16_len: u32) -> Option<(i32, i32)> {
+	let utf16_end = utf16_start.checked_add(utf16_len)?;
+	let mut utf16_pos = 0u32;
+	let mut char_pos = 0i32;
+	let mut char_start = None;
+	let mut char_end = None;
+	for ch in text.chars() {
+		if utf16_pos == utf16_start {
+			char_start = Some(char_pos);
+		}
+		if utf16_pos == utf16_end {
+			char_end = Some(char_pos);
+		}
+		if char_start.is_some() && char_end.is_some() {
+			return Some((char_start?, char_end?));
+		}
+		if utf16_pos > utf16_end {
+			return None;
+		}
+		utf16_pos = utf16_pos.checked_add(ch.len_utf16() as u32)?;
+		char_pos = char_pos.checked_add(1)?;
+	}
+	if utf16_pos == utf16_start {
+		char_start = Some(char_pos);
+	}
+	if utf16_pos == utf16_end {
+		char_end = Some(char_pos);
+	}
+	Some((char_start?, char_end?))
+}
+
+fn is_dbus_destroyed_error(err: &zbus::Error) -> bool {
+	match err {
+		zbus::Error::MethodError(name, ..) => matches!(
+			name.as_str(),
+			"org.freedesktop.DBus.Error.UnknownObject"
+				| "org.freedesktop.DBus.Error.UnknownMethod"
+				| "org.freedesktop.DBus.Error.UnknownInterface"
+				| "org.freedesktop.DBus.Error.ServiceUnknown"
+				| "org.freedesktop.DBus.Error.NameHasNoOwner"
+		),
+		zbus::Error::FDO(fdo) => matches!(
+			fdo.as_ref(),
+			zbus::fdo::Error::UnknownObject(_)
+				| zbus::fdo::Error::UnknownMethod(_)
+				| zbus::fdo::Error::UnknownInterface(_)
+				| zbus::fdo::Error::ServiceUnknown(_)
+				| zbus::fdo::Error::NameHasNoOwner(_)
+		),
+		zbus::Error::InterfaceNotFound => true,
+		_ => false,
+	}
+}
+
+/// The element's `Text` interface, with no property cache (see [`text_value`]).
+async fn text_proxy<'a>(
+	connection: &'a Connection,
+	object: &'a ObjectRefOwned,
+) -> Result<atspi::proxy::text::TextProxy<'a>, String> {
+	let name = object
+		.name()
+		.ok_or_else(|| "AT-SPI object has no bus name".to_string())?
+		.clone();
+	atspi::proxy::text::TextProxy::builder(connection)
+		.destination(name)
+		.map_err(|err| err.to_string())?
+		.path(object.path().clone())
+		.map_err(|err| err.to_string())?
+		.cache_properties(CacheProperties::No)
+		.build()
+		.await
+		.map_err(|err| err.to_string())
 }
 
 impl AxBackend for AtSpiAx {
@@ -1527,6 +1669,93 @@ impl AxBackend for AtSpiAx {
 			.map_err(unconfirmed)
 	}
 
+	fn select_text(
+		&mut self,
+		h: &AxHandle,
+		request: &TextSelectRequest,
+	) -> CoreResult<AxTextSelection> {
+		let object = Self::object(h).clone();
+		self.request(async {
+			let accessible = object
+				.as_accessible_proxy(&self.connection)
+				.await
+				.map_err(|err| DesktopError::ax_failed(format!("AT-SPI accessible: {err}")))?;
+			if matches!(accessible.get_role().await, Ok(Role::PasswordText)) {
+				return Err(DesktopError::ax_failed(
+					"AT-SPI password fields do not expose selectable text",
+				));
+			}
+			let interfaces = accessible
+				.get_interfaces()
+				.await
+				.map_err(|err| DesktopError::ax_failed(format!("AT-SPI interfaces: {err}")))?;
+			if !interfaces.contains(atspi::Interface::Text) {
+				return Err(DesktopError::ax_failed("AT-SPI element does not support text selection"));
+			}
+			let text_proxy = text_proxy(&self.connection, &object)
+				.await
+				.map_err(|err| DesktopError::ax_failed(format!("AT-SPI text: {err}")))?;
+			let count = text_proxy
+				.character_count()
+				.await
+				.map_err(|err| DesktopError::ax_failed(format!("AT-SPI character count: {err}")))?
+				.clamp(0, 65_536);
+			let value = text_proxy
+				.get_text(0, count)
+				.await
+				.map_err(|err| DesktopError::ax_failed(format!("AT-SPI text read: {err}")))?;
+			let wanted = request.locate(&value)?;
+			let utf16_start = u32::try_from(wanted.start)
+				.map_err(|_| DesktopError::internal("selection offset exceeds u32"))?;
+			let utf16_len = u32::try_from(wanted.length)
+				.map_err(|_| DesktopError::internal("selection length exceeds u32"))?;
+			let selected_slice = utf16_slice(&value, wanted).ok_or_else(|| {
+				DesktopError::ax_failed("AT-SPI text selection range is invalid for element text")
+			})?;
+			let (char_start, char_end) = utf16_range_to_char_range(&value, utf16_start, utf16_len)
+				.ok_or_else(|| {
+					DesktopError::ax_failed("AT-SPI text selection range is invalid for element text")
+				})?;
+			if utf16_len == 0 {
+				let ok = text_proxy
+					.set_caret_offset(char_start)
+					.await
+					.map_err(|err| DesktopError::ax_failed(format!("AT-SPI set caret offset: {err}")))?;
+				if !ok {
+					return Err(DesktopError::ax_failed("AT-SPI caret placement was rejected"));
+				}
+			} else {
+				let n_sel = text_proxy.get_n_selections().await.unwrap_or(0);
+				let ok = if n_sel > 0 {
+					text_proxy
+						.set_selection(0, char_start, char_end)
+						.await
+						.map_err(|err| DesktopError::ax_failed(format!("AT-SPI set selection: {err}")))?
+				} else {
+					text_proxy
+						.add_selection(char_start, char_end)
+						.await
+						.map_err(|err| DesktopError::ax_failed(format!("AT-SPI add selection: {err}")))?
+				};
+				// No caret move afterwards: GTK places the cursor by collapsing
+				// the selection, so `SetCaretOffset` would undo it.
+				if !ok {
+					return Err(DesktopError::ax_failed("AT-SPI text selection was rejected"));
+				}
+			}
+			let focused = accessible
+				.get_state()
+				.await
+				.is_ok_and(|states| states.contains(State::Focused));
+			Ok(AxTextSelection {
+				start: utf16_start,
+				length: utf16_len,
+				text: selected_slice.to_owned(),
+				focused,
+			})
+		})
+	}
+
 	fn element_at(&mut self, x: f64, y: f64) -> CoreResult<Option<AxHandle>> {
 		let x = x.round() as i32;
 		let y = y.round() as i32;
@@ -1617,6 +1846,27 @@ impl AxBackend for AtSpiAx {
 			attrs.sort_by(|a, b| a.0.cmp(&b.0));
 			Ok(attrs)
 		})
+	}
+
+	fn alive(&mut self, h: &AxHandle) -> bool {
+		!self.destroyed(h)
+	}
+
+	fn destroyed(&mut self, h: &AxHandle) -> bool {
+		let object = Self::object(h).clone();
+		let probe = async {
+			let Ok(proxy) = object.as_accessible_proxy(&self.connection).await else {
+				return false;
+			};
+			match proxy.get_state().await {
+				Ok(states) => states.contains(State::Defunct),
+				Err(err) => is_dbus_destroyed_error(&err),
+			}
+		};
+		// An element that does not answer is not proven destroyed.
+		self
+			.run(answered("the application", self.reply_timeout, probe))
+			.is_ok_and(|answer| answer.unwrap_or(false))
 	}
 }
 
@@ -3577,5 +3827,590 @@ mod tests {
 				[("File > Mark".to_owned(), false), ("File > Other".to_owned(), false)]
 			);
 		}
+	}
+}
+
+/// The computer-use parity behaviour: the AT-SPI session survives silent
+/// applications and bus churn, element identities, text selection, the
+/// piecewise text rewrite and destroyed-element detection.
+#[cfg(test)]
+mod parity_tests {
+	use std::{
+		io::{BufRead, BufReader, ErrorKind},
+		process::{Child, Command, Stdio},
+		sync::{Arc, Mutex, PoisonError, mpsc},
+		thread,
+		time::Duration,
+	};
+
+	use atspi::zbus::{
+		connection::Builder as ConnectionBuilder,
+		fdo::DBusProxy,
+		interface,
+		zvariant::{ObjectPath, OwnedObjectPath},
+	};
+
+	use super::*;
+	use crate::desktop::text_range::SelectPart;
+
+	/// How long the tests below wait for an AT-SPI call before calling it hung:
+	/// the 5 s reply timeout plus slack for a loaded machine.
+	const HUNG: Duration = Duration::from_secs(15);
+
+	/// `AtSpiAx::new` reads the session bus address from the environment; the
+	/// tests below point it at their own bus, one at a time.
+	static SESSION_BUS_ENV: Mutex<()> = Mutex::new(());
+
+	/// `org.a11y.Bus` as at-spi-bus-launcher serves it on the session bus.
+	struct A11yBusAddress(String);
+
+	#[interface(name = "org.a11y.Bus")]
+	impl A11yBusAddress {
+		fn get_address(&self) -> String {
+			self.0.clone()
+		}
+	}
+
+	/// The registry's root accessible, with no applications under it.
+	struct EmptyRegistry;
+
+	#[interface(name = "org.a11y.atspi.Accessible")]
+	impl EmptyRegistry {
+		#[allow(clippy::unused_self, reason = "zbus serves interface methods on the object")]
+		fn get_children(&self) -> Vec<(String, OwnedObjectPath)> {
+			Vec::new()
+		}
+	}
+
+	/// A private `dbus-daemon` that is both the session bus and the a11y bus:
+	/// `org.a11y.Bus` points at the daemon itself, and the registry is empty.
+	/// That is all `AtSpiAx::new` needs, with no desktop running.
+	struct PrivateA11yBus {
+		address: String,
+		daemon:  Child,
+		stop:    Option<tokio::sync::oneshot::Sender<()>>,
+	}
+
+	impl PrivateA11yBus {
+		/// `None` when `dbus-daemon` is not installed.
+		fn start() -> Option<Self> {
+			let mut daemon = match Command::new("dbus-daemon")
+				.args(["--session", "--nofork", "--print-address=1"])
+				.stdout(Stdio::piped())
+				.spawn()
+			{
+				Ok(daemon) => daemon,
+				Err(err) if err.kind() == ErrorKind::NotFound => return None,
+				Err(err) => panic!("dbus-daemon: {err}"),
+			};
+			let mut address = String::new();
+			BufReader::new(daemon.stdout.take().expect("dbus-daemon stdout"))
+				.read_line(&mut address)
+				.expect("dbus-daemon address");
+			let address = address.trim().to_owned();
+			let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+			let bus = Self { address: address.clone(), daemon, stop: Some(stop) };
+			let (ready_tx, ready) = mpsc::channel();
+			thread::spawn(move || {
+				let rt = Builder::new_current_thread().enable_all().build().unwrap();
+				rt.block_on(async move {
+					let services = async {
+						ConnectionBuilder::address(address.as_str())?
+							.name("org.a11y.Bus")?
+							.name("org.a11y.atspi.Registry")?
+							.serve_at("/org/a11y/bus", A11yBusAddress(address.clone()))?
+							.serve_at("/org/a11y/atspi/accessible/root", EmptyRegistry)?
+							.build()
+							.await
+					}
+					.await;
+					let _ = ready_tx.send(services.as_ref().map(|_| ()).map_err(ToString::to_string));
+					let _ = stopped.await;
+				});
+			});
+			ready
+				.recv_timeout(HUNG)
+				.expect("a11y services did not start")
+				.expect("a11y services");
+			Some(bus)
+		}
+	}
+
+	impl Drop for PrivateA11yBus {
+		fn drop(&mut self) {
+			if let Some(stop) = self.stop.take() {
+				let _ = stop.send(());
+			}
+			// SIGTERM, not `Child::kill`: dbus-daemon removes its socket file in
+			// /tmp only when it shuts down cleanly.
+			if let Ok(pid) = libc::pid_t::try_from(self.daemon.id()) {
+				// SAFETY: `kill` takes no pointers, and the daemon is our child
+				// that has not been waited for yet, so its pid cannot
+				// belong to another process.
+				unsafe { libc::kill(pid, libc::SIGTERM) };
+			}
+			let _ = self.daemon.wait();
+		}
+	}
+
+	/// `AtSpiAx::new()` with `address` as the session bus.
+	fn open_on(address: &str) -> CoreResult<AtSpiAx> {
+		let _env = SESSION_BUS_ENV
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		let previous = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+		// SAFETY: std's environment functions share one lock, so other threads
+		// reading the environment through std cannot race this write.
+		// SESSION_BUS_ENV keeps the two tests that set the variable apart, and
+		// nextest runs each test in its own process.
+		unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", address) };
+		let ax = AtSpiAx::new();
+		// SAFETY: as above.
+		unsafe {
+			match previous {
+				Some(previous) => std::env::set_var("DBUS_SESSION_BUS_ADDRESS", previous),
+				None => std::env::remove_var("DBUS_SESSION_BUS_ADDRESS"),
+			}
+		}
+		ax
+	}
+
+	/// Connects `clients` programs to the bus at `address` and disconnects them
+	/// again. Returns once the bus has dropped all their names, so it has sent
+	/// every `NameOwnerChanged` signal for them (two per program) to whoever
+	/// listens.
+	fn churn(address: &str, clients: usize) {
+		let rt = Builder::new_current_thread().enable_all().build().unwrap();
+		rt.block_on(async {
+			let mut gone = Vec::with_capacity(clients);
+			for _ in 0..clients {
+				let client = ConnectionBuilder::address(address)
+					.unwrap()
+					.build()
+					.await
+					.unwrap();
+				gone.push(client.unique_name().expect("unique name").clone());
+				client.close().await.unwrap();
+			}
+			let probe = ConnectionBuilder::address(address)
+				.unwrap()
+				.build()
+				.await
+				.unwrap();
+			let dbus = DBusProxy::new(&probe).await.unwrap();
+			while dbus
+				.list_names()
+				.await
+				.unwrap()
+				.iter()
+				.any(|name| gone.iter().any(|left| left.as_str() == name.as_str()))
+			{
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		});
+	}
+
+	/// An application that stops answering costs one AT-SPI call the method
+	/// timeout, and the session keeps answering. Without a timeout, the call,
+	/// and the session thread with it, waited for the reply forever.
+	#[test]
+	fn a11y_call_to_silent_peer_times_out() {
+		let Some(bus) = PrivateA11yBus::start() else {
+			eprintln!("skipped: dbus-daemon is not installed");
+			return;
+		};
+		// A client that owns a unique name and never reads its socket: its
+		// runtime is not polled again once the connection is up.
+		let silent_rt = Builder::new_current_thread().enable_all().build().unwrap();
+		let silent = silent_rt
+			.block_on(async {
+				ConnectionBuilder::address(bus.address.as_str())?
+					.build()
+					.await
+			})
+			.unwrap();
+		let app = AxHandle::AtSpi(atspi::ObjectRef::new_owned(
+			silent
+				.unique_name()
+				.expect("unique name")
+				.clone()
+				.into_inner(),
+			ObjectPath::from_static_str_unchecked("/org/a11y/atspi/accessible/root"),
+		));
+		let (tx, answers) = mpsc::channel();
+		let address = bus.address.clone();
+		thread::spawn(move || {
+			let mut ax = open_on(&address).expect("AT-SPI session on the private bus");
+			let children = ax.children(&app).map(|children| children.len());
+			let _ = tx.send(children.map_err(|err| err.to_string()));
+			let windows = ax.windows().map(|windows| windows.windows.len());
+			let _ = tx.send(windows.map_err(|err| err.to_string()));
+		});
+		let children = answers
+			.recv_timeout(HUNG)
+			.expect("a call to an application that never answers did not fail");
+		let err = children.expect_err("an application that never answers listed children");
+		assert!(err.contains("did not answer"), "{err}");
+		let windows = answers
+			.recv_timeout(Duration::from_secs(2))
+			.expect("the session did not answer after a call timed out");
+		assert_eq!(windows, Ok(0));
+	}
+
+	/// Programs coming and going on the a11y bus between two calls leave the
+	/// session answering. With atspi-connection's peer listener, each new bus
+	/// name made it wait for that program with no timeout while
+	/// `NameOwnerChanged` signals piled up behind it; at zbus' 64-message
+	/// queue limit (about 33 programs) no reply reached the session again.
+	#[test]
+	fn a11y_session_answers_after_bus_churn() {
+		let Some(bus) = PrivateA11yBus::start() else {
+			eprintln!("skipped: dbus-daemon is not installed");
+			return;
+		};
+		let (tx, answers) = mpsc::channel();
+		let address = bus.address.clone();
+		thread::spawn(move || {
+			let ax = open_on(&address).expect("AT-SPI session on the private bus");
+			let list_windows = || {
+				ax.windows()
+					.map(|windows| windows.windows.len())
+					.map_err(|err| err.to_string())
+			};
+			// A few calls first, as a session in use makes them: the peer
+			// listener subscribed to `NameOwnerChanged` in the background
+			// during the first ones.
+			let before: Vec<_> = (0..5).map(|_| list_windows()).collect();
+			churn(&address, 40);
+			let _ = tx.send(before);
+			let _ = tx.send(vec![list_windows()]);
+		});
+		let before = answers
+			.recv_timeout(HUNG)
+			.expect("the session did not answer before the churn");
+		assert_eq!(before, vec![Ok(0); 5]);
+		let after = answers
+			.recv_timeout(Duration::from_secs(2))
+			.expect("the session did not answer after 40 programs came and went on the a11y bus");
+		assert_eq!(after, vec![Ok(0)]);
+	}
+
+	#[test]
+	fn utf16_range_to_char_range_converts_ascii_cjk_and_surrogate_pairs() {
+		assert_eq!(utf16_range_to_char_range("hello world", 6, 5), Some((6, 11)));
+		assert_eq!(utf16_range_to_char_range("hello", 0, 0), Some((0, 0)));
+		assert_eq!(utf16_range_to_char_range("hello", 5, 0), Some((5, 5)));
+		// BMP CJK: 1 UTF-16 code unit == 1 Unicode scalar
+		assert_eq!(utf16_range_to_char_range("東京タワー", 2, 3), Some((2, 5)));
+		// Astral emoji: 2 UTF-16 code units == 1 Unicode scalar
+		let emoji_text = "a😀b🚀c";
+		assert_eq!(utf16_range_to_char_range(emoji_text, 1, 2), Some((1, 2)));
+		assert_eq!(utf16_range_to_char_range(emoji_text, 3, 4), Some((2, 5)));
+		assert_eq!(utf16_range_to_char_range(emoji_text, 7, 0), Some((5, 5)));
+		// Splitting a surrogate pair or running out of bounds returns None
+		assert_eq!(utf16_range_to_char_range(emoji_text, 1, 1), None);
+		assert_eq!(utf16_range_to_char_range(emoji_text, 2, 1), None);
+		assert_eq!(utf16_range_to_char_range(emoji_text, 8, 0), None);
+	}
+
+	#[test]
+	fn element_identity_hashes_only_named_or_valued_nodes() {
+		assert_eq!(element_identity("push button", None, None, None), None);
+		assert_eq!(element_identity("push button", Some(""), Some(""), Some("")), None);
+		let save_a = element_identity("push button", Some("Save"), None, None);
+		let save_b = element_identity("push button", Some("Save"), Some(""), Some(""));
+		assert!(save_a.is_some());
+		assert_eq!(save_a, save_b);
+		assert_ne!(save_a, element_identity("toggle button", Some("Save"), None, None));
+		assert_ne!(save_a, element_identity("push button", Some("Cancel"), None, None));
+		assert_ne!(save_a, element_identity("push button", None, Some("Save"), None));
+		assert_ne!(save_a, element_identity("push button", None, None, Some("Save")));
+	}
+
+	#[derive(Default)]
+	struct MockTextState {
+		text:                String,
+		caret:               i32,
+		selections:          Vec<(i32, i32)>,
+		reject_set_contents: bool,
+		delete_calls:        Vec<(i32, i32)>,
+		insert_calls:        Vec<(i32, String, i32)>,
+		defunct:             bool,
+		focused:             bool,
+	}
+
+	struct MockTextAccessible(Arc<Mutex<MockTextState>>);
+
+	#[interface(name = "org.a11y.atspi.Accessible")]
+	impl MockTextAccessible {
+		#[allow(clippy::unused_self, reason = "zbus serves interface methods on the object")]
+		fn get_role(&self) -> u32 {
+			Role::Entry as u32
+		}
+
+		#[allow(clippy::unused_self, reason = "zbus serves interface methods on the object")]
+		fn get_interfaces(&self) -> Vec<String> {
+			vec![
+				"org.a11y.atspi.Accessible".to_owned(),
+				"org.a11y.atspi.Text".to_owned(),
+				"org.a11y.atspi.EditableText".to_owned(),
+			]
+		}
+
+		fn get_state(&self) -> Vec<u32> {
+			let state = self.0.lock().unwrap();
+			let mut bits = 0u64;
+			if state.defunct {
+				bits |= State::Defunct as u64;
+			}
+			if state.focused {
+				bits |= State::Focused as u64;
+			}
+			vec![bits as u32, (bits >> 32) as u32]
+		}
+	}
+
+	struct MockTextIface(Arc<Mutex<MockTextState>>);
+
+	#[interface(name = "org.a11y.atspi.Text")]
+	impl MockTextIface {
+		#[zbus(property)]
+		fn character_count(&self) -> i32 {
+			self.0.lock().unwrap().text.chars().count() as i32
+		}
+
+		#[zbus(property)]
+		fn caret_offset(&self) -> i32 {
+			self.0.lock().unwrap().caret
+		}
+
+		fn get_text(&self, start_offset: i32, end_offset: i32) -> String {
+			let state = self.0.lock().unwrap();
+			let chars: Vec<char> = state.text.chars().collect();
+			let start = start_offset.clamp(0, chars.len() as i32) as usize;
+			let end = if end_offset < 0 {
+				chars.len()
+			} else {
+				end_offset.clamp(start as i32, chars.len() as i32) as usize
+			};
+			chars[start..end].iter().collect()
+		}
+
+		#[zbus(name = "GetNSelections")]
+		fn get_n_selections(&self) -> i32 {
+			self.0.lock().unwrap().selections.len() as i32
+		}
+
+		fn add_selection(&self, start_offset: i32, end_offset: i32) -> bool {
+			self
+				.0
+				.lock()
+				.unwrap()
+				.selections
+				.push((start_offset, end_offset));
+			true
+		}
+
+		fn set_selection(&self, selection_num: i32, start_offset: i32, end_offset: i32) -> bool {
+			let mut state = self.0.lock().unwrap();
+			let Some(slot) = state.selections.get_mut(selection_num as usize) else {
+				return false;
+			};
+			*slot = (start_offset, end_offset);
+			true
+		}
+
+		fn set_caret_offset(&self, offset: i32) -> bool {
+			self.0.lock().unwrap().caret = offset;
+			true
+		}
+	}
+
+	struct MockEditableTextIface(Arc<Mutex<MockTextState>>);
+
+	#[interface(name = "org.a11y.atspi.EditableText")]
+	impl MockEditableTextIface {
+		fn set_text_contents(&self, new_contents: &str) -> bool {
+			let mut state = self.0.lock().unwrap();
+			if state.reject_set_contents {
+				return false;
+			}
+			state.text = new_contents.to_owned();
+			true
+		}
+
+		fn delete_text(&self, start_pos: i32, end_pos: i32) -> bool {
+			let mut state = self.0.lock().unwrap();
+			state.delete_calls.push((start_pos, end_pos));
+			let mut chars: Vec<char> = state.text.chars().collect();
+			let start = start_pos.clamp(0, chars.len() as i32) as usize;
+			let end = end_pos.clamp(start as i32, chars.len() as i32) as usize;
+			chars.drain(start..end);
+			state.text = chars.into_iter().collect();
+			true
+		}
+
+		fn insert_text(&self, position: i32, text: &str, length: i32) -> bool {
+			let mut state = self.0.lock().unwrap();
+			state.insert_calls.push((position, text.to_owned(), length));
+			let mut chars: Vec<char> = state.text.chars().collect();
+			let pos = position.clamp(0, chars.len() as i32) as usize;
+			chars.splice(pos..pos, text.chars());
+			state.text = chars.into_iter().collect();
+			true
+		}
+	}
+
+	struct MockPeerGuard {
+		stop:   Option<tokio::sync::oneshot::Sender<()>>,
+		thread: Option<thread::JoinHandle<()>>,
+	}
+
+	impl Drop for MockPeerGuard {
+		fn drop(&mut self) {
+			if let Some(stop) = self.stop.take() {
+				let _ = stop.send(());
+			}
+			if let Some(thread) = self.thread.take() {
+				let _ = thread.join();
+			}
+		}
+	}
+
+	fn start_mock_text_peer(state: Arc<Mutex<MockTextState>>) -> (AtSpiAx, MockPeerGuard) {
+		let (client_std, server_std) = std::os::unix::net::UnixStream::pair().unwrap();
+		client_std.set_nonblocking(true).unwrap();
+		server_std.set_nonblocking(true).unwrap();
+		let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+		let (ready_tx, ready_rx) = mpsc::channel();
+		let server_thread = thread::spawn(move || {
+			let rt = Builder::new_current_thread().enable_all().build().unwrap();
+			rt.block_on(async move {
+				let stream = tokio::net::UnixStream::from_std(server_std).unwrap();
+				let guid = atspi::zbus::Guid::generate();
+				let _server = ConnectionBuilder::unix_stream(stream)
+					.server(guid)
+					.unwrap()
+					.p2p()
+					.serve_at("/entry", MockTextAccessible(Arc::clone(&state)))
+					.unwrap()
+					.serve_at("/entry", MockTextIface(Arc::clone(&state)))
+					.unwrap()
+					.serve_at("/entry", MockEditableTextIface(state))
+					.unwrap()
+					.build()
+					.await
+					.unwrap();
+				let _ = ready_tx.send(());
+				let _ = stop_rx.await;
+			});
+		});
+		let rt = Builder::new_current_thread().enable_all().build().unwrap();
+		let connection = rt.block_on(async {
+			let stream = tokio::net::UnixStream::from_std(client_std).unwrap();
+			ConnectionBuilder::unix_stream(stream)
+				.p2p()
+				.build()
+				.await
+				.unwrap()
+		});
+		ready_rx.recv_timeout(HUNG).unwrap();
+		let ax = AtSpiAx {
+			rt,
+			connection,
+			reply_timeout: REPLY_TIMEOUT,
+			native: None,
+			frames: FrameCache::default(),
+		};
+		(ax, MockPeerGuard {
+			stop:   Some(stop_tx),
+			thread: Some(server_thread),
+		})
+	}
+
+	#[test]
+	fn select_text_applies_char_selection_and_caret_with_surrogate_pairs() {
+		let state = Arc::new(Mutex::new(MockTextState {
+			text: "café 😀 world".to_owned(),
+			focused: true,
+			..Default::default()
+		}));
+		let (mut ax, _guard) = start_mock_text_peer(Arc::clone(&state));
+		let handle = AxHandle::AtSpi(ObjectRefOwned::from_static_str_unchecked(":1.7", "/entry"));
+
+		// Select "world" after emoji (UTF-16 start = 8, len = 5; char start = 7,
+		// end = 12)
+		let span = ax
+			.select_text(&handle, &TextSelectRequest {
+				text:   "world".to_owned(),
+				prefix: "😀 ".to_owned(),
+				suffix: String::new(),
+				part:   SelectPart::Text,
+			})
+			.unwrap();
+		assert_eq!(span.start, 8);
+		assert_eq!(span.length, 5);
+		assert_eq!(span.text, "world");
+		assert!(span.focused);
+		{
+			let locked = state.lock().unwrap();
+			assert_eq!(locked.selections, vec![(7, 12)]);
+			// The caret stays put, so the selection is not collapsed.
+			assert_eq!(locked.caret, 0);
+		}
+
+		// Zero-length caret placement at start of "world" (UTF-16 start = 8, len
+		// = 0; char = 7)
+		let caret = ax
+			.select_text(&handle, &TextSelectRequest {
+				text:   "world".to_owned(),
+				prefix: String::new(),
+				suffix: String::new(),
+				part:   SelectPart::Start,
+			})
+			.unwrap();
+		assert_eq!(caret.start, 8);
+		assert_eq!(caret.length, 0);
+		assert_eq!(caret.text, "");
+		assert_eq!(state.lock().unwrap().caret, 7);
+	}
+
+	#[test]
+	fn set_value_falls_back_to_delete_and_insert_when_set_text_contents_fails() {
+		let state = Arc::new(Mutex::new(MockTextState {
+			text: "old value".to_owned(),
+			reject_set_contents: true,
+			..Default::default()
+		}));
+		let (mut ax, _guard) = start_mock_text_peer(Arc::clone(&state));
+		let handle = AxHandle::AtSpi(ObjectRefOwned::from_static_str_unchecked(":1.7", "/entry"));
+
+		ax.set_value(&handle, "new 🚀").unwrap();
+		let locked = state.lock().unwrap();
+		assert_eq!(locked.text, "new 🚀");
+		assert_eq!(locked.delete_calls, vec![(0, 9)]);
+		assert_eq!(locked.insert_calls, vec![(0, "new 🚀".to_owned(), 5)]);
+	}
+
+	#[test]
+	fn destroyed_and_alive_detect_defunct_state_and_unknown_object() {
+		let state =
+			Arc::new(Mutex::new(MockTextState { text: "live".to_owned(), ..Default::default() }));
+		let (mut ax, _guard) = start_mock_text_peer(Arc::clone(&state));
+		let live = AxHandle::AtSpi(ObjectRefOwned::from_static_str_unchecked(":1.7", "/entry"));
+		let missing =
+			AxHandle::AtSpi(ObjectRefOwned::from_static_str_unchecked(":1.7", "/nonexistent"));
+
+		assert!(ax.alive(&live));
+		assert!(!ax.destroyed(&live));
+
+		// Unknown object path on the peer reports destroyed
+		assert!(ax.destroyed(&missing));
+		assert!(!ax.alive(&missing));
+
+		// Flipping State::Defunct on the live object reports destroyed
+		state.lock().unwrap().defunct = true;
+		assert!(ax.destroyed(&live));
+		assert!(!ax.alive(&live));
 	}
 }

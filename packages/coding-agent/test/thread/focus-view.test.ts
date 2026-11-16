@@ -162,6 +162,9 @@ function focusHarness(): FocusHarness {
 			restorePendingToolResults() {},
 			runSerialized: (run: () => Promise<void>) => run(),
 			markViewIdle() {},
+			composerPrediction: {
+				catchUp() {},
+			},
 		},
 		statusLine: {
 			setSession: (session: AgentViewSession) => {
@@ -221,7 +224,13 @@ function composerFor(view: AgentViewSession, focusedAgentId: string) {
 	const ctx = {
 		editor,
 		ui: { requestRender() {} },
-		session: { isStreaming: false, isCompacting: false, extensionRunner: undefined, queuedMessageCount: 0 },
+		session: {
+			isStreaming: false,
+			isCompacting: false,
+			extensionRunner: undefined,
+			customCommands: [],
+			queuedMessageCount: 0,
+		},
 		viewSession: view,
 		focusedAgentId,
 		compactionQueuedMessages: [],

@@ -221,18 +221,157 @@ describe("error-id classification", () => {
 		expect(AIError.retriable(id)).toBe(false);
 	});
 
-	it("classifies Codex cyber approval denials as account-scoped policy blocks", () => {
+	it("classifies Codex cyber-policy and mixed safety refusals as terminal content blocks without account rotation", () => {
+		const errorMessage =
+			"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)";
 		const assistant = message({
 			api: "openai-codex-responses",
 			provider: "openai-codex",
 			model: "gpt-5.6-sol",
-			errorMessage:
-				"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)",
+			errorStatus: 403,
+			errorMessage,
 		});
 		const id = AIError.classifyMessage(assistant);
-		expect(AIError.is(id, AIError.Flag.AccountPolicy)).toBe(true);
+		expect(AIError.is(id, AIError.Flag.AccountPolicy)).toBe(false);
 		expect(AIError.is(id, AIError.Flag.ContentBlocked)).toBe(true);
 		expect(AIError.retriable(id)).toBe(false);
+		expect(AIError.isAccountPolicyError(assistant)).toBe(false);
+		expect(AIError.isAuthRetryableError(assistant)).toBe(false);
+
+		const typedError = new AIError.ProviderHttpError(errorMessage, 403, { code: "cyber_policy" });
+		const typedId = AIError.classify(typedError, "openai-codex-responses");
+		expect(AIError.is(typedId, AIError.Flag.AccountPolicy)).toBe(false);
+		expect(AIError.is(typedId, AIError.Flag.ContentBlocked)).toBe(true);
+		expect(AIError.retriable(typedId)).toBe(false);
+		expect(AIError.isAccountPolicyError(typedError)).toBe(false);
+		expect(AIError.isAuthRetryableError(typedError)).toBe(false);
+		expect(AIError.isProviderRetryableError(typedError)).toBe(false);
+
+		const mixedCases = [
+			{
+				label: "stopDetails content_filter only + Codex model entitlement text",
+				assistant: message({
+					api: "openai-codex-responses",
+					provider: "openai-codex",
+					model: "gpt-5.6-sol",
+					stopDetails: { type: "content_filter", category: "PROHIBITED_CONTENT" },
+					errorStatus: 403,
+					errorMessage:
+						"The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account. (code=model_not_found)",
+				}),
+				error: {
+					provider: "openai-codex",
+					model: "gpt-5.6-sol",
+					stopDetails: { type: "content_filter" },
+					errorStatus: 403,
+					errorMessage:
+						"The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account. (code=model_not_found)",
+				},
+			},
+			{
+				label: "mixed Codex model entitlement + cyber_policy",
+				assistant: message({
+					api: "openai-codex-responses",
+					provider: "openai-codex",
+					model: "gpt-5.6-sol",
+					errorStatus: 403,
+					errorMessage:
+						"The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account. (code=cyber_policy)",
+				}),
+				error: new AIError.ProviderHttpError(
+					"The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account. (code=cyber_policy)",
+					403,
+					{ code: "cyber_policy" },
+				),
+			},
+			{
+				label: "mixed Anthropic permission_error + content_filter",
+				assistant: message({
+					api: "anthropic-messages",
+					provider: "anthropic",
+					model: "claude-sonnet-4-5",
+					errorStatus: 403,
+					errorMessage:
+						"403 permission_error: OAuth authentication is currently not allowed for this organization (content_filter)",
+				}),
+				error: new AIError.ProviderHttpError(
+					"403 permission_error: OAuth authentication is currently not allowed for this organization (content_filter)",
+					403,
+					{ code: "permission_error" },
+				),
+			},
+			{
+				label: "mixed 429 usage_limit_reached + cyber_policy",
+				assistant: message({
+					api: "openai-codex-responses",
+					provider: "openai-codex",
+					model: "gpt-5.6-sol",
+					errorStatus: 429,
+					errorMessage: "429 You have hit your ChatGPT usage limit (usage_limit_reached, code=cyber_policy)",
+				}),
+				error: new AIError.ProviderHttpError(
+					"429 You have hit your ChatGPT usage limit (usage_limit_reached, code=cyber_policy)",
+					429,
+					{ code: "cyber_policy" },
+				),
+			},
+			{
+				label: "errorClassificationMessage carrying cyber_policy",
+				assistant: message({
+					api: "openai-codex-responses",
+					provider: "openai-codex",
+					model: "gpt-5.6-sol",
+					errorStatus: 403,
+					errorMessage: "The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account.",
+					errorClassificationMessage: "Codex error event: Blocked by cyber_policy",
+				}),
+				error: {
+					provider: "openai-codex",
+					model: "gpt-5.6-sol",
+					errorStatus: 403,
+					errorMessage: "The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account.",
+					errorClassificationMessage: "Codex error event: Blocked by cyber_policy",
+				},
+			},
+			{
+				label: "cause link carrying stopDetails content_filter",
+				assistant: message({
+					api: "cursor-agent",
+					provider: "cursor",
+					model: "cursor-grok-4.6",
+					stopDetails: { type: "content_filter" },
+					errorStatus: 429,
+					errorMessage:
+						'Connect error resource_exhausted: Error [details: {"error":"ERROR_RATE_LIMITED_CHANGEABLE","details":{"title":"Named models unavailable"}}]',
+				}),
+				error: new Error(
+					'Connect error resource_exhausted: Error [details: {"error":"ERROR_RATE_LIMITED_CHANGEABLE","details":{"title":"Named models unavailable"}}]',
+					{
+						cause: { stopDetails: { type: "content_filter" } },
+					},
+				),
+			},
+		];
+
+		for (const item of mixedCases) {
+			const msgId = AIError.classifyMessage(item.assistant);
+			expect(AIError.is(msgId, AIError.Flag.ContentBlocked)).toBe(true);
+			expect(AIError.is(msgId, AIError.Flag.AccountPolicy)).toBe(false);
+			expect(AIError.retriable(msgId)).toBe(false);
+			expect(AIError.isAccountPolicyError(item.assistant)).toBe(false);
+			expect(AIError.isAuthRetryableError(item.assistant)).toBe(false);
+			expect(AIError.isModelEntitlementDenial(item.assistant, item.assistant.provider, item.assistant.model)).toBe(
+				false,
+			);
+
+			const errId = AIError.classify(item.error, item.assistant.api);
+			expect(AIError.is(errId, AIError.Flag.ContentBlocked)).toBe(true);
+			expect(AIError.is(errId, AIError.Flag.AccountPolicy)).toBe(false);
+			expect(AIError.retriable(errId)).toBe(false);
+			expect(AIError.isAccountPolicyError(item.error)).toBe(false);
+			expect(AIError.isAuthRetryableError(item.error)).toBe(false);
+			expect(AIError.isProviderRetryableError(item.error)).toBe(false);
+		}
 	});
 
 	it("classifies only the matching Codex ChatGPT-account model entitlement denial as account policy", () => {
@@ -297,6 +436,51 @@ describe("error-id classification", () => {
 		});
 		expect(AIError.isMismatchedModelEntitlementDenial(oversized, oversized.provider, "other-model")).toBe(false);
 		expect(AIError.is(AIError.classifyMessage(oversized), AIError.Flag.AccountPolicy)).toBe(false);
+	});
+
+	it("recognizes only an exact Anthropic model-not-found 404 and preserves safety vetoes", () => {
+		const modelId = "claude-mythos-5-2";
+		const error = new AIError.ProviderHttpError(
+			`404 ${JSON.stringify({
+				type: "error",
+				error: { type: "not_found_error", message: `model: ${modelId}` },
+			})}`,
+			404,
+		);
+		expect(AIError.modelEntitlementDenialKinds(error, "anthropic", modelId)).toBe(AIError.Flag.AccountPolicy);
+		expect(AIError.isModelEntitlementDenial(new Error("wrapped", { cause: error }), "anthropic", modelId)).toBe(true);
+		for (const [provider, requested] of [
+			["anthropic", "CLAUDE-MYTHOS-5-2"],
+			["anthropic", "claude-opus-5-5"],
+			["anthropic", undefined],
+			["openrouter", modelId],
+		] as const) {
+			expect(AIError.isModelEntitlementDenial(error, provider, requested)).toBe(false);
+			expect(AIError.isMismatchedModelEntitlementDenial(error, provider, requested)).toBe(true);
+		}
+		for (const safety of [
+			Object.assign(new Error("wrapper", { cause: error }), { stopDetails: { type: "content_filter" } }),
+			AIError.attach(new Error("wrapper", { cause: error }), AIError.create(AIError.Flag.ContentBlocked)),
+			new Error("cyber_policy", { cause: error }),
+		]) {
+			expect(AIError.isModelEntitlementDenial(safety, "anthropic", modelId)).toBe(false);
+		}
+		for (const failure of [
+			new AIError.ProviderHttpError(error.message, 400),
+			new AIError.ProviderHttpError(
+				'404 {"type":"error","error":{"type":"not_found_error","message":"thread not found"}}',
+				404,
+			),
+			new AIError.ProviderHttpError("404 Not Found", 404),
+			new AIError.ProviderHttpError(
+				'404 {"type":"error","error":{"type":"permission_error","message":"model: claude-mythos-5-2"}}',
+				404,
+			),
+			new AIError.ProviderHttpError('403 {"error":"TOS_VIOLATION"}', 403),
+		]) {
+			expect(AIError.isModelEntitlementDenial(failure, "anthropic", modelId)).toBe(false);
+			expect(AIError.isMismatchedModelEntitlementDenial(failure, "anthropic", modelId)).toBe(false);
+		}
 	});
 
 	it("classifies Anthropic permission and oauth organization policy denials as account policy without content blocked", () => {

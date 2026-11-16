@@ -7,6 +7,7 @@ import { type AgentTelemetryConfig, instrumentedCompleteSimple, resolveTelemetry
 import type { AssistantMessage, Context, ToolChoice, UserMessage } from "@oh-my-pi/pi-ai";
 import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { formatBytes, prompt, truncate } from "@oh-my-pi/pi-utils";
+import { type AuxiliaryRequestPolicy, createAuxiliaryRequestPolicy } from "../auto-thinking/completion";
 import type { ModelRegistry } from "../config/model-registry";
 import { resolveRoleChain } from "../config/model-resolver";
 import { roleCandidatePool } from "../config/model-roles";
@@ -186,7 +187,7 @@ export interface WidgetRequest {
  * primary (configured, or resolved like `smol`), then
  * `retry.fallbackChains.widget`, else the built-in `smol` defaults. Stops at
  * the first reply that is not an error. Every attempt passes the cost gate and
- * reaches `onUsage`.
+ * reaches `onUsage`, and is admitted through {@link widgetRequestPolicy}.
  *
  * Resolves `undefined` when no candidate has a credential. Throws
  * `CostCapError` at the cost cap, an error on an aborted reply, and the last
@@ -200,23 +201,29 @@ export async function completeWidgetRequest(
 	const { settings, modelRegistry } = options;
 	const sessionId = options.sessionId();
 	const costGate = options.costGate?.();
+	const policy = widgetRequestPolicy(options);
 	let failure: AssistantMessage | undefined;
 	for (const { model } of resolveRoleChain("widget", settings, roleCandidatePool("widget", settings, modelRegistry))) {
 		if (!(await modelRegistry.getApiKey(model, sessionId, { signal }))) continue;
 		costGate?.admit();
-		const response = await instrumentedCompleteSimple(
-			model,
-			request.context,
-			{
-				apiKey: modelRegistry.resolver(model, sessionId),
-				signal,
-				// Widget specs and captions are formatting work; a forced tool call also rules out thinking on some providers.
-				disableReasoning: true,
-				maxTokens: request.maxTokens,
-				toolChoice: request.toolChoice,
-			},
-			{ telemetry: resolveTelemetry(options.telemetry?.(), sessionId), oneshotKind: request.oneshotKind },
-		);
+		const prepared = await policy(model, request.context, {
+			apiKey: modelRegistry.resolver(model, sessionId),
+			signal,
+			// Widget specs and captions are formatting work; a forced tool call also rules out thinking on some providers.
+			disableReasoning: true,
+			maxTokens: request.maxTokens,
+			toolChoice: request.toolChoice,
+		});
+		// A preset that admits only reasoning efforts keeps them; a forced tool call would then be rejected,
+		// so the tool stays optional and the caller parses a plain-text answer instead.
+		const requestOptions =
+			request.toolChoice === undefined || prepared.disableReasoning === true
+				? prepared
+				: { ...prepared, toolChoice: "auto" as const };
+		const response = await instrumentedCompleteSimple(model, request.context, requestOptions, {
+			telemetry: resolveTelemetry(options.telemetry?.(), sessionId),
+			oneshotKind: request.oneshotKind,
+		});
 		costGate?.record(response.usage.cost.total);
 		options.onUsage?.(response);
 		if (response.stopReason === "aborted" || signal.aborted) {
@@ -227,6 +234,19 @@ export async function completeWidgetRequest(
 	}
 	if (failure) throw new Error(failure.errorMessage ?? `${request.oneshotKind} request failed`);
 	return undefined;
+}
+
+/**
+ * Admission for one widget-role request (spec or caption). Without a model-execution scope the caller's
+ * options pass unchanged; under one, the preset's widget effort applies with no classifier call.
+ */
+export function widgetRequestPolicy(options: ModelJobWidgetAuthorOptions): AuxiliaryRequestPolicy {
+	return createAuxiliaryRequestPolicy({
+		registry: options.modelRegistry,
+		settings: options.settings,
+		role: "widget",
+		effort: "clamp",
+	});
 }
 
 /** A {@link JobWidgetAuthor} backed by the `widget` model role. */

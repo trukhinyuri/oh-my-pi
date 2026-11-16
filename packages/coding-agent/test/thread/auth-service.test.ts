@@ -3,9 +3,14 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { MessageChannel } from "node:worker_threads";
-import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { AuthStorage, SqliteAuthCredentialStore, type UsageLimit, type UsageReport } from "@oh-my-pi/pi-ai";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import { ModelRegistry } from "../../src/config/model-registry";
+import {
+	getProviderInFlight,
+	incrementProviderInFlight,
+	resetProviderInFlightForTests,
+} from "../../src/routing/capacity";
 import { anthropicSlowModeLanes } from "../../src/session/anthropic-slow-mode";
 import type { MainThreadLink } from "../../src/thread/protocol";
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
@@ -216,5 +221,176 @@ describe("auth thread service", () => {
 		const observed = await probe.observeWrapUp(LANE);
 		expect(observed).toEqual({ remoteLane: true, stage: "wrap_up" });
 		expect(anthropicSlowModeLanes.lane(LANE).status()?.stage).toBe("wrap_up");
+	});
+
+	it("returns the usage-limit mark's free sibling ids to a worker", async () => {
+		await storage.credentials.set(PROVIDER, [oauthCredential("a"), oauthCredential("b"), oauthCredential("c")]);
+		const [a, b, c] = storage.oauth.accounts(PROVIDER);
+		if (!a || !b || !c) throw new Error("expected three stored accounts");
+		// Account b is out of quota for days; a just failed; only c can serve next.
+		await storage.limits.markReached(PROVIDER, undefined, {
+			credentialId: b.credentialId,
+			modelId: "thread-model",
+			retryAfterMs: 100 * 60 * 60_000,
+			providerTimed: true,
+		});
+
+		const mark = await probe.markReached(PROVIDER, "worker-session", {
+			credentialId: a.credentialId,
+			modelId: "thread-model",
+			retryAfterMs: 5 * 60 * 60_000,
+			providerTimed: true,
+		});
+		expect(mark.switched).toBe(true);
+		expect(mark.availableCredentialIds).toEqual([c.credentialId]);
+		// Main persisted the block the worker's mark created.
+		expect(storage.blocks.list([a.credentialId]).some(block => block.blockedUntilMs > Date.now())).toBe(true);
+	});
+
+	it("enforces * wildcard and !exclusion pools for a worker session and adopts accounts added on main", async () => {
+		const { a, b } = await storeAccounts();
+		storage.keys.setRuntime(PROVIDER, "runtime-key");
+		const handle = await probe.restrict(PROVIDER, "worker-pooled", ["*", "!account:acc-a"]);
+
+		expect(await probe.permits(PROVIDER, "worker-pooled", a)).toBe(false);
+		expect(await probe.permits(PROVIDER, "worker-pooled", b)).toBe(true);
+		expect(await probe.key(PROVIDER, "worker-pooled")).toBe("access-b");
+		// Unrestricted sessions still use the runtime key.
+		expect(await probe.key(PROVIDER, "worker-unpooled")).toBe("runtime-key");
+
+		// A malformed restriction from the worker throws ConfigurationError and leaves the existing pool intact.
+		const bad = await probe.restrictError(PROVIDER, "worker-pooled", ["!*"]);
+		expect(bad.configurationError).toBe(true);
+		expect(await probe.permits(PROVIDER, "worker-pooled", a)).toBe(false);
+		expect(await probe.permits(PROVIDER, "worker-pooled", b)).toBe(true);
+
+		// An account logged in on main after the worker installed its restriction is admitted live.
+		await storage.credentials.upsert(PROVIDER, oauthCredential("c"));
+		const c = storage.oauth.accounts(PROVIDER, "worker-pooled").find(account => account.accountId === "acc-c");
+		if (!c) throw new Error("expected newly added account c");
+		expect(await probe.permits(PROVIDER, "worker-pooled", c.credentialId)).toBe(true);
+		await storage.credentials.disable(b, "test");
+		expect(await probe.key(PROVIDER, "worker-pooled")).toBe("access-c");
+
+		await probe.unrestrict(PROVIDER, "worker-pooled", handle);
+		expect(await probe.permits(PROVIDER, "worker-pooled", a)).toBe(true);
+	});
+
+	it("evicts a worker subagent's inherited warm automatic pin when a sibling becomes drain-urgent", async () => {
+		const hourMs = 60 * 60_000;
+		const weekMs = 7 * 24 * hourMs;
+		const windowLimit = (windowId: "5h" | "7d", used: number, resetHours: number): UsageLimit => ({
+			id: `anthropic:${windowId}`,
+			label: windowId,
+			scope: { provider: "anthropic", windowId, shared: true },
+			window: {
+				id: windowId,
+				label: windowId,
+				durationMs: windowId === "5h" ? 5 * hourMs : weekMs,
+				resetsAt: Date.now() + resetHours * hourMs,
+			},
+			amount: {
+				unit: "percent",
+				used: used * 100,
+				limit: 100,
+				remaining: 100 - used * 100,
+				usedFraction: used,
+				remainingFraction: 1 - used,
+			},
+			status: used >= 1 ? "exhausted" : used >= 0.9 ? "warning" : "ok",
+		});
+		const reports = new Map<string, UsageReport>();
+		const setAnthropicUsage = (accountId: string, weekUsed: number, weekResetHours: number) => {
+			reports.set(accountId, {
+				provider: "anthropic",
+				fetchedAt: Date.now(),
+				limits: [windowLimit("5h", 0.1, 3), windowLimit("7d", weekUsed, weekResetHours)],
+				metadata: { accountId },
+			});
+		};
+		await storage.credentials.set("anthropic", [oauthCredential("a"), oauthCredential("b")]);
+		storage.setAccountPolicies({
+			accountPolicies: [
+				{ provider: "anthropic", account: { accountId: "acc-a" }, priority: 10 },
+				{ provider: "anthropic", account: { accountId: "acc-b" }, priority: 10 },
+			],
+			defaultReservePct: 0,
+		});
+		storage.usage.setProvider("anthropic", {
+			id: "anthropic",
+			fetchUsage: async params =>
+				params.credential.accountId ? (reports.get(params.credential.accountId) ?? null) : null,
+		});
+		try {
+			// Parent starts on acc-a; the worker child inherits that warm automatic pin.
+			setAnthropicUsage("acc-a", 0.1, 168);
+			setAnthropicUsage("acc-b", 0.5, 168);
+			expect(await storage.keys.get("anthropic", "parent-session")).toBe("access-a");
+			expect(await probe.inherit("parent-session", "worker-child")).toBeGreaterThanOrEqual(1);
+
+			// Below the 2x hysteresis threshold (b u = 1.0 < 2 * a u = 1.2): worker keeps acc-a.
+			setAnthropicUsage("acc-a", 0.5, 140); // u = 0.6
+			setAnthropicUsage("acc-b", 0.5, 84); // u = 1.0
+			await storage.usage.invalidate("anthropic");
+			expect(await probe.key("anthropic", "worker-child")).toBe("access-a");
+
+			// Once acc-b reaches u = 1.5 (>= 2 * 0.6 and >= 1.0, resetting >1h earlier), the worker
+			// request evicts the warm automatic pin onto acc-b.
+			setAnthropicUsage("acc-b", 0.1, 100.8); // u = 1.5
+			await storage.usage.invalidate("anthropic");
+			expect(await probe.key("anthropic", "worker-child")).toBe("access-b");
+		} finally {
+			storage.usage.removeProvider("anthropic");
+		}
+	});
+
+	it("shares capacity-router in-flight counts across main and worker and releases worker-held slots on worker exit", async () => {
+		resetProviderInFlightForTests();
+		try {
+			expect(getProviderInFlight("anthropic")).toBe(0);
+			expect(await probe.inFlight("anthropic")).toBe(0);
+
+			// Increment on main is visible inside the worker.
+			const releaseMain = incrementProviderInFlight("anthropic");
+			expect(getProviderInFlight("anthropic")).toBe(1);
+			expect(await probe.inFlight("anthropic")).toBe(1);
+
+			// Increment inside the worker is visible on main.
+			const workerHandle1 = await probe.acquireInFlight("anthropic");
+			const workerHandle2 = await probe.acquireInFlight("anthropic");
+			expect(getProviderInFlight("anthropic")).toBe(3);
+			expect(await probe.inFlight("anthropic")).toBe(3);
+
+			// Releasing one slot in the worker and the main slot leaves 1 worker-held slot.
+			await probe.releaseInFlight(workerHandle1);
+			releaseMain();
+			expect(getProviderInFlight("anthropic")).toBe(1);
+			expect(await probe.inFlight("anthropic")).toBe(1);
+			void workerHandle2;
+
+			// Terminating the worker automatically releases its remaining in-flight slot via authService.onWorkerExit.
+			authService.onWorkerExit?.(peer, "worker crashed");
+			expect(getProviderInFlight("anthropic")).toBe(0);
+		} finally {
+			resetProviderInFlightForTests();
+		}
+	});
+
+	it("adopts external SQLite credential changes when worker calls credentials.poll()", async () => {
+		// Upstream pauses google-antigravity (#18341); this fixture models the user who turned it back on.
+		oauthUtils.setUnpausedProviders(["google-antigravity"]);
+		const externalWriter = await AuthStorage.create(path.join(tempDir, "agent.db"));
+		try {
+			expect(await probe.sourceKinds(["google-antigravity"])).toEqual([undefined]);
+
+			await externalWriter.credentials.set("google-antigravity", oauthCredential("ext"));
+			const changed = await probe.pollCredentials();
+			expect(changed).toBe(true);
+			expect(await probe.sourceKinds(["google-antigravity"])).toEqual(["oauth"]);
+			expect(await probe.key("google-antigravity", "worker-session")).toBe("access-ext");
+		} finally {
+			oauthUtils.setUnpausedProviders([]);
+			externalWriter.close();
+		}
 	});
 });

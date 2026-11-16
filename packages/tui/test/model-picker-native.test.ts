@@ -425,3 +425,28 @@ test("shows a non-default service tier's own speed aggregate", () => {
 	// Only a tier aggregate exists: show it rather than nothing.
 	expect(speed("openai/gpt-5.6-mini")).toBe("90 priority");
 });
+
+test("rendering ANSI rows with a Recent separator never calls serviceTierFor on the dummy separator item", () => {
+	const perf = new Map([["demo/demo", { samples: 2, tps: 80, ttftMs: 150 }]]);
+	const hub = new ModelHubComponent(
+		ui,
+		{
+			...source({ default: "demo/demo" }, ["demo/demo"]),
+			modelPerf: perf,
+			serviceTierFor: candidate => {
+				if (!candidate.provider || candidate.id === "separator") {
+					throw new Error(`Model preset execution policy denies ${candidate.provider}/${candidate.id}`);
+				}
+				return undefined;
+			},
+		},
+		registry(MODELS),
+		MODELS.map(entry => ({ model: entry })),
+		{ onAssign: () => {}, onUnassign: () => {}, onCancel: () => {} },
+		{ currentSelector: "demo/demo" },
+	);
+	hubs.push(hub);
+	const rendered = hub.render(140).join("\n");
+	expect(rendered).toContain("demo");
+	expect(rendered).toContain("─");
+});

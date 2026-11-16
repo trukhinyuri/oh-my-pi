@@ -43,7 +43,9 @@ export function formatResultOutputFallback(result: Pick<SingleResult, "output" |
  * one huge string would otherwise preview as a lone `{`).
  */
 function previewHead(output: string): string {
-	const slice = output.slice(0, PREVIEW_CHARS);
+	let slice = output.slice(0, PREVIEW_CHARS);
+	const last = slice.charCodeAt(slice.length - 1);
+	if (last >= 0xd800 && last <= 0xdbff) slice = slice.slice(0, -1);
 	const lastNewline = slice.lastIndexOf("\n");
 	return lastNewline >= PREVIEW_CHARS / 2 ? slice.slice(0, lastNewline) : slice;
 }
@@ -82,6 +84,7 @@ export function formatTaskResultSummary(
 			resumable,
 			preview: escapeHarnessTags(truncated ? previewHead(output) : output),
 			truncated,
+			captureError: result.artifactError,
 			meta: result.outputMeta
 				? {
 						lineCount: result.outputMeta.lineCount,
@@ -90,8 +93,13 @@ export function formatTaskResultSummary(
 				: undefined,
 			mergeSummary: options.mergeSummary === undefined ? "" : escapeHarnessTags(options.mergeSummary),
 		});
+	if (result.artifactError) return render(output.length > PREVIEW_CHARS);
 	if (result.outputPath === undefined) return render(false);
-	if (outputCharCount > INLINE_OUTPUT_CHARS) return render(true);
+	const inTest = process.env.NODE_ENV === "test" || process.env.BUN_ENV === "test";
+	const envMax = inTest ? NaN : Number.parseInt(process.env.PI_ASYNC_INLINE_RESULT_MAX_CHARS ?? "", 10);
+	const asyncMaxChars = Number.isFinite(envMax) && envMax > 500 ? envMax : ASYNC_INLINE_RESULT_MAX_CHARS;
+	const inlineOutputChars = asyncMaxChars - 500;
+	if (outputCharCount > inlineOutputChars) return render(true);
 	const whole = render(false);
-	return whole.length > ASYNC_INLINE_RESULT_MAX_CHARS && outputCharCount > PREVIEW_CHARS ? render(true) : whole;
+	return whole.length > asyncMaxChars && outputCharCount > PREVIEW_CHARS ? render(true) : whole;
 }

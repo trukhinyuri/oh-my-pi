@@ -314,7 +314,7 @@ describe("libkitty end-to-end", () => {
 			],
 			models: {},
 			injectedTtsrRules: [],
-			mode: "none",
+			modes: { base: { id: "none" }, overlays: {} },
 		});
 
 		const committedRows = () => {

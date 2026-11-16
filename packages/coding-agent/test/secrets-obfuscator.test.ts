@@ -158,6 +158,7 @@ describe("builtinCredentialSecretEntries", () => {
 		const stripeKey = `sk_live_${"Ef56".repeat(6)}`;
 		const stripeWebhook = `whsec_${"Gh78".repeat(8)}`;
 		const hfToken = `hf_${"Ij90".repeat(8)}ab`;
+		const nvidiaKey = `nvapi-${"Qr5_St6-".repeat(8)}`;
 		const sendgridKey = `SG.${"K1".repeat(11)}.${"M2".repeat(21)}M`;
 		const jwt = `eyJ${"N3".repeat(10)}.eyJ${"O4".repeat(10)}.${"P5".repeat(13)}P`;
 		const lines = [
@@ -168,10 +169,22 @@ describe("builtinCredentialSecretEntries", () => {
 			`stripe secret: ${stripeKey}`,
 			`endpoint_secret = ${stripeWebhook}`,
 			`HF_TOKEN=${hfToken}`,
+			`NVIDIA_API_KEY=${nvidiaKey}`,
 			`SENDGRID_API_KEY=${sendgridKey}`,
 			`id_token: ${jwt}`,
 		];
-		const tokens = [awsKey, googleKey, slackToken, npmToken, stripeKey, stripeWebhook, hfToken, sendgridKey, jwt];
+		const tokens = [
+			awsKey,
+			googleKey,
+			slackToken,
+			npmToken,
+			stripeKey,
+			stripeWebhook,
+			hfToken,
+			nvidiaKey,
+			sendgridKey,
+			jwt,
+		];
 		for (let i = 0; i < lines.length; i++) {
 			const line = lines[i];
 			const token = tokens[i];
@@ -224,6 +237,7 @@ describe("builtinCredentialSecretEntries", () => {
 			"token = get_token_expiry_seconds()",
 			`commit ${gitSha}`,
 			"keyboard_shortcut_secret_value",
+			"see nvapi-docs for nvapi-client-version",
 		].join("\n");
 
 		expect(obfuscator.obfuscate(input)).toBe(input);

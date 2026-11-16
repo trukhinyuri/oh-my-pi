@@ -70,6 +70,8 @@ export interface SettingsStreamSlowModeContext {
 	lanes?: AnthropicSlowModeLanes;
 	/** Final gate before auto-accepting the lane for `model` (e.g. prefer sibling accounts). */
 	canAutoAccept?: (model: Model) => boolean | Promise<boolean>;
+	/** Probe whether `model` has another usable sibling credential for immediate 429 rotation. */
+	hasSiblingCredential?: (model: Model, options?: SimpleStreamOptions) => boolean | Promise<boolean>;
 	/** Route slow-mode notices to the requesting session. */
 	notify?: (level: "info" | "warning" | "error", message: string) => void;
 	/** Record which account lane served the session's latest Anthropic request. */
@@ -141,6 +143,12 @@ export function createSettingsAwareStreamFn(
 						onLane: slowModeContext?.onLane,
 					})
 				: undefined;
+		const hasSiblingCredential =
+			streamOptions?.hasSiblingCredential ??
+			(slowModeContext?.hasSiblingCredential
+				? (signal?: AbortSignal) =>
+						slowModeContext.hasSiblingCredential!(model, signal ? { ...streamOptions, signal } : streamOptions)
+				: undefined);
 		// Opt-in: storage keeps prompts and outputs on Meta's side. The setting
 		// also reads PI_MUSE_STORE_RESPONSES, which overrides it while set.
 		const storeResponses =
@@ -197,6 +205,7 @@ export function createSettingsAwareStreamFn(
 				: {}),
 			...(codexAccessPrograms !== undefined ? { codexAccessPrograms } : {}),
 			...(slowModeHooks !== undefined ? { anthropicSlowMode: slowModeHooks } : {}),
+			...(hasSiblingCredential !== undefined ? { hasSiblingCredential } : {}),
 		};
 		return base(model, context, merged);
 	};

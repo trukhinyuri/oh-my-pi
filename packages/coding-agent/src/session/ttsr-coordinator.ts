@@ -80,6 +80,13 @@ export class TtsrCoordinator {
 	#pendingInjections: Rule[] = [];
 	#pendingExcerpts: Record<string, string> = {};
 	#perToolInjections = new Map<string, Rule[]>();
+	/**
+	 * Interrupting rules a bridged call was refused with, by tool call id. They are committed as injected
+	 * only when the turn ends, once the refusal (and its reminder) has reached the model: until then an
+	 * overlapping or staggered bridged call with the same forbidden arguments is still checked and refused,
+	 * and a call that does not go ahead (its guard threw) gives its claim back.
+	 */
+	#bridgedClaims = new Map<string, string[]>();
 	#deferredReservations = new Map<string, number>();
 	#nextDeferredDeliveryId = 0;
 	#abortPending = false;
@@ -118,6 +125,8 @@ export class TtsrCoordinator {
 
 	/** Resets stream buffers at turn start. */
 	onTurnStart(): void {
+		// Bridged refusals issued outside a turn (a user's eval) have been shown by now.
+		this.#commitBridgedClaims();
 		this.#manager?.resetBuffer();
 	}
 
@@ -134,6 +143,9 @@ export class TtsrCoordinator {
 
 	/** Advances repeat-gap tracking at turn end. */
 	onTurnEnd(): void {
+		// The turn's tool results, bridged refusals included, now reach the model: record those reminders as
+		// injected in the turn they landed in, before the repeat-gap clock advances.
+		this.#commitBridgedClaims();
 		this.#manager?.incrementMessageCount();
 		this.#emittedTriggerRules.clear();
 	}
@@ -239,7 +251,11 @@ export class TtsrCoordinator {
 				}),
 			)
 			.join("\n\n");
-		this.#markInjected(matches.map(rule => rule.name));
+		// Claim, not inject: the reminder travels in this call's refusal, which the model sees only at turn end.
+		this.#bridgedClaims.set(toolCallId, [
+			...(this.#bridgedClaims.get(toolCallId) ?? []),
+			...matches.map(rule => rule.name),
+		]);
 		return { block: true, reason: this.#formatAbortReason(matches) + "\n" + reminder };
 	}
 
@@ -312,8 +328,17 @@ export class TtsrCoordinator {
 		return { ...result, content: [{ type: "text", text: reminder }, ...result.content] };
 	}
 
+	/** The bridged call does not go ahead and its refusal is not delivered: drop its reminders and claims. */
 	cancelBridgedToolCall(toolCallId: string): void {
 		this.#perToolInjections.delete(toolCallId);
+		this.#bridgedClaims.delete(toolCallId);
+	}
+
+	#commitBridgedClaims(): void {
+		if (this.#bridgedClaims.size === 0) return;
+		const ruleNames = [...this.#bridgedClaims.values()].flat();
+		this.#bridgedClaims.clear();
+		this.#markInjected(ruleNames);
 	}
 
 	#buildToolReminder(toolCallId: string): string | undefined {

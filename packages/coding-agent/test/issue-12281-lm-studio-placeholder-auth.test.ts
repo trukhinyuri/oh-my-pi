@@ -203,9 +203,12 @@ describe("issue #12281 — lm-studio empty-fallback placeholder vs. wire auth", 
 		await storage.oauth.login("lm-studio", { onAuth: () => {}, onPrompt: async () => "" });
 
 		// The placeholder itself stays stored (so /logout can remove it) —
-		// what must change is the auth *status* derived from it. Violations
-		// are aggregated so one failing run reports every broken leg.
-		expect(await storage.keys.peek("lm-studio")).toBe("lm-studio-local");
+		// what must change is the auth *status* derived from it. Discovery
+		// peeks never hand it out as a key: it can be neither a bearer nor a
+		// discovery-cache identity. Violations are aggregated so one failing
+		// run reports every broken leg.
+		expect(storage.keys.keyless("lm-studio")).toBe(true);
+		expect(await storage.keys.peek("lm-studio")).toBeUndefined();
 		const violations: string[] = [];
 		if (storage.keys.source("lm-studio") !== undefined) {
 			violations.push("hasAuth=true — UI claims authenticated while every wire request goes bare");
@@ -289,7 +292,9 @@ describe("issue #12281 — lm-studio empty-fallback placeholder vs. wire auth", 
 		// request reached the local server.
 		const storage = await bootStorage("vllm-placeholder");
 		await storage.oauth.login("vllm", { onAuth: () => {}, onPrompt: async () => "" });
-		expect(await storage.keys.peek("vllm")).toBe("vllm-local");
+		// Stored as a keyless marker, never peeked as a key.
+		expect(storage.keys.keyless("vllm")).toBe(true);
+		expect(await storage.keys.peek("vllm")).toBeUndefined();
 
 		const registry = bootRegistry(storage);
 		await registry.refresh("online");

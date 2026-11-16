@@ -2,7 +2,15 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import type { Agent, AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveDelegationBias } from "@oh-my-pi/pi-catalog/compat/delegation";
-import { isRecord, logger, prompt, stringProperty, structuredCloneJSON, untilAborted } from "@oh-my-pi/pi-utils";
+import {
+	isRecord,
+	logger,
+	prompt,
+	stringProperty,
+	structuredCloneJSON,
+	untilAborted,
+	withLoopPhase,
+} from "@oh-my-pi/pi-utils";
 import { reset as resetCapabilities } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { shouldInlineToolDescriptors } from "../config/inline-tool-descriptors-mode";
@@ -76,10 +84,11 @@ import { resolveToolWireName } from "../utils/tool-wire-name";
 
 import type { CustomMessage } from "./messages";
 import { SESSION_AGENT_NOTICE_TYPE } from "./queued-messages";
+import { matchSkillWraps, renderSkillWrapNudge, SkillUsageLedger, skillWrapInput } from "./skill-activation";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
-import { cfgDisabledExtensions, cfgSkills, type SkillsSettings } from "../extensibility/settings";
+import { cfgDisabledExtensions, cfgSkills, cfgSkillsWrapNudge, type SkillsSettings } from "../extensibility/settings";
 import {
 	cfgExternalThinking,
 	cfgIncludeModelInPrompt,
@@ -548,6 +557,8 @@ export class SessionTools {
 	#skillWarnings: SkillWarning[];
 	#skillsSettings: SkillsSettings | undefined;
 	#skillsReloadable: boolean;
+	/** Skills the context already carries; shared with the session's trigger matching. */
+	readonly #skillUsage = new SkillUsageLedger();
 	/** The skill rediscovery in flight, shared by concurrent misses (see {@link shareSkillRediscovery}). */
 	#skillsRediscovery: Promise<readonly Skill[]> | undefined;
 	/** Earliest time (ms since epoch) a name no loaded skill owns may start another rediscovery. */
@@ -688,6 +699,32 @@ export class SessionTools {
 	/** The live skill registry: what `skill://` and `/skill:` resolve. */
 	get skills(): Skill[] {
 		return this.#skills;
+	}
+
+	/** Ledger of skills the current context carries (see {@link SkillUsageLedger}). */
+	get skillUsage(): SkillUsageLedger {
+		return this.#skillUsage;
+	}
+
+	/**
+	 * Passive context for a finished tool call whose input matches the frontmatter
+	 * `wraps` of a visible skill the context neither carries nor was nudged about
+	 * since the last history rewrite (`skills.wrapNudge`); undefined otherwise.
+	 * Calling it records the nudge, so each skill is named once per context.
+	 */
+	skillWrapNudge(toolName: string, args: unknown): string | undefined {
+		if (!cfgSkillsWrapNudge.get(this.#host.settings)) return undefined;
+		const skills = this.#skills;
+		if (!skills.some(skill => skill.wraps?.has(toolName))) return undefined;
+		const input = skillWrapInput(toolName, args);
+		if (input === undefined) return undefined;
+		const ledger = this.#skillUsage.sync(this.#host.agent.state.messages, skills, this.#host.sessionManager.getCwd());
+		const matched = withLoopPhase("skill.wraps", () =>
+			matchSkillWraps(skills, toolName, input, skill => ledger.isRead(skill.name) || ledger.wasNudged(skill.name)),
+		);
+		if (matched.length === 0) return undefined;
+		for (const skill of matched) ledger.markNudged(skill.name);
+		return matched.map(skill => renderSkillWrapNudge(skill.name, toolName)).join("\n\n");
 	}
 
 	/** Skills the system prompt renders; behind {@link skills} after {@link reloadSkills}. */
