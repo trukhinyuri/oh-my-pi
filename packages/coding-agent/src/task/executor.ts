@@ -153,7 +153,7 @@ import { appendToolResult, createTaskWidgetInputs, TOOLS_SOURCE_LABEL } from "./
 import { TextTap } from "../job-widgets/text-tap";
 import { TOOLS_SOURCE_ID } from "../job-widgets/types";
 import { attributeSubagentError } from "./error-attribution";
-import { generateTaskLabel } from "./label";
+import { generateTaskLabel, type TaskSecretBoundary } from "./label";
 import { resolveAgentPrewalkDefault } from "./prewalk";
 import { isReadOnlyAgent } from "./read-only-policy";
 import {
@@ -543,6 +543,12 @@ export interface ExecutorOptions {
 	parentActiveModelPattern?: string;
 	/** Active parent provider, independent of whether parent-model auth fallback is allowed. */
 	parentActiveProvider?: string;
+	/**
+	 * The parent session's secret boundary. The run sends the assignment to a
+	 * title model for its label before the subagent's own session exists; that
+	 * request and the stored label pass the parent's boundary.
+	 */
+	secretBoundary?: TaskSecretBoundary;
 	/** Set for a per-call `model`; every model the child sends to must stay approved by these grants. */
 	perCallModelGrants?: PerCallModelGrants;
 	thinkingLevel?: ConfiguredThinkingLevel;
@@ -1382,6 +1388,8 @@ export interface RunMonitorArgs {
 	modelRegistry?: ModelRegistry;
 	/** Parent settings for tiny-model label generation. */
 	settings?: Settings;
+	/** Parent session's secret boundary for the label request and the stored label. */
+	secretBoundary?: TaskSecretBoundary;
 	parentActiveModelPattern?: string;
 	parentActiveProvider?: string;
 	modelOverride?: string | string[];
@@ -1869,6 +1877,7 @@ export function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonit
 			abortSignal,
 			args.parentActiveModelPattern,
 			args.parentActiveProvider,
+			args.secretBoundary,
 		)
 			.then(label => {
 				if (!label || abortSignal.aborted || progress.description) return;
@@ -5146,6 +5155,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 		settings,
 		parentActiveModelPattern: options.parentActiveModelPattern,
 		parentActiveProvider: options.parentActiveProvider,
+		secretBoundary: options.secretBoundary,
 		modelOverride,
 		modelRole,
 		modelRoute: options.modelRoute,

@@ -13,7 +13,12 @@ import type { SessionContext } from "../session/session-context";
 import type { SessionEntry } from "../session/session-entries";
 import type { JsonValue, SecretObfuscator } from "./obfuscator";
 import { collectJsonRegexSecretValues, mapJsonStrings } from "./placeholder-scan";
-import { SecretValueSet } from "./placeholder";
+import {
+	generatedPlaceholderPrefix,
+	isGeneratedUnnamedPlaceholder,
+	PLACEHOLDER_RE,
+	SecretValueSet,
+} from "./placeholder";
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Display restore (inbound, persisted/provider → local display)
@@ -100,6 +105,79 @@ export function deobfuscateAssistantContent(
 		return block;
 	});
 	return changed ? result : content;
+}
+
+/** One request to a helper model and the way back for what it writes. */
+export interface RedactedRoundTrip {
+	/** The text to send: `text` through the secret boundary. */
+	outbound: string;
+	/**
+	 * The model's reply as the caller must act on it: the placeholders this
+	 * redaction put into `outbound` replaced by their values. Undefined when
+	 * the reply cannot be trusted — see {@link redactForRoundTrip}.
+	 */
+	restore(reply: string): string | undefined;
+}
+
+function placeholderCounts(text: string): Map<string, number> {
+	const counts = new Map<string, number>();
+	if (!text.includes("$$")) return counts;
+	for (const match of text.matchAll(new RegExp(PLACEHOLDER_RE.source, "g"))) {
+		counts.set(match[0], (counts.get(match[0]) ?? 0) + 1);
+	}
+	return counts;
+}
+
+/**
+ * Redact `text` for a helper model whose reply is written back (a repaired
+ * source region, a rewritten memory file), restoring in the reply only what
+ * this redaction took out.
+ *
+ * A reply is not restored wholesale. Source text can hold a placeholder as a
+ * literal — a transcript, a fixture — and the file must keep it: only tokens
+ * that are in `outbound` and were not in `text` are replaced. The reply is
+ * refused (`restore` returns undefined) when it is not safe to tell:
+ * - it holds a token that `text` had as a literal and the redaction also
+ *   added, so its occurrences cannot be told apart;
+ * - after restoring, it still holds a token of the generated shape that
+ *   `text` did not have: a placeholder the model altered, which would
+ *   otherwise be written out as junk.
+ */
+export function redactForRoundTrip(
+	text: string,
+	redact: (text: string) => string,
+	restoreToken: (token: string) => string,
+): RedactedRoundTrip {
+	const outbound = redact(text);
+	const literal = placeholderCounts(text);
+	const added = new Set<string>();
+	const ambiguous = new Set<string>();
+	for (const [token, count] of placeholderCounts(outbound)) {
+		const before = literal.get(token) ?? 0;
+		if (before === 0) added.add(token);
+		else if (count > before) ambiguous.add(token);
+	}
+	return {
+		outbound,
+		restore(reply) {
+			if (!reply.includes("$$")) return reply;
+			const tokens = new RegExp(PLACEHOLDER_RE.source, "g");
+			let unsafe = false;
+			const restored = reply.replace(tokens, token => {
+				if (ambiguous.has(token)) unsafe = true;
+				if (!added.has(token)) return token;
+				const value = restoreToken(token);
+				if (value === token) unsafe = true;
+				return value;
+			});
+			if (unsafe) return undefined;
+			for (const token of placeholderCounts(restored).keys()) {
+				const generated = generatedPlaceholderPrefix(token) !== undefined || isGeneratedUnnamedPlaceholder(token);
+				if (generated && !literal.has(token)) return undefined;
+			}
+			return restored;
+		},
+	};
 }
 
 /** What a user-facing edge needs from a session to restore placeholders in its copies. */

@@ -25,6 +25,8 @@ export function startSharpshooterScheduler(options: {
 	sessionId: string;
 	getSessionProvider?: () => string | undefined;
 	redactForStorage?: (text: string) => string;
+	redactForModel?: (text: string) => string;
+	restoreFromModel?: (text: string) => string;
 }): () => void {
 	const bankDir = sharpshooterBankDir(options.agentDir, options.cwd);
 	const existing = schedulers.get(bankDir);

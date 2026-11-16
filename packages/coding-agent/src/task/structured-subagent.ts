@@ -996,6 +996,11 @@ function buildExecutorOptions(
 		authStorage: session.authStorage,
 		modelRegistry: session.modelRegistry,
 		settings: session.settings,
+		// The label request runs before the subagent's session exists.
+		secretBoundary: {
+			redactForModel: text => session.redactForModel?.(text) ?? text,
+			redactForStorage: text => session.redactForStorage?.(text) ?? text,
+		},
 		asyncJobManager: session.asyncJobManager,
 		inheritedSessionAgents: session.getSessionAgents?.(),
 		mcpManager: enableMCP ? (session.mcpManager ?? MCPManager.instance()) : undefined,

@@ -19,6 +19,7 @@ import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { createPolicyCompletion } from "../auto-thinking/completion";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import { resolveRoleSelection } from "../config/model-resolver";
+import { redactForRoundTrip } from "../secrets/message-transform";
 import type { WritethroughCallback } from "../lsp";
 import type { ToolSession } from "../tools";
 import repairPromptSource from "./auto-repair.md" with { type: "text" };
@@ -284,7 +285,7 @@ export interface RegionRepair {
  */
 export async function repairParseRegression(
 	snapshot: AppliedEditSnapshot,
-	complete: (builtPrompt: string) => Promise<string>,
+	complete: (builtPrompt: string) => Promise<string | undefined>,
 ): Promise<RegionRepair | undefined> {
 	const computed = computeRegion(snapshot);
 	if (!computed) return undefined;
@@ -299,7 +300,11 @@ export async function repairParseRegression(
 			after: region.brokenText,
 			previousAttempt,
 		});
-		const candidate = stripCodeFence(await complete(built));
+		// No reply to work with (the caller refused it): give up; the edit's
+		// parse warning surfaces instead of a guess.
+		const reply = await complete(built);
+		if (reply === undefined) return undefined;
+		const candidate = stripCodeFence(reply);
 		previousAttempt = candidate;
 
 		// Realigned variants first: where the candidate echoes a known line
@@ -384,9 +389,11 @@ export async function attemptEditAutoRepair(options: {
 	// takes the lowest permitted effort instead.
 	const admitted = createPolicyCompletion({ registry, settings: session.settings, role: "smol", effort: "clamp" });
 	// The repair model is another model: it reads what the session's own model
-	// reads. Its reply is spliced into the file, so placeholders in it are
-	// restored exactly as tool-call arguments are; the splice and the parse
-	// check then run on the file's real bytes.
+	// reads. Its reply is spliced into the file, so the values this redaction
+	// took out of the prompt are put back in it, and only those: a placeholder
+	// the source holds as literal text stays literal, and a reply with a
+	// placeholder the model altered is refused (see `redactForRoundTrip`). The
+	// splice and the parse check then run on the file's real bytes.
 	const redact = session.redactForModel;
 	const restore = session.restoreFromModel;
 	// The whole file and its pre-image first: a value the file names in context
@@ -395,8 +402,9 @@ export async function attemptEditAutoRepair(options: {
 		redact(current);
 		if (typeof snapshot.prev === "string") redact(snapshot.prev);
 	}
-	const complete = async (builtPrompt: string): Promise<string> => {
-		const outbound = redact ? redact(builtPrompt) : builtPrompt;
+	const complete = async (builtPrompt: string): Promise<string | undefined> => {
+		const trip = redact && restore ? redactForRoundTrip(builtPrompt, redact, restore) : undefined;
+		const outbound = trip?.outbound ?? builtPrompt;
 		const response = await retryTransientCompletion(
 			async () => {
 				session.costGate?.admit();
@@ -429,7 +437,14 @@ export async function attemptEditAutoRepair(options: {
 			);
 		}
 		const reply = response.content.map(block => (block.type === "text" ? block.text : "")).join("");
-		return restore ? restore(reply) : reply;
+		if (!trip) return reply;
+		const restored = trip.restore(reply);
+		if (restored === undefined) {
+			logger.debug("Edit auto-repair refused a reply holding a placeholder it was not given", {
+				path: snapshot.path,
+			});
+		}
+		return restored;
 	};
 
 	const repair = await repairParseRegression({ ...snapshot, next: current }, complete);

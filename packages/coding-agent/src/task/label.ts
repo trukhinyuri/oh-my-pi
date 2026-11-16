@@ -22,6 +22,17 @@ export function labelEchoesHandle(handle: string | undefined, label: string): bo
 	return /^\d+$/.test(suffix) && prefix.localeCompare(label, undefined, { sensitivity: "accent" }) === 0;
 }
 
+/**
+ * The parent session's secret boundary for text a subagent run sends to a
+ * model of its own or stores, before the subagent's session exists.
+ */
+export interface TaskSecretBoundary {
+	/** `AgentSession.redactForModel`: the form the parent's requests carry. */
+	redactForModel?: (text: string) => string;
+	/** `AgentSession.redactForStorage`: a redacted value is named `[redacted]`. */
+	redactForStorage?: (text: string) => string;
+}
+
 /** Compresses a delegated assignment into a one-sentence UI label via the tiny title model — fired by the executor spawn path because the task wire schema no longer carries a `description`; null on empty input or failure. */
 export async function generateTaskLabel(
 	assignment: string,
@@ -31,8 +42,12 @@ export async function generateTaskLabel(
 	signal?: AbortSignal,
 	parentActiveModelPattern?: string,
 	parentActiveProvider?: string,
+	boundary?: TaskSecretBoundary,
 ): Promise<string | null> {
-	const text = assignment.trim();
+	// The assignment is a tool argument of the parent, restored before the task
+	// tool ran. The title model reads it as the parent's own model wrote it.
+	const whole = assignment.trim();
+	const text = boundary?.redactForModel?.(whole) ?? whole;
 	if (!text) return null;
 	try {
 		const resolvedModel =
@@ -54,7 +69,8 @@ export async function generateTaskLabel(
 			signal,
 		);
 		if (!label || labelEchoesHandle(sessionId, label)) return null;
-		return label;
+		// A label is stored and shown like a session title: a redacted value is named.
+		return boundary?.redactForStorage?.(label) ?? label;
 	} catch (err) {
 		logger.debug("task-label: generation failed", {
 			titleSessionId: sessionId,

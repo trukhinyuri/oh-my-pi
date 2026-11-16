@@ -1348,6 +1348,10 @@ export class VibeSessionRegistry {
 			authStorage: session.authStorage,
 			modelRegistry: session.modelRegistry,
 			settings: session.settings,
+			secretBoundary: {
+				redactForModel: text => session.redactForModel?.(text) ?? text,
+				redactForStorage: text => session.redactForStorage?.(text) ?? text,
+			},
 			asyncJobManager: session.asyncJobManager,
 			inheritedSessionAgents: session.getSessionAgents?.(),
 			mcpManager: session.mcpManager ?? MCPManager.instance(),

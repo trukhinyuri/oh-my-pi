@@ -61,6 +61,10 @@ export async function runGoalVerifier(
 			id: `goal-verifier-${Snowflake.next()}`,
 			settings: session.settings,
 			modelRegistry: session.modelRegistry,
+			secretBoundary: {
+				redactForModel: text => session.redactForModel?.(text) ?? text,
+				redactForStorage: text => session.redactForStorage?.(text) ?? text,
+			},
 			modelOverride: selected.patterns,
 			modelRole: selected.role,
 			parentActiveModelPattern: session.getActiveModelString?.(),

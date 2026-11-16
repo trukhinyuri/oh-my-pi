@@ -109,6 +109,10 @@ export async function runEvidenceTableCritic(
 			id: `evidence-critic-${Snowflake.next()}`,
 			settings: session.settings,
 			modelRegistry: session.modelRegistry,
+			secretBoundary: {
+				redactForModel: text => session.redactForModel?.(text) ?? text,
+				redactForStorage: text => session.redactForStorage?.(text) ?? text,
+			},
 			modelOverride: selected.patterns,
 			modelRole: selected.role,
 			parentActiveModelPattern: activeModelPattern,

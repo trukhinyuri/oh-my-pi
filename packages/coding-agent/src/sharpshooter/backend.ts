@@ -90,6 +90,8 @@ export const sharpshooterBackend: MemoryBackend = {
 				sessionId: session.sessionId,
 				getSessionProvider: () => session.model?.provider,
 				redactForStorage: text => session.redactForStorage?.(text) ?? text,
+				redactForModel: text => session.redactForModel?.(text) ?? text,
+				restoreFromModel: text => session.restoreFromModel?.(text) ?? text,
 			});
 			try {
 				const unsubscribe = session.subscribe(event => {
@@ -153,6 +155,8 @@ export const sharpshooterBackend: MemoryBackend = {
 			getSessionProvider: () => session.model?.provider,
 			force: true,
 			redactForStorage: text => session.redactForStorage?.(text) ?? text,
+			redactForModel: text => session.redactForModel?.(text) ?? text,
+			restoreFromModel: text => session.restoreFromModel?.(text) ?? text,
 		});
 	},
 

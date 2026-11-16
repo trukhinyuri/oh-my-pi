@@ -12,6 +12,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { attemptEditAutoRepair } from "@oh-my-pi/pi-coding-agent/edit/auto-repair";
 import { sessionJudge } from "@oh-my-pi/pi-coding-agent/eval/judgment-bridge";
 import { builtinCredentialSecretEntries, SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
+import { redactForRoundTrip } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { PLACEHOLDER_RE } from "@oh-my-pi/pi-coding-agent/secrets/placeholder";
 import { runSharpshooterConsolidation } from "@oh-my-pi/pi-coding-agent/sharpshooter/consolidate";
 import { appendSharpshooterDelta } from "@oh-my-pi/pi-coding-agent/sharpshooter/queue";
@@ -21,6 +22,7 @@ import type { SpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/client
 import { RecordingScorer } from "@oh-my-pi/pi-coding-agent/spotlight/scorer";
 import { SpeechEnhancer } from "@oh-my-pi/pi-coding-agent/tts/speech-enhancer";
 import { makeIsolationCommitMessage } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
+import { generateTaskLabel } from "@oh-my-pi/pi-coding-agent/task/label";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -141,6 +143,65 @@ describe("edit auto-repair", () => {
 		expect(outcome).toBeDefined();
 		// The file gets the value, not a token: identical to the intended source.
 		expect(written).toBe(REPAIRED);
+	}, 20_000);
+
+	it("leaves a placeholder the source holds as literal text alone", async () => {
+		using tempDir = TempDir.createSync("@omp-edit-repair-literal-");
+		const filePath = path.join(tempDir.path(), "fixture.ts");
+		const secrets = obfuscator();
+		// A live token: this session has seen the value, so the token resolves here.
+		const live = secrets.obfuscate(PLAIN);
+		// The file never held the value, only the token as text (a transcript, a fixture).
+		const prev = PREV.replace(PLAIN, () => live);
+		const broken = prev.replace("const doubled = b * 2;", "const doubled = (b * 3;");
+		const repaired = prev.replace("const doubled = b * 2;", "const doubled = (b * 3);");
+		await Bun.write(filePath, broken);
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(createAssistantMessage(repaired));
+		let written: string | undefined;
+
+		await attemptEditAutoRepair({
+			session: smolSession(secrets),
+			snapshot: { path: filePath, prev, next: broken },
+			writethrough: (async (_path: string, content: string) => {
+				written = content;
+				return { finalContent: content };
+			}) as never,
+		});
+
+		expect(written).toBe(repaired);
+		expect(hasRaw(written)).toBe(false);
+	}, 20_000);
+
+	it("writes nothing when the model returns a placeholder it was not given", async () => {
+		using tempDir = TempDir.createSync("@omp-edit-repair-garbled-");
+		const filePath = path.join(tempDir.path(), "sample.ts");
+		await Bun.write(filePath, BROKEN);
+		const secrets = obfuscator();
+		let calls = 0;
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
+			calls += 1;
+			const token = PLACEHOLDER.exec(requestText(context))?.[0] ?? "NO_PLACEHOLDER";
+			// The same shape, three characters of the tag changed: nothing resolves it.
+			const garbled = token.replace(/_[A-Z0-9]{3}/, "_XXX");
+			expect(garbled).not.toBe(token);
+			return createAssistantMessage(REPAIRED.replace(PLAIN, () => garbled));
+		});
+		let wrote = false;
+
+		const outcome = await attemptEditAutoRepair({
+			session: smolSession(secrets),
+			snapshot: { path: filePath, prev: PREV, next: BROKEN },
+			writethrough: (async (_path: string, content: string) => {
+				wrote = true;
+				return { finalContent: content };
+			}) as never,
+		});
+
+		// The parse warning of the edit surfaces instead, as without the repair.
+		expect(outcome).toBeUndefined();
+		expect(wrote).toBe(false);
+		expect(calls).toBe(1);
+		expect(await Bun.file(filePath).text()).toBe(BROKEN);
 	}, 20_000);
 
 	it("repairs as before when the session has no secret boundary", async () => {
@@ -265,6 +326,39 @@ describe("other side requests", () => {
 		expect(spoken).toBe(`The key is ${PLAIN}.`);
 	});
 
+	it("redacts the assignment a subagent's label model reads, and names the value in the label", async () => {
+		const secrets = obfuscator();
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+		if (!model) throw new Error("Expected claude-sonnet-4-5 model to exist");
+		const auth = createInMemoryAuthStorage();
+		auth.keys.setRuntime("anthropic", "test-key");
+		const settings = Settings.isolated({ modelRoles: { tiny: `${model.provider}/${model.id}` } });
+		const requests: string[] = [];
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
+			const sent = requestText(context);
+			requests.push(sent);
+			return createAssistantMessage(`Rotate key ${PLACEHOLDER.exec(sent)?.[0] ?? "MISSING"}`);
+		});
+		const { redactForModel, redactForStorage } = boundary(secrets);
+
+		// The assignment is the parent's tool argument, restored before the task tool ran.
+		const label = await generateTaskLabel(
+			`Rotate the deploy key ${PLAIN} on staging and report what changed.`,
+			new ModelRegistry(auth),
+			settings,
+			"0-Worker",
+			undefined,
+			undefined,
+			undefined,
+			{ redactForModel, redactForStorage },
+		);
+		auth.close();
+
+		expect(requests.length).toBeGreaterThan(0);
+		for (const sent of requests) expect(hasRaw(sent)).toBe(false);
+		expect(label).toBe("Rotate key [redacted]");
+	});
+
 	it("redacts the diff an isolated task's commit-message model reads, and names the value in the message", async () => {
 		const secrets = obfuscator();
 		const requests: string[] = [];
@@ -299,7 +393,7 @@ describe("sharpshooter consolidation", () => {
 		};
 	}
 
-	it("redacts stored deltas on the way to the model and stores the consolidated files redacted", async () => {
+	it("names redacted values in deltas and leaves the memory files' own content as it was", async () => {
 		using root = TempDir.createSync("@sharpshooter-consolidate-secret-");
 		const agentDir = path.join(root.path(), "agent");
 		const cwd = path.join(root.path(), "project");
@@ -307,14 +401,21 @@ describe("sharpshooter consolidation", () => {
 		auth.keys.setRuntime("anthropic", "test-key");
 		const modelRegistry = new ModelRegistry(auth, path.join(root.path(), "models.yml"));
 		const secrets = obfuscator();
-		// What an earlier version stored: one delta with the value, one with a placeholder
+		// A memory file that already names the value, written by the user or an earlier pass.
+		const productPath = sharpshooterMemoryFilePath(agentDir, cwd, "product.md");
+		const product = `- The staging deploy key is ${PLAIN}; never print it.\n`;
+		await Bun.write(productPath, product);
+		// What an earlier version queued: one delta with the value, one with a placeholder
 		// another process minted, which resolves to nothing here.
 		const dead = "$$DEPLOYKEY_AB12CD34EF56:L$$";
 		await appendSharpshooterDelta(agentDir, cwd, delta(`Deploys always use the key ${PLAIN}.`));
 		await appendSharpshooterDelta(agentDir, cwd, { ...delta(`Never rotate ${dead} by hand.`), ts: 2 });
 		const requests: string[] = [];
 		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, context) => {
-			requests.push(requestText(context));
+			const sent = requestText(context);
+			requests.push(sent);
+			// The model keeps product.md as it read it and adds the new rules to architecture.md.
+			const token = PLACEHOLDER.exec(sent)?.[0] ?? "NO_PLACEHOLDER";
 			return {
 				...createAssistantMessage(""),
 				stopReason: "toolUse",
@@ -323,8 +424,15 @@ describe("sharpshooter consolidation", () => {
 						type: "toolCall",
 						id: "replace-1",
 						name: "replace_memory_files",
-						// A model that still wrote the value: it must not reach the store.
-						arguments: { files: [{ name: "architecture.md", content: `- Deploys use ${PLAIN}.\n` }] },
+						arguments: {
+							files: [
+								{ name: "product.md", content: product.replace(PLAIN, () => token) },
+								{
+									name: "architecture.md",
+									content: "- Deploys always use the key [redacted].\n- Never rotate [redacted] by hand.\n",
+								},
+							],
+						},
 					},
 				],
 			} as never;
@@ -337,19 +445,46 @@ describe("sharpshooter consolidation", () => {
 			modelRegistry,
 			sessionId: "01900000-0000-7000-8000-000000000001",
 			force: true,
-			redactForStorage: boundary(secrets).redactForStorage,
+			...boundary(secrets),
 		});
 		auth.close();
 
 		expect(result).toMatchObject({ ran: true, deltas: 2 });
+		// The model never reads the value, from the file or from a delta.
 		expect(requests.length).toBe(1);
 		expect(hasRaw(requests[0])).toBe(false);
 		expect(requests[0]).not.toContain(dead);
 		expect(requests[0]).toContain("Deploys always use the key [redacted].");
 		expect(requests[0]).toContain("Never rotate [redacted] by hand.");
-		const stored = await Bun.file(sharpshooterMemoryFilePath(agentDir, cwd, "architecture.md")).text();
-		expect(stored).toContain("- Deploys use [redacted].");
-		expect(hasRaw(stored)).toBe(false);
+		// The file keeps its own content, byte for byte: no `[redacted]` creeps into it.
+		expect(await Bun.file(productPath).text()).toBe(product);
+		const architecture = await Bun.file(sharpshooterMemoryFilePath(agentDir, cwd, "architecture.md")).text();
+		expect(architecture).toBe("- Deploys always use the key [redacted].\n- Never rotate [redacted] by hand.\n");
+	});
+});
+
+describe("restoring a helper model's reply", () => {
+	it("puts back only what the redaction took out, and refuses what it cannot tell apart", () => {
+		const secrets = obfuscator();
+		const redact = (text: string): string => secrets.obfuscate(text);
+		const restore = (token: string): string => secrets.deobfuscate(token);
+		const live = secrets.obfuscate(PLAIN);
+
+		// The value in the text: its placeholder was added, so it comes back as the value.
+		const plain = redactForRoundTrip(`key = "${PLAIN}"`, redact, restore);
+		expect(plain.outbound).toBe(`key = "${live}"`);
+		expect(plain.restore(`key = "${live}" // fixed`)).toBe(`key = "${PLAIN}" // fixed`);
+		// The token as literal text: nothing was added, so it stays a token.
+		const literal = redactForRoundTrip(`sample = "${live}"`, redact, restore);
+		expect(literal.outbound).toBe(`sample = "${live}"`);
+		expect(literal.restore(`sample = "${live}" // fixed`)).toBe(`sample = "${live}" // fixed`);
+		// Both in one text: an occurrence in the reply could be either. Refused.
+		const both = redactForRoundTrip(`sample = "${live}"; key = "${PLAIN}"`, redact, restore);
+		expect(both.restore(`sample = "${live}"; key = "${live}"`)).toBeUndefined();
+		// A token of the generated shape that the text never had. Refused.
+		expect(plain.restore('key = "$$DEPLOYKEY_AB12CD34EF56:L$$"')).toBeUndefined();
+		// Other `$$` text passes through.
+		expect(plain.restore("echo $$ and $$VERSION$$")).toBe("echo $$ and $$VERSION$$");
 	});
 });
 

@@ -1,3 +1,4 @@
+import { redactForRoundTrip } from "../secrets/message-transform";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -109,10 +110,19 @@ export async function runSharpshooterConsolidation(options: {
 	force?: boolean;
 	/**
 	 * The session's storage form (`AgentSession.redactForStorage`): a redacted
-	 * value is named `[redacted]`. Applied to everything the consolidation model
-	 * reads and to the files it writes.
+	 * value is named `[redacted]`. Applied to the queued deltas, which are new
+	 * to the store.
 	 */
 	redactForStorage?: (text: string) => string;
+	/**
+	 * The session's boundary for a model and the way back
+	 * (`AgentSession.redactForModel` / `restoreFromModel`). The memory files and
+	 * project docs already exist as written: the model reads them redacted, and
+	 * what it writes back gets those same values restored, so a consolidation
+	 * does not change a file's own content.
+	 */
+	redactForModel?: (text: string) => string;
+	restoreFromModel?: (text: string) => string;
 }): Promise<SharpshooterConsolidationResult> {
 	const bankDir = sharpshooterBankDir(options.agentDir, options.cwd);
 	try {
@@ -191,12 +201,14 @@ async function consolidateLocked(
 		getSessionProvider?: () => string | undefined;
 		force?: boolean;
 		redactForStorage?: (text: string) => string;
+		redactForModel?: (text: string) => string;
+		restoreFromModel?: (text: string) => string;
 	},
 	bankDir: string,
 ): Promise<SharpshooterConsolidationResult> {
-	// Queued deltas, the memory files and the project docs may hold values the
-	// session's model only ever reads redacted — deltas stored by an earlier
-	// version raw, or as placeholders nothing resolves any more.
+	// Queued deltas may hold values the session's model only ever reads
+	// redacted — stored by an earlier version raw, or as placeholders nothing
+	// resolves any more. They enter the store here, so they are named.
 	const storable = options.redactForStorage ?? ((text: string): string => text);
 	const state = await readSharpshooterState(options.agentDir, options.cwd);
 	try {
@@ -225,16 +237,21 @@ async function consolidateLocked(
 
 		const currentFiles = await readCurrentMemoryFiles(options.agentDir, options.cwd);
 		const projectDocs = await readProjectDocs(options.cwd);
-		const sessions = renderSharpshooterSessions(groups);
-		const input = storable(
-			prompt.render(consolidateInputTemplate, {
-				architecture: currentFiles["architecture.md"],
-				product: currentFiles["product.md"],
-				style: currentFiles["style.md"],
-				projectDocs,
-				sessions,
-			}),
-		);
+		const sessions = storable(renderSharpshooterSessions(groups));
+		const rendered = prompt.render(consolidateInputTemplate, {
+			architecture: currentFiles["architecture.md"],
+			product: currentFiles["product.md"],
+			style: currentFiles["style.md"],
+			projectDocs,
+			sessions,
+		});
+		// The existing files and docs go to the model redacted and come back with
+		// exactly those values restored (see `redactForRoundTrip`).
+		const trip =
+			options.redactForModel && options.restoreFromModel
+				? redactForRoundTrip(rendered, options.redactForModel, options.restoreFromModel)
+				: undefined;
+		const input = trip?.outbound ?? rendered;
 		const system = prompt.render(consolidateSystemTemplate, {
 			maxFileLines: SHARPSHOOTER_MAX_FILE_LINES,
 		});
@@ -280,10 +297,16 @@ async function consolidateLocked(
 			);
 		}
 
-		const files = parseReplacementFiles(response.content, currentFiles).map(file => ({
-			...file,
-			content: storable(file.content),
-		}));
+		const files = parseReplacementFiles(response.content, currentFiles).map(file => {
+			if (!trip) return file;
+			const content = trip.restore(file.content);
+			if (content === undefined) {
+				throw new Error(
+					`sharpshooter consolidation wrote a redaction placeholder into ${file.name} that it was not given`,
+				);
+			}
+			return { ...file, content };
+		});
 		await applyReplacementFiles(bankDir, files);
 
 		const consumedFiles = groups.flatMap(group => group.deltas.map(item => item.file));
