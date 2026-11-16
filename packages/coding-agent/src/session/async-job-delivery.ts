@@ -78,6 +78,13 @@ type AsyncResultJobDetails = {
 	status?: AsyncJob["status"];
 	agentId?: string;
 	label?: string;
+	/**
+	 * Set for a background request (a job carrying the user's `request`): its
+	 * short human title, the same one its dispatch message and registry entry use.
+	 */
+	title?: string;
+	/** Why the job did not complete: a failed job's error text. */
+	error?: string;
 	durationMs?: number;
 	/** Source capture metadata belongs to this job, not to the enclosing delivery report. */
 	meta?: OutputMeta;
@@ -184,6 +191,13 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 			label: entry.job?.label,
 			headerLabel: headerLabel ? escapeHarnessTags(headerLabel) : undefined,
 			request: entry.job?.request === undefined ? undefined : escapeHarnessTags(entry.job.request),
+			// A background request is named by its title (the job label) in the notice and in details.
+			title: entry.job?.request === undefined || !entry.job.label ? undefined : escapeHarnessTags(entry.job.label),
+			// The true outcome: a failed or cancelled job never reads as completed.
+			failed: entry.job?.status === "failed",
+			cancelled: entry.job?.status === "cancelled",
+			outcome: entry.job?.status === "failed" || entry.job?.status === "cancelled" ? entry.job.status : "completed",
+			error: entry.job?.status === "failed" ? (entry.job.errorText ?? entry.result) : undefined,
 			namedByCommand: command !== undefined,
 			durationMs: entry.durationMs,
 			meta: entry.job?.latestDetails?.meta,
@@ -213,6 +227,8 @@ export function buildAsyncResultBatchMessage(entries: AsyncResultEntry[]): Custo
 			status: job.status,
 			agentId: job.agentId,
 			label: job.label,
+			...(job.request !== undefined && job.label ? { title: job.label } : {}),
+			...(job.error !== undefined ? { error: job.error } : {}),
 			durationMs: job.durationMs,
 			...(job.meta ? { meta: job.meta } : {}),
 			...(job.structured ? { schema: job.structured } : {}),

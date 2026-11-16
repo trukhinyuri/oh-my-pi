@@ -988,8 +988,19 @@ export class ExtensionUiController {
 			// The guarded draft stays visible beneath the form while typing edits it.
 			this.ctx.editorContainer.addChild(this.ctx.editor);
 			this.ctx.ui.setFocus(dialog);
+			// A message submitted from that draft answers this form (see the composer's submit
+			// handler): it settles the dialog with the typed text instead of closing it unanswered.
+			let open = true;
+			const answerTyped = (text: string): boolean => {
+				if (!open) return false;
+				settle({ data: {}, typedAnswer: text, ...elapsed() });
+				return true;
+			};
+			this.ctx.answerOpenAskDialog = answerTyped;
 			this.ctx.ui.requestRender();
 			return () => {
+				open = false;
+				if (this.ctx.answerOpenAskDialog === answerTyped) this.ctx.answerOpenAskDialog = undefined;
 				dialog.dispose();
 				this.ctx.editorContainer.clear();
 				this.ctx.editorContainer.addChild(this.ctx.editor);

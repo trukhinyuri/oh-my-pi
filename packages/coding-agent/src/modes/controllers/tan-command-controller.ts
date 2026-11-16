@@ -2,27 +2,37 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import { logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
+import type { AsyncJob } from "../../async/job-manager";
+import type { BackgroundRequestStatus } from "@oh-my-pi/pi-tui/chat/background-request";
+import { type BackgroundRequestOptions, titleOfBackgroundRequest } from "../../multitask-mode/background-request";
+import { cfgMultitaskMaxBackgroundRequests } from "../../multitask-mode/settings";
 import backgroundTanDispatchPrompt from "../../prompts/system/background-tan-dispatch.md" with { type: "text" };
 import tanContextSwitchPrompt from "../../prompts/system/tan-context-switch.md" with { type: "text" };
 import { AgentRegistry, MAIN_AGENT_ID } from "../../registry/agent-registry";
 import * as sdk from "../../sdk";
 import type { AgentSession } from "../../session/agent-session";
+import { buildAsyncResultBatchMessage } from "../../session/async-job-delivery";
 import { BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE } from "../../session/messages";
 import { isHiddenUserCompanion } from "../../session/queued-messages";
 import { SessionManager } from "../../session/session-manager";
 import { createSubagentSettings, followMCPTools } from "../../task/executor";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../tools/todo";
 import type { InteractiveModeContext } from "../types";
+import { type ConversationPosition, continuesConversation, conversationPosition } from "../utils/conversation-position";
 
 import { cfgTaskEnableLsp } from "../../task/settings";
 
-const TAN_LABEL_PREVIEW_LENGTH = 80;
-
-function previewWork(work: string): string {
-	const singleLine = work.trim().replace(/\s+/g, " ");
-	if (singleLine.length <= TAN_LABEL_PREVIEW_LENGTH) return singleLine;
-	return `${singleLine.slice(0, TAN_LABEL_PREVIEW_LENGTH - 1)}…`;
+/** Details persisted on the dispatch message; `title` and `status` are the shared background-request contract. */
+export interface BackgroundRequestDispatchDetails {
+	jobId: string;
+	title: string;
+	status: BackgroundRequestStatus;
+	/** The request as the background agent received it (a skill arrives expanded). */
+	work: string;
+	/** Forked session file, named `<agentId>.jsonl`; the Agent Hub reads its transcript. */
+	sessionFile: string;
+	agentId: string;
 }
 
 function extractAssistantText(message: AssistantMessage | undefined): string {
@@ -44,11 +54,14 @@ async function removeCloneSession(cloneFile: string): Promise<void> {
 export class TanCommandController {
 	constructor(private readonly ctx: InteractiveModeContext) {}
 
-	/** Dispatch `work` to a background clone of this session; resolves `false` when nothing was dispatched. */
-	async start(work: string, images?: ImageContent[]): Promise<boolean> {
+	/**
+	 * Dispatch `work` as a background request: a clone of this session that runs it alongside the
+	 * conversation. Resolves `false` when nothing was dispatched (the caller restores the draft).
+	 */
+	async start(work: string, images?: ImageContent[], options?: BackgroundRequestOptions): Promise<boolean> {
 		const trimmedWork = work.trim();
 		if (!trimmedWork) {
-			this.ctx.showStatus("Usage: /tan <work>");
+			this.ctx.showStatus("Usage: /bg <work> (same as /multitask fork <work>)");
 			return false;
 		}
 
@@ -56,21 +69,44 @@ export class TanCommandController {
 
 		const model = session.model;
 		if (!model) {
-			this.ctx.showError("No active model available for /tan.");
+			this.ctx.showError("No active model available for a background request.");
 			return false;
 		}
 
 		const manager = session.asyncJobManager;
 		if (!manager) {
-			this.ctx.showError("Background jobs are disabled; enable async jobs to use /tan.");
+			this.ctx.showError("Background jobs are disabled; enable async jobs to start a background request.");
 			return false;
 		}
 
 		const parentFile = this.ctx.sessionManager.getSessionFile();
 		if (!parentFile) {
-			this.ctx.showError("/tan requires a persisted session.");
+			this.ctx.showError("A background request requires a persisted session.");
 			return false;
 		}
+
+		// One name everywhere: job label, dispatch message, registry entry and result.
+		const title = titleOfBackgroundRequest(options?.title?.trim() || trimmedWork);
+		const requestOwnerId = session.getAgentId() ?? MAIN_AGENT_ID;
+		const running = manager.getRunningJobs({ ownerId: requestOwnerId }).filter(job => job.request !== undefined);
+		if (!options?.force) {
+			const twin = running.find(job => job.request === trimmedWork);
+			if (twin) {
+				this.ctx.showError(
+					`The same background request is still running as "${twin.label}" (${twin.id}); not started twice. To run a second copy: /bg --force <work>.`,
+				);
+				return false;
+			}
+		}
+		const cap = Math.max(1, Math.floor(cfgMultitaskMaxBackgroundRequests.get(this.ctx.settings)));
+		if (running.length >= cap) {
+			this.ctx.showError(
+				`Background request limit reached: ${running.length} of ${cap} running (${running.map(job => `"${job.label}"`).join(", ")}). Wait for one to finish or stop one in the Agent Hub; the limit is the setting multitask.maxBackgroundRequests.`,
+			);
+			return false;
+		}
+		// The conversation this request belongs to: its cancellation notice must not land in another one.
+		const origin = conversationPosition(this.ctx.sessionManager);
 
 		const parentSessionId = session.sessionId;
 		// Explicit keys stay pinned; automatic candidates must remain model-gated
@@ -97,7 +133,7 @@ export class TanCommandController {
 		// providers rather than pruning the shared registry from an empty set.
 		const parentExtensionPaths = session.extensionPaths;
 		const parentExtensionRoots = session.effectiveExtensionRoots;
-		const ownerId = session.getAgentId() ?? MAIN_AGENT_ID;
+		const ownerId = requestOwnerId;
 		const mcpManager = this.ctx.mcpManager;
 		const cwd = this.ctx.sessionManager.getCwd();
 		const parentArtifactsDir = this.ctx.sessionManager.getArtifactsDir();
@@ -122,7 +158,7 @@ export class TanCommandController {
 		const agentRegistry = AgentRegistry.global();
 		const cloneId = `Tan-${Snowflake.next()}`;
 		const cloneFile = path.join(sessionDir, `${cloneId}.jsonl`);
-		const label = `/tan ${previewWork(trimmedWork)}`;
+		const label = title;
 
 		await this.ctx.sessionManager.ensureOnDisk();
 		await this.ctx.sessionManager.flush();
@@ -147,8 +183,19 @@ export class TanCommandController {
 			jobId = manager.register(
 				"task",
 				label,
-				async ({ signal }) => {
+				async ({ signal, jobId: runningJobId }) => {
 					if (signal.aborted) throw new Error("Aborted before execution");
+					// A kill from the Agent Hub aborts the clone's session, not this job's signal: without
+					// this the job would settle as completed and the agent as parked.
+					const killed = () => !signal.aborted && agentRegistry.get(cloneId)?.status === "aborted";
+					// The registry entry carries the request's name and state for the status line and the Hub.
+					const publish = (status: BackgroundRequestStatus, error?: string) =>
+						agentRegistry.setBackgroundRequest?.(cloneId, {
+							jobId: runningJobId,
+							title,
+							status,
+							...(error ? { error } : {}),
+						});
 
 					let clone: AgentSession | undefined;
 					// Mint proxies at clone time (not dispatch time) and subscribe first,
@@ -181,7 +228,7 @@ export class TanCommandController {
 								mcpToolScope: mcpFollower?.scope,
 								enableLsp,
 								agentId: cloneId,
-								agentDisplayName: "tan",
+								agentDisplayName: title,
 								parentTaskPrefix: cloneId,
 								asyncJobManager: manager,
 								parentAgentId: ownerId,
@@ -198,6 +245,7 @@ export class TanCommandController {
 								parentMnemopiSessionState,
 							});
 							clone = created.session;
+							publish("running");
 							await clone.setActiveToolPresentation(toolNames, mountedToolNames);
 						} catch (error) {
 							mcpFollower?.dispose();
@@ -304,23 +352,42 @@ export class TanCommandController {
 							// it is a tangential fork — its parent owns the prior conversation;
 							// this agent must focus exclusively on the user's request.
 							injectContextSwitch();
-							await clone.prompt(trimmedWork, { attribution: "user", images });
-							await clone.waitForIdle();
-							while (clone.hasPendingAsyncWork()) {
-								if (signal.aborted) throw new Error("Aborted while settling descendant work");
-								await untilAborted(signal, clone.settleAsyncWork());
+							try {
+								await clone.prompt(trimmedWork, { attribution: "user", images });
+								await clone.waitForIdle();
+								while (clone.hasPendingAsyncWork() && !killed()) {
+									if (signal.aborted) throw new Error("Aborted while settling descendant work");
+									await untilAborted(signal, clone.settleAsyncWork());
+								}
+							} catch (error) {
+								if (!killed()) throw error;
 							}
-							return extractAssistantText(clone.getLastAssistantMessage()) || "(no output)";
+							const last = clone.getLastAssistantMessage();
+							// Stopped by the user: the job ends cancelled, never completed.
+							if (!signal.aborted && (killed() || last?.stopReason === "aborted")) manager.cancel(runningJobId);
+							const cancelled = signal.aborted || manager.getJob(runningJobId)?.status === "cancelled";
+							publish(cancelled ? "cancelled" : "completed");
+							return extractAssistantText(last) || "(no output)";
 						} finally {
 							unsubscribeCompaction();
 							signal.removeEventListener("abort", abortClone);
 						}
+					} catch (error) {
+						// The job fails (or was cancelled) with this error: the entry says which.
+						if (signal.aborted) publish("cancelled");
+						else publish("failed", error instanceof Error ? error.message : String(error));
+						throw error;
 					} finally {
 						// Keep the finished tan in the Agent Hub instead of unregistering it:
 						// flip the ref to parked BEFORE dispose so the sdk dispose wrapper
 						// skips its unregister, then null the disposed session so the hub
 						// treats it as a transcript-only parked agent. An aborted tan is
 						// terminal — let dispose unregister it.
+						const job = manager.getJob(runningJobId);
+						if (job?.status === "cancelled") {
+							// The job manager delivers no result for a cancelled job: tell the parent itself.
+							void job.promise.then(() => this.#reportCancelled(job, origin));
+						}
 						if (clone) {
 							if (signal.aborted) {
 								agentRegistry.setStatus(cloneId, "aborted");
@@ -341,11 +408,19 @@ export class TanCommandController {
 			return false;
 		}
 
-		const content = prompt.render(backgroundTanDispatchPrompt, { jobId, work: trimmedWork });
-		// /tan is meant to run alongside an active session. While the parent turn is
-		// still streaming, queue the dispatch breadcrumb for the next turn rather than
-		// steering the in-flight response; when idle this same call appends + persists
-		// the entry immediately (identical to omitting deliverAs).
+		const content = prompt.render(backgroundTanDispatchPrompt, { jobId, title, work: trimmedWork });
+		const details: BackgroundRequestDispatchDetails = {
+			jobId,
+			title,
+			status: "running",
+			work: trimmedWork,
+			sessionFile: cloneFile,
+			agentId: cloneId,
+		};
+		// The acknowledgement enters the transcript at dispatch, never held for the next user
+		// prompt. Idle: appended and persisted at once. While the parent turn runs it rides as an
+		// aside: it joins the transcript at the turn's next step boundary without interrupting or
+		// skipping any running tool call.
 		const wasStreaming = session.isStreaming;
 		try {
 			await session.sendCustomMessage(
@@ -354,9 +429,9 @@ export class TanCommandController {
 					content,
 					display: true,
 					attribution: "user",
-					details: { jobId, work: trimmedWork, sessionFile: cloneFile },
+					details,
 				},
-				{ triggerTurn: false, deliverAs: "nextTurn" },
+				wasStreaming ? { triggerTurn: false, deliverAs: "aside" } : { triggerTurn: false, deliverAs: "nextTurn" },
 			);
 			if (!wasStreaming) this.ctx.rebuildChatFromMessages();
 		} catch (error) {
@@ -367,7 +442,47 @@ export class TanCommandController {
 				`Background request ${jobId} started, but its dispatch note could not be saved: ${error instanceof Error ? error.message : String(error)}. Track it in Agent Hub or /jobs; do not resubmit.`,
 			);
 		}
-		this.ctx.showStatus(`Dispatched background tan ${jobId}`);
+		this.ctx.showStatus(`Background request started: ${title} (${jobId})`);
 		return true;
+	}
+
+	/**
+	 * A cancelled background request (stopped in the Agent Hub, or its job cancelled) reports
+	 * `cancelled` to the conversation that dispatched it — as a result message with that status,
+	 * not as a completion and not silently.
+	 */
+	async #reportCancelled(job: AsyncJob, origin: ConversationPosition): Promise<void> {
+		const session = this.ctx.session;
+		try {
+			if (session.isSessionTransitioning) await session.waitForSessionTransition();
+			// `/new`, a switch or quitting cancelled it with the conversation it belonged to.
+			if (!continuesConversation(this.ctx.sessionManager, origin)) return;
+			const message = buildAsyncResultBatchMessage([
+				{
+					jobId: job.id,
+					result: job.resultText ?? job.errorText ?? "",
+					job,
+					durationMs: Math.max(0, (job.endTime ?? Date.now()) - job.startTime),
+					epoch: 0,
+				},
+			]);
+			if (!message) return;
+			await session.sendCustomMessage(
+				{
+					customType: message.customType,
+					content: message.content,
+					display: true,
+					attribution: "agent",
+					details: message.details,
+				},
+				session.isStreaming ? { triggerTurn: false, deliverAs: "aside" } : { triggerTurn: false },
+			);
+			this.ctx.showStatus(`Background request cancelled: ${job.label} (${job.id})`);
+		} catch (error) {
+			logger.warn("Background request cancellation notice failed", {
+				jobId: job.id,
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 	}
 }

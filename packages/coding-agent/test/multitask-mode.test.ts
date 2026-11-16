@@ -11,6 +11,8 @@ import {
 	cfgMultitaskAutoIsolate,
 	cfgMultitaskDefaultOnStartup,
 	cfgMultitaskEnabled,
+	cfgMultitaskEnterWhileBusy,
+	cfgMultitaskMaxBackgroundRequests,
 } from "@oh-my-pi/pi-coding-agent/multitask-mode/settings";
 import multitaskModeActivePrompt from "../src/prompts/system/multitask-mode-active.md" with { type: "text" };
 import systemPromptTemplate from "../src/prompts/system/system-prompt.md" with { type: "text" };
@@ -96,6 +98,8 @@ describe("Multitask Mode", () => {
 			settings: Settings.isolated({
 				"plan.enabled": true,
 				"multitask.enabled": true,
+				// T14 made Multitask start on by default; these tests drive each transition explicitly.
+				"multitask.defaultOnStartup": false,
 				"goal.enabled": true,
 				"goal.continuationModes": [],
 				"compaction.enabled": false,
@@ -449,7 +453,11 @@ describe("Multitask Mode", () => {
 	it("registers default values for cfgMultitaskEnabled, cfgMultitaskDefaultOnStartup, and cfgMultitaskAutoIsolate", () => {
 		const defaults = Settings.isolated();
 		expect(cfgMultitaskEnabled.get(defaults)).toBe(true);
-		expect(cfgMultitaskDefaultOnStartup.get(defaults)).toBe(false);
+		// T14: Multitask is on by default at the start of a new session.
+		expect(cfgMultitaskDefaultOnStartup.get(defaults)).toBe(true);
+		// T1/T5: Enter reaches the session the user is talking to unless they opt into the earlier behaviour.
+		expect(cfgMultitaskEnterWhileBusy.get(defaults)).toBe("steer");
+		expect(cfgMultitaskMaxBackgroundRequests.get(defaults)).toBe(8);
 		expect(cfgMultitaskAutoIsolate.get(defaults)).toBe(true);
 		expect(cfgTaskRecursivePromptCompiler.get(defaults)).toBe(true);
 		expect(cfgTaskRecursiveStepGate.get(defaults)).toBe(true);
@@ -1029,6 +1037,61 @@ describe("Multitask Mode", () => {
 
 		await mode.sessionModes.set({ mode: "plan", action: "exit" });
 		expect(session.getEnabledToolNames()).toEqual(expect.arrayContaining(["read", "bash", "task"]));
+	});
+
+	it("starts a new session in Multitask by default and reports the real Enter behaviour, limit and keys in /multitask status (T14, T15)", async () => {
+		const { mode, session } = await createTuiHarness({ "multitask.defaultOnStartup": true });
+		expect(mode.multitaskModeEnabled).toBe(true);
+		const statusSpy = vi.spyOn(mode, "showStatus");
+		await mode.handleMultitaskModeCommand("status");
+		const steerStatus = String(statusSpy.mock.calls.at(-1)?.[0]);
+		expect(steerStatus).toContain("sends the message to this session");
+		expect(steerStatus).toContain("0 of 8 running");
+		expect(steerStatus).toContain("(/bg)");
+		expect(steerStatus).toContain("take back");
+		cfgMultitaskEnterWhileBusy.override(session.settings, "background");
+		await mode.handleMultitaskModeCommand("status");
+		expect(String(statusSpy.mock.calls.at(-1)?.[0])).toContain("starts a separate background request");
+	});
+
+	it("asks before /new cancels a running background request, naming it, and keeps the session on No (T13)", async () => {
+		const { mode, session } = await createTuiHarness();
+		const manager = session.asyncJobManager!;
+		const release = Promise.withResolvers<string>();
+		const jobId = manager.register("task", "Audit the uploader", () => release.promise, {
+			ownerId: session.getAgentId() ?? "Main",
+			request: "Audit the uploader and list every unbounded loop.",
+		});
+		const confirm = vi.spyOn(mode, "showHookConfirm").mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+		const sessionId = session.sessionManager.getSessionId();
+
+		await mode.handleNewCommand();
+		expect(confirm.mock.calls[0]?.[0]).toContain("1 background request is still running");
+		expect(confirm.mock.calls[0]?.[1]).toContain(`"Audit the uploader" (${jobId})`);
+		// Refused: same session, and the request was not cancelled.
+		expect(session.sessionManager.getSessionId()).toBe(sessionId);
+		expect(manager.getJob(jobId)?.status).toBe("running");
+
+		await mode.handleNewCommand();
+		expect(session.sessionManager.getSessionId()).not.toBe(sessionId);
+		expect(manager.getJob(jobId)?.status ?? "cancelled").toBe("cancelled");
+		release.resolve("late");
+	});
+
+	it("asks for the work when /multitask fork has none and starts nothing without an answer (T15)", async () => {
+		const { mode } = await createTuiHarness();
+		const fork = vi.spyOn(mode, "handleTanCommand").mockResolvedValue(true);
+		const ask = vi
+			.spyOn(mode, "showHookInput")
+			.mockResolvedValueOnce(undefined)
+			.mockResolvedValueOnce("Audit the uploader");
+		expect(await mode.handleMultitaskModeCommand("fork")).toBe(false);
+		expect(fork).not.toHaveBeenCalled();
+		await mode.handleMultitaskModeCommand("fork");
+		expect(ask).toHaveBeenCalledTimes(2);
+		expect(fork).toHaveBeenCalledWith("Audit the uploader", undefined);
+		await mode.handleMultitaskModeCommand("fork --force Audit the uploader");
+		expect(fork).toHaveBeenLastCalledWith("Audit the uploader", undefined, { force: true });
 	});
 
 	it("blocks /multitask fork under plan even when multitask is already on, and allows it under goal", async () => {
