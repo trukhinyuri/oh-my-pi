@@ -29,6 +29,14 @@ export const APP_NAME: string = "omp";
  */
 export const PRODUCT_NAME: string = "omp-ng";
 
+/**
+ * Whether `productName` names a fork build: one whose product is not the stock `omp`. A fork must
+ * not be offered, or handed, the stock release as its own update.
+ */
+export function isForkBuild(productName: string = PRODUCT_NAME): boolean {
+	return productName !== APP_NAME;
+}
+
 /** Public homepage that inference gateways (OpenRouter, Vercel AI Gateway) credit omp traffic to. */
 export const APP_URL: string = "https://omp.sh/";
 
