@@ -204,6 +204,34 @@ jobs:
          - name: Build collab web
            run: bun run collab:web:build
 
+   # The fork publishes to a public repository, so a commit message is as public
+   # as the code it carries. This gate fails the run when a commit the fork adds
+   # names an employer or family member, a company tooling host, a ticket key, or
+   # how the code was obtained. Upstream history is exempt: it is already public
+   # and its credits are legitimate attribution.
+   hygiene:
+      name: Commit history hygiene
+      runs-on: ubuntu-22.04
+      steps:
+         - uses: actions/checkout@v4
+           with:
+              fetch-depth: 0
+         - name: Scan fork commits
+           run: ./.github/scripts/history-hygiene.sh
+
+   # gitleaks reads the commits of the change, not only the final tree, so a
+   # secret added and removed inside one branch still fails the run.
+   secrets:
+      name: Secret scan
+      runs-on: ubuntu-22.04
+      steps:
+         - uses: actions/checkout@v4
+           with:
+              fetch-depth: 0
+         - uses: gitleaks/gitleaks-action@v2
+           env:
+              GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
    # MODULE.bazel.lock caches the crate_universe (@crates) extension result,
    # keyed by Cargo.toml/Cargo.lock/member-manifest hashes. While current, a
    # fresh bazel server skips the extension entirely; once stale, every bazel
