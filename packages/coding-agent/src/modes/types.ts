@@ -234,6 +234,11 @@ export interface InteractiveModeContext {
 	/** Set while a tool-approval dialog owns the composer: its drafts steer the main session awaiting that approval, even from a focused agent's view. */
 	approvalOwnsComposer?: boolean;
 	/**
+	 * Background-request dispatch cards painted at dispatch, by job id, whose note has not been
+	 * rendered from the transcript yet: the transcript renderer shows such a note once.
+	 */
+	liveDispatchCards?: Map<string, Component>;
+	/**
 	 * Set while an `ask` form dialog is open: answers it with text typed into the composer.
 	 * Returns false when the dialog has already settled.
 	 */

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentMessage, type AgentTool } from "@oh-my-pi/pi-agent-core";
@@ -15,6 +15,7 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import type { BeforeAgentStartEvent, Extension } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
 import { handleOmpGuiExtMethod, type AcpGuiExtContext } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-gui-extensions";
 import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
@@ -29,6 +30,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import type { Goal } from "@oh-my-pi/pi-tui/tools/goal";
 import type { AgentSideConnection, RequestPermissionRequest, SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
@@ -38,6 +40,11 @@ const image: ImageContent = {
 	mimeType: "image/png",
 	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jh7cAAAAASUVORK5CYII=",
 };
+// The dispatch card is a themed transcript block.
+beforeAll(async () => {
+	await initTheme(false);
+});
+
 const cleanups: Array<() => Promise<void>> = [];
 /** `multitask.enterWhileBusy` of the next fixture; "steer" is the product default (T1). */
 let enterWhileBusy: "steer" | "background" = "steer";
@@ -226,7 +233,7 @@ function inputHarness(f: { session: AgentSession; settings: Settings; manager: S
 		editor.setText("");
 		await editor.onSubmit!(text);
 	};
-	return { ctx, controller, editor, history, submit };
+	return { ctx, controller, tan, editor, history, submit };
 }
 
 function user(text: string, attribution: "user" | "agent" = "user"): Extract<AgentMessage, { role: "user" }> {
@@ -529,20 +536,100 @@ describe("Explicit background requests (T5, T7, T12)", () => {
 		expect(f.agent.peekSteeringQueue()).toEqual([]);
 	});
 
-	it("while the session works, the acknowledgement joins the transcript at the next step boundary instead of waiting for the next prompt", async () => {
+	it("paints the dispatch card at once during a running turn, costs no model request, leaves `wait` alone, and gives the note to the model once with the next message", async () => {
+		const waitJobs = new AsyncJobManager({ onJobComplete: async () => {} });
+		const job = Promise.withResolvers<string>();
+		const wait = new WaitTool({
+			cwd: process.cwd(),
+			settings: Settings.isolated({ "launch.enabled": false }),
+			asyncJobManager: waitJobs,
+			getAgentId: () => "Main",
+		} as unknown as ToolSession);
+		// Every model request after the first (which asks for the wait) records what it was given.
+		const contexts: Context[] = [];
+		const answer = (text: string) => (context: Context) => {
+			contexts.push(context);
+			return { content: [text] };
+		};
+		const f = await fixture({
+			tools: [wait as unknown as AgentTool],
+			responses: [
+				{ content: [{ type: "toolCall", id: "wait-1", name: "wait", arguments: {} }] },
+				answer("Waited."),
+				answer("Read it."),
+			],
+		});
+		cleanups.push(async () => {
+			job.resolve("job output");
+			await waitJobs.dispose();
+		});
+		const h = inputHarness(f);
+		const waiting = Promise.withResolvers<void>();
+		f.session.subscribe(event => {
+			if (event.type === "tool_execution_start" && event.toolName === "wait") waiting.resolve();
+		});
+		waitJobs.register("bash", "sleep until the rate limit resets", () => job.promise, { ownerId: "Main" });
+		const run = f.session.prompt("Wait for the background job.");
+		await waiting.promise;
+		const cardsBefore = h.ctx.chatContainer.children.length;
+		const noteCount = (messages: readonly unknown[]) =>
+			messages.filter(message => JSON.stringify(message).includes("Check the flaky test.")).length;
+
+		h.editor.setText("Check the flaky test.");
+		await h.controller.handleBackgroundRequestKey();
+
+		// The user sees the card now; the model has been given nothing and nothing is queued for it.
+		expect(f.register).toHaveBeenCalledTimes(1);
+		expect(h.ctx.chatContainer.children.length).toBe(cardsBefore + 1);
+		expect(noteCount(f.session.messages)).toBe(0);
+		expect(f.agent.peekSteeringQueue()).toEqual([]);
+		// Longer than the loop's steering poll: a queued note would have ended the wait by now.
+		await Bun.sleep(600);
+		expect(f.session.messages.some(message => message.role === "toolResult")).toBe(false);
+
+		job.resolve("job output");
+		await run;
+		expect(
+			f.session.messages.find(message => message.role === "toolResult" && message.toolCallId === "wait-1"),
+		).not.toMatchObject({ details: { interrupted: true } });
+		// The turn's own next request did not carry the note; the turn's end put it in the transcript.
+		expect(noteCount(contexts[0]!.messages)).toBe(0);
+		await Bun.sleep(0);
+		expect(noteCount(f.session.messages)).toBe(1);
+
+		await f.session.prompt("What is running?");
+		expect(noteCount(contexts[1]!.messages)).toBe(1);
+		// Two user prompts made three model requests; the dispatch made none.
+		expect(contexts).toHaveLength(2);
+		expect(h.ctx.chatContainer.children.length).toBe(cardsBefore + 1);
+	});
+
+	it("queues the held note ahead of a message the user sends while the turn still runs, and shows its card once", async () => {
 		const f = await fixture();
 		const h = inputHarness(f);
 		f.agent.state.isStreaming = true;
-		const sent = vi.spyOn(f.session, "sendCustomMessage");
 		h.editor.setText("Check the flaky test.");
 		await h.controller.handleBackgroundRequestKey();
-		expect(f.register).toHaveBeenCalledTimes(1);
-		expect(sent.mock.calls[0]![1]).toMatchObject({ deliverAs: "aside", triggerTurn: false });
-		// Never a steer: the running turn's tool calls are not interrupted by the notice.
 		expect(f.agent.peekSteeringQueue()).toEqual([]);
-		expect(h.ctx.showStatus).toHaveBeenCalledWith(
-			"Background request started: Check the flaky test. (background-request)",
-		);
+		const card = h.ctx.liveDispatchCards?.get("background-request");
+		expect(card && h.ctx.chatContainer.children.includes(card)).toBe(true);
+
+		await h.tan.flushDispatchNotes("user-message");
+		const queued = f.agent.peekSteeringQueue();
+		expect(queued).toHaveLength(1);
+		expect(queued[0]).toMatchObject({
+			customType: "background-tan-dispatch",
+			details: { title: "Check the flaky test." },
+		});
+
+		// The transcript renderer meets the delivered note: the card painted at dispatch is that card.
+		const helpers = new UiHelpers(h.ctx);
+		const shown = h.ctx.chatContainer.children.length;
+		helpers.addMessageToChat(queued[0]!);
+		expect(h.ctx.chatContainer.children.length).toBe(shown);
+		// A later replay of the transcript has no painted card to reuse and draws it.
+		helpers.addMessageToChat(queued[0]!);
+		expect(h.ctx.chatContainer.children.length).toBe(shown + 1);
 	});
 
 	it("names a skill request by the command as typed, not by its expanded body", async () => {
@@ -813,9 +900,11 @@ describe('Multitask Enter with multitask.enterWhileBusy: "background" (the earli
 		f.agent.state.isStreaming = true;
 		vi.spyOn(f.session, "sendCustomMessage").mockRejectedValueOnce(new Error("breadcrumb persistence failed"));
 		await h.submit("Exactly one independent request.");
+		// T7: during a running turn the note is held and saved later; that save failing is
+		// logged, and still must not hand the request back as a draft.
+		await h.tan.flushDispatchNotes("turn-end");
 		expect(f.register).toHaveBeenCalledTimes(1);
 		expect(h.editor.getText()).toBe("");
-		expect(h.ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining("background-request started"));
 		expect(h.ctx.showError).not.toHaveBeenCalled();
 		const childRequests: AgentMessage[] = [];
 		vi.spyOn(sdk, "createAgentSession").mockImplementationOnce(async options => {

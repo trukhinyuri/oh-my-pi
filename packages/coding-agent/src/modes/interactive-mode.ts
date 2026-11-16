@@ -4161,6 +4161,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	async withLocalSubmission<T>(text: string, fn: () => Promise<T>, options?: { imageCount?: number }): Promise<T> {
 		const dispose = this.recordLocalSubmission(text, options?.imageCount ?? 0);
 		try {
+			// Notes of background requests dispatched during this turn travel with the user's message.
+			await this.#tanCommandController.flushDispatchNotes("user-message");
 			return await fn();
 		} catch (err) {
 			dispose();
@@ -5432,6 +5434,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		// signature is cleared by `EventController`, so this replay is a no-op
 		// post-streaming and cannot duplicate.
 		this.#replayOptimisticUserMessage();
+		// A background request's card whose note the model has not received yet is not in the
+		// replayed messages either.
+		this.#tanCommandController.repaintHeldDispatchCards();
 	}
 
 	#replayOptimisticUserMessage(): void {

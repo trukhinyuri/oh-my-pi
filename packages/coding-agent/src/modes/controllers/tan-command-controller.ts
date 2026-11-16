@@ -5,6 +5,8 @@ import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-a
 import { logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AsyncJob } from "../../async/job-manager";
 import type { BackgroundRequestStatus } from "@oh-my-pi/pi-tui/chat/background-request";
+import { createBackgroundTanDispatchBlock } from "@oh-my-pi/pi-tui/chat/background-tan-message";
+import type { TranscriptBlock } from "@oh-my-pi/pi-tui/chrome/transcript-container";
 import { type BackgroundRequestOptions, titleOfBackgroundRequest } from "../../multitask-mode/background-request";
 import { cfgMultitaskMaxBackgroundRequests } from "../../multitask-mode/settings";
 import backgroundTanDispatchPrompt from "../../prompts/system/background-tan-dispatch.md" with { type: "text" };
@@ -51,7 +53,20 @@ async function removeCloneSession(cloneFile: string): Promise<void> {
 	]);
 }
 
+/** The dispatch message as it is sent to the session. */
+interface DispatchNote {
+	customType: string;
+	content: string;
+	display: boolean;
+	attribution: "user";
+	details: BackgroundRequestDispatchDetails;
+}
+
 export class TanCommandController {
+	/** Dispatch notes painted for the user and not yet handed to the model. */
+	#heldNotes: Array<{ jobId: string; note: DispatchNote; origin: ConversationPosition; card: TranscriptBlock }> = [];
+	#turnEndWatch: (() => void) | undefined;
+
 	constructor(private readonly ctx: InteractiveModeContext) {}
 
 	/**
@@ -383,6 +398,8 @@ export class TanCommandController {
 						// skips its unregister, then null the disposed session so the hub
 						// treats it as a transcript-only parked agent. An aborted tan is
 						// terminal — let dispose unregister it.
+						// The result is about to reach the parent: its dispatch note goes first.
+						await this.flushDispatchNotes("result", runningJobId);
 						const job = manager.getJob(runningJobId);
 						if (job?.status === "cancelled") {
 							// The job manager delivers no result for a cancelled job: tell the parent itself.
@@ -417,23 +434,26 @@ export class TanCommandController {
 			sessionFile: cloneFile,
 			agentId: cloneId,
 		};
-		// The acknowledgement enters the transcript at dispatch, never held for the next user
-		// prompt. Idle: appended and persisted at once. While the parent turn runs it rides as an
-		// aside: it joins the transcript at the turn's next step boundary without interrupting or
-		// skipping any running tool call.
+		const note: DispatchNote = {
+			customType: BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
+			content,
+			display: true,
+			attribution: "user",
+			details,
+		};
+		// The user sees the card at the moment of dispatch. Idle: the note is appended and
+		// persisted at once. While the parent turn runs the card is painted for display only and
+		// the note for the model is held: it travels with the next thing the parent reads anyway
+		// (the user's next message, or this request's result), so the dispatch itself interrupts
+		// no `wait` and costs no model request.
 		const wasStreaming = session.isStreaming;
 		try {
-			await session.sendCustomMessage(
-				{
-					customType: BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE,
-					content,
-					display: true,
-					attribution: "user",
-					details,
-				},
-				wasStreaming ? { triggerTurn: false, deliverAs: "aside" } : { triggerTurn: false, deliverAs: "nextTurn" },
-			);
-			if (!wasStreaming) this.ctx.rebuildChatFromMessages();
+			if (wasStreaming) {
+				this.#holdDispatchNote(jobId, note, origin);
+			} else {
+				await session.sendCustomMessage(note, { triggerTurn: false, deliverAs: "nextTurn" });
+				this.ctx.rebuildChatFromMessages();
+			}
 		} catch (error) {
 			// Registration already transferred ownership to the job manager.
 			// Returning a rejection here would restore an executable duplicate in
@@ -444,6 +464,67 @@ export class TanCommandController {
 		}
 		this.ctx.showStatus(`Background request started: ${title} (${jobId})`);
 		return true;
+	}
+
+	/** Paint the dispatch card now and keep its note for the model until something carries it. */
+	#holdDispatchNote(jobId: string, note: DispatchNote, origin: ConversationPosition): void {
+		const card = createBackgroundTanDispatchBlock({ role: "custom", ...note, timestamp: Date.now() });
+		this.ctx.chatContainer.addChild(card);
+		(this.ctx.liveDispatchCards ??= new Map()).set(jobId, card);
+		this.#heldNotes.push({ jobId, note, origin, card });
+		this.ctx.ui.requestRender();
+		// The turn that was running ends without anyone having carried the note: add it to the
+		// transcript then, without a model request.
+		this.#turnEndWatch ??= this.ctx.session.subscribe(event => {
+			if (event.type === "agent_end") void this.flushDispatchNotes("turn-end");
+		});
+		// The turn ended between the check and the hold: nothing else would flush it.
+		if (!this.ctx.session.isStreaming) void this.flushDispatchNotes("turn-end");
+	}
+
+	/**
+	 * Hand held dispatch notes to the model with `carrier`, the thing the parent is about to read:
+	 * the user's next message (the note is queued ahead of it), a request's result (`jobId`
+	 * limits the flush to that request), or nothing — the turn ended, so the note is appended
+	 * to the transcript without a turn. Never starts a model request of its own.
+	 */
+	async flushDispatchNotes(carrier: "user-message" | "result" | "turn-end", jobId?: string): Promise<void> {
+		const due = this.#heldNotes.filter(held => jobId === undefined || held.jobId === jobId);
+		if (due.length === 0) return;
+		this.#heldNotes = this.#heldNotes.filter(held => !due.includes(held));
+		const session = this.ctx.session;
+		for (const held of due) {
+			// `/new` or a switch took the conversation this request was dispatched from.
+			if (!continuesConversation(this.ctx.sessionManager, held.origin)) {
+				this.ctx.liveDispatchCards?.delete(held.jobId);
+				continue;
+			}
+			try {
+				if (session.isStreaming && carrier !== "turn-end") {
+					await session.sendCustomMessage(held.note, {
+						triggerTurn: false,
+						deliverAs: carrier === "user-message" ? "steer" : "aside",
+					});
+					continue;
+				}
+				// Idle (or the turn is ending): appended and persisted without a turn or a render
+				// event, so the card painted at dispatch stays the only one.
+				await session.sendCustomMessage(held.note, { triggerTurn: false, deliverAs: "nextTurn" });
+				if (!session.isStreaming) this.ctx.liveDispatchCards?.delete(held.jobId);
+			} catch (error) {
+				logger.warn("Background request dispatch note was not saved", {
+					jobId: held.jobId,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+	}
+
+	/** After the chat was rebuilt from messages: cards of notes still held are not in it yet. */
+	repaintHeldDispatchCards(): void {
+		for (const held of this.#heldNotes) {
+			if (!this.ctx.chatContainer.children.includes(held.card)) this.ctx.chatContainer.addChild(held.card);
+		}
 	}
 
 	/**

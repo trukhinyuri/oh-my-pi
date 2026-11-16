@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
@@ -14,6 +14,8 @@ import type { CreateAgentSessionOptions, CreateAgentSessionResult } from "@oh-my
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { TranscriptContainer } from "@oh-my-pi/pi-tui/chrome/transcript-container";
 
 interface CapturedJobRunContext {
 	jobId: string;
@@ -105,6 +107,11 @@ function createCloneStub(overrides?: {
 	};
 }
 
+// The dispatch card is a themed transcript block.
+beforeAll(async () => {
+	await initTheme(false);
+});
+
 /** Harness directories outlive `createContext`, so the `afterEach` below removes them. */
 const harnessTempDirs: TempDir[] = [];
 
@@ -162,6 +169,7 @@ function createContext(overrides?: {
 		effectiveExtensionRoots: overrides?.effectiveExtensionRoots,
 		extensionPaths: overrides?.extensionPaths,
 		getAgentId: vi.fn(() => overrides?.agentId),
+		subscribe: vi.fn(() => () => {}),
 		sendCustomMessage: vi.fn(async (message: SentCustomMessage) => {
 			sequence.push("sendCustomMessage");
 			sent.push(message);
@@ -194,6 +202,8 @@ function createContext(overrides?: {
 		showWarning: vi.fn(),
 		showError: vi.fn(),
 		rebuildChatFromMessages: vi.fn(),
+		chatContainer: new TranscriptContainer(),
+		ui: { requestRender: vi.fn() },
 	} as unknown as InteractiveModeContext;
 	return {
 		tempDir,
@@ -243,13 +253,10 @@ describe("TanCommandController", () => {
 
 		expect(forkSpy).toHaveBeenCalled();
 		expect(harness.ctx.showWarning).not.toHaveBeenCalled();
-		// T7: the acknowledgement joins the transcript at the turn's next step boundary (an aside)
-		// instead of waiting for the next user prompt; it is never steered into the live turn,
-		// and the live chat is left to the streaming renderer (no synchronous rebuild).
-		expect(harness.ctx.session.sendCustomMessage).toHaveBeenCalledWith(
-			expect.objectContaining({ customType: "background-tan-dispatch" }),
-			{ triggerTurn: false, deliverAs: "aside" },
-		);
+		// T7: the card is painted for the user at dispatch and the note for the model is held
+		// (nothing is sent into the live turn); the live chat is left to the streaming renderer.
+		expect(harness.ctx.session.sendCustomMessage).not.toHaveBeenCalled();
+		expect(harness.ctx.chatContainer.children).toHaveLength(1);
 		expect(harness.ctx.rebuildChatFromMessages).not.toHaveBeenCalled();
 		expect(harness.ctx.showStatus).toHaveBeenCalledWith("Background request started: check something (job-123)");
 	});

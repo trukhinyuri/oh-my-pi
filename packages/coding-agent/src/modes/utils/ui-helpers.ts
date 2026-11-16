@@ -397,6 +397,14 @@ export class UiHelpers {
 						break;
 					}
 					if (message.customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) {
+						// The card was painted when the request was dispatched and its note reached the
+						// transcript later: it is the same card, shown once.
+						const jobId = (message.details as { jobId?: unknown } | undefined)?.jobId;
+						const live = typeof jobId === "string" ? this.ctx.liveDispatchCards?.get(jobId) : undefined;
+						if (live && typeof jobId === "string") {
+							this.ctx.liveDispatchCards?.delete(jobId);
+							if (this.ctx.chatContainer.children.includes(live)) break;
+						}
 						this.ctx.chatContainer.addChild(createBackgroundTanDispatchBlock(message as CustomMessage<unknown>));
 						break;
 					}
