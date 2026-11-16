@@ -9,7 +9,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { extractMessages } from "../../src/hindsight/transcript";
-import { runPrintMode } from "../../src/modes/print-mode";
+import { runPrintMode, shouldRestorePrintOutput } from "../../src/modes/print-mode";
 import { createAgentSession } from "../../src/sdk";
 import { SessionManager } from "../../src/session/session-manager";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -26,7 +26,14 @@ const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 	vi.restoreAllMocks();
+	delete process.env.OMP_PRINT_RESTORE_SECRETS;
+	delete process.env.OMP_RPC_KEEP_PLACEHOLDERS;
 });
+
+/** The tests' stdout is captured, not a terminal: ask for restored output the way a script would. */
+function readAsPerson(): void {
+	process.env.OMP_PRINT_RESTORE_SECRETS = "1";
+}
 
 function assistantTexts(messages: readonly unknown[]): string[] {
 	return messages.flatMap(message => {
@@ -106,6 +113,7 @@ function persistedAssistantTexts(session: { sessionManager: SessionManager }): s
 
 describe("answers that echo a redaction placeholder", () => {
 	test("print mode shows the real value; the session file and the next request hold only the placeholder", async () => {
+		readAsPerson();
 		const { session, contexts } = await echoSession(token => `TOKENFILE=${token}`, USER_REGEX);
 		const stdout = captureStdout();
 		// Print mode disposes the session when it returns: read the store as each run settles.
@@ -139,6 +147,7 @@ describe("answers that echo a redaction placeholder", () => {
 	});
 
 	test("json print mode carries the real value in every final message event", async () => {
+		readAsPerson();
 		const { session } = await echoSession(token => `TOKENFILE=${token}`, USER_REGEX);
 		const stdout = captureStdout();
 		let stored: string[] = [];
@@ -228,5 +237,25 @@ describe("answers that echo a redaction placeholder", () => {
 		expect(stdout.join("")).not.toContain(BEARER);
 		// The user still reads the token where they ask for it.
 		expect(session.restoreForUser(session.getLastAssistantText() ?? "")).toContain(BEARER);
+	});
+	test("piped print output keeps the placeholder unless the caller asks for values", async () => {
+		// An unattended job appending `omp -p` output to a log must not store a restored secret.
+		const { session } = await echoSession(token => `TOKENFILE=${token}`, USER_REGEX);
+		const stdout = captureStdout();
+		const exitCode = await runPrintMode(session, { mode: "text", messages: [`Reply with exactly: ${ANSWER}`] });
+		expect(exitCode).toBe(0);
+		const printed = stdout.join("");
+		expect(printed).toMatch(PLACEHOLDER);
+		expect(printed).not.toContain(ANSWER);
+	});
+
+	test("the restore decision: terminal or explicit request, never under the keep-placeholders flag", () => {
+		expect(shouldRestorePrintOutput(false)).toBe(false);
+		expect(shouldRestorePrintOutput(true)).toBe(true);
+		process.env.OMP_PRINT_RESTORE_SECRETS = "1";
+		expect(shouldRestorePrintOutput(false)).toBe(true);
+		process.env.OMP_RPC_KEEP_PLACEHOLDERS = "1";
+		expect(shouldRestorePrintOutput(true)).toBe(false);
+		expect(shouldRestorePrintOutput(false)).toBe(false);
 	});
 });
