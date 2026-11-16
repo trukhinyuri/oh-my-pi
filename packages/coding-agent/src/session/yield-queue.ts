@@ -182,11 +182,13 @@ export class YieldQueue {
 	 * message only when called — so the consumer (the agent loop) decides, at the
 	 * moment it injects, whether the message is still worth delivering (a thunk may
 	 * return null to skip). Background-job completions and late diagnostics reach
-	 * the model between requests without the agent having to stop.
+	 * the model between requests without the agent having to stop. With `only`,
+	 * the entries of that kind alone are taken; the others stay queued.
 	 */
-	drainLazy(): Array<() => AgentMessage | null> {
+	drainLazy(only?: string): Array<() => AgentMessage | null> {
 		const thunks: Array<() => AgentMessage | null> = [];
 		for (const [kind, dispatcher] of this.#dispatchers) {
+			if (only !== undefined && kind !== only) continue;
 			const entries = this.#drain(kind);
 			if (entries.length === 0) continue;
 			thunks.push(() => {

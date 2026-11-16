@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as updateNotice from "@oh-my-pi/pi-coding-agent/cli/update-notice";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -29,9 +30,13 @@ describe("runUpdateCommand version source", () => {
 		dirs.push(scratch);
 		setProjectDir(scratch);
 		setAgentDir(path.join(scratch, "agent"));
+		// These tests cover the stock installer. A fork build reaches it only with --force
+		// (see update-notice.test.ts), so they run as a stock build would.
+		vi.spyOn(updateNotice, "forkUpdateRefusal").mockReturnValue(undefined);
 	});
 
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		AgentStorage.close();
 		restoreSettingsTestState(settingsState);
 		settingsState = undefined;

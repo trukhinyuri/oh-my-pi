@@ -2382,11 +2382,18 @@ export class SessionMaintenance {
 		const nativeKey = model && this.#nativeSpeculationKey(model);
 		this.#speculation = run;
 		run.promise = this.#runSpeculation(run, method, contextTokens).catch(error => {
+			if (this.#speculation === run) this.#speculation = undefined;
+			// Only cancelSpeculation and a real pass claiming the slot abort this
+			// run's controller: the request then ends with the transport's abort
+			// error, which is the run being superseded, not a failed compaction.
+			if (controller.signal.aborted) {
+				logger.debug("Speculative compaction cancelled", { method });
+				return;
+			}
 			logger.debug("Speculative compaction failed", {
 				method,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			if (this.#speculation === run) this.#speculation = undefined;
 			// Keyed by the live model even when a compaction-model candidate made the
 			// failing request: every consumer checks the live model, and a false hit
 			// only moves this cycle to the next configured method. Errors with no
@@ -2395,7 +2402,6 @@ export class SessionMaintenance {
 			if (
 				method === "remote" &&
 				model &&
-				!controller.signal.aborted &&
 				error instanceof NativeCompactionError &&
 				!AIError.retriable(AIError.classify(error.cause, model.api))
 			) {

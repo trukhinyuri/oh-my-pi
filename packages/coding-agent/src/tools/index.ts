@@ -32,6 +32,7 @@ import type { MultitaskModeState } from "../multitask-mode/state";
 import type { CallContext, SpotlightSession } from "../spotlight/types";
 import type { AgentLifecycleApi } from "../registry/agent-lifecycle";
 import type { AgentRegistryApi } from "../registry/agent-registry";
+import type { PromptRelay } from "../session/prompt-relay";
 import type { ArtifactManagerApi } from "../session/artifacts";
 import type { ClientBridge } from "../session/client-bridge";
 import type { CostGateApi } from "../session/cost-gate";
@@ -238,8 +239,13 @@ export interface ToolSession {
 	hasUI: boolean;
 	/** Whether `ask` can reach a human. Defaults to `hasUI`. */
 	canPromptUser?: boolean;
-	/** Keep `ask` in a headless fork's roster; execution still requires UI. */
+	/** Keep `ask` in a headless fork's roster; execution needs a UI, its own or a relay's. */
 	advertiseHeadlessAsk?: boolean;
+	/**
+	 * The relay that shows this headless session's prompts in the UI of the session
+	 * it works for (see `session/prompt-relay`); `undefined` when there is none.
+	 */
+	promptRelay?: () => PromptRelay | undefined;
 	/** The user approves `cfg://` writes for this session (top-level TUI session only). */
 	settingsApproval?: boolean;
 	/**

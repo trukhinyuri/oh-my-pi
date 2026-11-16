@@ -110,6 +110,11 @@ export interface SchemeWritePolicy {
 export interface SchemeSpec {
 	backing: SchemeBacking;
 	selectors: SchemeSelectors;
+	/**
+	 * A `read` of this scheme peels a trailing line selector although {@link selectors} is
+	 * `none`: the scheme's other URLs (its write targets) are still taken as written.
+	 */
+	readSelectors?: "lines";
 	/** A trailing `:N` with no path after the authority is a port, not a selector (ssh://host:2222). */
 	portAuthority?: boolean;
 	/** The authority is the first path segment under one root (local://a/b), so a glob may start there; other schemes' authority is an id. */
