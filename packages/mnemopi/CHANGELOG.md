@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Fixed deferred memories being held up forever by one entry that cannot be applied, being trimmed when replayed more than a day late, and landing after the new session's own writes; a shutdown with many pending writes now costs one journal write
 - Fixed `remember` rejecting, and dropping the memory, when another process kept the bank's operation lease for the whole wait (`operationLease` sets the wait): it is deferred and written exactly once, also after a crash or after its row was trimmed
 - Fixed a cancelled bank owner losing `remember` calls and fact extractions that had not finished: `deferPendingOperations()` writes them next to the bank and the next owner applies them once
 - Recall scoring yields between bounded CPU chunks without leaving a loop-phase label or SQLite transaction across an await.

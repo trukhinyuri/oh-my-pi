@@ -51,6 +51,44 @@ async function holdBankLease(owner: Mnemopi): Promise<() => Promise<void>> {
 	};
 }
 
+/** A retain as a leaving owner writes it to the journal. */
+function deferredRetain(content: string, memoryId: string, overrides: Record<string, unknown> = {}): unknown {
+	return {
+		kind: "retain",
+		sessionId: "bank",
+		content,
+		options: {
+			source: "test",
+			importance: 0.5,
+			metadata: null,
+			scope: "session",
+			extractEntities: false,
+			extract: false,
+			memoryId,
+			timestamp: new Date(Date.now() - 60_000).toISOString(),
+		},
+		...overrides,
+	};
+}
+
+/** Put a file into the bank's journal as an owner that left `ageMs` ago would have. */
+function putJournalFile(name: string, text: string, ageMs = 0): void {
+	const dir = retainJournalDir(dbPath);
+	fs.mkdirSync(dir, { recursive: true });
+	const file = path.join(dir, name);
+	fs.writeFileSync(file, text);
+	const at = new Date(Date.now() - ageMs);
+	fs.utimesSync(file, at, at);
+}
+
+function rowsInWriteOrder(): { content: string; session: string }[] {
+	using db = new Database(dbPath, { readonly: true });
+	return db.query("SELECT content, session_id AS session FROM working_memory ORDER BY rowid").all() as {
+		content: string;
+		session: string;
+	}[];
+}
+
 function storedRows(): { id: string; content: string }[] {
 	using db = new Database(dbPath, { readonly: true });
 	return db.query("SELECT id, content FROM working_memory ORDER BY timestamp, rowid").all() as {
@@ -67,6 +105,8 @@ describe("work deferred by a cancelled bank owner", () => {
 		const second = leaving.remember("the rollback owner is the on-call lead", { source: "test" });
 
 		expect(leaving.deferPendingOperations()).toBe(2);
+		// One file however many operations were pending: leaving costs one write and one flush.
+		expect(fs.readdirSync(retainJournalDir(dbPath))).toHaveLength(1);
 		// The third is accepted after the hand-off started: still not written here, still not lost.
 		const ids = [await first, await second, await leaving.remember("the freeze starts Friday", { source: "test" })];
 		await release();
@@ -203,5 +243,138 @@ describe("a remember that never got the bank's operation lease", () => {
 			{ id: direct, content: "the worker pool has eight slots" },
 		]);
 		expect(fs.existsSync(retainJournalDir(dbPath))).toBe(false);
+	});
+});
+
+describe("replaying the retain journal", () => {
+	it("sets an entry that cannot be applied aside once and still applies the entries after it", async () => {
+		const poisoned = deferredRetain("the poisoned note", "poisoned-id") as { options: Record<string, unknown> };
+		// Well-formed as an entry, but no row can be written from it.
+		poisoned.options.source = { not: "a string" };
+		putJournalFile(
+			"000000000000001-1-000000.json",
+			JSON.stringify([deferredRetain("the first good note", "good-1")]),
+		);
+		putJournalFile("000000000000002-1-000000.json", JSON.stringify([poisoned]));
+		putJournalFile(
+			"000000000000003-1-000000.json",
+			JSON.stringify([deferredRetain("the second good note", "good-2")]),
+		);
+		const dir = retainJournalDir(dbPath);
+
+		const next = open();
+		await next.flushExtractions();
+		next.close();
+		expect(rowsInWriteOrder().map(row => row.content)).toEqual(["the first good note", "the second good note"]);
+		const aside = fs.readdirSync(dir);
+		expect(aside).toEqual(["000000000000002-1-000000#0.failed"]);
+		const record = JSON.parse(fs.readFileSync(path.join(dir, aside[0]), "utf8")) as {
+			error: string;
+			entry: { content: string };
+		};
+		expect(record.entry.content).toBe("the poisoned note");
+		expect(record.error.length).toBeGreaterThan(0);
+		const setAsideAt = fs.statSync(path.join(dir, aside[0])).mtimeMs;
+
+		// Not tried again: the record is the one written the first time, and nothing new appears.
+		const later = open();
+		await later.flushExtractions();
+		expect(fs.readdirSync(dir)).toEqual(aside);
+		expect(fs.statSync(path.join(dir, aside[0])).mtimeMs).toBe(setAsideAt);
+		expect(rowsInWriteOrder()).toHaveLength(2);
+	});
+
+	it("publishes a complete staging file its owner never published and removes a torn one", async () => {
+		const hour = 3_600_000;
+		const complete = JSON.stringify([deferredRetain("written but never published", "staged-1")]);
+		putJournalFile("000000000000001-1-000000.json.tmp", complete, hour);
+		putJournalFile("000000000000002-1-000000.json.tmp", complete.slice(0, 40), hour);
+		// Too young to judge: its owner may still be writing it.
+		putJournalFile("000000000000003-1-000000.json.tmp", complete.slice(0, 40));
+
+		const next = open();
+		await next.flushExtractions();
+		expect(rowsInWriteOrder().map(row => row.content)).toEqual(["written but never published"]);
+		expect(fs.readdirSync(retainJournalDir(dbPath))).toEqual(["000000000000003-1-000000.json.tmp"]);
+	});
+
+	it("removes set-aside entries once they are older than the retention period", async () => {
+		const day = 24 * 3_600_000;
+		putJournalFile("000000000000001-1-000000.json.corrupt", "{", 31 * day);
+		putJournalFile("000000000000002-1-000000#0.failed", "{}", 31 * day);
+		putJournalFile("000000000000003-1-000000#0.failed", "{}", day);
+
+		const next = open();
+		await next.flushExtractions();
+		expect(fs.readdirSync(retainJournalDir(dbPath))).toEqual(["000000000000003-1-000000#0.failed"]);
+	});
+
+	it("applies an entry of another session under that session, so no owner has to come back for it", async () => {
+		putJournalFile(
+			"000000000000001-1-000000.json",
+			JSON.stringify([deferredRetain("said in another session", "foreign-1", { sessionId: "one-off-run" })]),
+		);
+
+		const next = open();
+		await next.flushExtractions();
+		expect(rowsInWriteOrder()).toEqual([{ content: "said in another session", session: "one-off-run" }]);
+		expect(fs.existsSync(retainJournalDir(dbPath))).toBe(false);
+	});
+
+	it("writes inherited entries before the new owner's first own write", async () => {
+		putJournalFile(
+			"000000000000001-1-000000.json",
+			JSON.stringify([deferredRetain("said before the restart", "old-1")]),
+		);
+
+		const next = open();
+		await next.remember("said right after the restart", { source: "test" });
+		await next.flushExtractions();
+		expect(rowsInWriteOrder().map(row => row.content)).toEqual([
+			"said before the restart",
+			"said right after the restart",
+		]);
+	});
+});
+
+describe("an entry replayed after the working-memory lifetime", () => {
+	it("is stored instead of being trimmed by the write that stores it", async () => {
+		const said = new Date(Date.now() - 3 * 24 * 3_600_000).toISOString();
+		const old = deferredRetain("said three days before the bank was opened again", "old-3d") as {
+			options: Record<string, unknown>;
+		};
+		old.options.timestamp = said;
+		putJournalFile("000000000000001-1-000000.json", JSON.stringify([old]));
+
+		const next = open();
+		await next.flushExtractions();
+		expect(rowsInWriteOrder().map(row => row.content)).toEqual(["said three days before the bank was opened again"]);
+		using db = new Database(dbPath, { readonly: true });
+		const row = db
+			.query("SELECT json_extract(metadata_json, '$.deferred_at') AS deferredAt FROM working_memory")
+			.get() as { deferredAt: string };
+		expect(row.deferredAt).toBe(said);
+	});
+});
+
+describe("deferring with a pending remember whose timestamp is not a date", () => {
+	it("still cancels the owner and keeps the memory under the time it was handed in", async () => {
+		const leaving = open();
+		const release = await holdBankLease(leaving);
+		const pending = leaving.remember("the vendor call moved", { source: "test", timestamp: "next tuesday-ish" });
+
+		expect(leaving.deferPendingOperations()).toBe(1);
+		const id = await pending;
+		// Cancelled: nothing else runs on this owner.
+		await expect(leaving.recall("vendor")).rejects.toThrow("Mnemopi disposing");
+		await release();
+		leaving.close();
+
+		const next = open();
+		await next.flushExtractions();
+		expect(storedRows()).toEqual([{ id, content: "the vendor call moved" }]);
+		using db = new Database(dbPath, { readonly: true });
+		const row = db.query("SELECT timestamp FROM working_memory WHERE id = ?").get(id) as { timestamp: string };
+		expect(Number.isNaN(Date.parse(row.timestamp))).toBe(false);
 	});
 });

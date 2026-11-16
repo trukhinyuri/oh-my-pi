@@ -25,14 +25,20 @@ import { EpisodicGraph } from "./episodic-graph";
 import {
 	type DeferredEntry,
 	type DeferredRememberOptions,
+	type DeferredRetain,
 	deferredEntryName,
 	forgetAppliedEntry,
+	hasRetainJournal,
+	isDeferredEntry,
 	isEntryApplied,
+	isTransientStorageError,
 	listDeferredEntries,
 	markEntryApplied,
-	readDeferredEntry,
+	readDeferredEntries,
 	removeDeferredEntry,
-	writeDeferredEntry,
+	setAsideDeferredEntry,
+	sweepRetainJournal,
+	writeDeferredEntries,
 } from "./retain-journal";
 import {
 	isPiAiModel,
@@ -453,6 +459,13 @@ interface UncommittedRemember {
  */
 class BankLeaseUnavailableError extends Error {}
 
+/**
+ * How long a `remember` waits for deferred work to be applied first, so an owner's new rows do
+ * not land ahead of older ones it inherited. Bounded: a replay stuck behind another process's
+ * lease must not hold up this owner's own writes.
+ */
+const REPLAY_GATE_MS = 1_000;
+
 export class Mnemopi {
 	readonly sessionId: string;
 	readonly bank: string;
@@ -478,6 +491,9 @@ export class Mnemopi {
 	#deferredReplay: Promise<void> = Promise.resolve();
 	/** `remember` calls this live owner deferred because the lease was not free; applied once it is. */
 	#leaseDeferrals = 0;
+	/** A replay of deferred work is running: live writes queue behind it, see {@link REPLAY_GATE_MS}. */
+	#replayRunning = false;
+	#replayGate: Promise<void> | undefined;
 	readonly #leaseOptions: Pick<FileLockOptions, "retries" | "retryDelayMs">;
 
 	constructor(options: MnemopiOptions = {}) {
@@ -537,8 +553,9 @@ export class Mnemopi {
 			if (options.reconcile !== false) {
 				withMnemopiRuntimeOptions(this.runtimeOptions, () => reconcileEmbeddingModel(this.beam));
 				// Finish what a previous owner of this bank handed over when its shutdown budget ran
-				// out; `flushExtractions()` waits for it.
-				this.#deferredReplay = this.#replayDeferredOperations();
+				// out; `flushExtractions()` waits for it. A bank without a journal pays one stat.
+				const journalPath = this.#journalPath();
+				if (journalPath !== undefined && hasRetainJournal(journalPath)) this.#startReplay();
 			}
 		} finally {
 			popLoopPhase();
@@ -571,18 +588,35 @@ export class Mnemopi {
 	 * an owner without a database file of its own has nowhere to write them and only cancels.
 	 */
 	deferPendingOperations(): number {
-		if (!this.#closed && !this.#deferring && this.#journalPath() !== undefined) {
-			this.#deferring = true;
-			// Nothing below yields, and a commit is synchronous: each pending `remember` either
-			// wrote its row already (and left the set) or cannot write it after the abort.
-			for (const pending of this.#uncommittedRemembers) {
-				pending.deferredId = this.#deferRemember(pending.content, pending.options, pending.requestedAt);
+		try {
+			if (!this.#closed && !this.#deferring && this.#journalPath() !== undefined) {
+				this.#deferring = true;
+				// Nothing below yields, and a commit is synchronous: each pending `remember` either
+				// wrote its row already (and left the set) or cannot write it after the abort.
+				const batch: DeferredEntry[] = [];
+				const retains: Array<{ pending: UncommittedRemember; memoryId: string }> = [];
+				for (const pending of this.#uncommittedRemembers) {
+					const entry = this.#deferredRetain(pending.content, pending.options, pending.requestedAt);
+					batch.push(entry);
+					retains.push({ pending, memoryId: entry.options.memoryId });
+				}
+				for (const [memoryId, content] of this.beam.pendingFactExtractions) {
+					batch.push({ kind: "extract", sessionId: this.sessionId, memoryId, content });
+				}
+				// One file for the whole queue: the cost of leaving does not grow with its length.
+				if (batch.length > 0 && this.#writeDeferred(batch)) {
+					for (const { pending, memoryId } of retains) pending.deferredId = memoryId;
+				}
 			}
-			for (const [memoryId, content] of this.beam.pendingFactExtractions) {
-				this.#writeDeferred({ kind: "extract", sessionId: this.sessionId, memoryId, content });
-			}
+		} catch (error) {
+			// Leaving must not depend on the hand-off: whatever went wrong, the owner still cancels.
+			logger.warn("mnemopi: could not hand pending operations to the next owner", {
+				bank: this.bank,
+				error: String(error),
+			});
+		} finally {
+			this.cancelPendingOperations();
 		}
-		this.cancelPendingOperations();
 		return this.#deferredOperationCount;
 	}
 
@@ -606,9 +640,20 @@ export class Mnemopi {
 		}
 		const pending: UncommittedRemember = { content, options: rememberOptions, requestedAt: toUtcIso() };
 		this.#uncommittedRemembers.add(pending);
-		const stored = this.#operation("mnemopi.retain", () =>
-			this.#commitRemember(content, rememberOptions, () => this.#uncommittedRemembers.delete(pending)),
-		);
+		const write = (): Promise<string> =>
+			this.#operation("mnemopi.retain", () =>
+				this.#commitRemember(content, rememberOptions, () => this.#uncommittedRemembers.delete(pending)),
+			);
+		// What this owner had to keep while the lease was busy is older than this write: try it first.
+		if (this.#leaseDeferrals > 0 && !this.#closed) {
+			this.#leaseDeferrals = 0;
+			this.#startReplay();
+		}
+		// Deferred work is older than this write too. A `remember` deferred while it waited here
+		// (the owner is leaving) is already in the journal and must not be written a second time.
+		const stored = this.#replayRunning
+			? this.#afterReplay().then(() => (pending.deferredId === undefined ? write() : pending.deferredId))
+			: write();
 		return stored.then(
 			id => {
 				this.#uncommittedRemembers.delete(pending);
@@ -646,13 +691,14 @@ export class Mnemopi {
 		options: RememberOptions,
 		onCommit?: () => void,
 		withRow?: () => void,
+		beam: BeamMemory = this.beam,
 	): string | Promise<string> {
 		const commit = () => {
 			onCommit?.();
 			return this.#withRuntimeOptions("mnemopi.retain", () => {
-				if (withRow === undefined) return this.beam.remember(content, options);
+				if (withRow === undefined) return beam.remember(content, options);
 				return transaction(this.db, () => {
-					const id = this.beam.remember(content, options);
+					const id = beam.remember(content, options);
 					withRow();
 					return id;
 				});
@@ -673,87 +719,224 @@ export class Mnemopi {
 		return this.dbPath;
 	}
 
-	#writeDeferred(entry: DeferredEntry): boolean {
+	#writeDeferred(entries: readonly DeferredEntry[]): boolean {
 		const journalPath = this.#journalPath();
 		if (journalPath === undefined) return false;
 		try {
-			writeDeferredEntry(journalPath, entry);
-			this.#deferredOperationCount++;
+			writeDeferredEntries(journalPath, entries);
+			this.#deferredOperationCount += entries.length;
 			return true;
 		} catch (error) {
-			logger.warn("mnemopi: could not hand a pending operation to the next owner", {
+			logger.warn("mnemopi: could not hand pending operations to the next owner", {
 				bank: this.bank,
-				kind: entry.kind,
+				count: entries.length,
 				error: String(error),
 			});
 			return false;
 		}
 	}
 
+	/** The journal entry of one `remember`, with the id and timestamp its row will get. */
+	#deferredRetain(content: string, options: FacadeRememberOptions, requestedAt: string): DeferredRetain {
+		// Fixed now, so the row carries the time it was said and replay can tell it is already there.
+		// A caller's timestamp that is not a date would fail the write at every replay: the time the
+		// memory was handed in stands in for it.
+		const requested = options.timestamp ?? requestedAt;
+		const timestamp = Number.isNaN(Date.parse(requested)) ? requestedAt : requested;
+		return {
+			kind: "retain",
+			sessionId: this.sessionId,
+			content,
+			options: {
+				...options,
+				timestamp,
+				memoryId: generateId(content, new Date(timestamp)),
+				authorId: this.authorId,
+				authorType: this.authorType,
+				channelId: this.channelId,
+			},
+		};
+	}
+
 	/** Hand one `remember` over; returns the id its row will get, or undefined when it could not be written. */
 	#deferRemember(content: string, options: FacadeRememberOptions, requestedAt: string): string | undefined {
-		// Fixed now, so the row carries the time it was said and replay can tell it is already there.
-		const timestamp = options.timestamp ?? requestedAt;
-		const deferred: DeferredRememberOptions = {
-			...options,
-			timestamp,
-			memoryId: generateId(content, new Date(timestamp)),
-			authorId: this.authorId,
-			authorType: this.authorType,
-			channelId: this.channelId,
-		};
-		return this.#writeDeferred({ kind: "retain", sessionId: this.sessionId, content, options: deferred })
-			? deferred.memoryId
-			: undefined;
+		try {
+			const entry = this.#deferredRetain(content, options, requestedAt);
+			return this.#writeDeferred([entry]) ? entry.options.memoryId : undefined;
+		} catch (error) {
+			logger.warn("mnemopi: could not hand a pending operation to the next owner", {
+				bank: this.bank,
+				error: String(error),
+			});
+			return undefined;
+		}
+	}
+
+	/** Run a replay of deferred work after any replay already running; live writes queue behind it. */
+	#startReplay(): void {
+		this.#replayRunning = true;
+		const replay = this.#deferredReplay.then(() => this.#replayDeferredOperations());
+		this.#deferredReplay = replay;
+		void replay.then(() => {
+			if (this.#deferredReplay !== replay) return;
+			this.#replayRunning = false;
+			this.#replayGate = undefined;
+		});
+	}
+
+	/** Settles when the running replay does, or after {@link REPLAY_GATE_MS}, whichever is first. */
+	#afterReplay(): Promise<void> {
+		if (this.#replayGate === undefined) {
+			const gate = Promise.withResolvers<void>();
+			// Unreferenced and cleared with the replay: the bound must never be what keeps a
+			// finished process alive.
+			const bound = setTimeout(gate.resolve, REPLAY_GATE_MS);
+			bound.unref();
+			void this.#deferredReplay.then(() => {
+				clearTimeout(bound);
+				gate.resolve();
+			});
+			this.#replayGate = gate.promise;
+		}
+		return this.#replayGate;
+	}
+
+	/** The bank as the owner with `sessionId` sees it: same database, rows written under that session. */
+	#beamFor(sessionId: string): BeamMemory {
+		if (sessionId === this.sessionId) return this.beam;
+		const beam: BeamMemory = Object.create(this.beam, { sessionId: { value: sessionId, enumerable: true } });
+		return beam;
+	}
+
+	/** Whether a failed replay step should be tried again later instead of setting its entry aside. */
+	#retryLater(error: unknown): boolean {
+		return (
+			this.#closed ||
+			this.#closeSignal.signal.aborted ||
+			error instanceof BankLeaseUnavailableError ||
+			isTransientStorageError(error)
+		);
 	}
 
 	/**
-	 * Apply what was deferred, oldest first. Each entry is applied and removed under the bank's
-	 * operation lease, so two owners cannot both apply it. The bank records an applied entry in
+	 * Apply what was deferred, oldest first. Each entry is applied under the bank's operation
+	 * lease, so two owners cannot both apply it, and under the session id of the owner that
+	 * deferred it, so any owner of the bank can finish it. The bank records an applied entry in
 	 * the transaction that writes its row; an entry found with that record (the owner stopped
-	 * between the write and the removal) is only removed, whatever happened to the row since. An
-	 * entry stays in place when this owner is cancelled first or writes rows under another session
-	 * id. Never rejects.
+	 * between the write and the removal) is skipped, whatever happened to the row since. An entry
+	 * that cannot be applied is set aside with the reason and the ones after it still run; a busy
+	 * bank, a storage fault or this owner's cancellation leave everything in place for a later
+	 * try. Never rejects.
 	 */
 	async #replayDeferredOperations(): Promise<void> {
 		const journalPath = this.#journalPath();
 		if (journalPath === undefined) return;
 		try {
+			await sweepRetainJournal(journalPath);
 			for (const file of await listDeferredEntries(journalPath)) {
-				if (this.#closed || this.#closeSignal.signal.aborted) return;
-				await this.#operation("mnemopi.retain", async () => {
-					const entry = readDeferredEntry(file);
-					if (entry === null || entry.sessionId !== this.sessionId) return;
-					const name = deferredEntryName(file);
-					if (!isEntryApplied(this.db, name)) {
-						if (entry.kind === "extract") {
-							if (this.beam.get(entry.memoryId) !== null) {
-								this.#withRuntimeOptions("mnemopi.retain", () =>
-									scheduleFactExtraction(this.beam, entry.memoryId, entry.content),
-								);
-							}
-							markEntryApplied(this.db, name);
-						} else if (this.beam.get(entry.options.memoryId) === null) {
-							await this.#commitRemember(entry.content, entry.options, undefined, () =>
-								markEntryApplied(this.db, name),
-							);
-						} else {
-							markEntryApplied(this.db, name);
-						}
-					}
-					removeDeferredEntry(file);
-					forgetAppliedEntry(this.db, name);
-				});
+				if (!(await this.#replayDeferredFile(file))) return;
 			}
 		} catch (error) {
 			if (this.#closed || this.#closeSignal.signal.aborted) return;
-			// Still busy elsewhere: try again after this owner's next operation that gets the lease.
-			if (error instanceof BankLeaseUnavailableError) this.#leaseDeferrals++;
-			logger.warn("mnemopi: deferred retains were not applied; a later operation or the next open retries", {
+			logger.warn("mnemopi: the retain journal could not be read; the next open retries", {
 				bank: this.bank,
 				error: String(error),
 			});
 		}
+	}
+
+	/** Apply the entries of one journal file; false when the rest has to wait for a later try. */
+	async #replayDeferredFile(file: string): Promise<boolean> {
+		for (let index = 0; ; index++) {
+			if (this.#closed || this.#closeSignal.signal.aborted) return false;
+			let finished = false;
+			try {
+				// One operation per entry: the lease is free for other owners between entries.
+				await this.#operation("mnemopi.retain", async () => {
+					// Read under the lease every time: another owner may have finished the file.
+					const entries = readDeferredEntries(file);
+					if (entries === null) {
+						finished = true;
+						return;
+					}
+					if (index >= entries.length) {
+						removeDeferredEntry(file);
+						for (let applied = 0; applied < entries.length; applied++) {
+							forgetAppliedEntry(this.db, deferredEntryName(file, applied));
+						}
+						finished = true;
+						return;
+					}
+					const name = deferredEntryName(file, index);
+					if (isEntryApplied(this.db, name)) return;
+					const entry = entries[index];
+					try {
+						if (!isDeferredEntry(entry)) throw new Error("not a deferred retain or extraction");
+						await this.#applyDeferredEntry(entry, name);
+					} catch (error) {
+						if (this.#retryLater(error)) throw error;
+						const aside = setAsideDeferredEntry(file, index, entry, String(error));
+						markEntryApplied(this.db, name);
+						logger.warn("mnemopi: a deferred entry cannot be applied; set aside", {
+							bank: this.bank,
+							file: aside,
+							error: String(error),
+						});
+					}
+				});
+			} catch (error) {
+				if (this.#closed || this.#closeSignal.signal.aborted) return false;
+				// Still busy elsewhere: try again around this owner's next write.
+				if (error instanceof BankLeaseUnavailableError) this.#leaseDeferrals++;
+				logger.warn("mnemopi: deferred retains were not applied; a later operation or the next open retries", {
+					bank: this.bank,
+					error: String(error),
+				});
+				return false;
+			}
+			if (finished) return true;
+		}
+	}
+
+	/** Apply one entry and record it as applied, in one transaction when it writes a row. */
+	async #applyDeferredEntry(entry: DeferredEntry, name: string): Promise<void> {
+		const beam = this.#beamFor(entry.sessionId);
+		if (entry.kind === "extract") {
+			if (beam.get(entry.memoryId) !== null) {
+				this.#withRuntimeOptions("mnemopi.retain", () =>
+					scheduleFactExtraction(beam, entry.memoryId, entry.content),
+				);
+			}
+			markEntryApplied(this.db, name);
+		} else if (beam.get(entry.options.memoryId) === null) {
+			await this.#commitRemember(
+				entry.content,
+				this.#replayOptions(entry.options),
+				undefined,
+				() => markEntryApplied(this.db, name),
+				beam,
+			);
+		} else {
+			markEntryApplied(this.db, name);
+		}
+	}
+
+	/**
+	 * Every write trims working-memory rows older than the bank's working-memory lifetime that
+	 * were never consolidated — which is exactly what a row replayed days after it was deferred
+	 * would be: stored and removed by the same write. Such a row is stored as of now, with the
+	 * time it was said kept in its metadata, and ages into consolidation like any fresh row.
+	 */
+	#replayOptions(options: DeferredRememberOptions): DeferredRememberOptions {
+		const lifetimeMs = this.beam.config.workingMemoryTtlHours * 3_600_000;
+		const ageMs = Date.now() - Date.parse(options.timestamp);
+		// Half the lifetime: younger rows still reach the consolidation that runs at session start.
+		if (!(lifetimeMs > 0) || !(ageMs >= lifetimeMs / 2)) return options;
+		return {
+			...options,
+			timestamp: toUtcIso(),
+			metadata: { ...options.metadata, deferred_at: options.timestamp },
+		};
 	}
 
 	recall(query: string, topK = 5, options: RecallFacadeOptions = {}): Promise<RecallResult[]> {
@@ -937,7 +1120,7 @@ export class Mnemopi {
 				// The lease was just free: write what this owner had to keep while it was not.
 				if (this.#leaseDeferrals > 0 && !this.#closed && !this.#deferring) {
 					this.#leaseDeferrals = 0;
-					this.#deferredReplay = this.#deferredReplay.then(() => this.#replayDeferredOperations());
+					this.#startReplay();
 				}
 			}
 		};
