@@ -32,6 +32,27 @@ Two modes control what happens to each secret:
 
 Obfuscate-mode plain values and regex matches shorter than 8 characters are ignored to avoid redacting ordinary short words. Replace mode can handle short values; a replace-mode regex with no custom replacement is rejected only when every possible 1–2 character match would be impossible to redact to a distinct stable value.
 
+## Where real values appear
+
+A value behind a placeholder is shown only where a person reads the session, and used only where a tool acts on it. Everything a model reads, and everything that is stored, keeps the placeholder.
+
+| Place                                                                                                                          | Form                                                                                                |
+| ------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
+| Terminal transcript, `/copy`, the RPC and ACP event streams                                                                    | Real values                                                                                         |
+| Provider requests, the session file, compaction summaries, handoff documents, the in-process `agent_end` and `turn_end` events | Placeholders                                                                                        |
+| `omp -p` printed to a terminal                                                                                                 | Real values                                                                                         |
+| `omp -p` piped or redirected (a job log, another program)                                                                      | Placeholders; set `OMP_PRINT_RESTORE_SECRETS=1` when a person or a trusted program reads the output |
+| RPC and ACP hosts that forward text to another model                                                                           | Set `OMP_RPC_KEEP_PLACEHOLDERS=1` to receive placeholders                                           |
+| Text that outlives the process — session titles, subagent labels, extracted preferences, commit messages of isolated tasks     | The value is named `[redacted]`                                                                     |
+| The in-process `message_end` event (its display copy, read by extensions, the task executor and live voice)                    | Real values, as upstream                                                                            |
+
+The same boundary applies to helper requests a session makes besides its main turn: the difficulty classifier, the judges (unexpected stop, rules, `find`, auto-graph, eval `judge()`), the `find` ranker, title and label generation, parallel-work planning, preference extraction and its consolidation, tool-output shaping, edit auto-repair, the commit-message model and the speech rewrite. They read the redacted text; what they return for a file or a command is restored exactly as tool arguments are.
+
+Two rules protect files and commands:
+
+- **A placeholder this session cannot resolve never reaches a tool as text.** After a restart, a placeholder for a value found by a regex resolves again only once the session has re-read its source. A tool call whose arguments still hold such a placeholder is not run; the model is told to read the source again or ask the user. Ordinary `$$` text — a shell PID, `$$VERSION$$`, display math — is not affected. (In `bash`, `$$` would otherwise expand to the process ID.)
+- **A helper model's reply is written back only when it can be restored exactly.** Only the placeholders the redaction added are replaced; a placeholder that was literal text in the file stays as it is. A reply that carries an altered placeholder, or follows a one-way (`replace`) redaction, is not written: edit auto-repair then leaves the file untouched and reports the parse problem as usual.
+
 ## secrets.yml
 
 Define custom secret entries in YAML. Two locations are checked:
