@@ -112,6 +112,7 @@ import {
 	PerCallModelError,
 	type PerCallModelGrants,
 } from "./model-approval";
+import { taskSecretBoundaryOf } from "./label";
 
 /** Final structured completion metadata returned for a schema-bearing run. */
 export type StructuredSubagentSchemaResult = StructuredSubagentOutput;
@@ -997,10 +998,7 @@ function buildExecutorOptions(
 		modelRegistry: session.modelRegistry,
 		settings: session.settings,
 		// The label request runs before the subagent's session exists.
-		secretBoundary: {
-			redactForModel: text => session.redactForModel?.(text) ?? text,
-			redactForStorage: text => session.redactForStorage?.(text) ?? text,
-		},
+		secretBoundary: taskSecretBoundaryOf(session),
 		asyncJobManager: session.asyncJobManager,
 		inheritedSessionAgents: session.getSessionAgents?.(),
 		mcpManager: enableMCP ? (session.mcpManager ?? MCPManager.instance()) : undefined,

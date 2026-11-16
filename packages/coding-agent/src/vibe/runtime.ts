@@ -60,6 +60,7 @@ import {
 import { type VibeCli } from "@oh-my-pi/pi-tui/tools/vibe";
 
 import { cfgTaskAgentAccountPools, cfgTaskAgentModelOverrides, cfgTaskEnableLsp } from "../task/settings";
+import { taskSecretBoundaryOf } from "../task/label";
 /**
  * CLI flavor → bundled agent type. This IS the model-tier mapping: `sonic`
  * carries `model: "@smol"` (the configured fast/low-latency role) and `task`
@@ -1348,10 +1349,7 @@ export class VibeSessionRegistry {
 			authStorage: session.authStorage,
 			modelRegistry: session.modelRegistry,
 			settings: session.settings,
-			secretBoundary: {
-				redactForModel: text => session.redactForModel?.(text) ?? text,
-				redactForStorage: text => session.redactForStorage?.(text) ?? text,
-			},
+			secretBoundary: taskSecretBoundaryOf(session),
 			asyncJobManager: session.asyncJobManager,
 			inheritedSessionAgents: session.getSessionAgents?.(),
 			mcpManager: session.mcpManager ?? MCPManager.instance(),

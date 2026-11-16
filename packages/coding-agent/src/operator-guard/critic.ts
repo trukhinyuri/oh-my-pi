@@ -9,6 +9,7 @@ import { escapeXmlText, Snowflake } from "@oh-my-pi/pi-utils";
 import { resolveAgentModelSelection, resolveExplicitModelRole, resolveModelOverride } from "../config/model-resolver";
 import { runSubprocess } from "../task/executor";
 import type { ToolSession } from "../tools";
+import { taskSecretBoundaryOf } from "../task/label";
 
 export interface EvidenceCriticFinding {
 	readonly row: string;
@@ -109,10 +110,7 @@ export async function runEvidenceTableCritic(
 			id: `evidence-critic-${Snowflake.next()}`,
 			settings: session.settings,
 			modelRegistry: session.modelRegistry,
-			secretBoundary: {
-				redactForModel: text => session.redactForModel?.(text) ?? text,
-				redactForStorage: text => session.redactForStorage?.(text) ?? text,
-			},
+			secretBoundary: taskSecretBoundaryOf(session),
 			modelOverride: selected.patterns,
 			modelRole: selected.role,
 			parentActiveModelPattern: activeModelPattern,

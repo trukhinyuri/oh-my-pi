@@ -33,6 +33,23 @@ export interface TaskSecretBoundary {
 	redactForStorage?: (text: string) => string | Promise<string>;
 }
 
+/**
+ * The secret boundary of `session` for a subagent run it spawns, held weakly. A parked child keeps its spawn
+ * options for as long as it can be revived, and nothing in them may keep the spawning session alive: a lead
+ * whose lanes spawn reviewers would otherwise hold every finished lane in memory. Once that session is gone
+ * there is nothing left to redact with, and the text passes as written.
+ */
+export function taskSecretBoundaryOf(session: {
+	redactForModel?: (text: string) => string;
+	redactForStorage?: (text: string) => string;
+}): TaskSecretBoundary {
+	const spawner = new WeakRef(session);
+	return {
+		redactForModel: text => spawner.deref()?.redactForModel?.(text) ?? text,
+		redactForStorage: text => spawner.deref()?.redactForStorage?.(text) ?? text,
+	};
+}
+
 /** Compresses a delegated assignment into a one-sentence UI label via the tiny title model — fired by the executor spawn path because the task wire schema no longer carries a `description`; null on empty input or failure. */
 export async function generateTaskLabel(
 	assignment: string,

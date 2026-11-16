@@ -5,6 +5,7 @@ import verifierTask from "../prompts/goals/goal-verifier-task.md" with { type: "
 import { runSubprocess } from "../task/executor";
 import type { ToolSession } from "../tools";
 import type { GoalVerifierInput, GoalVerifierResult } from "./completion-gate";
+import { taskSecretBoundaryOf } from "../task/label";
 
 const schema = {
 	type: "object",
@@ -61,10 +62,7 @@ export async function runGoalVerifier(
 			id: `goal-verifier-${Snowflake.next()}`,
 			settings: session.settings,
 			modelRegistry: session.modelRegistry,
-			secretBoundary: {
-				redactForModel: text => session.redactForModel?.(text) ?? text,
-				redactForStorage: text => session.redactForStorage?.(text) ?? text,
-			},
+			secretBoundary: taskSecretBoundaryOf(session),
 			modelOverride: selected.patterns,
 			modelRole: selected.role,
 			parentActiveModelPattern: session.getActiveModelString?.(),
