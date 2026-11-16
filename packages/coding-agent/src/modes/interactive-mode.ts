@@ -5210,7 +5210,8 @@ export class InteractiveMode implements InteractiveModeContext {
 					jobs: this.session.getAsyncJobSnapshot({ recentLimit: 50 }),
 				});
 		const requestsChanged = this.statusLine.setBackgroundRequests(backgroundRequests);
-		this.#eventController.noteBackgroundRequests(backgroundRequests);
+		// The badge sync can run while the mode is still being constructed, before its controllers exist.
+		this.#eventController?.noteBackgroundRequests(backgroundRequests);
 		const changed = agentsChanged || costChanged || inspectableChanged || requestsChanged;
 		if (changed && options.requestRender !== false) this.ui.requestRender();
 		return changed;
