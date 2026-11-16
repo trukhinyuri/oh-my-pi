@@ -156,6 +156,8 @@ export interface DifficultyInput {
 }
 
 export interface ClassifyDifficultyDeps {
+	/** The session's secret boundary, applied to the judged state; see `JudgeDeps.redact`. */
+	redact?: (text: string) => string;
 	settings: Settings;
 	registry: ModelRegistry;
 	model: Model;
@@ -301,6 +303,7 @@ export async function classifyDifficulty(
 		sessionId: deps.sessionId,
 		metadataResolver: deps.metadataResolver,
 		purpose: "auto-thinking",
+		redact: deps.redact,
 		onUsage: deps.onUsage,
 		telemetry: deps.telemetry,
 		cache: sharedJudgmentCache(),

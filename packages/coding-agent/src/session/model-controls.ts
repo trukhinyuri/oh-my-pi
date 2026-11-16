@@ -193,6 +193,8 @@ export function serviceTierForModel(
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface ModelControlsHost {
+	/** The session's secret boundary for text sent to a model other than through its own requests. */
+	redactForModel?(text: string): string;
 	agent: Agent;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
@@ -866,17 +868,22 @@ export class ModelControls {
 			sessionId: this.#host.sessionManager.getSessionId(),
 			parentId: this.#host.sessionManager.getLeafId(),
 		};
+		// The classifier is another model, usually on another provider than the one
+		// the turn itself goes to: the prompt as typed, and the transcript it reads,
+		// reach it only through the session's secret boundary.
+		const redact = (text: string): string => this.#host.redactForModel?.(text) ?? text;
 		const result = classifyDifficulty(
 			{
-				request: promptText,
-				solutionSpace,
+				request: redact(promptText),
+				solutionSpace: solutionSpace === undefined ? undefined : redact(solutionSpace),
 				// Task-spawned turns classify the delegator's solution space alone: no transcript context.
 				// `agent.state.messages` holds only committed turns here, as it did after setup.
 				context: solutionSpace?.trim()
 					? undefined
-					: buildAutoThinkingContext(this.#host.agent.state.messages, this.#autoResolvedLevel),
+					: buildAutoThinkingContext(this.#host.agent.state.messages, this.#autoResolvedLevel, redact),
 			},
 			{
+				redact,
 				settings: this.#host.settings,
 				registry: this.#host.modelRegistry,
 				model,

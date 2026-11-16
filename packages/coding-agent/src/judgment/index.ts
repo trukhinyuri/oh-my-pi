@@ -123,6 +123,51 @@ export interface JudgeDeps {
 	 * with role-value syntax; a selector matching nothing is logged once and ignored.
 	 */
 	leadModel?: string;
+	/**
+	 * The caller's secret boundary, applied to every string of a request's state
+	 * before any candidate reads it. A judge is another model, often on another
+	 * provider than the session's: session text reaches it only in the form the
+	 * session's own requests carry. Idempotent on text already in that form.
+	 */
+	redact?: (text: string) => string;
+}
+
+/** `judge` behind `redact`: every request's state passes it before the backend reads it. */
+function redactingJudge(judge: Judge, redact: (text: string) => string): Judge {
+	return {
+		supportsImages: judge.supportsImages,
+		label: judge.label,
+		judge<Q extends Questions>(request: JudgmentRequest<Q>, options?: JudgeOptions): Promise<JudgmentResult<Q>> {
+			const state = redactJudgmentState(request.state, redact);
+			return judge.judge(state === request.state ? request : { ...request, state }, options);
+		},
+	};
+}
+
+/** `state` with `redact` applied to every string in it; the same object when nothing changes. */
+function redactJudgmentState<T>(state: T, redact: (text: string) => string): T {
+	if (typeof state === "string") return redact(state) as T;
+	if (Array.isArray(state)) {
+		let out: unknown[] | undefined;
+		for (let index = 0; index < state.length; index++) {
+			const next = redactJudgmentState(state[index], redact);
+			if (next === state[index]) continue;
+			out ??= state.slice();
+			out[index] = next;
+		}
+		return (out ?? state) as T;
+	}
+	if (state !== null && typeof state === "object") {
+		let out: Record<string, unknown> | undefined;
+		for (const [key, value] of Object.entries(state)) {
+			const next = redactJudgmentState(value, redact);
+			if (next === value) continue;
+			out ??= { ...(state as Record<string, unknown>) };
+			out[key] = next;
+		}
+		return (out ?? state) as T;
+	}
+	return state;
 }
 
 /**
@@ -436,6 +481,8 @@ export function resolveJudge(deps: JudgeDeps): ChainJudge {
 
 /** What a per-turn classifier needs to judge on its session's behalf through {@link judgeNatively}. */
 export interface NativeJudgmentDeps {
+	/** The caller's secret boundary, applied to the judged state; see {@link JudgeDeps.redact}. */
+	redact?: (text: string) => string;
 	settings: Settings;
 	registry: ModelRegistry;
 	sessionModel?: Model;
@@ -464,6 +511,7 @@ export async function judgeNatively<Q extends Questions>(
 		sessionModel: deps.sessionModel,
 		sessionId: deps.sessionId,
 		purpose,
+		redact: deps.redact,
 		onUsage: deps.onUsage,
 		telemetry: deps.telemetry,
 		cache: sharedJudgmentCache(),
@@ -504,9 +552,12 @@ export class ChainJudge implements Judge {
 	}
 
 	async judge<Q extends Questions>(
-		request: JudgmentRequest<Q>,
+		incoming: JudgmentRequest<Q>,
 		options: JudgeOptions = {},
 	): Promise<JudgmentResult<Q>> {
+		const redact = this.#deps.redact;
+		const state = redact ? redactJudgmentState(incoming.state, redact) : incoming.state;
+		const request = state === incoming.state ? incoming : { ...incoming, state };
 		const requestImages = request.images ?? [];
 		// Malformed input is the caller's error, not a candidate failure: reject it before trying any candidate.
 		for (const [index, image] of requestImages.entries()) {
@@ -548,7 +599,10 @@ export class ChainJudge implements Judge {
 	}
 
 	async withCandidate<T>(run: (judge: Judge, kind: JudgeKind) => Promise<T>, options: JudgeOptions = {}): Promise<T> {
-		return this.#withCandidate((judge, kind) => run(judge, kind), options);
+		// A caller that drives a candidate itself goes past `judge()` above: the
+		// candidate it is handed applies the same boundary.
+		const redact = this.#deps.redact;
+		return this.#withCandidate((judge, kind) => run(redact ? redactingJudge(judge, redact) : judge, kind), options);
 	}
 
 	/** Run `run` against each candidate able to answer `request` (any candidate when omitted) until one succeeds. */

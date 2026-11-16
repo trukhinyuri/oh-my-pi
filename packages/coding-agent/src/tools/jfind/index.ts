@@ -114,6 +114,8 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 			sessionModel: this.session.getActiveModel?.(),
 			sessionId: this.session.getSessionId?.() ?? undefined,
 			purpose: "find",
+			// The judge reads file contents the session's own model would only see redacted.
+			redact: this.session.redactForModel,
 			onUsage: journalJudgmentUsage(this.session.sessionManager),
 			telemetry: this.session.getTelemetry?.(),
 			cache: sharedJudgmentCache(),

@@ -165,13 +165,13 @@ export function dedupeEphemeralReply(
  * follow-ups ("fix all") rarely restate the goal, so without them title models
  * name the current micro-step (a file or symbol) instead of the session goal.
  */
-export function buildReplanTitleContext(messages: AgentMessage[]): string {
+export function buildReplanTitleContext(messages: AgentMessage[], redact?: (text: string) => string): string {
 	const recent: TitleConversationTurn[] = [];
 	let i = messages.length - 1;
 	for (; i >= 0 && recent.length < REPLAN_TITLE_CONTEXT_TURN_LIMIT; i--) {
 		const message = messages[i];
 		if (!message) continue;
-		const turn = titleConversationTurnFromMessage(message);
+		const turn = titleConversationTurnFromMessage(message, redact);
 		if (turn) recent.push(turn);
 	}
 	recent.reverse();
@@ -179,7 +179,7 @@ export function buildReplanTitleContext(messages: AgentMessage[]): string {
 	const earlierUsers: TitleConversationTurn[] = [];
 	for (let j = 0; j <= i; j++) {
 		const message = messages[j];
-		const turn = message && titleConversationTurnFromMessage(message);
+		const turn = message && titleConversationTurnFromMessage(message, redact);
 		if (turn?.role === "user") earlierUsers.push(turn);
 	}
 	const anchors: TitleConversationTurn[] = [];
@@ -215,12 +215,15 @@ export type TitleDriftTurn = { role: "user" | "assistant"; text: string };
  * long tool loop rarely say what was asked; it displaces the oldest turns it
  * would push past the window.
  */
-export function buildTitleDriftTurns(messages: readonly AgentMessage[]): TitleDriftTurn[] {
+export function buildTitleDriftTurns(
+	messages: readonly AgentMessage[],
+	redact?: (text: string) => string,
+): TitleDriftTurn[] {
 	const turns: TitleDriftTurn[] = [];
 	let chars = 0;
 	let i = messages.length - 1;
 	for (; i >= 0; i--) {
-		const turn = titleDriftTurn(messages[i]);
+		const turn = titleDriftTurn(messages[i], redact);
 		if (!turn) continue;
 		if (turns.length > 0 && chars + turn.text.length > TITLE_DRIFT_CONTEXT_CHARS) break;
 		turns.push(turn);
@@ -229,7 +232,7 @@ export function buildTitleDriftTurns(messages: readonly AgentMessage[]): TitleDr
 	turns.reverse();
 	if (turns.some(turn => turn.role === "user")) return turns;
 	for (; i >= 0; i--) {
-		const anchor = titleDriftTurn(messages[i]);
+		const anchor = titleDriftTurn(messages[i], redact);
 		if (anchor?.role !== "user") continue;
 		let start = 0;
 		while (start < turns.length - 1 && chars + anchor.text.length > TITLE_DRIFT_CONTEXT_CHARS) {
@@ -251,13 +254,13 @@ export function buildTitleDriftJudgeInput(
 	messages: readonly AgentMessage[],
 	redact: (text: string) => string,
 ): { title: string; recent: TitleDriftTurn[] } {
-	return {
-		title: redact(title),
-		recent: buildTitleDriftTurns(messages).map(turn => ({ ...turn, text: redact(turn.text) })),
-	};
+	return { title: redact(title), recent: buildTitleDriftTurns(messages, redact) };
 }
 
-function titleDriftTurn(message: AgentMessage | undefined): TitleDriftTurn | undefined {
+function titleDriftTurn(
+	message: AgentMessage | undefined,
+	redact?: (text: string) => string,
+): TitleDriftTurn | undefined {
 	if (!message) return undefined;
 	let role: TitleDriftTurn["role"];
 	let raw: string | undefined;
@@ -269,7 +272,8 @@ function titleDriftTurn(message: AgentMessage | undefined): TitleDriftTurn | und
 		role = "user";
 		raw = operatorTitleText(message);
 	}
-	const text = raw ? cleanTinyMessage(raw).slice(0, TITLE_DRIFT_TURN_CHARS) : "";
+	// Redact the whole text first: truncation can cut a value in half.
+	const text = raw ? cleanTinyMessage(redact ? redact(raw) : raw).slice(0, TITLE_DRIFT_TURN_CHARS) : "";
 	return text ? { role, text } : undefined;
 }
 
@@ -323,15 +327,24 @@ function thinkingFromContent(content: unknown): string {
 	return parts.join("\n\n");
 }
 
-function titleConversationTurnFromMessage(message: AgentMessage): TitleConversationTurn | undefined {
+/**
+ * `redact` is the session's secret boundary: the turn goes to another model,
+ * and it is applied to the whole text, before any caller truncates it — a
+ * value cut in half is no longer recognizable.
+ */
+function titleConversationTurnFromMessage(
+	message: AgentMessage,
+	redact?: (text: string) => string,
+): TitleConversationTurn | undefined {
+	const boundary = (value: string | undefined): string | undefined => (value && redact ? redact(value) : value);
 	if (message.role === "custom") {
-		const text = titleTextFromSkillPrompt(message);
+		const text = boundary(titleTextFromSkillPrompt(message));
 		if (!text) return undefined;
 		return { role: "user", text };
 	}
 	if (message.role !== "user" && message.role !== "assistant") return undefined;
-	const text = textFromContent(message.content);
-	const thinking = message.role === "assistant" ? thinkingFromContent(message.content) : undefined;
+	const text = boundary(textFromContent(message.content));
+	const thinking = boundary(message.role === "assistant" ? thinkingFromContent(message.content) : undefined);
 	if (!text && !thinking) return undefined;
 	return { role: message.role, ...(text ? { text } : {}), ...(thinking ? { thinking } : {}) };
 }

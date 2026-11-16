@@ -533,6 +533,12 @@ export interface ToolSession {
 	 * a data-less `useLastTurn` finalize that would assemble to an empty result.
 	 */
 	getLastAssistantText?: () => string | undefined;
+	/**
+	 * The session's secret boundary for text a tool sends to a model of its own
+	 * (a judge over file contents): the same obfuscation the session's requests
+	 * carry. Absent when the session has no secrets configured.
+	 */
+	redactForModel?: (text: string) => string;
 	/** Resolve a terminal yield's current or immediately preceding report, bound to its call ID. */
 	getYieldReportText?: (toolCallId: string) => string | undefined;
 	/** The `i` intent the model wrote on a tool call of the current turn, by call ID. */

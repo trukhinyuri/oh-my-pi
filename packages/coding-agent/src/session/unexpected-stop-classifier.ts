@@ -43,6 +43,8 @@ export interface UnexpectedStopTurn {
 }
 
 export interface ClassifyUnexpectedStopDeps {
+	/** The session's secret boundary, applied to the judged state; see `JudgeDeps.redact`. */
+	redact?: (text: string) => string;
 	settings: Settings;
 	registry: ModelRegistry;
 	sessionId: string;
@@ -92,11 +94,14 @@ export async function classifyUnexpectedStop(
 			sessionId: deps.sessionId,
 			metadataResolver: deps.metadataResolver,
 			purpose: "unexpected-stop",
+			redact: deps.redact,
 			onUsage: deps.onUsage,
 			telemetry: deps.telemetry,
 			cache: sharedJudgmentCache(),
 		});
-		const request = stop.request?.trim().slice(0, REQUEST_CHARS);
+		// Redact before truncating: a value cut in half is no longer recognizable.
+		const wholeRequest = stop.request?.trim();
+		const request = (wholeRequest && deps.redact ? deps.redact(wholeRequest) : wholeRequest)?.slice(0, REQUEST_CHARS);
 		const state: JudgmentState = request ? { request, message: stop.message } : { message: stop.message };
 		const { answers } = await judge.judge(
 			{ state, questions: { stopped: QUESTIONS.stopped } },

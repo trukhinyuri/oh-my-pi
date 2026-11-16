@@ -115,7 +115,14 @@ function cleanEnvelopeContext(text: string, maxChars: number): string | undefine
 export function buildSharpshooterEnvelope(
 	messages: AgentMessage[],
 	current?: AgentMessage,
+	redact?: (text: string) => string,
 ): SharpshooterEnvelope | undefined {
+	// The envelope goes to an extraction model and its deltas are stored. `redact`
+	// is the session's secret boundary, applied to whole texts before any is cut.
+	const visibleText = (message: AgentMessage): string => {
+		const text = visibleMessageText(message);
+		return redact ? redact(text) : text;
+	};
 	// The triggering message may not be in `messages` yet (message_start fires
 	// before the session transcript appends), so scan strictly before it when
 	// present and treat the whole snapshot as history otherwise.
@@ -136,7 +143,7 @@ export function buildSharpshooterEnvelope(
 
 	const currentMessage = current ?? messages[currentUserIndex];
 	if (currentMessage?.role !== "user") return undefined;
-	const currentPrompt = visibleMessageText(currentMessage).trim();
+	const currentPrompt = visibleText(currentMessage).trim();
 	if (!currentPrompt) return undefined;
 
 	let previousHuman: string | undefined;
@@ -148,11 +155,11 @@ export function buildSharpshooterEnvelope(
 		if (!message) continue;
 		if (!foundPreviousHuman && message.role === "user") {
 			foundPreviousHuman = true;
-			previousHuman = cleanEnvelopeContext(visibleMessageText(message), 400);
+			previousHuman = cleanEnvelopeContext(visibleText(message), 400);
 		}
 		if (!foundAssistantContext && message.role === "assistant") {
 			foundAssistantContext = true;
-			assistantContext = cleanEnvelopeContext(visibleMessageText(message), 800);
+			assistantContext = cleanEnvelopeContext(visibleText(message), 800);
 		}
 		if (foundPreviousHuman && foundAssistantContext) break;
 	}
@@ -207,7 +214,12 @@ export function maybeStartSharpshooterExtraction(options: {
 	try {
 		const { session } = options;
 		if (session.isDisposed || (session as ExtractionHost)[kExtractionInFlight]) return;
-		const envelope = buildSharpshooterEnvelope(session.messages, options.message);
+		// Optional call: session doubles in tests carry no secret boundary.
+		const envelope = buildSharpshooterEnvelope(
+			session.messages,
+			options.message,
+			text => session.redactForModel?.(text) ?? text,
+		);
 		if (!envelope) return;
 		const trimmedPrompt = envelope.prompt.trim();
 		if (trimmedPrompt.startsWith("/")) return;
