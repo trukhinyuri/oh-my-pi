@@ -1054,6 +1054,30 @@ describe("Multitask Mode", () => {
 		expect(String(statusSpy.mock.calls.at(-1)?.[0])).toContain("starts a separate background request");
 	});
 
+	it("asks before /new cancels a running background request, naming it, and keeps the session on No (T13)", async () => {
+		const { mode, session } = await createTuiHarness();
+		const manager = session.asyncJobManager!;
+		const release = Promise.withResolvers<string>();
+		const jobId = manager.register("task", "Audit the uploader", () => release.promise, {
+			ownerId: session.getAgentId() ?? "Main",
+			request: "Audit the uploader and list every unbounded loop.",
+		});
+		const confirm = vi.spyOn(mode, "showHookConfirm").mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+		const sessionId = session.sessionManager.getSessionId();
+
+		await mode.handleNewCommand();
+		expect(confirm.mock.calls[0]?.[0]).toContain("1 background request is still running");
+		expect(confirm.mock.calls[0]?.[1]).toContain(`"Audit the uploader" (${jobId})`);
+		// Refused: same session, and the request was not cancelled.
+		expect(session.sessionManager.getSessionId()).toBe(sessionId);
+		expect(manager.getJob(jobId)?.status).toBe("running");
+
+		await mode.handleNewCommand();
+		expect(session.sessionManager.getSessionId()).not.toBe(sessionId);
+		expect(manager.getJob(jobId)?.status ?? "cancelled").toBe("cancelled");
+		release.resolve("late");
+	});
+
 	it("asks for the work when /multitask fork has none and starts nothing without an answer (T15)", async () => {
 		const { mode } = await createTuiHarness();
 		const fork = vi.spyOn(mode, "handleTanCommand").mockResolvedValue(true);

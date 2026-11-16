@@ -3168,15 +3168,18 @@ export class EventController {
 
 	/**
 	 * The terminal/desktop notification a finished turn sends, for a background
-	 * request: titled by the request, the outcome as its body. A failure follows
-	 * `error.notify`, everything else `completion.notify`; `PI_NOTIFICATIONS=off`
+	 * request: titled by the request, the outcome as its body. Every outcome,
+	 * failure included, follows `completion.notify`; `PI_NOTIFICATIONS=off`
 	 * is honoured by the terminal layer.
 	 */
 	sendBackgroundRequestNotification(request: Pick<BackgroundRequestView, "title" | "status" | "error">): void {
 		// Warp's structured protocol drives its own completion UX (see below).
 		if (isWarpCliAgentProtocolActive()) return;
 		const failed = request.status === "failed";
-		if ((failed ? cfgErrorNotify.get(settings) : cfgCompletionNotify.get(settings)) === "off") return;
+		// Every outcome of a background request, a failure included, follows `completion.notify`:
+		// the user is not watching background work, so silence on failure is the reported pain.
+		// `error.notify` keeps governing failed foreground turns.
+		if (cfgCompletionNotify.get(settings) === "off") return;
 		const state = backgroundRequestStateName(request.status);
 		const outcome = `${state.charAt(0).toUpperCase()}${state.slice(1)}`;
 		TERMINAL.sendNotification({

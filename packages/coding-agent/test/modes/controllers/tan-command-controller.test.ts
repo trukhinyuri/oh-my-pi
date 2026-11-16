@@ -537,6 +537,40 @@ describe("TanCommandController", () => {
 		);
 	});
 
+	it("publishes the request's title and state on its registry entry, with the error when it fails", async () => {
+		const harness = createContext();
+		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
+		const registry = AgentRegistry.global();
+		const published: Array<{ id: string; request: unknown }> = [];
+		vi.spyOn(registry, "setBackgroundRequest").mockImplementation((id, request) => {
+			published.push({ id, request: { ...request } });
+			return true;
+		});
+		const { clone } = createCloneStub();
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
+			session: clone,
+		} as unknown as CreateAgentSessionResult);
+		const controller = new TanCommandController(harness.ctx);
+
+		await controller.start("Audit the uploader\nand list every unbounded loop.");
+		const run = harness.capturedRun;
+		if (!run) throw new Error("run function was not captured");
+		await run({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} });
+		clone.prompt.mockRejectedValueOnce(new Error("model quota exhausted"));
+		await run({ jobId: "job-124", signal: new AbortController().signal, reportProgress: async () => {} }).catch(
+			() => {},
+		);
+
+		expect(published.map(entry => entry.request)).toEqual([
+			{ jobId: "job-123", title: "Audit the uploader", status: "running" },
+			{ jobId: "job-123", title: "Audit the uploader", status: "completed" },
+			{ jobId: "job-124", title: "Audit the uploader", status: "running" },
+			{ jobId: "job-124", title: "Audit the uploader", status: "failed", error: "model quota exhausted" },
+		]);
+		expect(new Set(published.map(entry => entry.id)).size).toBe(1);
+		expect([...new Set(published.map(entry => entry.id))][0]).toMatch(/^Tan-/);
+	});
+
 	it("ends a request stopped by the user as cancelled and reports that outcome to the conversation", async () => {
 		// The Agent Hub's kill aborts the clone session, not the job signal: its last message stops as aborted.
 		const cancelledJob: Partial<AsyncJob> = {

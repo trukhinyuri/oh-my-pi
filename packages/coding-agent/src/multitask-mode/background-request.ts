@@ -1,46 +1,18 @@
 /**
- * Shared data contract of a Multitask background request (`/multitask fork`,
- * `/bg`, `/tan`, the background key). Producers: the dispatch message
- * (`background-tan-dispatch` details), the result message (`async-result`
- * details, one entry per job) and the agent registry entry (`displayName`).
- * Renderers only read these fields.
+ * Producer side of a Multitask background request (`/multitask fork`, `/bg`, `/tan`, the
+ * background key). The data contract — `{ jobId, title, status, error? }` with `status` one of
+ * `running | needs_input | completed | failed | cancelled` — is `BackgroundRequestContract` in
+ * `@oh-my-pi/pi-tui/chat/background-request`; this package writes it to the dispatch message
+ * details, to each job of the result message details and to the agent registry entry.
  */
-
-/** Longest title shown for a background request. */
-export const BACKGROUND_REQUEST_TITLE_MAX_CHARS = 60;
+import { backgroundRequestTitle } from "@oh-my-pi/pi-tui/chat/background-request";
 
 /**
- * Lifecycle of a background request. `needs_input` is reserved for a request
- * blocked on a question or approval; producers in this package emit the other
- * four today.
+ * One short human title for a request: the first non-empty line of what the user typed (a skill
+ * command as typed, never its expanded body), at most 60 characters.
  */
-export type BackgroundRequestStatus = "running" | "needs_input" | "completed" | "failed" | "cancelled";
-
-/** Terminal outcomes a result message reports. */
-export type BackgroundRequestOutcome = Extract<BackgroundRequestStatus, "completed" | "failed" | "cancelled">;
-
-/** The contract fields; `error` is set for `failed` (and for `cancelled` when a reason is known). */
-export interface BackgroundRequestInfo {
-	jobId: string;
-	title: string;
-	status: BackgroundRequestStatus;
-	error?: string;
-}
-
-/**
- * One short human title for a request: its first non-empty line, whitespace
- * collapsed, at most {@link BACKGROUND_REQUEST_TITLE_MAX_CHARS} characters.
- * Callers pass what the user typed (a skill command as typed, never its
- * expanded body).
- */
-export function backgroundRequestTitle(typed: string): string {
-	const firstLine =
-		typed
-			.split(/\r\n|\r|\n/)
-			.map(line => line.replace(/\s+/g, " ").trim())
-			.find(line => line.length > 0) ?? "";
-	if (firstLine.length <= BACKGROUND_REQUEST_TITLE_MAX_CHARS) return firstLine;
-	return `${firstLine.slice(0, BACKGROUND_REQUEST_TITLE_MAX_CHARS - 1)}…`;
+export function titleOfBackgroundRequest(typed: string): string {
+	return backgroundRequestTitle({ title: typed });
 }
 
 /** Options of an explicit background dispatch. */

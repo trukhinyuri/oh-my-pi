@@ -4,11 +4,8 @@ import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AsyncJob } from "../../async/job-manager";
-import {
-	type BackgroundRequestOptions,
-	backgroundRequestTitle,
-	type BackgroundRequestStatus,
-} from "../../multitask-mode/background-request";
+import type { BackgroundRequestStatus } from "@oh-my-pi/pi-tui/chat/background-request";
+import { type BackgroundRequestOptions, titleOfBackgroundRequest } from "../../multitask-mode/background-request";
 import { cfgMultitaskMaxBackgroundRequests } from "../../multitask-mode/settings";
 import backgroundTanDispatchPrompt from "../../prompts/system/background-tan-dispatch.md" with { type: "text" };
 import tanContextSwitchPrompt from "../../prompts/system/tan-context-switch.md" with { type: "text" };
@@ -89,7 +86,7 @@ export class TanCommandController {
 		}
 
 		// One name everywhere: job label, dispatch message, registry entry and result.
-		const title = backgroundRequestTitle(options?.title?.trim() || trimmedWork) || "Background request";
+		const title = titleOfBackgroundRequest(options?.title?.trim() || trimmedWork);
 		const requestOwnerId = session.getAgentId() ?? MAIN_AGENT_ID;
 		const running = manager.getRunningJobs({ ownerId: requestOwnerId }).filter(job => job.request !== undefined);
 		if (!options?.force) {
@@ -191,6 +188,14 @@ export class TanCommandController {
 					// A kill from the Agent Hub aborts the clone's session, not this job's signal: without
 					// this the job would settle as completed and the agent as parked.
 					const killed = () => !signal.aborted && agentRegistry.get(cloneId)?.status === "aborted";
+					// The registry entry carries the request's name and state for the status line and the Hub.
+					const publish = (status: BackgroundRequestStatus, error?: string) =>
+						agentRegistry.setBackgroundRequest?.(cloneId, {
+							jobId: runningJobId,
+							title,
+							status,
+							...(error ? { error } : {}),
+						});
 
 					let clone: AgentSession | undefined;
 					// Mint proxies at clone time (not dispatch time) and subscribe first,
@@ -240,6 +245,7 @@ export class TanCommandController {
 								parentMnemopiSessionState,
 							});
 							clone = created.session;
+							publish("running");
 							await clone.setActiveToolPresentation(toolNames, mountedToolNames);
 						} catch (error) {
 							mcpFollower?.dispose();
@@ -359,11 +365,18 @@ export class TanCommandController {
 							const last = clone.getLastAssistantMessage();
 							// Stopped by the user: the job ends cancelled, never completed.
 							if (!signal.aborted && (killed() || last?.stopReason === "aborted")) manager.cancel(runningJobId);
+							const cancelled = signal.aborted || manager.getJob(runningJobId)?.status === "cancelled";
+							publish(cancelled ? "cancelled" : "completed");
 							return extractAssistantText(last) || "(no output)";
 						} finally {
 							unsubscribeCompaction();
 							signal.removeEventListener("abort", abortClone);
 						}
+					} catch (error) {
+						// The job fails (or was cancelled) with this error: the entry says which.
+						if (signal.aborted) publish("cancelled");
+						else publish("failed", error instanceof Error ? error.message : String(error));
+						throw error;
 					} finally {
 						// Keep the finished tan in the Agent Hub instead of unregistering it:
 						// flip the ref to parked BEFORE dispose so the sdk dispose wrapper

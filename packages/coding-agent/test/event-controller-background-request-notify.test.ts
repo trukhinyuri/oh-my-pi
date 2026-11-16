@@ -67,7 +67,6 @@ const REQUEST = { jobId: "bg_3", type: "task", agentId: "Tan-9", label: "/tan au
 describe("background request notifications", () => {
 	it("notifies with the request's title and outcome when its result starts no parent turn", async () => {
 		const { controller, sent } = createFixture();
-		cfgErrorNotify.set(settings, "on");
 
 		await controller.handleEvent(resultEvent({ ...REQUEST, status: "completed" }));
 		await controller.handleEvent(
@@ -94,14 +93,14 @@ describe("background request notifications", () => {
 		await controller.handleEvent(resultEvent({ jobId: "sh_1", type: "bash", status: "completed", label: "make" }));
 		expect(sent).toEqual([]);
 
-		// A failure follows `error.notify` (off by default, as for a failed turn), not `completion.notify`.
+		// T8 (lead's decision): a failed background request follows `completion.notify`, not
+		// `error.notify` — the user is not watching background work, so it must not fail silently.
 		await controller.handleEvent(resultEvent({ ...REQUEST, jobId: "bg_5", status: "failed" }));
-		expect(sent).toEqual([]);
+		expect(sent.map(n => n.body)).toEqual(["Failed"]);
 
 		cfgCompletionNotify.set(settings, "off");
 		cfgErrorNotify.set(settings, "on");
 		await controller.handleEvent(resultEvent({ ...REQUEST, status: "completed" }));
-		expect(sent).toEqual([]);
 		await controller.handleEvent(resultEvent({ ...REQUEST, jobId: "bg_6", status: "failed" }));
 		expect(sent.map(n => n.body)).toEqual(["Failed"]);
 	});

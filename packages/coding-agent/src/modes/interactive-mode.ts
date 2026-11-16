@@ -520,8 +520,8 @@ import { composeOverlayTools, overlayAdmission, type BaseModeId, type OverlayMod
 import { cfgPlanDefaultOnStartup, cfgPlanEnabled } from "../plan-mode/settings";
 import {
 	type BackgroundRequestOptions,
-	backgroundRequestTitle,
 	parseBackgroundRequestArgs,
+	titleOfBackgroundRequest,
 } from "../multitask-mode/background-request";
 import {
 	cfgMultitaskAutoIsolate,
@@ -7998,7 +7998,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			.sort((a, b) => Number(b.status === "running") - Number(a.status === "running") || a.startTime - b.startTime)
 			.map(job => ({
 				jobId: job.id,
-				title: job.label || backgroundRequestTitle(job.request ?? ""),
+				title: job.label || titleOfBackgroundRequest(job.request ?? ""),
 				status: job.status,
 			}));
 	}
@@ -9733,6 +9733,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		const signal = this.#beginClose();
 		// Reversible decisions first: nothing has been stopped yet, so a refusal
 		// leaves the session exactly as it was.
+		if (options?.cancellable !== false && !(await this.#confirmEndingBackgroundRequests("Quit", signal))) {
+			this.#abandonClose();
+			if (this.shutdownRequested) void this.checkShutdownRequested();
+			return;
+		}
 		if (options?.cancellable !== false && !(await this.session.confirmClose(signal))) {
 			this.#abandonClose();
 			this.showStatus("Session close cancelled");
@@ -10752,7 +10757,25 @@ export class InteractiveMode implements InteractiveModeContext {
 	 * session like {@link handleClearCommand}, then honors `plan.defaultOnStartup`
 	 * as launch does. Internal resets keep calling handleClearCommand directly.
 	 */
+	/**
+	 * Leaving the conversation cancels its running background requests. Never silently: name
+	 * them and ask. Resolves `false` when the user keeps the session (nothing was stopped).
+	 */
+	async #confirmEndingBackgroundRequests(action: string, signal?: AbortSignal): Promise<boolean> {
+		const running = this.runningBackgroundRequests();
+		if (running.length === 0) return true;
+		const names = running.map(request => `"${request.title}" (${request.jobId})`).join(", ");
+		const confirmed = await this.showHookConfirm(
+			`${action}: ${running.length} background request${running.length === 1 ? " is" : "s are"} still running`,
+			`${names}. ${action} cancels ${running.length === 1 ? "it" : "them"}; choose No to stay in this session and let ${running.length === 1 ? "it" : "them"} finish.`,
+			signal ? { signal } : undefined,
+		);
+		if (!confirmed) this.showStatus(`${action} cancelled: background requests keep running.`);
+		return confirmed;
+	}
+
 	async handleNewCommand(): Promise<void> {
+		if (!(await this.#confirmEndingBackgroundRequests("New session"))) return;
 		const previousSessionId = this.sessionManager.getSessionId();
 		await this.handleClearCommand();
 		if (this.sessionManager.getSessionId() === previousSessionId) return;
@@ -10763,7 +10786,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#commandController.handleFreshCommand();
 	}
 
-	handleResetContextCommand(): Promise<void> {
+	async handleResetContextCommand(): Promise<void> {
+		if (!(await this.#confirmEndingBackgroundRequests("Clear context"))) return;
 		return this.#commandController.handleResetContextCommand();
 	}
 
@@ -10775,6 +10799,8 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	async handleForkCommand(placement?: "pane" | "window"): Promise<void> {
 		if (this.#vibeSessionTransitionBlocked()) return;
+		// An in-place fork moves this view to the new session; a pane or window leaves it running.
+		if (!placement && !(await this.#confirmEndingBackgroundRequests("Fork session"))) return;
 		if (!placement) {
 			await this.#btwController.dispose();
 			this.#omfgController.dispose();
@@ -11095,6 +11121,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	async handleResumeSession(sessionPath: string, options?: ResumeSessionOptions): Promise<void> {
+		if (!(await this.#confirmEndingBackgroundRequests("Switch session"))) return;
 		await this.#selectorController.handleResumeSession(sessionPath, options);
 	}
 
