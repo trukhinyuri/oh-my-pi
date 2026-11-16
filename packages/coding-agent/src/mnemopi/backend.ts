@@ -800,7 +800,13 @@ export function getMnemopiDbDirForTests(session: AgentSession): string | undefin
  * up; `force: true` already makes "missing" a non-error.
  */
 async function removeDbFiles(dbPaths: readonly string[]): Promise<void> {
+	const { retainJournalDir } = requireMnemopiCore();
 	for (const dbPath of dbPaths) {
+		// Retains a session handed over at shutdown belong to the bank being cleared: left
+		// behind, the next session would write them into the fresh bank.
+		await rm(retainJournalDir(dbPath), { recursive: true, force: true }).catch(error => {
+			logger.warn("Mnemopi: failed to remove deferred retains", { path: dbPath, error: String(error) });
+		});
 		for (const suffix of ["", "-wal", "-shm"]) {
 			await removeWithRetries(`${dbPath}${suffix}`).catch(error => {
 				// `force: true` already makes ENOENT a non-error; anything else

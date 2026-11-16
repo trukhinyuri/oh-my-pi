@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- Fixed a cancelled bank owner losing `remember` calls and fact extractions that had not finished: `deferPendingOperations()` writes them next to the bank and the next owner applies them once
 - Recall scoring yields between bounded CPU chunks without leaving a loop-phase label or SQLite transaction across an await.
 - Existing FTS triggers are upgraded atomically and only once: recall counters, metadata and vector updates no longer reindex unchanged text; content, row identity and effective embedding-text changes still update search.
 - Consolidation claims and enrichment now commit together; failed transactions leave no stranded claim or embedding request for a rolled-back episode.

@@ -1,17 +1,27 @@
 import type { Database } from "bun:sqlite";
 import type { Api, ApiKey, Model } from "@oh-my-pi/pi-ai";
-import { popLoopPhase, pushLoopPhase, Serial, withFileLock, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { logger, popLoopPhase, pushLoopPhase, Serial, withFileLock, withLoopPhase } from "@oh-my-pi/pi-utils";
 
 import { dbPath as configuredDbPath } from "../config";
 import { closeQuietly } from "../db";
 import type { MemoryInput, Metadata } from "../types";
+import { toUtcIso } from "../util/datetime";
 import { AnnotationStore } from "./annotations";
 import { BankManager } from "./banks";
 import { withPreparedConsolidation } from "./beam/consolidate";
+import { generateId } from "./beam/helpers";
 import { BeamMemory, initBeam } from "./beam/index";
-import { reconcileEmbeddingModel } from "./beam/store";
-import type { RecallEnhancedOptions, RecallOptions, RecallResult, SleepResult } from "./beam/types";
+import { reconcileEmbeddingModel, scheduleFactExtraction } from "./beam/store";
+import type { RecallEnhancedOptions, RecallOptions, RecallResult, RememberOptions, SleepResult } from "./beam/types";
 import { EpisodicGraph } from "./episodic-graph";
+import {
+	type DeferredEntry,
+	type DeferredRememberOptions,
+	listDeferredEntries,
+	readDeferredEntry,
+	removeDeferredEntry,
+	writeDeferredEntry,
+} from "./retain-journal";
 import {
 	isPiAiModel,
 	type MnemopiEmbeddingRuntimeOptions,
@@ -410,6 +420,13 @@ function defaultFor(bank: string | null | undefined = null): Mnemopi {
 
 const memoryOperations = new Map<string | Database, { serial: Serial; pending: number }>();
 
+/** A `remember` whose row is not written yet; `deferredId` is set once it was handed to the next owner. */
+interface UncommittedRemember {
+	readonly content: string;
+	readonly options: FacadeRememberOptions;
+	deferredId?: string;
+}
+
 export class Mnemopi {
 	readonly sessionId: string;
 	readonly bank: string;
@@ -426,6 +443,13 @@ export class Mnemopi {
 	#closed = false;
 	#pendingOperations = 0;
 	#closeSignal = new AbortController();
+	/** `remember` calls accepted but not committed, in call order. */
+	readonly #uncommittedRemembers = new Set<UncommittedRemember>();
+	/** Set by {@link deferPendingOperations}: later `remember` calls go to the next owner too. */
+	#deferring = false;
+	#deferredOperationCount = 0;
+	/** Applying what a previous owner deferred; settled once nothing is left for this owner. */
+	#deferredReplay: Promise<void> = Promise.resolve();
 
 	constructor(options: MnemopiOptions = {}) {
 		pushLoopPhase("mnemopi.open");
@@ -477,6 +501,9 @@ export class Mnemopi {
 			// exit before completing — which would otherwise lose the embeddings.
 			if (options.reconcile !== false) {
 				withMnemopiRuntimeOptions(this.runtimeOptions, () => reconcileEmbeddingModel(this.beam));
+				// Finish what a previous owner of this bank handed over when its shutdown budget ran
+				// out; `flushExtractions()` waits for it.
+				this.#deferredReplay = this.#replayDeferredOperations();
 			}
 		} finally {
 			popLoopPhase();
@@ -499,25 +526,158 @@ export class Mnemopi {
 		this.#closeSignal.abort(new Error("Mnemopi disposing"));
 	}
 
+	/**
+	 * {@link cancelPendingOperations} for an owner that must leave now but whose work still
+	 * matters: every `remember` that has not written its row, and every fact extraction still
+	 * waiting on its model, is first written next to the bank database, and the next owner that
+	 * opens the bank finishes it. A deferred `remember` resolves with the id its row will get, and
+	 * so does any `remember` called on this owner afterwards. Embeddings need no hand-off: an open
+	 * re-derives every vector a live row is missing. Returns how many operations were handed over;
+	 * an owner without a database file of its own has nowhere to write them and only cancels.
+	 */
+	deferPendingOperations(): number {
+		if (!this.#closed && !this.#deferring && this.#journalPath() !== undefined) {
+			this.#deferring = true;
+			// Nothing below yields, and a commit is synchronous: each pending `remember` either
+			// wrote its row already (and left the set) or cannot write it after the abort.
+			for (const pending of this.#uncommittedRemembers) {
+				pending.deferredId = this.#deferRemember(pending.content, pending.options);
+			}
+			for (const [memoryId, content] of this.beam.pendingFactExtractions) {
+				this.#writeDeferred({ kind: "extract", sessionId: this.sessionId, memoryId, content });
+			}
+		}
+		this.cancelPendingOperations();
+		return this.#deferredOperationCount;
+	}
+
+	/** Operations this owner handed to the next owner of the bank. */
+	get deferredOperationCount(): number {
+		return this.#deferredOperationCount;
+	}
+
 	async flushExtractions(): Promise<void> {
+		// Replayed retains schedule embeddings and extractions of their own: drain them after.
+		await this.#deferredReplay;
 		await this.beam.flushExtractions();
 	}
 
 	remember(memory: string | RememberInput, options: RememberFacadeOptions = {}): Promise<string> {
-		return this.#operation("mnemopi.retain", async () => {
-			const content = typeof memory === "string" ? memory : memory.content;
-			const commit = () =>
-				this.#withRuntimeOptions("mnemopi.retain", () =>
-					this.beam.remember(content, toRememberOptions(memory, options)),
-				);
-			const linking =
-				process.env.MNEMOPI_PROACTIVE_LINKING === undefined
-					? this.beam.config.proactiveLinking
-					: process.env.MNEMOPI_PROACTIVE_LINKING === "1";
-			return linking && this.beam.episodicGraph instanceof EpisodicGraph
-				? this.beam.episodicGraph.withPreparedMemoryLinks(commit, this.#closeSignal.signal, "mnemopi.retain")
-				: commit();
-		});
+		const content = typeof memory === "string" ? memory : memory.content;
+		const rememberOptions = toRememberOptions(memory, options);
+		if (this.#deferring && !this.#closed) {
+			const deferredId = this.#deferRemember(content, rememberOptions);
+			if (deferredId !== undefined) return Promise.resolve(deferredId);
+		}
+		const pending: UncommittedRemember = { content, options: rememberOptions };
+		this.#uncommittedRemembers.add(pending);
+		const stored = this.#operation("mnemopi.retain", () =>
+			this.#commitRemember(content, rememberOptions, () => this.#uncommittedRemembers.delete(pending)),
+		);
+		return stored.then(
+			id => {
+				this.#uncommittedRemembers.delete(pending);
+				return id;
+			},
+			error => {
+				this.#uncommittedRemembers.delete(pending);
+				// Handed to the next owner before the cancellation that rejected the operation.
+				if (pending.deferredId !== undefined) return pending.deferredId;
+				throw error;
+			},
+		);
+	}
+
+	/** Write the row, preparing proactive links first when they are on. `onCommit` runs as the write starts. */
+	#commitRemember(content: string, options: RememberOptions, onCommit?: () => void): string | Promise<string> {
+		const commit = () => {
+			onCommit?.();
+			return this.#withRuntimeOptions("mnemopi.retain", () => this.beam.remember(content, options));
+		};
+		const linking =
+			process.env.MNEMOPI_PROACTIVE_LINKING === undefined
+				? this.beam.config.proactiveLinking
+				: process.env.MNEMOPI_PROACTIVE_LINKING === "1";
+		return linking && this.beam.episodicGraph instanceof EpisodicGraph
+			? this.beam.episodicGraph.withPreparedMemoryLinks(commit, this.#closeSignal.signal, "mnemopi.retain")
+			: commit();
+	}
+
+	/** Where this owner hands work over: its own database file. Shared handles and `:memory:` have none. */
+	#journalPath(): string | undefined {
+		if (!this.#ownsDb || this.dbPath === undefined || this.dbPath === ":memory:") return undefined;
+		return this.dbPath;
+	}
+
+	#writeDeferred(entry: DeferredEntry): boolean {
+		const journalPath = this.#journalPath();
+		if (journalPath === undefined) return false;
+		try {
+			writeDeferredEntry(journalPath, entry);
+			this.#deferredOperationCount++;
+			return true;
+		} catch (error) {
+			logger.warn("mnemopi: could not hand a pending operation to the next owner", {
+				bank: this.bank,
+				kind: entry.kind,
+				error: String(error),
+			});
+			return false;
+		}
+	}
+
+	/** Hand one `remember` over; returns the id its row will get, or undefined when it could not be written. */
+	#deferRemember(content: string, options: FacadeRememberOptions): string | undefined {
+		// Fixed now, so the row carries the time it was said and replay can tell it is already there.
+		const timestamp = options.timestamp ?? toUtcIso();
+		const deferred: DeferredRememberOptions = {
+			...options,
+			timestamp,
+			memoryId: generateId(content, new Date(timestamp)),
+			authorId: this.authorId,
+			authorType: this.authorType,
+			channelId: this.channelId,
+		};
+		return this.#writeDeferred({ kind: "retain", sessionId: this.sessionId, content, options: deferred })
+			? deferred.memoryId
+			: undefined;
+	}
+
+	/**
+	 * Apply what a previous owner deferred, oldest first. Each entry is applied and removed under
+	 * the bank's operation lease, so two owners opening the bank together cannot both apply it; an
+	 * entry whose row is already there (the owner stopped between the write and the removal) is
+	 * only removed. An entry stays in place when this owner is cancelled first or writes rows under
+	 * another session id. Never rejects.
+	 */
+	async #replayDeferredOperations(): Promise<void> {
+		const journalPath = this.#journalPath();
+		if (journalPath === undefined) return;
+		try {
+			for (const file of await listDeferredEntries(journalPath)) {
+				if (this.#closed || this.#closeSignal.signal.aborted) return;
+				await this.#operation("mnemopi.retain", async () => {
+					const entry = readDeferredEntry(file);
+					if (entry === null || entry.sessionId !== this.sessionId) return;
+					if (entry.kind === "extract") {
+						if (this.beam.get(entry.memoryId) !== null) {
+							this.#withRuntimeOptions("mnemopi.retain", () =>
+								scheduleFactExtraction(this.beam, entry.memoryId, entry.content),
+							);
+						}
+					} else if (this.beam.get(entry.options.memoryId) === null) {
+						await this.#commitRemember(entry.content, entry.options);
+					}
+					removeDeferredEntry(file);
+				});
+			}
+		} catch (error) {
+			if (this.#closed || this.#closeSignal.signal.aborted) return;
+			logger.warn("mnemopi: deferred retains were not applied; the next open retries", {
+				bank: this.bank,
+				error: String(error),
+			});
+		}
 	}
 
 	recall(query: string, topK = 5, options: RecallFacadeOptions = {}): Promise<RecallResult[]> {
