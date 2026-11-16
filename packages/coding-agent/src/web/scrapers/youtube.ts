@@ -8,7 +8,7 @@ import { throwIfAborted } from "../../tools/tool-errors";
 import { ensureTool } from "../../utils/tools-manager";
 import { extractWithParallel, findParallelApiKey, getParallelExtractContent } from "../parallel";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, formatMediaDuration, formatNumber } from "./types";
+import { buildResult, formatMediaDuration, formatNumber, digestText } from "./types";
 
 import { cfgProvidersFetch } from "../../session/settings";
 
@@ -313,7 +313,7 @@ export const handleYouTube: SpecialHandler = async (
 
 	if (description) {
 		// Truncate long descriptions
-		const descPreview = description.length > 1000 ? `${description.slice(0, 1000)}…` : description;
+		const descPreview = description.length > 1000 ? `${digestText(description, 1000, "description")}…` : description;
 		md += `---\n\n## Description\n\n${descPreview}\n\n`;
 	}
 

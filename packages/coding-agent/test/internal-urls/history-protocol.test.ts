@@ -469,6 +469,30 @@ describe("history:// protocol", () => {
 		});
 	});
 
+	it("a transcript names the session file that holds the records it summarizes", async () => {
+		// The transcript collapses tool calls and elides long text by design. It
+		// used to end there; the last line now names the JSONL with every record.
+		await withTempDir(async dir => {
+			const sessionFile = path.join(dir, "digest.jsonl");
+			const records = sessionFixtureJsonl();
+			await Bun.write(sessionFile, records);
+			AgentRegistry.global().register({
+				id: "Digest",
+				displayName: "task",
+				kind: "sub",
+				session: null,
+				sessionFile,
+				status: "parked",
+			});
+
+			const resource = await InternalUrlRouter.instance().resolve("history://Digest");
+			const route = resource.content.match(/Full records: (\S+)\]\n$/)?.[1];
+
+			expect(route).toBe(sessionFile);
+			expect(await Bun.file(route ?? "").text()).toBe(records);
+		});
+	});
+
 	it("rejects an unknown id with the list of known agents", async () => {
 		AgentRegistry.global().register({
 			id: "HubAgent",

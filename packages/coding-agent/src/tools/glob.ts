@@ -46,6 +46,15 @@ export type GlobToolInput = typeof findSchema.infer;
 const DEFAULT_LIMIT = 200;
 const MAX_LIMIT = 200;
 const DEFAULT_GLOB_TIMEOUT_MS = 5000;
+/** Largest result count the native glob takes (an unsigned 32-bit field). */
+const MAX_NATIVE_RESULTS = 0xffff_ffff;
+/** Largest `offset` accepted: any real match list ends far below it, and sums with a limit stay exact. */
+const MAX_OFFSET = 0xffff_ffff;
+
+/** Code-unit order: the same for every call, whatever the locale or the files' modification times. */
+function comparePaths(left: string, right: string): number {
+	return left < right ? -1 : left > right ? 1 : 0;
+}
 
 /**
  * Pluggable operations for the find tool.
@@ -291,13 +300,21 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				throw new ToolError("Limit must be a positive number");
 			}
 			const effectiveLimit = Math.min(maxLimit, Math.max(1, Math.floor(requestedLimit)));
-			// `offset` pages through the same newest-first ranking, so matches past
-			// the hard cap stay reachable instead of being cut for good.
+			// `offset` pages the whole match list in path order, so matches past the
+			// hard cap stay reachable. Path order, not the newest-first ranking: a
+			// file modified between two calls changes rank, which would repeat one
+			// entry and skip another; its path does not move.
 			const requestedOffset = offset ?? 0;
-			if (!Number.isFinite(requestedOffset) || requestedOffset < 0) {
-				throw new ToolError("Offset must be a non-negative number");
+			if (
+				!Number.isSafeInteger(Math.floor(requestedOffset)) ||
+				requestedOffset < 0 ||
+				requestedOffset > MAX_OFFSET
+			) {
+				throw new ToolError(`Offset must be a whole number from 0 to ${MAX_OFFSET}`);
 			}
 			const pageOffset = Math.floor(requestedOffset);
+			/** An explicit `offset` (0 included) asks for a page of the path-ordered list. */
+			const pathOrdered = offset !== undefined;
 			// A request above the hard cap is silently reduced today; say so up
 			// front so `limit=1000` no longer reads as "200 is all there is" (#13263).
 			const clampNotice =
@@ -324,7 +341,14 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 			// known; without it a full page only means more may exist.
 			const buildResult = async (
 				files: string[],
-				opts?: { notice?: string; forceTruncated?: boolean; timedOut?: boolean; exactTotal?: boolean },
+				opts?: {
+					notice?: string;
+					forceTruncated?: boolean;
+					timedOut?: boolean;
+					exactTotal?: boolean;
+					/** The list keeps a custom backend's own order, so the next page is simply the next offset. */
+					backendOrder?: boolean;
+				},
 			): Promise<AgentToolResult<GlobToolDetails>> => {
 				const notice = opts?.notice;
 				const forceTruncated = opts?.forceTruncated ?? false;
@@ -390,14 +414,15 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				// Cap the doubled suggestion at MAX_LIMIT; once the reached count
 				// is already the cap there is no larger usable limit, so suppress
 				// the advice rather than recommend a value that clamps back (#13263).
-				// `offset` is the continuation that always works: it names the next
-				// page, so a result set larger than the hard cap is still fully reachable.
+				// `offset` is the continuation that always works. A path-ordered page
+				// names the next one; a newest-first page names offset 0, the start
+				// of the path-ordered list that holds every match exactly once.
 				const cappedSuggestion = Math.min(effectiveLimit * 2, maxLimit);
 				const resultLimitInput = moreResults
 					? {
 							reached: effectiveLimit,
 							suggestion: cappedSuggestion > effectiveLimit ? cappedSuggestion : null,
-							nextOffset: pageEnd,
+							nextOffset: pathOrdered || opts?.backendOrder ? pageEnd : 0,
 						}
 					: undefined;
 				const resultBuilder = toolResult(details).limits({ resultLimit: resultLimitInput });
@@ -504,9 +529,10 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 						notice: globTimeoutNotice(merged.length, timeoutMs),
 						forceTruncated: true,
 						timedOut: true,
+						backendOrder: true,
 					});
 				}
-				return buildResult(merged);
+				return buildResult(merged, { backendOrder: true });
 			}
 
 			const preparedTargets: NativePreparedTarget[] = await Promise.all(
@@ -613,10 +639,13 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 							path: target.searchPath,
 							fileType: target.directoryOnly ? natives.FileType.Dir : undefined,
 							hidden: includeHidden,
-							// One past the page: proves whether more matches exist, so the
-							// limit notice is never a false alarm on an exact fit.
-							maxResults: pageOffset + effectiveLimit + 1,
-							sortByMtime: true,
+							// Newest-first: one past the page proves whether more matches
+							// exist, so the limit notice is never a false alarm on an exact
+							// fit. Path order takes every match: the page is cut here from
+							// one sorted list, never from a native prefix whose order could
+							// differ, and the count stays clear of the native 32-bit field.
+							maxResults: pathOrdered ? undefined : Math.min(effectiveLimit + 1, MAX_NATIVE_RESULTS),
+							sortByMtime: !pathOrdered,
 							gitignore: useGitignore,
 							// parseFindPattern explicitly prepends "**/" when the user's
 							// pattern begins with a glob (so `*.ts` becomes `**/*.ts`).
@@ -668,7 +697,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 				// instead of throwing — empty results after a multi-second wait force the
 				// caller to retry blind, which is the worst possible outcome.
 				const partial = onUpdateMatches.map((entry, index) => ({ p: entry, m: onUpdateMtimes[index] ?? 0 }));
-				partial.sort((a, b) => b.m - a.m);
+				partial.sort(pathOrdered ? (a, b) => comparePaths(a.p, b.p) : (a, b) => b.m - a.m);
 				const sortedPaths = partial.map(entry => entry.p);
 				return buildResult(sortedPaths, {
 					notice: globTimeoutNotice(sortedPaths.length, timeoutMs),
@@ -690,7 +719,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					merged.push(entry);
 				}
 			}
-			merged.sort((a, b) => b.mtime - a.mtime);
+			merged.sort(pathOrdered ? (a, b) => comparePaths(a.path, b.path) : (a, b) => b.mtime - a.mtime);
 			return buildResult(
 				merged.map(entry => entry.path),
 				{ exactTotal: true },

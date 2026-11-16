@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { SpecialHandler } from "./types";
-import { buildResult, formatIsoDate, loadPage } from "./types";
+import { buildResult, formatIsoDate, loadPage, digestList } from "./types";
 
 // =============================================================================
 // Lobste.rs Types
@@ -137,7 +137,7 @@ export const handleLobsters: SpecialHandler = async (url: string, timeout: numbe
 
 			const stories = tryParseJson<LobstersStory[]>(result.content);
 			if (!stories) return null;
-			const listingStories = stories.slice(0, 20);
+			const listingStories = digestList(stories, 20, "stories");
 
 			const title =
 				parsed.pathname === "/"

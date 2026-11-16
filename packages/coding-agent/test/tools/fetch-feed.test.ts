@@ -91,7 +91,7 @@ describe("read URL RSS/Atom feeds (#15954)", () => {
 
 		const digest = (await tool.execute("digest", { path: url })).content.find(block => block.type === "text")?.text;
 		expect(digest).toContain(
-			"[Feed digest: 2 of 12 items not shown; 1 item body cut at 500 chars. Read the URL with :raw for the full feed]",
+			`[Feed digest: 2 of 12 items not shown; 1 item body cut at 500 chars. Read ${url}:raw for the full feed]`,
 		);
 		expect(digest).not.toContain("Item 12");
 
@@ -100,6 +100,40 @@ describe("read URL RSS/Atom feeds (#15954)", () => {
 		)?.text;
 		expect(raw).toContain("<title>Item 12</title>");
 		expect(raw).toContain(longBody);
+	});
+
+	it("a digest reached through a page's feed link names the feed URL, not the page", async () => {
+		// The footer used to say "Read the URL with :raw". For a page that only
+		// links its feed, `:raw` on the page returns HTML: the feed was never there.
+		const items = Array.from(
+			{ length: 12 },
+			(_, i) =>
+				`<item><title>Comment ${i + 1}</title><description>${"long comment body ".repeat(20)}</description></item>`,
+		).join("");
+		const feed = `<?xml version="1.0"?><rss version="2.0"><channel><title>Post comments</title>${items}</channel></rss>`;
+		const page =
+			'<!doctype html><html><head><title>Post</title><link rel="alternate" type="application/rss+xml" href="/posts/one/comments.xml"></head><body><main><h1>Post</h1><p>Short post.</p></main></body></html>';
+		const server = Bun.serve({
+			port: 0,
+			fetch: request =>
+				new URL(request.url).pathname === "/posts/one/comments.xml"
+					? new Response(feed, { headers: { "content-type": "application/rss+xml" } })
+					: new Response(page, { headers: { "content-type": "text/html" } }),
+		});
+		servers.push(server);
+		const origin = `http://127.0.0.1:${server.port}`;
+		const tool = new ReadTool(makeSession());
+
+		const digest = await tool.execute("page", { path: `${origin}/posts/one` });
+		expect(digest.details?.method).toBe("alternate-feed");
+		const text = digest.content.find(block => block.type === "text")?.text ?? "";
+		const route = text.match(/Read (\S+:raw) for the full feed\]/)?.[1];
+		expect(route).toBe(`${origin}/posts/one/comments.xml:raw`);
+
+		const raw = (await tool.execute("feed", { path: route ?? "" })).content.find(
+			block => block.type === "text",
+		)?.text;
+		expect(raw).toContain("<title>Comment 12</title>");
 	});
 
 	it("adds no digest note when every item and body is shown whole", async () => {

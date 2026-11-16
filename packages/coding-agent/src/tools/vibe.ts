@@ -53,7 +53,7 @@ const vibeKillSchema = type({
 
 const vibeListSchema = type({});
 
-/** Most recent killed ids named in `vibe_list`'s trailing line; older ones fold into `+N more`. */
+/** Most recent killed ids named in `vibe_list`'s trailing line; older ones fold into `+N more`, which names the index listing them. */
 const KILLED_IDS_LISTED = 8;
 
 /**
@@ -264,7 +264,9 @@ export class VibeListTool implements AgentTool<typeof vibeListSchema, VibeToolDe
 		if (hiddenKilled) {
 			const recent = hiddenKilled.slice(-KILLED_IDS_LISTED).map(id => `\`${id}\``);
 			const older = hiddenKilled.length - recent.length;
-			if (older > 0) recent.push(`+${older} more`);
+			// The folded ids are still needed to open a transcript; the history
+			// index lists every session, killed ones included.
+			if (older > 0) recent.push(`+${older} more (read history:// to list every session)`);
 			lines.push(`Killed (${hiddenKilled.length}, transcripts at history://<id>): ${recent.join(", ")}`);
 		}
 		return textResult(lines.join("\n"), details);

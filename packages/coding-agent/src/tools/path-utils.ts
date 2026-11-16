@@ -1392,7 +1392,8 @@ export function resolveReadPath(filePath: string, cwd: string): string {
 
 const WORKSPACE_SUFFIX_TIMEOUT_MS = 5000;
 
-function escapeGlobMetachars(value: string): string {
+/** Bracket-escape glob metacharacters so `value` matches only its literal self inside a pattern. */
+export function escapeGlobMetachars(value: string): string {
 	return value.replace(/[*?[{]/g, "[$&]");
 }
 

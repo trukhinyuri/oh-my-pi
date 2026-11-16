@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, formatIsoDate, loadPage } from "./types";
+import { buildResult, formatIsoDate, loadPage, digestList } from "./types";
 
 interface CvssV31 {
 	baseScore: number;
@@ -177,7 +177,7 @@ export const handleNvd: SpecialHandler = async (
 		const cpes = extractCpes(vuln.configurations);
 		if (cpes.length > 0) {
 			md += `## Affected Products\n\n`;
-			const shown = cpes.slice(0, 20);
+			const shown = digestList(cpes, 20, "CPEs");
 			for (const cpe of shown) {
 				md += `- \`${cpe}\`\n`;
 			}
@@ -190,7 +190,7 @@ export const handleNvd: SpecialHandler = async (
 		// References
 		if (vuln.references?.length) {
 			md += `## References\n\n`;
-			for (const ref of vuln.references.slice(0, 15)) {
+			for (const ref of digestList(vuln.references, 15, "references")) {
 				const tags = ref.tags?.length ? ` (${ref.tags.join(", ")})` : "";
 				md += `- ${ref.url}${tags}\n`;
 			}

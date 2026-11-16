@@ -79,6 +79,16 @@ interface RefLookup {
 	onlyPreferred?: boolean;
 }
 
+/**
+ * A transcript is a digest: tool calls and results are collapsed to one line
+ * and long text is elided. When the session file is known, the last line names
+ * it — the JSONL holds every message whole, so nothing the digest drops is lost.
+ */
+function withFullRecordRoute(content: string, sessionFile: string | undefined): string {
+	if (!sessionFile) return content;
+	return `${content.trimEnd()}\n\n[Concise transcript: tool calls, results and long text are summarized. Full records: ${sessionFile}]\n`;
+}
+
 /** True for `history://current/<path>`; throws unless the route is exactly `current/full`. */
 function isCurrentFullRoute(url: InternalUrl): boolean {
 	const agentId = url.rawHost || url.hostname;
@@ -455,7 +465,10 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			throw new Error(`Agent ${ref.id} has no transcript: session is gone and no session file was retained`);
 		}
 
-		const content = formatSessionHistoryMarkdown(messages, { title: `${ref.id} (${ref.status})` });
+		const content = withFullRecordRoute(
+			formatSessionHistoryMarkdown(messages, { title: `${ref.id} (${ref.status})` }),
+			ref.sessionFile ?? undefined,
+		);
 		return {
 			url: url.href,
 			content,
@@ -481,7 +494,10 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		const match = await this.#findOnDisk(agentId, preferredArtifactDir, onlyPreferred);
 		if (!match) return undefined;
 		const messages = await loadSessionMessagesReadOnly(match.file);
-		const content = formatSessionHistoryMarkdown(messages, { title: `${match.id} (on disk)` });
+		const content = withFullRecordRoute(
+			formatSessionHistoryMarkdown(messages, { title: `${match.id} (on disk)` }),
+			match.file,
+		);
 		return {
 			url: "",
 			content,

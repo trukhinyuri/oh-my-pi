@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, formatIsoDate, formatNumber, htmlToBasicMarkdown, loadPage } from "./types";
+import { buildResult, formatIsoDate, formatNumber, htmlToBasicMarkdown, loadPage, digestList } from "./types";
 
 interface FlathubScreenshotSize {
 	src?: string;
@@ -184,7 +184,7 @@ export const handleFlathub: SpecialHandler = async (
 
 		if (app.screenshots?.length) {
 			md += "\n## Screenshots\n\n";
-			for (const screenshot of app.screenshots.slice(0, 5)) {
+			for (const screenshot of digestList(app.screenshots, 5, "screenshots")) {
 				const screenshotUrl = bestScreenshotUrl(screenshot.sizes);
 				if (!screenshotUrl) continue;
 				const caption = screenshot.caption ? ` - ${screenshot.caption}` : "";
@@ -194,7 +194,7 @@ export const handleFlathub: SpecialHandler = async (
 
 		if (app.releases?.length) {
 			md += "\n## Releases\n\n";
-			for (const release of app.releases.slice(0, 5)) {
+			for (const release of digestList(app.releases, 5, "releases")) {
 				const version = release.version ?? "unknown";
 				let line = `- **${version}**`;
 				const date = release.timestamp ? formatIsoDate(Number(release.timestamp) * 1000) : "";

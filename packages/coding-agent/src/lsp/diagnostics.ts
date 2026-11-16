@@ -83,7 +83,6 @@ export function deferredDiagnosticsWaitMs(requestTimeoutSec: number | undefined)
 	return Math.max(DEFERRED_DIAGNOSTICS_WAIT_TIMEOUT_MS, (requestTimeoutSec ?? 0) * 1000);
 }
 export const MAX_GLOB_DIAGNOSTIC_TARGETS = 20;
-export const WORKSPACE_SYMBOL_LIMIT = 200;
 
 /**
  * Summary for a file some servers sent no fresh report on, appended to the summary of
@@ -133,7 +132,7 @@ export function limitDiagnosticMessages(messages: string[]): string[] {
 	const hidden = messages.length - DIAGNOSTIC_MESSAGE_LIMIT;
 	return [
 		...messages.slice(0, DIAGNOSTIC_MESSAGE_LIMIT),
-		`… ${hidden} more ${hidden === 1 ? "diagnostic" : "diagnostics"} not shown (${messages.length} total); they are listed once the ones above are fixed and diagnostics run again`,
+		`… ${hidden} more ${hidden === 1 ? "diagnostic" : "diagnostics"} not shown (${messages.length} total); the lsp tool's diagnostics action on the file lists all of them`,
 	];
 }
 

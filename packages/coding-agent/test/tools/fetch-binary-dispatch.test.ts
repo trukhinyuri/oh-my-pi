@@ -111,6 +111,32 @@ describe("read URL binary dispatch", () => {
 		removeSyncWithRetries(testDir);
 	});
 
+	it("lists every root entry of a remote archive: the pages the read names reach past the old 500-entry cut", async () => {
+		// The URL listing used to stop at 500 entries with no marker: entry 501
+		// onward did not exist as far as the reader could tell. It now lists all
+		// of them, and the URL read pages a long listing by its `:N` continuation.
+		const names = Array.from({ length: 520 }, (_, i) => `member-${String(i).padStart(4, "0")}.txt`);
+		const zipBytes = await encodeArchive(
+			"zip",
+			names.map((name): [string, string] => [name, "x"]),
+		);
+		stubUrlBytes(zipBytes, "application/octet-stream");
+		const url = uniqueUrl("big-archive", ".zip");
+		const tool = new ReadTool(makeSession(testDir));
+
+		let text = "";
+		let selector = "";
+		for (let page = 0; page < 10; page += 1) {
+			const result = await tool.execute(`read-url-big-zip-${page}`, { path: `${url}${selector}` });
+			text += `${textOutput(result)}\n`;
+			const next = result.details?.meta?.truncation?.nextOffset;
+			if (next == null) break;
+			selector = `:${next}`;
+		}
+
+		expect(names.filter(name => !text.includes(name))).toEqual([]);
+	});
+
 	it("lists a remote zip instead of dumping decoded bytes", async () => {
 		const zipBytes = await encodeArchive("zip", [
 			["root.txt", "root file\n"],

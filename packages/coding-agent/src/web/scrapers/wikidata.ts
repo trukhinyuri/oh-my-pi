@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, formatNumber, loadPage } from "./types";
+import { buildResult, formatNumber, loadPage, digestList } from "./types";
 
 /**
  * Common Wikidata property IDs mapped to human-readable names
@@ -168,7 +168,7 @@ export const handleWikidata: SpecialHandler = async (
 
 				if (values.length > 0) {
 					// Limit values shown per property
-					const displayValues = values.slice(0, 10);
+					const displayValues = digestList(values, 10, "property values");
 					const overflow = values.length > 10 ? ` […${values.length - 10} values elided…]` : "";
 					processedProperties.push(`- **${propLabel}:** ${displayValues.join(", ")}${overflow}`);
 				}
@@ -185,7 +185,7 @@ export const handleWikidata: SpecialHandler = async (
 
 			// Limit total properties shown
 			const maxProps = 50;
-			md += processedProperties.slice(0, maxProps).join("\n");
+			md += digestList(processedProperties, maxProps, "properties").join("\n");
 			if (processedProperties.length > maxProps) {
 				md += `\n\n[…${processedProperties.length - maxProps} properties elided…]`;
 			}

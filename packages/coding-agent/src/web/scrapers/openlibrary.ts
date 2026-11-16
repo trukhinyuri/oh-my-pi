@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, loadPage } from "./types";
+import { buildResult, loadPage, digestList } from "./types";
 
 interface OpenLibraryAuthor {
 	name?: string;
@@ -143,7 +143,7 @@ async function fetchWork(workId: string, timeout: number, signal?: AbortSignal):
 	}
 
 	if (work.subjects?.length) {
-		md += `## Subjects\n\n${work.subjects.slice(0, 20).join(", ")}\n`;
+		md += `## Subjects\n\n${digestList(work.subjects, 20, "subjects").join(", ")}\n`;
 	}
 
 	return md;
@@ -208,7 +208,7 @@ async function fetchEdition(editionId: string, timeout: number, signal?: AbortSi
 	}
 
 	if (edition.subjects?.length) {
-		md += `## Subjects\n\n${edition.subjects.slice(0, 20).join(", ")}\n`;
+		md += `## Subjects\n\n${digestList(edition.subjects, 20, "subjects").join(", ")}\n`;
 	}
 
 	return md;
@@ -308,7 +308,7 @@ async function fetchAuthorNames(authorKeys: string[], timeout: number, signal?: 
 	const names: string[] = [];
 
 	// Fetch authors in parallel (limit to first 5)
-	const promises = authorKeys.slice(0, 5).map(async key => {
+	const promises = digestList(authorKeys, 5, "authors").map(async key => {
 		const authorKey = key.startsWith("/authors/") ? key : `/authors/${key}`;
 		const apiUrl = `https://openlibrary.org${authorKey}.json`;
 		try {

@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { LocalizedText, RenderResult, SpecialHandler } from "./types";
-import { buildResult, formatNumber, getLocalizedText, htmlToBasicMarkdown, loadPage } from "./types";
+import { buildResult, formatNumber, getLocalizedText, htmlToBasicMarkdown, loadPage, digestList } from "./types";
 
 type AddonFile = {
 	permissions?: string[];
@@ -167,7 +167,7 @@ export const handleFirefoxAddons: SpecialHandler = async (
 		}
 
 		if (permissions.length > 0) {
-			const preview = permissions.slice(0, 40);
+			const preview = digestList(permissions, 40, "permissions");
 			md += `\n## Permissions (${permissions.length})\n\n`;
 			for (const permission of preview) {
 				md += `- ${permission}\n`;

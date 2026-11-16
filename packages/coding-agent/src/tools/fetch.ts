@@ -23,7 +23,7 @@ import { decodeBody } from "../web/response-body";
 import { findFirecrawlApiKey, scrapeWithFirecrawl } from "../web/firecrawl";
 import { extractWithParallel, findParallelApiKey, getParallelExtractContent } from "../web/parallel";
 import type { RenderResult, SpecialHandler } from "../web/scrapers/types";
-import { finalizeOutput, loadPage, looksLikeHtml, MAX_BYTES } from "../web/scrapers/types";
+import { finalizeOutput, loadPage, looksLikeHtml, MAX_BYTES, runDigestHandler } from "../web/scrapers/types";
 import { type BinaryFetchResult, convertWithMarkit, fetchBinary } from "../web/scrapers/utils";
 import { findCredential } from "../web/search/providers/utils";
 import { applyListLimit } from "@oh-my-pi/pi-tui/tools/list-limit";
@@ -460,18 +460,18 @@ const FEED_ITEM_BODY_CHARS = 500;
  * each body. State exactly what it dropped and name the read that returns the
  * whole feed, so the digest is never mistaken for the full document.
  */
-function feedDigestNote(shown: number, total: number, cutBodies: number): string {
+function feedDigestNote(shown: number, total: number, cutBodies: number, feedUrl: string): string {
 	const cuts: string[] = [];
 	if (total > shown) cuts.push(`${total - shown} of ${total} items not shown`);
 	if (cutBodies > 0)
 		cuts.push(`${cutBodies} item ${cutBodies === 1 ? "body" : "bodies"} cut at ${FEED_ITEM_BODY_CHARS} chars`);
-	return cuts.length === 0 ? "" : `[Feed digest: ${cuts.join("; ")}. Read the URL with :raw for the full feed]\n`;
+	return cuts.length === 0 ? "" : `[Feed digest: ${cuts.join("; ")}. Read ${feedUrl}:raw for the full feed]\n`;
 }
 
 /**
  * Parse RSS/Atom feed to markdown
  */
-async function parseFeedToMarkdown(content: string, maxItems = 10): Promise<string> {
+async function parseFeedToMarkdown(content: string, feedUrl: string, maxItems = 10): Promise<string> {
 	const { parseHTML } = await import("@oh-my-pi/pi-utils/dom");
 	try {
 		const doc = parseHTML(content).document;
@@ -499,7 +499,7 @@ async function parseFeedToMarkdown(content: string, maxItems = 10): Promise<stri
 				if (link) md += `[Read more](${link})\n\n`;
 				md += "---\n\n";
 			}
-			return md + feedDigestNote(items.length, allItems.length, cutBodies);
+			return md + feedDigestNote(items.length, allItems.length, cutBodies, feedUrl);
 		}
 
 		// Try Atom
@@ -525,7 +525,7 @@ async function parseFeedToMarkdown(content: string, maxItems = 10): Promise<stri
 				if (link) md += `[Read more](${link})\n\n`;
 				md += "---\n\n";
 			}
-			return md + feedDigestNote(entries.length, allEntries.length, cutBodies);
+			return md + feedDigestNote(entries.length, allEntries.length, cutBodies, feedUrl);
 		}
 	} catch {}
 
@@ -852,7 +852,6 @@ type FetchRenderResult = RenderResult & {
 };
 
 const BINARY_SAMPLE_CHARS = 4096;
-const URL_ARCHIVE_LIST_LIMIT = 500;
 const URL_SQLITE_LIST_LIMIT = 500;
 
 function sampleLooksBinary(text: string): boolean {
@@ -1090,7 +1089,10 @@ async function tryRenderBinaryPayload(
 				finalUrl,
 				mime,
 				"archive",
-				await listArchiveRoot(binary.buffer, archiveFormat, { limit: URL_ARCHIVE_LIST_LIMIT }),
+				// Every root entry: a private 500-entry cut here had no marker and no
+				// way to the rest, while the URL read already bounds long output and
+				// keeps the whole of it as an artifact.
+				await listArchiveRoot(binary.buffer, archiveFormat),
 				fetchedAt,
 				resultNotes,
 			);
@@ -1163,7 +1165,7 @@ async function handleSpecialUrls(
 		if (signal?.aborted) {
 			throw new ToolAbortError();
 		}
-		const result = await handler(url, timeout, signal, storage, modelRegistry);
+		const result = await runDigestHandler(url, () => handler(url, timeout, signal, storage, modelRegistry));
 		if (result) return result;
 	}
 	return null;
@@ -1507,7 +1509,7 @@ async function renderUrl(
 	}
 
 	if (isFeed || (isXml && (rawContent.includes("<rss") || rawContent.includes("<feed")))) {
-		const parsed = await parseFeedToMarkdown(rawContent);
+		const parsed = await parseFeedToMarkdown(rawContent, finalUrl);
 		const output = finalizeOutput(parsed);
 		return {
 			url,
@@ -1583,7 +1585,9 @@ async function renderUrl(
 			const altResult = await loadPage(resolved, { timeout, signal });
 			if (altResult.ok && altResult.content.trim().length > 200) {
 				notes.push(`Used feed alternate: ${resolved}`);
-				const parsed = await parseFeedToMarkdown(altResult.content);
+				// The digest footer names the feed itself: `:raw` on the page URL would
+				// return the HTML page, not the feed this digest was cut from.
+				const parsed = await parseFeedToMarkdown(altResult.content, altResult.finalUrl || resolved);
 				const output = finalizeOutput(parsed);
 				return {
 					url,
@@ -1927,7 +1931,20 @@ export async function executeReadUrl(
 
 	const resultBuilder = toolResult(details).content(contentBlocks).sourceUrl(details.finalUrl);
 	if (needsArtifact) {
-		resultBuilder.truncation(truncation, { direction: "head", artifactId: entry.artifactId });
+		// `:N` selectors address the body, while the page shown here starts with
+		// the `URL:`/`Method:` header. Counting the header's lines into the
+		// continuation skipped that many body lines between two pages.
+		const headerLength = entry.output.length - entry.content.length;
+		const header =
+			headerLength > 0 && entry.output.endsWith(entry.content) ? entry.output.slice(0, headerLength) : "";
+		let headerLines = 0;
+		for (let index = header.indexOf("\n"); index !== -1; index = header.indexOf("\n", index + 1)) headerLines += 1;
+		const shownBodyLines = Math.max(0, (truncation.outputLines ?? 0) - headerLines);
+		resultBuilder.truncation(truncation, {
+			direction: "head",
+			artifactId: entry.artifactId,
+			nextOffset: shownBodyLines + 1,
+		});
 	}
 
 	return resultBuilder.done();

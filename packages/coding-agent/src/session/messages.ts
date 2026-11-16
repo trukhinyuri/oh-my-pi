@@ -88,6 +88,8 @@ export function logProviderTurnError(msg: AssistantMessage): void {
 }
 
 const EPHEMERAL_REPLY_MAX_BYTES = 4096;
+/** Tail of a byte-capped ephemeral reply that names no route to the rest; callers spill and re-cut with one. */
+export const EPHEMERAL_REPLY_CUT_SUFFIX = "\n[…truncated]";
 const REPLAN_TITLE_CONTEXT_TURN_LIMIT = 6;
 /** Max chars kept from each anchored user request in the replan title context. */
 const REPLAN_TITLE_ANCHOR_CHARS = 400;
@@ -122,8 +124,14 @@ export function sanitizeAssistantForReparentedHistory(message: AssistantMessage)
 /**
  * Collapses degenerate repeated lines and bounds an ephemeral side-channel
  * reply to `maxBytes` (4 KiB unless the caller reads replies in full).
+ * `fullReplyRef` (an `artifact://` id holding the whole reply) is named in the
+ * cut marker, inside the byte budget, so the dropped tail stays readable.
  */
-export function dedupeEphemeralReply(text: string, maxBytes = EPHEMERAL_REPLY_MAX_BYTES): string {
+export function dedupeEphemeralReply(
+	text: string,
+	maxBytes = EPHEMERAL_REPLY_MAX_BYTES,
+	fullReplyRef?: string,
+): string {
 	if (!text) return text;
 	const lines = text.split("\n");
 	const out: string[] = [];
@@ -142,7 +150,7 @@ export function dedupeEphemeralReply(text: string, maxBytes = EPHEMERAL_REPLY_MA
 	const result = out.join("\n");
 	if (Buffer.byteLength(result, "utf8") <= maxBytes) return result;
 	const bytes = Buffer.from(result, "utf8");
-	const suffix = "\n[…truncated]";
+	const suffix = fullReplyRef ? `\n[…truncated; full reply: ${fullReplyRef}]` : EPHEMERAL_REPLY_CUT_SUFFIX;
 	// Cut on a UTF-8 character boundary: back off continuation bytes (10xxxxxx)
 	// so a multi-byte character straddling the budget is dropped whole.
 	let cut = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"));

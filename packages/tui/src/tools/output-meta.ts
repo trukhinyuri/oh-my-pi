@@ -414,7 +414,10 @@ export function formatOutputNotice(meta: OutputMeta | undefined): string {
 		// is named even when no larger limit exists.
 		const hints: string[] = [];
 		if (l.suggestion !== undefined) hints.push(`limit=${l.suggestion} for more`);
-		if (l.nextOffset !== undefined) hints.push(`offset=${l.nextOffset} for the next page`);
+		// Offset 0 is not a next page: it starts the path-ordered list a
+		// newest-first page points at, where every match appears exactly once.
+		if (l.nextOffset === 0) hints.push("offset=0 to page every match in path order");
+		else if (l.nextOffset !== undefined) hints.push(`offset=${l.nextOffset} for the next page`);
 		parts.push(
 			hints.length === 0
 				? `${l.reached} results limit reached`

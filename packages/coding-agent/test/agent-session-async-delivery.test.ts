@@ -490,6 +490,54 @@ describe("AgentSession owner-routed async delivery", () => {
 		}
 	});
 
+	it("delivers the whole result when the follow-up artifact cannot be written", async () => {
+		// A preview with no artifact behind it is a dead end: the cut text exists
+		// nowhere else. When the artifact write keeps failing the result goes whole.
+		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
+		const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
+		const agent = new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: ["Test"], tools: [] },
+			convertToLlm,
+			streamFn: mock.stream,
+		});
+		const authStorage = await AuthStorage.create(":memory:");
+		authStorages.push(authStorage);
+		authStorage.keys.setRuntime("anthropic", "test-key");
+		const manager = new AsyncJobManager({});
+		const sessionManager = SessionManager.inMemory();
+		const allocate = vi.spyOn(sessionManager, "allocateArtifactPath").mockRejectedValue(new Error("disk full"));
+		AsyncJobManager.setInstance(manager);
+		session = new AgentSession({
+			agent,
+			sessionManager,
+			settings: Settings.isolated(),
+			modelRegistry: new ModelRegistry(authStorage),
+			agentId: "NoArtifactOwner",
+			asyncJobManager: manager,
+		});
+		try {
+			const body = `${"unsaved-output ".repeat(4000)}LAST-LINE-OF-OUTPUT`;
+			manager.register("bash", "no artifact", async () => body, {
+				id: "no-artifact-job",
+				ownerId: "NoArtifactOwner",
+			});
+			await session.settleAsyncWork();
+			const delivered = agent.state.messages.find(
+				message => message.role === "custom" && message.customType === "async-result",
+			);
+			if (delivered?.role !== "custom" || typeof delivered.content !== "string") {
+				throw new Error("Expected async delivery message");
+			}
+
+			expect(delivered.content).toContain("LAST-LINE-OF-OUTPUT");
+			expect(delivered.content).not.toContain("Output truncated");
+			expect(allocate).toHaveBeenCalledTimes(2);
+		} finally {
+			allocate.mockRestore();
+		}
+	});
+
 	it("keeps healthy follow-up output recoverable when another job's capture failed", async () => {
 		await using temp = await TempDir.create("@capture-followup-mixed-");
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;

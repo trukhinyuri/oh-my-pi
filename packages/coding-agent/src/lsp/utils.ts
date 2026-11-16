@@ -471,6 +471,16 @@ export function formatSymbolInformation(symbol: SymbolInformation, cwd: string):
 	return `${icon} ${symbol.name}${container} @ ${location}`;
 }
 
+/**
+ * Every workspace symbol, one indented line each. The list is not capped here:
+ * a cap would drop symbols with no way to ask for them (the action has no
+ * paging argument), while the shared tool-result spill already bounds a huge
+ * list and keeps the whole of it readable as an artifact.
+ */
+export function formatWorkspaceSymbolList(symbols: readonly SymbolInformation[], cwd: string): string {
+	return symbols.map(symbol => `  ${formatSymbolInformation(symbol, cwd)}`).join("\n");
+}
+
 export function filterWorkspaceSymbols(symbols: SymbolInformation[], query: string): SymbolInformation[] {
 	const needle = query.trim().toLowerCase();
 	if (!needle) return symbols;

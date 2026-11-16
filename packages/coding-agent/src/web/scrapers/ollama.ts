@@ -1,7 +1,7 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import { formatBytes } from "@oh-my-pi/pi-tui/render/render-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, decodeHtmlEntities, loadPage } from "./types";
+import { buildResult, decodeHtmlEntities, loadPage, digestList } from "./types";
 
 interface OllamaTagDetails {
 	parent_model?: string;
@@ -154,7 +154,7 @@ function sortTags(tags: string[]): string[] {
 }
 
 function formatTagList(tags: string[], maxItems: number): string {
-	const limited = tags.slice(0, maxItems);
+	const limited = digestList(tags, maxItems, "tags");
 	const formatted = limited.map(tag => `\`${tag}\``).join(", ");
 	if (tags.length > maxItems) {
 		return `${formatted} […${tags.length - maxItems} tags elided…]`;

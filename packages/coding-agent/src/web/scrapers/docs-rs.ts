@@ -5,7 +5,7 @@ import { gunzip, gunzipSync } from "node:zlib";
 import { getDocsRsCacheDir, isEnoent, logger, ptree, tryParseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { ToolAbortError } from "../../tools/tool-errors";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, MAX_BYTES } from "./types";
+import { buildResult, digestText, MAX_BYTES } from "./types";
 
 const gunzipAsync = promisify(gunzip);
 
@@ -643,5 +643,5 @@ function renderModule(
 
 function firstLine(s: string): string {
 	const line = s.split("\n")[0].trim();
-	return line.length > 200 ? `${line.slice(0, 197)}...` : line;
+	return line.length > 200 ? `${digestText(line, 197, "item summaries")}...` : line;
 }

@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, formatNumber, loadPage } from "./types";
+import { buildResult, digestList, digestText, formatNumber, loadPage } from "./types";
 
 interface TerraformModule {
 	id: string;
@@ -143,10 +143,14 @@ async function handleModuleUrl(
 		md += `## Inputs (${inputs.length})\n\n`;
 		md += "| Name | Type | Required | Description |\n";
 		md += "|------|------|----------|-------------|\n";
-		for (const input of inputs.slice(0, 30)) {
+		for (const input of digestList(inputs, 30, "inputs")) {
 			const required = (input.required ?? input.default === undefined) ? "Yes" : "No";
 			const type = input.type ?? "any";
-			const desc = (input.description ?? "").replace(/\|/g, "\\|").replace(/\n/g, " ").slice(0, 80);
+			const desc = digestText(
+				(input.description ?? "").replace(/\|/g, "\\|").replace(/\n/g, " "),
+				80,
+				"input descriptions",
+			);
 			md += `| ${input.name} | \`${type}\` | ${required} | ${desc} |\n`;
 		}
 		if (inputs.length > 30) {
@@ -159,9 +163,11 @@ async function handleModuleUrl(
 	const outputs = mod.root?.outputs;
 	if (outputs && outputs.length > 0) {
 		md += `## Outputs (${outputs.length})\n\n`;
-		for (const output of outputs.slice(0, 20)) {
+		for (const output of digestList(outputs, 20, "outputs")) {
 			md += `- **${output.name}**`;
-			if (output.description) md += `: ${output.description.replace(/\n/g, " ").slice(0, 100)}`;
+			if (output.description) {
+				md += `: ${digestText(output.description.replace(/\n/g, " "), 100, "output descriptions")}`;
+			}
 			md += "\n";
 		}
 		if (outputs.length > 20) {
@@ -174,7 +180,7 @@ async function handleModuleUrl(
 	const deps = mod.root?.dependencies;
 	if (deps && deps.length > 0) {
 		md += `## Dependencies (${deps.length})\n\n`;
-		for (const dep of deps.slice(0, 15)) {
+		for (const dep of digestList(deps, 15, "dependencies")) {
 			md += `- **${dep.name}**: ${dep.source}`;
 			if (dep.version) md += ` (${dep.version})`;
 			md += "\n";
@@ -189,7 +195,7 @@ async function handleModuleUrl(
 	const resources = mod.root?.resources;
 	if (resources && resources.length > 0) {
 		md += `## Resources (${resources.length})\n\n`;
-		for (const res of resources.slice(0, 20)) {
+		for (const res of digestList(resources, 20, "resources")) {
 			md += `- \`${res.type}\` (${res.name})\n`;
 		}
 		if (resources.length > 20) {
@@ -201,7 +207,7 @@ async function handleModuleUrl(
 	// Submodules
 	if (mod.submodules && mod.submodules.length > 0) {
 		md += `## Submodules (${mod.submodules.length})\n\n`;
-		for (const sub of mod.submodules.slice(0, 10)) {
+		for (const sub of digestList(mod.submodules, 10, "submodules")) {
 			md += `- **${sub.name}**: \`${sub.path}\`\n`;
 		}
 		if (mod.submodules.length > 10) {
@@ -263,7 +269,7 @@ async function handleProviderUrl(
 		md += `## Documentation\n\n`;
 		for (const [category, docs] of categories) {
 			md += `### ${category.charAt(0).toUpperCase() + category.slice(1)} (${docs.length})\n\n`;
-			for (const doc of docs.slice(0, 15)) {
+			for (const doc of digestList(docs, 15, "docs")) {
 				md += `- [${doc.title}](https://registry.terraform.io/providers/${namespace}/${type}/latest/docs/${doc.category}/${doc.slug})\n`;
 			}
 			if (docs.length > 15) {

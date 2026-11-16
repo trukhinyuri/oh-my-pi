@@ -1,7 +1,7 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import { mapWithConcurrencyLimit } from "../../task/parallel";
 import type { SpecialHandler } from "./types";
-import { buildResult, decodeHtmlEntities, formatIsoDate, loadPage } from "./types";
+import { buildResult, decodeHtmlEntities, formatIsoDate, loadPage, digestList } from "./types";
 
 /** Comment threads rendered at once; each fetches up to 10 replies in parallel. */
 const HN_CHILD_THREAD_CONCURRENCY = 2;
@@ -34,7 +34,7 @@ async function fetchItem(id: number, timeout: number, signal?: AbortSignal): Pro
 }
 
 async function fetchItems(ids: number[], timeout: number, limit = 20, signal?: AbortSignal): Promise<HNItem[]> {
-	const promises = ids.slice(0, limit).map(id => fetchItem(id, timeout, signal));
+	const promises = digestList(ids, limit, "stories").map(id => fetchItem(id, timeout, signal));
 	const results = await Promise.all(promises);
 	return results.filter((item): item is HNItem => item !== null && !item.deleted && !item.dead);
 }
@@ -90,7 +90,7 @@ async function renderStory(item: HNItem, timeout: number, depth = 0, signal?: Ab
 	}
 
 	if (item.kids && item.kids.length > 0 && depth < 2) {
-		const topComments = item.kids.slice(0, depth === 0 ? 20 : 10);
+		const topComments = digestList(item.kids, depth === 0 ? 20 : 10, "comments");
 		const comments = await fetchItems(topComments, timeout, topComments.length, signal);
 
 		if (comments.length > 0) {

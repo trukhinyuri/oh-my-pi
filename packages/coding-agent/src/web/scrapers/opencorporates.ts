@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, loadPage } from "./types";
+import { buildResult, loadPage, digestList } from "./types";
 
 interface Officer {
 	id: number;
@@ -205,7 +205,7 @@ export const handleOpenCorporates: SpecialHandler = async (
 
 			if (inactiveOfficers.length > 0) {
 				md += `## Former Officers (${inactiveOfficers.length})\n\n`;
-				for (const { officer } of inactiveOfficers.slice(0, 10)) {
+				for (const { officer } of digestList(inactiveOfficers, 10, "inactive officers")) {
 					md += `- **${officer.name}**`;
 					if (officer.position) md += ` - ${officer.position}`;
 					if (officer.start_date && officer.end_date) {

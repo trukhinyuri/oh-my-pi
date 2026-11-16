@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, htmlToBasicMarkdown, loadPage } from "./types";
+import { buildResult, htmlToBasicMarkdown, loadPage, digestList } from "./types";
 
 interface GoModuleInfo {
 	Version: string;
@@ -208,7 +208,7 @@ export const handleGoPkg: SpecialHandler = async (
 
 				if (exported.length > 0) {
 					// Limit to first 50 exports
-					sections.push(exported.slice(0, 50).join("\n"));
+					sections.push(digestList(exported, 50, "exported symbols").join("\n"));
 					if (exported.length > 50) {
 						notes.push(`showing 50 of ${exported.length} exports`);
 						sections.push(`\n[…${exported.length - 50} exports elided…]`);
@@ -237,7 +237,7 @@ export const handleGoPkg: SpecialHandler = async (
 				}
 
 				if (imports.length > 0) {
-					sections.push(imports.slice(0, 20).join("\n"));
+					sections.push(digestList(imports, 20, "imports").join("\n"));
 					if (imports.length > 20) {
 						notes.push(`showing 20 of ${imports.length} imports`);
 						sections.push(`\n[…${imports.length - 20} imports elided…]`);

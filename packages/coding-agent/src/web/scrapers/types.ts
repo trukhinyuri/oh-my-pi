@@ -1,6 +1,7 @@
 /**
  * Shared types and utilities for web-fetch handlers
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { scheduler } from "node:timers/promises";
 import { ptree } from "@oh-my-pi/pi-utils";
 import { decodeEntities } from "@oh-my-pi/pi-utils/dom/parser";
@@ -23,6 +24,68 @@ export interface RenderResult {
 	/** True when the response body was cut mid-stream at {@link MAX_BYTES}. */
 	truncated: boolean;
 	notes: string[];
+}
+
+/**
+ * What one site handler dropped while building its digest, and where it read
+ * the data from. A digest keeps the newest few versions, comments, or tracks
+ * by design; the ledger lets the result say exactly which lists were cut and
+ * name the request that returns them whole.
+ */
+interface DigestLedger {
+	/** `label: shown of total shown`, in first-cut order, without repeats. */
+	cuts: string[];
+	/** GET URLs the handler loaded, in order, without repeats. */
+	sources: string[];
+}
+
+const digestLedger = new AsyncLocalStorage<DigestLedger>();
+/** Cuts and sources named in one note; a digest that cut more says how many are not named. */
+const DIGEST_NOTE_CUTS = 12;
+const DIGEST_NOTE_SOURCES = 3;
+
+/**
+ * First `cap` items of a list a site digest shows in part. Records the cut for
+ * the result's notes when run inside {@link runDigestHandler}.
+ */
+export function digestList<T>(items: readonly T[], cap: number, label: string): T[] {
+	if (items.length > cap) {
+		const ledger = digestLedger.getStore();
+		const cut = `${label} ${cap} of ${items.length} shown`;
+		if (ledger && !ledger.cuts.includes(cut)) ledger.cuts.push(cut);
+	}
+	return items.slice(0, cap);
+}
+
+/** First `cap` characters of a text a site digest shows in part; the cut is recorded like {@link digestList}'s. */
+export function digestText(text: string, cap: number, label: string): string {
+	if (text.length <= cap) return text;
+	const ledger = digestLedger.getStore();
+	const cut = `${label} cut at ${cap} chars`;
+	if (ledger && !ledger.cuts.includes(cut)) ledger.cuts.push(cut);
+	return text.slice(0, cap);
+}
+
+/**
+ * Run one site handler and, when its digest cut anything, add a note that
+ * lists the cuts and names the uncut source: the requests the handler itself
+ * made (usually the site's API), each readable whole with `:raw`. A handler
+ * that loaded nothing through {@link loadPage} falls back to the page URL.
+ */
+export async function runDigestHandler(
+	url: string,
+	handler: () => Promise<RenderResult | null>,
+): Promise<RenderResult | null> {
+	const ledger: DigestLedger = { cuts: [], sources: [] };
+	const result = await digestLedger.run(ledger, handler);
+	if (!result || ledger.cuts.length === 0) return result;
+	const named = ledger.cuts.slice(0, DIGEST_NOTE_CUTS);
+	const unnamed = ledger.cuts.length - named.length;
+	const sources = (ledger.sources.length > 0 ? ledger.sources : [url]).slice(0, DIGEST_NOTE_SOURCES);
+	const note = `Digest cut: ${named.join(", ")}${unnamed > 0 ? `, and ${unnamed} more lists` : ""}. Uncut source: read ${sources
+		.map(source => `${source}:raw`)
+		.join(" or ")}`;
+	return { ...result, notes: [...result.notes, note] };
 }
 
 /**
@@ -193,6 +256,10 @@ export async function loadPage(url: string, options: LoadPageOptions = {}): Prom
 				requestInit.body = body;
 			}
 
+			if (method === "GET") {
+				const ledger = digestLedger.getStore();
+				if (ledger && !ledger.sources.includes(url)) ledger.sources.push(url);
+			}
 			const response = await fetch(url, requestInit);
 
 			const rawContentType = response.headers.get("content-type") ?? "";

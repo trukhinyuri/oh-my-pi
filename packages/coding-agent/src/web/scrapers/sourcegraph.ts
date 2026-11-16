@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, loadPage } from "./types";
+import { buildResult, loadPage, digestList } from "./types";
 
 const GRAPHQL_ENDPOINT = "https://sourcegraph.com/.api/graphql";
 const GRAPHQL_HEADERS = {
@@ -264,7 +264,7 @@ async function renderSearch(
 
 	const maxResults = 10;
 	md += "## Results\n\n";
-	for (const result of results.slice(0, maxResults)) {
+	for (const result of digestList(results, maxResults, "results")) {
 		if (isFileMatchResult(result)) {
 			const repoName = result.repository?.name ?? "unknown";
 			const filePath = result.file?.path ?? "unknown";
@@ -275,7 +275,7 @@ async function renderSearch(
 			const lineMatches = result.lineMatches ?? [];
 			if (lineMatches.length > 0) {
 				md += "\n```text\n";
-				for (const line of lineMatches.slice(0, 5)) {
+				for (const line of digestList(lineMatches, 5, "line matches")) {
 					const preview = (line.preview ?? "").replace(/\n/g, " ").trim();
 					const lineNumber = line.lineNumber ?? 0;
 					md += `L${lineNumber}: ${preview}\n`;

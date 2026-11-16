@@ -1,6 +1,6 @@
 import { tryParseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, formatNumber, loadPage, looksLikeHtml } from "./types";
+import { buildResult, formatNumber, loadPage, looksLikeHtml, digestList } from "./types";
 
 /**
  * Handle crates.io URLs via API
@@ -77,7 +77,7 @@ export const handleCratesIo: SpecialHandler = async (
 		// Show recent versions
 		if (data.versions?.length > 0) {
 			md += `\n## Recent Versions\n\n`;
-			for (const ver of data.versions.slice(0, 5)) {
+			for (const ver of digestList(data.versions, 5, "versions")) {
 				const date = ver.created_at.split("T")[0];
 				md += `- **${ver.num}** (${date}) - ${formatNumber(ver.downloads)} downloads\n`;
 			}

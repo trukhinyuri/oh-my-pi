@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { LocalizedText, RenderResult, SpecialHandler } from "./types";
-import { buildResult, getLocalizedText, loadPage } from "./types";
+import { buildResult, getLocalizedText, loadPage, digestList } from "./types";
 
 type FdroidPackage = {
 	packageName?: string;
@@ -120,7 +120,7 @@ export const handleFdroid: SpecialHandler = async (
 
 		if (data.packages?.length) {
 			md += "\n## Version History\n\n";
-			for (const version of data.packages.slice(0, 10)) {
+			for (const version of digestList(data.packages, 10, "versions")) {
 				const label = version.versionName ?? "unknown";
 				const code = version.versionCode ? ` (${version.versionCode})` : "";
 				md += `- ${label}${code}\n`;

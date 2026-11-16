@@ -15,6 +15,12 @@
 
 ### Fixed
 
+- `glob` pages by path when `offset` is given, so a file modified between two pages is neither repeated nor skipped; an out-of-range `offset` is rejected
+- A truncated URL read no longer skips lines between its first page and the `:N` continuation; a remote archive lists every root entry
+- Feed digests name the feed URL, the directory scan-cap notice names the exact `glob` call, and a byte-cut archive listing keeps its continuation
+- Site digests (crates, packages, forums and other handled URLs) note which lists they shortened and name the request that returns them whole
+- A pull-request view, the killed-session list, session transcripts and clipped web-search excerpts each name where the rest can be read
+- The `lsp` symbols action lists every match; a long side reply or background result is kept whole in an artifact, or delivered whole when none can be written
 - Directory listings name the read that lists a capped subdirectory in full, and say when the scan hit its entry cap
 - Archive listings, feed digests and LSP diagnostics state exactly what they cut; archive listings continue with `:N` and feeds with `:raw`
 - A timed `wait` (`delayMs` / `until`) no longer fails with "A wake is already scheduled … End the turn": a new request replaces the pending wake (one wake per session, the newest request wins) and the result names the wake it replaced, saying when that wake was already due.

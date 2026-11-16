@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, formatNumber, loadPage } from "./types";
+import { buildResult, formatNumber, loadPage, digestList } from "./types";
 
 interface SearchcodeResult {
 	id?: number | string;
@@ -154,7 +154,7 @@ export const handleSearchcode: SpecialHandler = async (
 			md += "_No results found._\n";
 		} else {
 			const maxResults = 10;
-			for (const resultItem of results.slice(0, maxResults)) {
+			for (const resultItem of digestList(results, maxResults, "results")) {
 				const id = resultItem.id !== undefined ? String(resultItem.id) : null;
 				const filename = resultItem.filename || resultItem.location || "Result";
 				const lineNumbers = parseLineNumbers(resultItem.lines);
