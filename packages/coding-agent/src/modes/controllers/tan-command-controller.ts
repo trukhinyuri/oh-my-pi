@@ -381,6 +381,13 @@ export class TanCommandController {
 							// Stopped by the user: the job ends cancelled, never completed.
 							if (!signal.aborted && (killed() || last?.stopReason === "aborted")) manager.cancel(runningJobId);
 							const cancelled = signal.aborted || manager.getJob(runningJobId)?.status === "cancelled";
+							// A provider error ends the turn without rejecting prompt(): fail the job the
+							// way a thrown error does, so neither the entry nor the result says completed.
+							if (!cancelled && last?.stopReason === "error") {
+								throw new Error(
+									last.errorMessage?.trim() || "The model request failed without an error message",
+								);
+							}
 							publish(cancelled ? "cancelled" : "completed");
 							return extractAssistantText(last) || "(no output)";
 						} finally {

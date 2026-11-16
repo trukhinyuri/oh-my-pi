@@ -578,6 +578,42 @@ describe("TanCommandController", () => {
 		expect([...new Set(published.map(entry => entry.id))][0]).toMatch(/^Tan-/);
 	});
 
+	it("ends a request whose model call failed as failed, with the provider's error, not as completed", async () => {
+		const harness = createContext();
+		vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(harness.cloneManager);
+		const registry = AgentRegistry.global();
+		const published: unknown[] = [];
+		vi.spyOn(registry, "setBackgroundRequest").mockImplementation((_id, request) => {
+			published.push({ ...request });
+			return true;
+		});
+		const { clone } = createCloneStub();
+		// A provider failure does not reject prompt(): the turn ends on an error message without text.
+		clone.getLastAssistantMessage.mockImplementation(() => ({
+			...assistantText(""),
+			content: [],
+			stopReason: "error",
+			errorMessage: "529 overloaded_error: Overloaded",
+		}));
+		vi.spyOn(sdkModule, "createAgentSession").mockResolvedValue({
+			session: clone,
+		} as unknown as CreateAgentSessionResult);
+		await new TanCommandController(harness.ctx).start("follow the tangent");
+		const run = harness.capturedRun;
+		if (!run) throw new Error("run function was not captured");
+
+		// The job manager records a rejected run as failed, with the rejection's message.
+		await expect(
+			run({ jobId: "job-123", signal: new AbortController().signal, reportProgress: async () => {} }),
+		).rejects.toThrow("529 overloaded_error: Overloaded");
+
+		expect(published).toEqual([
+			{ jobId: "job-123", title: "follow the tangent", status: "running" },
+			{ jobId: "job-123", title: "follow the tangent", status: "failed", error: "529 overloaded_error: Overloaded" },
+		]);
+		expect(harness.cancel).not.toHaveBeenCalled();
+	});
+
 	it("ends a request stopped by the user as cancelled and reports that outcome to the conversation", async () => {
 		// The Agent Hub's kill aborts the clone session, not the job signal: its last message stops as aborted.
 		const cancelledJob: Partial<AsyncJob> = {
