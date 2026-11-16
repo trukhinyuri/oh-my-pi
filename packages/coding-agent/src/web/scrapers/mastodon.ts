@@ -1,6 +1,6 @@
 import { tryParseJson, untilAborted } from "@oh-my-pi/pi-utils";
 import type { LoadPageResult, RenderResult, SpecialHandler } from "./types";
-import { buildResult, formatNumber, htmlToBasicMarkdown, loadPage } from "./types";
+import { buildResult, formatNumber, htmlToBasicMarkdown, loadPage, digestList } from "./types";
 import { isConclusiveProbeStatus, PlatformProbeCache } from "./utils";
 
 interface MastodonAccount {
@@ -283,7 +283,7 @@ export const handleMastodon: SpecialHandler = async (
 				const statuses = tryParseJson<MastodonStatus[]>(statusesResult.content);
 				if (statuses && statuses.length > 0) {
 					md += "\n---\n\n## Recent Posts\n\n";
-					for (const status of statuses.slice(0, 5)) {
+					for (const status of digestList(statuses, 5, "statuses")) {
 						md += `### ${formatDate(status.created_at)}\n\n`;
 						const content = await htmlToBasicMarkdown(status.content);
 						md += `${content}\n\n`;

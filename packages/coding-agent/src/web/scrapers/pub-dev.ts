@@ -1,5 +1,5 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
-import { buildResult, formatNumber, htmlToBasicMarkdown, loadPage, type SpecialHandler } from "./types";
+import { buildResult, formatNumber, htmlToBasicMarkdown, loadPage, type SpecialHandler, digestList } from "./types";
 
 /**
  * Handle pub.dev URLs via API
@@ -100,7 +100,7 @@ export const handlePubDev: SpecialHandler = async (url: string, timeout: number,
 			const deps = Object.keys(pubspec.dependencies);
 			if (deps.length > 0) {
 				md += `## Dependencies (${deps.length})\n\n`;
-				for (const dep of deps.slice(0, 20)) {
+				for (const dep of digestList(deps, 20, "dependencies")) {
 					const constraint = pubspec.dependencies[dep];
 					const constraintStr =
 						typeof constraint === "string" ? constraint : typeof constraint === "object" ? "complex" : "";

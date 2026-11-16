@@ -6,7 +6,10 @@ import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-response
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { ArtifactManager } from "@oh-my-pi/pi-coding-agent/session/artifacts";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import * as path from "node:path";
 
 const model = getBundledModel("openai", "gpt-5-mini") as Model<"openai-responses">;
 
@@ -27,6 +30,36 @@ function response(id: string): Response {
 				role: "assistant",
 				status: "completed",
 				content: [{ type: "output_text", text: "Answer" }],
+			},
+		},
+		{
+			type: "response.completed",
+			response: { id, status: "completed", usage: { input_tokens: 5, output_tokens: 1, total_tokens: 6 } },
+		},
+	];
+	return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
+		headers: { "content-type": "text/event-stream" },
+	});
+}
+
+/** A completed Responses stream whose single message is `text`. */
+function textResponse(id: string, text: string): Response {
+	const events = [
+		{ type: "response.created", response: { id } },
+		{
+			type: "response.output_item.added",
+			item: { type: "message", id: `msg_${id}`, role: "assistant", status: "in_progress", content: [] },
+		},
+		{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
+		{ type: "response.output_text.delta", delta: text },
+		{
+			type: "response.output_item.done",
+			item: {
+				type: "message",
+				id: `msg_${id}`,
+				role: "assistant",
+				status: "completed",
+				content: [{ type: "output_text", text }],
 			},
 		},
 		{
@@ -87,6 +120,44 @@ describe("one-shot side request state", () => {
 		sessions.push(session);
 		return session;
 	}
+
+	it("saves a reply over the byte cap as an artifact and names it in the cut marker", async () => {
+		// The 4 KiB cap used to end the reply with "[…truncated]" and nothing else:
+		// the rest of the reply was gone.
+		const longReply = Array.from({ length: 300 }, (_, i) => `Line ${i}: the side answer keeps going.`).join("\n");
+		const session = createSession((_model, context, options) =>
+			streamOpenAIResponses(model, context, {
+				...options,
+				apiKey: "test-key",
+				fetch: async () => textResponse("resp_long", longReply),
+			}),
+		);
+		await using temp = await TempDir.create("@side-reply-artifact-");
+		const artifacts = new ArtifactManager(path.join(temp.path(), "artifacts"));
+		session.sessionManager.adoptArtifactManager(artifacts);
+
+		const { replyText } = await session.runEphemeralTurn({ promptText: "Long question" });
+
+		expect(Buffer.byteLength(replyText, "utf8")).toBeLessThanOrEqual(4096);
+		const id = replyText.match(/\[…truncated; full reply: artifact:\/\/(\d+)\]$/)?.[1];
+		const artifactPath = id === undefined ? null : await artifacts.getPath(id);
+		expect(artifactPath).not.toBeNull();
+		expect(await Bun.file(artifactPath!).text()).toBe(longReply);
+	});
+
+	it("returns the whole reply when no artifact can hold the part over the cap", async () => {
+		const longReply = Array.from({ length: 300 }, (_, i) => `Line ${i}: the side answer keeps going.`).join("\n");
+		const session = createSession((_model, context, options) =>
+			streamOpenAIResponses(model, context, {
+				...options,
+				apiKey: "test-key",
+				fetch: async () => textResponse("resp_long", longReply),
+			}),
+		);
+
+		// An in-memory session has no artifact storage to spill into.
+		expect((await session.runEphemeralTurn({ promptText: "Long question" })).replyText).toBe(longReply);
+	});
 
 	it("releases completed one-shot histories while preserving main and reusable side response chains", async () => {
 		const requests: Record<string, unknown>[] = [];

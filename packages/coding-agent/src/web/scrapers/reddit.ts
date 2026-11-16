@@ -10,7 +10,7 @@
 import { logger, tryParseJson } from "@oh-my-pi/pi-utils";
 import { type Element, parseHTML } from "@oh-my-pi/pi-utils/dom";
 import { ToolAbortError } from "../../tools/tool-errors";
-import { buildResult, formatIsoDate, htmlToBasicMarkdown, loadPage, type SpecialHandler } from "./types";
+import { buildResult, formatIsoDate, htmlToBasicMarkdown, loadPage, type SpecialHandler, digestList } from "./types";
 
 const REDDIT_ORIGIN = "https://www.reddit.com";
 /** Serves non-browser user agents; most public Redlib instances answer with an Anubis challenge or 429. */
@@ -289,7 +289,7 @@ const arcticShift: Source = {
 				...(comments ?? []).map(data => ({ kind: "t1", data })),
 			];
 			things.sort((a, b) => (b.data.created_utc ?? 0) - (a.data.created_utc ?? 0));
-			return listingFromThings(things.slice(0, ARCHIVE_LISTING_LIMIT));
+			return listingFromThings(digestList(things, ARCHIVE_LISTING_LIMIT, "listing items"));
 		}
 		return null;
 	},

@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { SpecialHandler } from "./types";
-import { buildResult, formatMediaDuration, loadPage } from "./types";
+import { buildResult, formatMediaDuration, loadPage, digestList } from "./types";
 
 interface VimeoOEmbed {
 	title: string;
@@ -117,7 +117,7 @@ export const handleVimeo: SpecialHandler = async (url: string, timeout: number, 
 				const progressive = config?.request?.files?.progressive;
 				if (progressive && progressive.length > 0) {
 					md += `\n**Available Qualities:**\n`;
-					for (const quality of progressive.slice(0, 5)) {
+					for (const quality of digestList(progressive, 5, "qualities")) {
 						md += `- ${quality.quality}: ${quality.width}x${quality.height} @ ${quality.fps}fps\n`;
 					}
 				}

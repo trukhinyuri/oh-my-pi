@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { SpecialHandler } from "./types";
-import { buildResult, formatIsoDate, formatNumber, loadPage } from "./types";
+import { buildResult, formatIsoDate, formatNumber, loadPage, digestList } from "./types";
 
 /**
  * Handle Hex.pm (Elixir package registry) URLs via API
@@ -88,7 +88,7 @@ export const handleHex: SpecialHandler = async (url, timeout, signal) => {
 			}
 
 			// Show recent releases
-			const recentReleases = data.releases.slice(0, 10);
+			const recentReleases = digestList(data.releases, 10, "releases");
 			if (recentReleases.length > 0) {
 				md += `## Recent Releases\n\n`;
 				for (const release of recentReleases) {

@@ -70,6 +70,14 @@ export function formatForLLM(response: SearchResponse, notes: readonly string[] 
 	for (const note of notes) {
 		parts.push(`Note: ${note}`);
 	}
+	// Excerpts are clipped by default (`webSearch.snippetMaxChars`). Count what
+	// the clip dropped so the footer can say so and name the way to the rest.
+	let clippedExcerpts = 0;
+	const clip = (text: string, max: number): string => {
+		if (maxChars === 0 || text.length <= max) return text;
+		clippedExcerpts += 1;
+		return truncate(text, max);
+	};
 
 	if (response.answer) {
 		parts.push(response.answer);
@@ -84,7 +92,7 @@ export function formatForLLM(response: SearchResponse, notes: readonly string[] 
 		const agePart = age ? ` (${age})` : "";
 		parts.push(`[${i + 1}] ${src.title}${agePart}\n    ${src.url}`);
 		if (src.snippet) {
-			parts.push(`    ${maxChars === 0 ? src.snippet : truncate(src.snippet, maxChars)}`);
+			parts.push(`    ${clip(src.snippet, maxChars)}`);
 		}
 	}
 
@@ -95,7 +103,7 @@ export function formatForLLM(response: SearchResponse, notes: readonly string[] 
 			const title = citation.title || citation.url;
 			parts.push(`[${i + 1}] ${title}\n    ${citation.url}`);
 			if (citation.citedText) {
-				parts.push(`    ${maxChars === 0 ? citation.citedText : truncate(citation.citedText, maxChars)}`);
+				parts.push(`    ${clip(citation.citedText, maxChars)}`);
 			}
 		}
 	}
@@ -110,9 +118,18 @@ export function formatForLLM(response: SearchResponse, notes: readonly string[] 
 
 	if (response.searchQueries && response.searchQueries.length > 0) {
 		parts.push(`Search queries: ${response.searchQueries.length}`);
-		for (const query of maxChars === 0 ? response.searchQueries : response.searchQueries.slice(0, 3)) {
-			parts.push(`- ${maxChars === 0 ? query : truncate(query, Math.floor(maxChars / 2))}`);
+		const listedQueries = maxChars === 0 ? response.searchQueries : response.searchQueries.slice(0, 3);
+		for (const query of listedQueries) {
+			parts.push(`- ${clip(query, Math.floor(maxChars / 2))}`);
 		}
+		const unlistedQueries = response.searchQueries.length - listedQueries.length;
+		if (unlistedQueries > 0) parts.push(`[${unlistedQueries} more search queries not listed]`);
+	}
+
+	if (clippedExcerpts > 0) {
+		parts.push(
+			`[${clippedExcerpts} excerpts clipped at ${maxChars} chars (marked …). Read a source URL above for its full text]`,
+		);
 	}
 
 	return parts.join("\n");

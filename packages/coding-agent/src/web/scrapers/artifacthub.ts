@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, formatIsoDate, formatNumber, loadPage } from "./types";
+import { buildResult, formatIsoDate, formatNumber, loadPage, digestList } from "./types";
 
 interface ArtifactHubMaintainer {
 	name: string;
@@ -149,7 +149,7 @@ export const handleArtifactHub: SpecialHandler = async (
 		// Recent versions
 		if (pkg.available_versions?.length) {
 			md += `\n## Recent Versions\n\n`;
-			for (const ver of pkg.available_versions.slice(0, 5)) {
+			for (const ver of digestList(pkg.available_versions, 5, "versions")) {
 				const date = formatIsoDate(ver.ts * 1000);
 				md += `- **${ver.version}** (${date})\n`;
 			}

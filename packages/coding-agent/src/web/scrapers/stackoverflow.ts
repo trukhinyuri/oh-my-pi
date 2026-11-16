@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, formatIsoDate, htmlToBasicMarkdown, loadPage } from "./types";
+import { buildResult, formatIsoDate, htmlToBasicMarkdown, loadPage, digestList } from "./types";
 
 interface SOQuestion {
 	title: string;
@@ -100,7 +100,7 @@ export const handleStackOverflow: SpecialHandler = async (
 			const aData = tryParseJson<{ items: SOAnswer[] }>(aResult.content);
 			if (aData?.items?.length) {
 				md += `---\n\n## Answers\n\n`;
-				for (const answer of aData.items.slice(0, 5)) {
+				for (const answer of digestList(aData.items, 5, "answers")) {
 					const accepted = answer.is_accepted ? " (Accepted)" : "";
 					md += `### Score: ${answer.score}${accepted} · by ${answer.owner.display_name}\n\n`;
 					md += `${await htmlToBasicMarkdown(answer.body)}\n\n---\n\n`;

@@ -51,7 +51,6 @@ import {
 	REFERENCES_RETRY_COUNT,
 	REFERENCES_RETRY_DELAY_MS,
 	SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS,
-	WORKSPACE_SYMBOL_LIMIT,
 	waitForDiagnostics,
 	waitForRebuiltDiagnostics,
 } from "./diagnostics";
@@ -100,7 +99,7 @@ import {
 	formatDiagnosticsSummary,
 	formatDocumentSymbol,
 	formatLocation,
-	formatSymbolInformation,
+	formatWorkspaceSymbolList,
 	formatWorkspaceEdit,
 	mergeCodeActions,
 	resolveDiagnosticTargets,
@@ -1133,12 +1132,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					},
 				};
 			}
-			const limitedSymbols = dedupedSymbols.slice(0, WORKSPACE_SYMBOL_LIMIT);
-			const lines = limitedSymbols.map(s => formatSymbolInformation(s, this.session.cwd));
-			const truncationLine =
-				dedupedSymbols.length > WORKSPACE_SYMBOL_LIMIT
-					? `\n[…${dedupedSymbols.length - WORKSPACE_SYMBOL_LIMIT} symbols elided…]`
-					: "";
+			const symbolList = formatWorkspaceSymbolList(dedupedSymbols, this.session.cwd);
 			return {
 				content: [
 					{
@@ -1149,8 +1143,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							' symbol(s) matching "' +
 							normalizedQuery +
 							'":\n' +
-							lines.map(line => `  ${line}`).join("\n") +
-							truncationLine +
+							symbolList +
 							serverFailureSection,
 					},
 				],

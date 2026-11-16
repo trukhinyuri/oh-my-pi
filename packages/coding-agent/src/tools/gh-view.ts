@@ -367,7 +367,11 @@ export function formatIssueView(
 	return lines.join("\n").trim();
 }
 
-export function formatPrFiles(files: GhPrFile[] | undefined): string[] {
+/**
+ * `diffUrl` is the `pr://…/diff` listing of this pull request: it lists every
+ * changed file, so the elision marker names it instead of ending the list.
+ */
+export function formatPrFiles(files: GhPrFile[] | undefined, diffUrl?: string): string[] {
 	if (!files || files.length === 0) return [];
 
 	const lines: string[] = [`## Files (${files.length})`, ""];
@@ -379,7 +383,12 @@ export function formatPrFiles(files: GhPrFile[] | undefined): string[] {
 	}
 
 	if (files.length > FILE_PREVIEW_LIMIT) {
-		lines.push(`[…${files.length - FILE_PREVIEW_LIMIT} files elided…]`);
+		const hidden = files.length - FILE_PREVIEW_LIMIT;
+		lines.push(
+			diffUrl
+				? `[…${hidden} files elided; read ${diffUrl} to list all ${files.length}…]`
+				: `[…${hidden} files elided…]`,
+		);
 	}
 
 	return lines;
@@ -406,7 +415,9 @@ export function formatPrView(data: GhPrViewData, input: { pr?: string; repo?: st
 	lines.push("");
 	lines.push(normalizeText(data.body) || "No description provided.");
 
-	const fileSection = formatPrFiles(data.files);
+	const prNumber = data.number ?? input.pr;
+	const diffUrl = prNumber === undefined ? undefined : `pr://${input.repo ? `${input.repo}/` : ""}${prNumber}/diff`;
+	const fileSection = formatPrFiles(data.files, diffUrl);
 	if (fileSection.length > 0) {
 		lines.push("");
 		lines.push(...fileSection);

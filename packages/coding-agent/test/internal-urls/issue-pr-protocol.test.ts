@@ -12,6 +12,7 @@ import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { parsePrUnifiedDiff, retainPrDiffGeneration } from "@oh-my-pi/pi-coding-agent/tools/gh-pr-diff";
+import { formatPrView } from "@oh-my-pi/pi-coding-agent/tools/gh-view";
 import {
 	getCached,
 	getCachedGeneration,
@@ -439,6 +440,23 @@ describe("pr://.../diff family", () => {
 		expect(resource.content).toContain("pr://owner/example/77/diff/2");
 		expect(resource.notes?.[0]).toBe("Fetched live");
 		expect(textSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("a PR view that elides changed files names the diff listing, and that listing has every file", async () => {
+		// The view keeps 50 files and used to end with "[…N files elided…]" —
+		// nothing said where the other files could be read.
+		const names = Array.from({ length: 60 }, (_, i) => `src/file-${String(i).padStart(2, "0")}.ts`);
+		const view = formatPrView(
+			{ number: 77, title: "Many files", files: names.map(name => ({ path: name, additions: 1, deletions: 0 })) },
+			{ pr: "77", repo: "owner/example", comments: false },
+		);
+		const route = view.match(/\[…10 files elided; read (\S+) to list all 60…\]/)?.[1];
+		expect(route).toBe("pr://owner/example/77/diff");
+		expect(view).not.toContain("src/file-59.ts");
+
+		vi.spyOn(github, "text").mockResolvedValue(makePrDiff(names.map(name => ({ name, adds: 1, dels: 0 }))));
+		const listing = await InternalUrlRouter.instance().resolve(route ?? "");
+		for (const name of names) expect(listing.content).toContain(name);
 	});
 
 	it("pr://owner/repo/<n>/diff renders an empty-file body when the PR has no changes", async () => {

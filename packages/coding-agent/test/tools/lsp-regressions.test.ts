@@ -1985,6 +1985,51 @@ describe("lsp regressions", () => {
 		expect(rowContents.join(" ").replace(/\s+/g, " ")).toContain(note);
 	});
 
+	it("lists every diagnostic of a file past the 50-entry cap of post-edit reports", async () => {
+		// A post-edit report stops at 50 entries and points here for the rest, so
+		// this action must not cut the list itself.
+		const tempDir = TempDir.createSync("@omp-lsp-all-diags-");
+		const cwd = tempDir.path();
+		const target = path.join(cwd, "target.cpp");
+		const uri = fileToUri(target);
+		const errors: Diagnostic[] = Array.from({ length: 60 }, (_, i) => ({
+			message: `undeclared identifier 'missing_${String(i).padStart(2, "0")}'`,
+			severity: 1,
+			range: { start: { line: i, character: 0 }, end: { line: i, character: 4 } },
+		}));
+		try {
+			await initTheme();
+			await Bun.write(target, "int value() { return 0; }\n".repeat(60));
+			installFakeLsp((message, server) => {
+				if (message.method === "initialize") {
+					server.send({ jsonrpc: "2.0", id: message.id, result: { capabilities: {} } });
+				} else if (message.method === "textDocument/didOpen" || message.method === "textDocument/didChange") {
+					const params = message.params as { textDocument: { version: number } };
+					server.send({
+						jsonrpc: "2.0",
+						method: "textDocument/publishDiagnostics",
+						params: { uri, version: params.textDocument.version, diagnostics: errors },
+					});
+				} else if (message.method === "shutdown") {
+					server.send({ jsonrpc: "2.0", id: message.id, result: null });
+				} else if (message.method === "exit") {
+					server.exit();
+				}
+			});
+			configCache.set(cwd, { servers: { clangd: { command: "fake-lsp", fileTypes: ["cpp"], rootMarkers: [] } } });
+			const tool = new LspTool(makeLspSession(cwd));
+
+			const text = textResult(await tool.execute("all-diags", { action: "diagnostics", file: target, timeout: 5 }));
+
+			for (const error of errors) expect(text).toContain(error.message);
+			expect(text).not.toContain("not shown");
+		} finally {
+			configCache.delete(cwd);
+			await lspClient.shutdownAll();
+			tempDir.removeSync();
+		}
+	});
+
 	it("answers repeated push diagnostics for unchanged text from a fresh report, without a project-load delay", async () => {
 		const tempDir = TempDir.createSync("@omp-lsp-unchanged-diags-");
 		const cwd = tempDir.path();

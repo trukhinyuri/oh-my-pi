@@ -15,6 +15,9 @@
 
 ### Fixed
 
+- Site digests (crates, packages, forums and other handled URLs) note which lists they shortened and name the request that returns them whole
+- A pull-request view, the killed-session list, session transcripts and clipped web-search excerpts each name where the rest can be read
+- The `lsp` symbols action lists every match; a long side reply or background result is kept whole in an artifact, or delivered whole when none can be written
 - Directory listings name the read that lists a capped subdirectory in full, and say when the scan hit its entry cap
 - Archive listings, feed digests and LSP diagnostics state exactly what they cut; archive listings continue with `:N` and feeds with `:raw`
 - A running session (and any subagent it spawns) keeps its model after keys are added to or removed from its provider, or a login is replaced: the next turn rediscovers that provider and continues instead of failing with "The captured model authority is obsolete" until a manual `/models` refresh. A model the rediscovered catalog no longer lists is still refused.

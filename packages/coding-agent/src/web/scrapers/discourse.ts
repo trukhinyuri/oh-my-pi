@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, formatIsoDate, htmlToBasicMarkdown, loadPage } from "./types";
+import { buildResult, formatIsoDate, htmlToBasicMarkdown, loadPage, digestList } from "./types";
 import { isNonJsonApiResponse, PlatformProbeCache } from "./utils";
 
 /** Forum bases known (not) to serve the Discourse JSON API; skips doomed API calls elsewhere. */
@@ -197,7 +197,7 @@ export const handleDiscourse: SpecialHandler = async (
 
 		if (posts.length) {
 			md += "## Posts\n\n";
-			for (const post of posts.slice(0, MAX_POSTS)) {
+			for (const post of digestList(posts, MAX_POSTS, "posts")) {
 				const author = formatAuthor({ name: post.name, username: post.username });
 				const date = formatIsoDate(post.created_at);
 				const likes = post.like_count ?? 0;

@@ -540,6 +540,14 @@ describe("dedupeEphemeralReply", () => {
 		expect(reply.endsWith("[…truncated]")).toBe(true);
 	});
 
+	it("names the artifact holding the whole reply inside the byte budget", () => {
+		const reply = dedupeEphemeralReply(long, 4096, "artifact://7");
+
+		expect(Buffer.byteLength(reply, "utf8")).toBeLessThanOrEqual(4096);
+		expect(reply.endsWith("\n[…truncated; full reply: artifact://7]")).toBe(true);
+		expect(long.startsWith(reply.slice(0, reply.lastIndexOf("\n[…truncated")))).toBe(true);
+	});
+
 	it("keeps a long answer whole under an unbounded cap while still collapsing a repeat loop", () => {
 		expect(dedupeEphemeralReply(long, Number.POSITIVE_INFINITY)).toBe(long);
 		const looping = `${long}\n${"again\n".repeat(50)}done`;

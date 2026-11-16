@@ -404,7 +404,7 @@ import type {
 import { writeArtifact } from "./artifacts";
 import { PowerAssertionLease, startPowerAssertion } from "./power-assertion-backend";
 import { renderAttachmentSourceNotice } from "./attachment-source-notice";
-import { formatArtifactErrorNotice, type OutputMeta, stripOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
+import type { OutputMeta } from "@oh-my-pi/pi-tui/tools/output-meta";
 import { pendingOutputCoverage, type PendingOutputCoverage } from "../tools/output-meta";
 import {
 	advanceCoverageContinuation,
@@ -489,6 +489,7 @@ import {
 	type CustomMessagePayload,
 	convertToLlm,
 	dedupeEphemeralReply,
+	EPHEMERAL_REPLY_CUT_SUFFIX,
 	demoteInterruptedThinking,
 	didSessionMessagesChange,
 	type FileMentionMessage,
@@ -4252,6 +4253,29 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 	}
 
+	/**
+	 * Bound an ephemeral reply without losing its tail: a reply over the byte
+	 * cap is saved whole as an artifact and the cut marker names it. When the
+	 * artifact cannot be written the reply is returned uncut — a marker that
+	 * names nothing would drop the rest for good.
+	 */
+	async #boundEphemeralReply(reply: string, maxBytes: number | undefined): Promise<string> {
+		const bounded = dedupeEphemeralReply(reply, maxBytes);
+		if (!bounded.endsWith(EPHEMERAL_REPLY_CUT_SUFFIX)) return bounded;
+		try {
+			const { path: artifactPath, id: artifactId } = await this.sessionManager.allocateArtifactPath("reply");
+			if (artifactPath && artifactId) {
+				await writeArtifact(artifactPath, reply);
+				return dedupeEphemeralReply(reply, maxBytes, `artifact://${artifactId}`);
+			}
+		} catch (error) {
+			logger.warn("Failed to persist ephemeral reply artifact", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
+		return dedupeEphemeralReply(reply, Number.POSITIVE_INFINITY);
+	}
+
 	async #formatAsyncResultForFollowUp(result: string, meta?: OutputMeta): Promise<string> {
 		const configuredAsyncMax = cfgAsyncInlineResultMaxChars.get(this.settings);
 		if (
@@ -4267,9 +4291,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previewMaxChars = Math.max(ASYNC_PREVIEW_MAX_CHARS, Math.floor(maxInlineChars / 3));
 		// Strip the already-rendered source notice before taking the smaller preview,
 		// then retain its capture warning once even when the original footer is elided.
-		const body = meta?.artifactError ? stripOutputNotice(result, meta).trimEnd() : result;
-		const preview = `${body.slice(0, previewMaxChars)}\n\n[Output truncated. Showing first ${previewMaxChars.toLocaleString()} characters.]`;
-		if (meta?.artifactError) return `${preview}\n[${formatArtifactErrorNotice(meta.artifactError)}]`;
+		// A failed capture left `result` as the only copy of this output. Cutting
+		// it to a preview would drop text that no artifact holds, so it goes whole
+		// (it is already bounded by the producing tool's inline cap and carries
+		// the capture warning in its own footer).
+		if (meta?.artifactError) return result;
+		const preview = `${result.slice(0, previewMaxChars)}\n\n[Output truncated. Showing first ${previewMaxChars.toLocaleString()} characters.]`;
 		// The producing tool's output sink already mirrored the raw stream to an
 		// artifact; `result` is its elided inline body, so link the raw capture.
 		// The capture lacks notices the tool appended after the stream (exit code,
@@ -4282,18 +4309,22 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}).content;
 			return `${headTail}\nFull output: artifact://${rawArtifactId}`;
 		}
-		try {
-			const { path: artifactPath, id: artifactId } = await this.sessionManager.allocateArtifactPath("async");
-			if (artifactPath && artifactId) {
+		// One retry covers a transient write failure. Past that the whole result
+		// is delivered: a preview with no artifact behind it would be a dead end.
+		for (let attempt = 0; attempt < 2; attempt++) {
+			try {
+				const { path: artifactPath, id: artifactId } = await this.sessionManager.allocateArtifactPath("async");
+				if (!artifactPath || !artifactId) break;
 				await writeArtifact(artifactPath, result);
 				return `${preview}\nFull output: artifact://${artifactId}`;
+			} catch (error) {
+				logger.warn("Failed to persist async follow-up artifact", {
+					attempt,
+					error: error instanceof Error ? error.message : String(error),
+				});
 			}
-		} catch (error) {
-			logger.warn("Failed to persist async follow-up artifact", {
-				error: error instanceof Error ? error.message : String(error),
-			});
 		}
-		return preview;
+		return result;
 	}
 
 	// =========================================================================
@@ -15379,7 +15410,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		};
 		return {
 			replyText:
-				args.dedupeReply === false ? replyText.trim() : dedupeEphemeralReply(replyText.trim(), args.replyMaxBytes),
+				args.dedupeReply === false
+					? replyText.trim()
+					: await this.#boundEphemeralReply(replyText.trim(), args.replyMaxBytes),
 			assistantMessage: sanitizedMessage,
 		};
 	}

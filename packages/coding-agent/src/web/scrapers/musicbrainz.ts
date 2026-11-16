@@ -4,7 +4,7 @@
 
 import { tryParseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, formatMediaDuration, loadPage } from "./types";
+import { buildResult, formatMediaDuration, loadPage, digestList } from "./types";
 
 type MusicBrainzEntity = "artist" | "release" | "recording";
 
@@ -181,7 +181,7 @@ function buildReleaseMarkdown(release: MusicBrainzRelease): string {
 
 			const tracks = medium.tracks ?? [];
 			if (tracks.length) {
-				const lines = tracks.slice(0, MAX_TRACKS).map(formatTrack).join("\n");
+				const lines = digestList(tracks, MAX_TRACKS, "tracks").map(formatTrack).join("\n");
 				md += `${lines}\n\n`;
 
 				if (tracks.length > MAX_TRACKS) {

@@ -1,6 +1,6 @@
 import { $env, ptree, USER_AGENT } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, formatMediaDuration, loadPage } from "./types";
+import { buildResult, formatMediaDuration, loadPage, digestList } from "./types";
 
 interface GitHubUrl {
 	type:
@@ -464,7 +464,7 @@ async function renderGitHubRepo(
 		const tree = (treeResult.data as { tree: Array<{ path: string; type: string }> }).tree;
 		md += `## Files\n\n`;
 		md += "```\n";
-		for (const item of tree.slice(0, 100)) {
+		for (const item of digestList(tree, 100, "tree entries")) {
 			const prefix = item.type === "tree" ? "[dir] " : "      ";
 			md += `${prefix}${item.path}\n`;
 		}

@@ -1,6 +1,6 @@
 import { tryParseJson } from "@oh-my-pi/pi-utils";
 import type { RenderResult, SpecialHandler } from "./types";
-import { buildResult, formatIsoDate, loadPage } from "./types";
+import { buildResult, formatIsoDate, loadPage, digestList } from "./types";
 
 interface ModuleResponse {
 	name: string;
@@ -156,7 +156,7 @@ function formatModuleMarkdown(module: ModuleResponse, release: ReleaseResponse |
 		);
 		if (runtimeDeps?.length) {
 			md += `\n## Dependencies\n\n`;
-			for (const dep of runtimeDeps.slice(0, 20)) {
+			for (const dep of digestList(runtimeDeps, 20, "dependencies")) {
 				md += `- **${dep.module}**`;
 				if (dep.version && dep.version !== "0") md += ` >= ${dep.version}`;
 				md += "\n";
@@ -206,7 +206,7 @@ function formatReleaseMarkdown(release: ReleaseResponse): string {
 	);
 	if (runtimeDeps?.length) {
 		md += `\n## Dependencies\n\n`;
-		for (const dep of runtimeDeps.slice(0, 20)) {
+		for (const dep of digestList(runtimeDeps, 20, "dependencies")) {
 			md += `- **${dep.module}**`;
 			if (dep.version && dep.version !== "0") md += ` >= ${dep.version}`;
 			md += "\n";

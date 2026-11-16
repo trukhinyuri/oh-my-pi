@@ -65,7 +65,8 @@ describe("vibe wall hides director-killed sessions", () => {
 		const text = textOf(await new VibeListTool(session).execute());
 
 		expect(text).toContain("Killed (11, transcripts at history://<id>): `K4`, ");
-		expect(text).toEndWith("`K11`, +3 more");
+		// The folded ids stay reachable: the marker names the index that lists them.
+		expect(text).toEndWith("`K11`, +3 more (read history:// to list every session)");
 		expect(text).not.toContain("`K3`");
 	});
 
