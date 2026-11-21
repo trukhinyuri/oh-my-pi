@@ -19,6 +19,7 @@ import {
 	coordinatorPrepOutputFromResult,
 	type CoordinatorPrepRunner,
 	type CoordinatorPrepStructuredOutput,
+	createSubagentPrepRunner,
 	runCoordinatorTuiPipeline,
 } from "../src/coordinator-mode/pipeline";
 
@@ -406,24 +407,46 @@ describe("coordinator pipeline", () => {
 		expect(trace.fallbacks).toEqual([]);
 	});
 
-	it("counts a preparation as ready only on its explicit structured answer", () => {
+	it("repairs a refused fresh card after the last showable one is answered", async () => {
+		const workspace = await makeWorkspace(
+			[{ id: "shown-a" }, { id: "refused-b" }, { id: "missing-c" }, { id: "missing-d" }],
+			["shown-a", "refused-b"],
+		);
+		const releaseOthers = Promise.withResolvers<void>();
+		const briefs = new Map<string, string>();
+		const prepRunner: CoordinatorPrepRunner = async request => {
+			briefs.set(request.item.id, request.brief);
+			// Both lookahead preparations are still running when the last showable card is answered.
+			if (request.item.id !== "refused-b") await releaseOthers.promise;
+			return { ...readyOutput(workspace, request.item.id), status: "blocked", blocked_reason: "нет данных" };
+		};
+
+		const { result, trace } = await runPipeline(workspace, {
+			prepRunner,
+			checkDecisionScreen: async card =>
+				card.itemId === "refused-b" ? { verdict: "rejected", reason: "нет строки «Суть»" } : { verdict: "ok" },
+			answer: itemId => (itemId === "shown-a" ? submit(ANSWER_A) : undefined),
+		});
+		releaseOthers.resolve();
+
+		expect(result.status).toBe("presented_ready_card");
+		expect(trace.dialogs).toEqual(["shown-a"]);
+		expect([...briefs.keys()].sort()).toEqual(["missing-c", "missing-d", "refused-b"]);
+		expect(briefs.get("refused-b")).toContain("нет строки «Суть»");
+	});
+
+	it("counts a preparation as ready only on an answer the executor validated", () => {
+		const answer = (status: "valid" | "invalid" | "unavailable", data: unknown, error?: string) =>
+			coordinatorPrepOutputFromResult(
+				{ exitCode: 0, structuredOutput: { source: "caller", mode: "strict", status, data, error } },
+				"item-x",
+				"/state",
+			);
 		const cancelled = coordinatorPrepOutputFromResult({ exitCode: 1, aborted: true }, "item-x", "/state");
-		const waiting = coordinatorPrepOutputFromResult(
-			{
-				exitCode: 0,
-				structuredOutput: { source: "caller", mode: "strict", status: "valid", data: { status: "waiting" } },
-			},
-			"item-x",
-			"/state",
-		);
-		const ready = coordinatorPrepOutputFromResult(
-			{
-				exitCode: 0,
-				structuredOutput: { source: "caller", mode: "strict", status: "valid", data: { status: "ready" } },
-			},
-			"item-x",
-			"/state",
-		);
+		const waiting = answer("valid", { status: "waiting" });
+		const ready = answer("valid", { status: "ready" });
+		const invalid = answer("invalid", { status: "ready" }, "missing required field card_path");
+		const unavailable = answer("unavailable", { status: "ready" });
 
 		// A cancelled run leaves the old card on disk; calling it ready would show old data as fresh.
 		expect(cancelled.status).toBe("blocked");
@@ -432,6 +455,36 @@ describe("coordinator pipeline", () => {
 		expect(waiting.blocked_reason).toContain("waiting");
 		expect(ready.status).toBe("ready");
 		expect(ready.card_path).toBe(path.join("/state", "cards", "item-x.md"));
+		// A payload that failed validation can still say `ready`; it is not an answer.
+		expect(invalid.status).toBe("blocked");
+		expect(invalid.blocked_reason).toContain("missing required field card_path");
+		expect(unavailable.status).toBe("blocked");
+	});
+
+	it("refuses a preparation it cannot register as a background job", async () => {
+		const workspace = await makeWorkspace([{ id: "cap-item" }]);
+		let registerCalls = 0;
+		const toolSession = {
+			getArtifactsDir: () => null,
+			asyncJobManager: {
+				register: () => {
+					registerCalls += 1;
+					throw new Error("Background job limit reached (15).");
+				},
+			},
+		} as unknown as Parameters<typeof createSubagentPrepRunner>[0];
+
+		// Without a job the run could be neither seen nor cancelled, and it has no deadline of its own.
+		const output = await createSubagentPrepRunner(toolSession)({
+			item: { id: "cap-item" } as Parameters<CoordinatorPrepRunner>[0]["item"],
+			priorityKind: "lookahead_missing",
+			brief: "brief",
+			stateDir: workspace.stateDir,
+		});
+
+		expect(registerCalls).toBe(1);
+		expect(output.status).toBe("blocked");
+		expect(output.blocked_reason).toContain("Background job limit reached (15).");
 	});
 
 	it("uses the preparation's own read time so a fresh card is not shown as preliminary", async () => {

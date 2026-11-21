@@ -713,14 +713,15 @@ export class CoordinatorLookaheadManager {
 	/**
 	 * Schedules background prep jobs for:
 	 * 1. `currentShownItem` if its card is stale (`shown_stale_refresh` — refreshed first).
-	 * 2. Up to `K = 2` next items (or up to `maxConcurrent = 3` when `zeroReadyAtLaunch` is true)
+	 * 2. Up to `K = 2` next items (or up to `maxConcurrent = 3` when `nothingReady` is true)
 	 *    that lack a fresh presentable card, ordered stale-first (`lookahead_stale` before `lookahead_missing`).
 	 */
 	scheduleLookahead(
 		rankedItems: readonly RankedCoordinatorItemWithCard[],
 		options?: {
 			currentShownItem?: RankedCoordinatorItemWithCard;
-			zeroReadyAtLaunch?: boolean;
+			/** No card is showable (at launch or after a miss): use every slot, not the lookahead window. */
+			nothingReady?: boolean;
 			enabled?: boolean;
 			/** Prepare these items even when their card is fresh — the screen hook rejected it. */
 			forcePrepIds?: ReadonlySet<string>;
@@ -755,7 +756,7 @@ export class CoordinatorLookaheadManager {
 			[...this.#inFlight.keys()].filter(id => id !== shownStale?.id).length +
 			this.#pendingQueue.filter(p => p.priorityKind !== "shown_stale_refresh").length;
 
-		const targetWindow = options?.zeroReadyAtLaunch ? this.maxConcurrent : this.lookaheadK;
+		const targetWindow = options?.nothingReady ? this.maxConcurrent : this.lookaheadK;
 		const remainingLookaheadSlots = Math.max(0, targetWindow - activeLookaheadCount);
 
 		if (remainingLookaheadSlots > 0) {
@@ -791,8 +792,6 @@ export class CoordinatorLookaheadManager {
 			}
 		}
 
-		this.#sortPendingQueue();
-
 		this.#pumpQueue();
 
 		const startedNow = [...this.#inFlight.keys()].filter(id => !startedBefore.has(id));
@@ -814,21 +813,18 @@ export class CoordinatorLookaheadManager {
 		if (this.#inFlight.has(item.id) || this.#pendingQueue.some(task => task.item.id === item.id)) return false;
 		this.#completedInSession.delete(item.id);
 		this.#pendingQueue.push({ item, priorityKind: "lookahead_stale", seq: ++this.#seq });
-		this.#sortPendingQueue();
 		this.#pumpQueue();
 		return true;
 	}
 
-	#sortPendingQueue(): void {
+	#pumpQueue(): void {
+		if (this.#disposed) return;
+		// Highest priority first, then arrival order: the queue is ordered where it is consumed.
 		this.#pendingQueue.sort((a, b) => {
 			const rankDiff = prepPriorityRank(a.priorityKind) - prepPriorityRank(b.priorityKind);
 			if (rankDiff !== 0) return rankDiff;
 			return a.seq - b.seq;
 		});
-	}
-
-	#pumpQueue(): void {
-		if (this.#disposed) return;
 		while (this.#inFlight.size < this.maxConcurrent && this.#pendingQueue.length > 0) {
 			const nextTask = this.#pendingQueue.shift()!;
 			const itemId = nextTask.item.id;
@@ -928,10 +924,11 @@ export class CoordinatorLookaheadManager {
 }
 
 /**
- * Maps a settled preparation subagent to the pipeline outcome. Only an explicit structured
- * `ready` counts. Without a structured answer the preparation was cancelled, failed or ended
- * without its final JSON: the card on disk can be the old one, so it proves nothing about this run,
- * and a card the subagent did write is judged by its own `sources_read_at` on the next reload.
+ * Maps a settled preparation subagent to the pipeline outcome. Only an explicit `ready` in an
+ * answer the executor validated counts: an `invalid` or `unavailable` payload can still say
+ * `ready`. Otherwise the preparation was cancelled, failed or ended without a valid final JSON:
+ * the card on disk can be the old one, so it proves nothing about this run, and a card the
+ * subagent did write is judged by its own `sources_read_at` on the next reload.
  */
 export function coordinatorPrepOutputFromResult(
 	result: Pick<
@@ -943,7 +940,8 @@ export function coordinatorPrepOutputFromResult(
 ): CoordinatorPrepStructuredOutput {
 	const cardPath = path.join(stateDir, "cards", `${itemId}.md`);
 	const askPath = path.join(stateDir, "cards", `${itemId}.ask.json`);
-	const structuredData = result.structuredOutput?.data;
+	const structured = result.structuredOutput;
+	const structuredData = structured?.status === "valid" ? structured.data : undefined;
 	if (structuredData && typeof structuredData === "object" && "status" in structuredData) {
 		const d = structuredData as Record<string, unknown>;
 		const ready = d.status === "ready";
@@ -970,7 +968,9 @@ export function coordinatorPrepOutputFromResult(
 		delta_for_writer: {},
 		blocked_reason: result.aborted
 			? `подготовка отменена${result.abortReason ? `: ${result.abortReason}` : ""}`
-			: (result.error ?? `подготовка завершилась без структурированного ответа (код ${result.exitCode})`),
+			: (result.error ??
+				structured?.error ??
+				`подготовка завершилась без структурированного ответа (код ${result.exitCode})`),
 	};
 }
 
@@ -1017,8 +1017,9 @@ export function createSubagentPrepRunner(toolSession: ToolSession): CoordinatorP
 		const { promise, resolve, reject } = Promise.withResolvers<CoordinatorPrepStructuredOutput>();
 		const resultText = (out: CoordinatorPrepStructuredOutput) =>
 			`Prepared card ${request.item.id} (${out.status}${out.blocked_reason ? `: ${out.blocked_reason.slice(0, 200)}` : ""})`;
+		let jobId: string;
 		try {
-			const jobId = manager.register(
+			jobId = manager.register(
 				"task",
 				label,
 				async ({ signal, reportProgress, markRunning }) => {
@@ -1035,12 +1036,18 @@ export function createSubagentPrepRunner(toolSession: ToolSession): CoordinatorP
 				},
 				{ id, agentId: id, ownerId },
 			);
-			// Preparation is the coordinator's own bookkeeping: its completion must not wake the main model.
-			manager.acknowledgeDeliveries([jobId]);
-		} catch {
-			// The job queue is full or disposed; the preparation still has to run.
-			return executeSubagent(request.signal);
+		} catch (error) {
+			// Without a job there is nothing to see or cancel in the job panel, and a preparation has
+			// no deadline of its own: refuse it with the reason instead of running it unseen.
+			const message = error instanceof Error ? error.message : String(error);
+			return coordinatorPrepOutputFromResult(
+				{ exitCode: 1, error: `не удалось поставить фоновое задание: ${message}` },
+				request.item.id,
+				request.stateDir,
+			);
 		}
+		// Preparation is the coordinator's own bookkeeping: its completion must not wake the main model.
+		manager.acknowledgeDeliveries([jobId]);
 		return promise;
 	};
 
@@ -1467,7 +1474,7 @@ export class CoordinatorPipelineSession {
 			this.#lookahead.setPrepNote(itemId, reason);
 		}
 		const sched = this.#lookahead.scheduleLookahead(queue.rankedItems, {
-			zeroReadyAtLaunch: true,
+			nothingReady: true,
 			enabled: this.#host.lookaheadEnabled,
 			forcePrepIds,
 		});
@@ -1921,9 +1928,14 @@ export class CoordinatorPipelineSession {
 			if (reason) this.#lookahead.setPrepNote(itemId, reason);
 		}
 		this.#lookahead.scheduleLookahead(loaded.rankedItems, {
+			nothingReady: true,
 			enabled: this.#host.lookaheadEnabled,
 			forcePrepIds,
 		});
+		// Every slot can be busy with other preparations. The refused card ranked first is the next
+		// decision, so its repair is queued regardless; the rest stay bounded by the slots above.
+		const nextRefused = loaded.rankedItems.find(item => forcePrepIds.has(item.id));
+		if (nextRefused) this.#lookahead.prepareAgain(nextRefused, this.#host.lookaheadEnabled);
 	}
 }
 
