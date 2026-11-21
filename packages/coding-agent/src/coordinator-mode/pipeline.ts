@@ -182,7 +182,8 @@ export function formatCoordinatorPrepEta(prepDurationMsP50: number | null): stri
 		return "нет замеров";
 	}
 	const sec = Math.max(1, Math.round(prepDurationMsP50 / 1000));
-	return `~${sec} с (p50 ${Math.round(prepDurationMsP50)} мс)`;
+	// A real preparation lasts minutes: four-digit seconds with a raw ms median read as noise.
+	return sec >= 60 ? `~${Math.round(sec / 60)} мин` : `~${sec} с`;
 }
 
 /** Size of the terminal the decision screen is drawn in; unknown when stdout is not a TTY. */
