@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { InteractiveModeContext } from "../src/modes/types";
 import { pausePlanModeForCoordinator } from "../src/slash-commands/builtin-modes";
+import { executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
 
 const PAUSED_STATUS = "Режим плана приостановлен на время работы координатора.";
 const REFUSED_STATUS =
@@ -54,5 +55,28 @@ describe("pausePlanModeForCoordinator", () => {
 		expect(mayStart).toBe(true);
 		expect(gate.pauseCalls()).toBe(0);
 		expect(gate.statuses).toEqual([]);
+	});
+});
+
+describe("/coordinator with an argument", () => {
+	it("is answered by the command instead of being sent to the model", async () => {
+		const statuses: string[] = [];
+		const ctx = {
+			setModeOverlay: async () => {},
+			statusLine: { invalidate: () => {} },
+			ui: { requestRender: () => {} },
+			editor: { setText: () => {} },
+			showStatus: (message: string) => {
+				statuses.push(message);
+			},
+		} as unknown as InteractiveModeContext;
+
+		// `false` means "not a builtin": the input controller then prompts the model with the text.
+		const handled = await executeBuiltinSlashCommand("/coordinator forecast", { ctx });
+
+		expect(handled).toBe(true);
+		expect(statuses).toEqual([
+			"/forecast is now the decision forecast (skill://forecast); the draft style score is /coord style.",
+		]);
 	});
 });

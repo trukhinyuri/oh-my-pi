@@ -442,6 +442,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			"[status|rank|fast-ack|verify <text>|concern [text]|style [text]|translate [lang] [text]|metrics|priority [tier]|situations|trabajo|работа|карьера|финансы|личное|семья]",
 		inlineHint:
 			"[status|rank|fast-ack|verify <text>|concern [text]|style [text]|translate [lang] [text]|metrics|priority|situations|работа|карьера|финансы|личное|семья]",
+		// Without this the TUI dispatcher treats `/coordinator <domain>` as "not a builtin" and the
+		// text goes to the model as a prompt: no pipeline, no HUD subcommand, plan mode left on.
+		allowArgs: true,
 		subcommandOptional: true,
 		subcommands: [
 			{ name: "status", description: "Show live Coordinator HUD, top decision card & 6-Gate status (<5ms SWR)" },
