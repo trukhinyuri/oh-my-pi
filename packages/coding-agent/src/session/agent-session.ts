@@ -3690,6 +3690,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#asyncJobManager;
 	}
 
+	/** The live tool session the `task` tool receives: skills, rules, context files, job and agent-output managers. */
+	get toolSession(): ToolSession | undefined {
+		return this.#evalToolSession;
+	}
+
 	getAgentId(): string | undefined {
 		return this.#agentId;
 	}

@@ -14,7 +14,7 @@ export type CoordinatorMetricEventKind =
 	| "next_question_wait"
 	| "lookahead_hit"
 	| "lookahead_miss"
-	| "prep_completed"
+	| "prep_ready"
 	| "stale_shown"
 	| "ask_synthesized"
 	| "hud_render"
@@ -179,13 +179,17 @@ function applyRowToAccum(
 		case "cache_miss":
 			accum.lookaheadMisses += 1;
 			break;
-		case "prep_completed":
+		case "prep_ready":
 			accum.prefetchRuns += 1;
 			if (latency !== undefined) {
 				accum.prepDurationSamplesMs.push(latency);
 				if (accum.prepDurationSamplesMs.length > 500) accum.prepDurationSamplesMs.shift();
 			}
 			break;
+		// `prep_completed` rows come from older builds, which wrote one for every finished preparation —
+		// blocked, failed and aborted ones included. They count as runs; their durations are not
+		// samples of a successful preparation and would turn the ETA into the time a failure takes.
+		case "prep_completed":
 		case "prefetch_run":
 			accum.prefetchRuns += 1;
 			break;

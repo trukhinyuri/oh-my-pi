@@ -22,13 +22,19 @@ import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import type { ExtensionAskDialogQuestion, ExtensionAskDialogResult } from "@oh-my-pi/pi-tui/overlays/ask-dialog";
 import { getAgentDir } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
+import { resolveExecutablePath } from "../subprocess/executable-path";
 import type { ToolSession } from "../tools";
-import { reserveStructuredSubagentId, runStructuredSubagent } from "../task/structured-subagent";
+import {
+	reserveStructuredSubagentId,
+	runStructuredSubagent,
+	type StructuredSubagentResult,
+} from "../task/structured-subagent";
 import {
 	type CoordinatorCardRecord,
 	type CoordinatorQueueStateLoadResult,
 	loadCoordinatorCardRecord,
 	loadCoordinatorQueueAndCards,
+	parseIsoTimestampMs,
 	type RankedCoordinatorItemWithCard,
 	resolveCoordinatorStateDir,
 } from "./card-store";
@@ -47,9 +53,20 @@ const execFileAsync = promisify(childProcess.execFile);
 
 export const DEFAULT_LOOKAHEAD_K = 2;
 export const DEFAULT_MAX_CONCURRENT_PREPS = 3;
-export const DEFAULT_PREPARATION_TIMEOUT_MS = 30_000;
+/** One hook run per candidate screen; the hook is a local script, 15 s is already pathological. */
+export const DEFAULT_DECISION_SCREEN_TIMEOUT_MS = 15_000;
+/** How many structurally ready cards go through the hook at once before the first accepted one is shown. */
+const DECISION_SCREEN_CANDIDATES = 5;
+/** A gate verdict describes one exact pair of files; 5 minutes keeps a slow card from re-running the hook per loop. */
+const DECISION_SCREEN_VERDICT_TTL_MS = 5 * 60_000;
 
-async function withinPreparationDeadline<T>(promise: Promise<T>, timeoutMs: number): Promise<T | undefined> {
+/**
+ * Awaits a preparation result. Without `timeoutMs` the wait ends only when the preparations
+ * themselves settle: aborting them at a fixed deadline threw away finished work (telemetry
+ * showed preparations taking up to 97.7 s against a 30 s deadline).
+ */
+async function withinPreparationDeadline<T>(promise: Promise<T>, timeoutMs?: number): Promise<T | undefined> {
+	if (timeoutMs === undefined) return promise;
 	const deadline = Promise.withResolvers<undefined>();
 	const timer = setTimeout(() => deadline.resolve(undefined), timeoutMs);
 	try {
@@ -168,27 +185,28 @@ export function formatCoordinatorPrepEta(prepDurationMsP50: number | null): stri
 	return `~${sec} с (p50 ${Math.round(prepDurationMsP50)} мс)`;
 }
 
+/** Size of the terminal the decision screen is drawn in; unknown when stdout is not a TTY. */
+function decisionTerminalSize(): { rows: number; cols: number } | undefined {
+	return process.stdout.rows && process.stdout.columns
+		? { rows: process.stdout.rows, cols: process.stdout.columns }
+		: undefined;
+}
+
 export function buildCoordinatorPrepBrief(
 	item: RankedCoordinatorItemWithCard,
 	stateDir: string,
 	agentDir?: string,
 ): string {
 	const baseAgentDir = agentDir?.trim() ? path.resolve(agentDir.trim()) : getAgentDir();
-	const templateCandidates = [
-		path.join(baseAgentDir, "skills", "coordinator", "references", "brief-template.md"),
-		path.join(os.homedir(), ".omp", "agent", "skills", "coordinator", "references", "brief-template.md"),
-	];
-	let templateRefNote = "";
-	for (const candidate of templateCandidates) {
-		try {
-			if (fsSync.existsSync(candidate)) {
-				templateRefNote = `Шаблон подготовки: ${candidate}`;
-				break;
-			}
-		} catch {
-			// Ignore
-		}
-	}
+	const templatePath = path.join(baseAgentDir, "skills", "coordinator", "references", "brief-template.md");
+	// The template is the one place that defines the screen's format, limits and checks.
+	const templateRef = fsSync.existsSync(templatePath)
+		? templatePath
+		: "skill://coordinator/references/brief-template.md";
+	const hookPath = path.join(baseAgentDir, "hooks", "pre", "ask-guard.ts");
+	// The subagent checks its screen against the terminal size the pipeline's own gate will use.
+	const term = decisionTerminalSize();
+	const termEnv = term ? `ASK_GUARD_TERM=${term.rows}x${term.cols} ` : "";
 
 	const cardsDir = path.join(stateDir, "cards");
 	const cardPath = path.join(cardsDir, `${item.id}.md`);
@@ -197,8 +215,8 @@ export function buildCoordinatorPrepBrief(
 	const draftPath = path.join(draftsDir, `${item.id}.md`);
 	const refreshNote =
 		item.card.exists && item.card.isStale
-			? `Карточка ${cardPath} старше 60 минут (last_verified_at=${item.last_verified_at ?? "нет"}): выполни дельта-чтение в системе-владельце и обнови до свежего состояния v9.`
-			: `Собери карточку v9 с нуля по первоисточникам.`;
+			? `Карточка ${cardPath} старше 60 минут (last_verified_at=${item.last_verified_at ?? "нет"}): выполни дельта-чтение в системе-владельце и обнови экран до текущего состояния.`
+			: `Собери карточку с нуля по первоисточникам.`;
 
 	return [
 		`# Target`,
@@ -207,23 +225,155 @@ export function buildCoordinatorPrepBrief(
 		`Объект/канал: ${item.target ?? "—"} (${item.channel ?? "—"})`,
 		`Текущий вопрос: ${item.decision_ask ?? item.title}`,
 		`Известные факты: ${item.evidence_summary ?? item.situation ?? "требуется проверка первоисточника"}`,
-		templateRefNote,
 		refreshNote,
 		"",
 		`# Change`,
-		`1. Прочитай skill://spider, ~/.omp/agent/skills/coordinator/references/decision-screen.md и card-template.md.`,
-		`2. Проверь живое состояние в системе-владельце (только чтение; история >48 ч — skill://corp-archive).`,
-		`3. Запиши карточку \`${cardPath}\` с полным разделом \`## Экран\` (все 15 обязательных блоков) и компактный JSON окна выбора \`${askPath}\` (варианты A/B/C с \`label\` ≤60 зн. и \`description\` ≤2 строк ≥20 зн., БЕЗ поля \`preview\`). Если есть внешний ответ — запиши черновик в \`${draftPath}\`.`,
-		`4. Собери HTML через \`python3 ~/.omp/agent/skills/coordinator/scripts/render_card.py ${cardPath}\` и проверь через \`bun ~/.omp/agent/hooks/pre/ask-guard.ts --screen ${cardPath} < ${askPath}\`.`,
+		`1. Прочитай \`${templateRef}\` и выполни раздел "Шаблон" для этого пункта; формат, лимиты и проверки экрана — только оттуда и из \`skill://coordinator/references/card-v2.md\`, \`skill://coordinator/references/decision-screen.md\`.`,
+		`2. Проверь живое состояние в системе-владельце (только чтение; история >48 ч — skill://corp-archive). Запиши карточку \`${cardPath}\` (во frontmatter — \`sources_read_at: <ISO-время последнего живого чтения>\`: по нему карточка считается свежей 60 минут и в следующем запуске), окно выбора \`${askPath}\` (один объект-селектор с \`"id": "coord-${item.id}"\`) и, если есть внешний ответ, черновик \`${draftPath}\`.`,
+		`3. Доведи проверку экрана до кода 0: \`COORD_REQUIRE_CONTEXT_PACK=1 ${termEnv}bun ${hookPath} --screen ${cardPath} < ${askPath}\`.`,
 		"",
 		`# Границы`,
 		`Только чтение внешних систем. Ничего не отправлять, не менять \`state.json\`, не вызывать writer-команды \`coord_ctl.py\`.`,
 		"",
 		`# Acceptance`,
-		`Верни structured output JSON со схемой: { status: "ready" | "blocked", card_path: "${cardPath}", ask_path: "${askPath}", delta_for_writer: { ... }, blocked_reason: null | "..." }.`,
+		`Верни structured output JSON со схемой: { status: "ready" | "blocked", card_path: "${cardPath}", ask_path: "${askPath}", delta_for_writer: { "last_verified_at": "<ISO-время последнего живого чтения>" }, blocked_reason: null | "..." }.`,
+		`\`status: "ready"\` — только если проверка хука на шаге 3 вернула код 0; иначе \`status: "blocked"\` и причина в \`blocked_reason\`.`,
 	]
 		.filter(Boolean)
 		.join("\n");
+}
+
+export type CoordinatorDecisionScreenVerdict =
+	| { verdict: "ok" }
+	| { verdict: "rejected"; reason: string }
+	| { verdict: "unavailable"; reason: string };
+
+const DECISION_SCREEN_TIMEOUT = Symbol("decision-screen-timeout");
+
+/** A refusal reason stays one readable phrase: at most this many findings and characters. */
+const HOOK_REJECTION_MAX_FINDINGS = 3;
+const HOOK_REJECTION_MAX_CHARS = 300;
+/** Refused cards named one by one in a failure message; the rest are counted. */
+const GATE_REJECTIONS_NAMED = 3;
+
+/**
+ * The hook prints a fixed title and two numbered rules, then one `- окно «id»: <finding>` line per
+ * defect, then a fixed closing line. Only the findings say what is wrong with this card; the fixed
+ * lines are identical for every refusal. Output of any other shape is summarized by its first lines.
+ */
+function summarizeHookRejection(stdout: string): string {
+	const lines = stdout
+		.split(/\r?\n/)
+		.map(line => line.trim())
+		.filter(Boolean);
+	const findings = lines
+		.filter(line => line.startsWith("- "))
+		.map(line => line.slice(2).replace(/^(?:окно|window) «[^»]*»:\s*/u, ""));
+	const source = findings.length > 0 ? findings : lines;
+	const shown: string[] = [];
+	let length = 0;
+	for (const text of source) {
+		if (shown.length >= HOOK_REJECTION_MAX_FINDINGS) break;
+		if (shown.length > 0 && length + text.length > HOOK_REJECTION_MAX_CHARS) break;
+		shown.push(text.length > HOOK_REJECTION_MAX_CHARS ? `${text.slice(0, HOOK_REJECTION_MAX_CHARS - 1)}…` : text);
+		length += text.length;
+	}
+	const omitted = source.length - shown.length;
+	return `${shown.join("; ")}${omitted > 0 ? ` (и ещё ${omitted})` : ""}`;
+}
+
+/**
+ * Screen policy lives in one place — the `ask` guard hook — so the native pipeline asks that hook
+ * about exactly the text the user will see instead of keeping a second, drifting copy of the rules.
+ * A gate defect never blocks a dialog (the hook itself fails open): a missing hook, a spawn
+ * failure or a timeout returns `unavailable`, and the pipeline shows the card and says so once.
+ */
+export async function checkCoordinatorDecisionScreen(
+	card: CoordinatorCardRecord,
+	options?: {
+		agentDir?: string;
+		timeoutMs?: number;
+		term?: { rows: number; cols: number };
+		/** Hook CLI reads decision packets from `COORD_STATE_DIR`; a temp state dir must not read the live one. */
+		stateDir?: string;
+	},
+): Promise<CoordinatorDecisionScreenVerdict> {
+	const agentDir = options?.agentDir?.trim() ? path.resolve(options.agentDir.trim()) : getAgentDir();
+	const hookPath = path.join(agentDir, "hooks", "pre", "ask-guard.ts");
+	if (!fsSync.existsSync(hookPath)) {
+		return { verdict: "unavailable", reason: `нет файла хука ${hookPath}` };
+	}
+	const [first, ...rest] = card.askQuestions;
+	if (!first) {
+		return { verdict: "unavailable", reason: "в карточке нет окна выбора для проверки хуком" };
+	}
+	const term = options?.term ?? decisionTerminalSize();
+	const payload = new TextEncoder().encode(
+		JSON.stringify({
+			// The hook applies the coordinator screen rules to ids with this prefix; the card's
+			// single selector is the decision window this gate exists for.
+			questions: [{ ...first, id: `coord-${card.itemId}` }, ...rest],
+			screenText: card.screenMarkdown,
+		}),
+	);
+	const timeoutMs = options?.timeoutMs ?? DEFAULT_DECISION_SCREEN_TIMEOUT_MS;
+	const env: Record<string, string> = { ...Bun.env, BUN_BE_BUN: "1" };
+	if (term) env.ASK_GUARD_TERM = `${term.rows}x${term.cols}`;
+	if (options?.stateDir?.trim()) env.COORD_STATE_DIR = path.resolve(options.stateDir.trim());
+
+	let killHook: (() => void) | undefined;
+	const timeout = Promise.withResolvers<typeof DECISION_SCREEN_TIMEOUT>();
+	const timer = setTimeout(() => timeout.resolve(DECISION_SCREEN_TIMEOUT), timeoutMs);
+	try {
+		const execution = (async () => {
+			// Re-enter the running executable with `BUN_BE_BUN=1`: the installed `omp` is a
+			// standalone binary that embeds Bun, so there is no `bun` on PATH to rely on.
+			const spawned = Bun.spawn([resolveExecutablePath(), hookPath], {
+				env,
+				stdin: payload,
+				stdout: "pipe",
+				stderr: "pipe",
+				windowsHide: true,
+			});
+			killHook = () => spawned.kill();
+			// Drain both pipes concurrently with exit: a chatty rejection fills the pipe buffer.
+			const [exitCode, stdout, stderr] = await Promise.all([
+				spawned.exited,
+				new Response(spawned.stdout).text(),
+				new Response(spawned.stderr).text(),
+			]);
+			return { exitCode, stdout, stderr };
+		})();
+		const outcome = await Promise.race([execution, timeout.promise]);
+		if (outcome === DECISION_SCREEN_TIMEOUT) {
+			killHook?.();
+			return { verdict: "unavailable", reason: `хук не ответил за ${timeoutMs} мс` };
+		}
+		if (outcome.exitCode === 0) return { verdict: "ok" };
+		// The hook prints its findings to stdout before exiting 1. Code 1 with nothing on stdout is
+		// the runtime's exit code for an uncaught error: a hook defect, not a verdict on the screen.
+		const reason = outcome.exitCode === 1 ? summarizeHookRejection(outcome.stdout) : "";
+		if (reason) return { verdict: "rejected", reason };
+		const stderrLines = outcome.stderr
+			.split(/\r?\n/)
+			.map(line => line.trim())
+			.filter(Boolean);
+		const stderrSummary = (stderrLines.find(line => /^error\b/i.test(line)) ?? stderrLines.at(-1) ?? "").slice(
+			0,
+			200,
+		);
+		return {
+			verdict: "unavailable",
+			reason: `хук вышел с кодом ${outcome.exitCode}${stderrSummary ? `: ${stderrSummary}` : ""}`,
+		};
+	} catch (error) {
+		return {
+			verdict: "unavailable",
+			reason: `хук не запустился: ${error instanceof Error ? error.message : String(error)}`,
+		};
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 const UNCLEAR_ANSWER_RE = /\b(?:не\s*понимаю|непонятно|мало\s*данных|unclear|not\s*clear)\b/i;
@@ -388,6 +538,18 @@ interface PendingPrepTask {
 	seq: number;
 }
 
+export type CoordinatorPrepOutcomeStatus = "ready" | "blocked" | "failed";
+
+/** How one preparation ended: the pipeline reports reasons from here, never a generic timeout text. */
+export interface CoordinatorPrepOutcome {
+	itemId: string;
+	status: CoordinatorPrepOutcomeStatus;
+	reason?: string;
+	durationMs: number;
+	/** Freshness of the live read that produced the card, when the subagent reported it. */
+	verifiedAtIso?: string;
+}
+
 function prepPriorityRank(kind: CoordinatorPrepPriorityKind): number {
 	switch (kind) {
 		case "shown_stale_refresh":
@@ -424,6 +586,10 @@ export class CoordinatorLookaheadManager {
 	readonly #completedInSession = new Set<string>();
 	readonly #shownItemIds = new Set<string>();
 	readonly #deltasByItem = new Map<string, Record<string, unknown>>();
+	readonly #outcomes = new Map<string, CoordinatorPrepOutcome>();
+	/** Why the screen hook rejected a card, carried into the next preparation's brief. */
+	readonly #prepNotes = new Map<string, string>();
+	#itemWaiters = new Set<() => void>();
 	#pendingQueue: PendingPrepTask[] = [];
 	#seq = 0;
 	#disposed = false;
@@ -473,21 +639,75 @@ export class CoordinatorLookaheadManager {
 		return this.#deltasByItem.get(itemId);
 	}
 
+	getOutcomes(): CoordinatorPrepOutcome[] {
+		return [...this.#outcomes.values()];
+	}
+
+	getOutcome(itemId: string): CoordinatorPrepOutcome | undefined {
+		return this.#outcomes.get(itemId);
+	}
+
+	/** True while any preparation runs or waits for a slot. */
+	isBusy(): boolean {
+		return this.#inFlight.size > 0 || this.#pendingQueue.length > 0;
+	}
+
+	/**
+	 * Freshness each finished preparation reported for its own live read. The subagent may not write
+	 * `state.json`, so without this override a freshly prepared card still read as stale.
+	 */
+	getVerifiedAtOverrides(): ReadonlyMap<string, string> {
+		const overrides = new Map<string, string>();
+		for (const outcome of this.#outcomes.values()) {
+			if (outcome.status === "ready" && outcome.verifiedAtIso) overrides.set(outcome.itemId, outcome.verifiedAtIso);
+		}
+		return overrides;
+	}
+
+	setPrepNote(itemId: string, reason: string): void {
+		this.#prepNotes.set(itemId, reason);
+	}
+
+	getPrepNote(itemId: string): string | undefined {
+		return this.#prepNotes.get(itemId);
+	}
+
+	/** Resolves once nothing runs for `itemId` and nothing waits in the queue for it. */
+	async waitForItem(itemId: string): Promise<void> {
+		while (this.#inFlight.has(itemId) || this.#pendingQueue.some(task => task.item.id === itemId)) {
+			const inFlight = this.#inFlight.get(itemId);
+			if (inFlight) {
+				await inFlight.catch(() => undefined);
+				continue;
+			}
+			// Queued behind other preparations: the next job that settles re-checks the queue.
+			const waiter = Promise.withResolvers<void>();
+			this.#itemWaiters.add(waiter.resolve);
+			await waiter.promise;
+			if (this.#disposed) return;
+		}
+	}
+
+	#releaseItemWaiters(): void {
+		const waiters = [...this.#itemWaiters];
+		this.#itemWaiters.clear();
+		for (const resolve of waiters) resolve();
+	}
+
 	dispose(): void {
 		this.#disposed = true;
 		this.#pendingQueue = [];
 		this.#abortController.abort();
+		this.#releaseItemWaiters();
 	}
 
-	async waitForAll(): Promise<void> {
-		while (this.#inFlight.size > 0 || this.#pendingQueue.length > 0) {
-			const current = [...this.#inFlight.values()];
-			if (current.length > 0) {
-				await Promise.allSettled(current);
-			} else {
-				break;
-			}
-		}
+	/**
+	 * Starts nothing new and lets running preparations finish. A pipeline that could not show a
+	 * screen still owns useful work: the cards those jobs write serve the next `/coordinator`.
+	 */
+	stopScheduling(): void {
+		this.#pendingQueue = [];
+		this.#releaseItemWaiters();
 	}
 
 	/**
@@ -502,6 +722,8 @@ export class CoordinatorLookaheadManager {
 			currentShownItem?: RankedCoordinatorItemWithCard;
 			zeroReadyAtLaunch?: boolean;
 			enabled?: boolean;
+			/** Prepare these items even when their card is fresh — the screen hook rejected it. */
+			forcePrepIds?: ReadonlySet<string>;
 		},
 	): {
 		startedIds: string[];
@@ -537,27 +759,30 @@ export class CoordinatorLookaheadManager {
 		const remainingLookaheadSlots = Math.max(0, targetWindow - activeLookaheadCount);
 
 		if (remainingLookaheadSlots > 0) {
+			const forced = options?.forcePrepIds;
 			// Candidates in rank order excluding shown, in-flight, queued, and already-completed items
 			const eligible = rankedItems.filter(
 				it =>
 					it.id !== shownStale?.id &&
 					!this.#shownItemIds.has(it.id) &&
 					!this.#inFlight.has(it.id) &&
-					!this.#completedInSession.has(it.id) &&
-					!this.#pendingQueue.some(p => p.item.id === it.id),
+					!this.#pendingQueue.some(p => p.item.id === it.id) &&
+					(forced?.has(it.id) === true || !this.#completedInSession.has(it.id)),
 			);
 
 			// Filter to items that do NOT already have a fresh presentable card
-			const needingPrep = eligible.filter(it => !it.card.fresh);
+			const needingPrep = eligible.filter(it => forced?.has(it.id) === true || !it.card.fresh);
 
-			// Order stale v9 cards first (fast delta refresh) before legacy/missing cards in rank order
-			const staleV9Group = needingPrep.filter(it => it.card.presentable && it.card.isStale);
-			const nonV9OrMissingGroup = needingPrep.filter(it => !(it.card.presentable && it.card.isStale));
-			const orderedCandidates = [...staleV9Group, ...nonV9OrMissingGroup].slice(0, remainingLookaheadSlots);
+			// Order stale cards first (fast delta refresh) before missing cards in rank order
+			const staleGroup = needingPrep.filter(it => it.card.presentable && it.card.isStale);
+			const missingGroup = needingPrep.filter(it => !(it.card.presentable && it.card.isStale));
+			const orderedCandidates = [...staleGroup, ...missingGroup].slice(0, remainingLookaheadSlots);
 
 			for (const candidate of orderedCandidates) {
 				const priorityKind: CoordinatorPrepPriorityKind =
 					candidate.card.presentable && candidate.card.isStale ? "lookahead_stale" : "lookahead_missing";
+				// A rejected fresh card becomes "not done yet" so the queue below can prepare it again.
+				if (forced?.has(candidate.id) === true) this.#completedInSession.delete(candidate.id);
 				this.#pendingQueue.push({
 					item: candidate,
 					priorityKind,
@@ -566,11 +791,7 @@ export class CoordinatorLookaheadManager {
 			}
 		}
 
-		this.#pendingQueue.sort((a, b) => {
-			const rankDiff = prepPriorityRank(a.priorityKind) - prepPriorityRank(b.priorityKind);
-			if (rankDiff !== 0) return rankDiff;
-			return a.seq - b.seq;
-		});
+		this.#sortPendingQueue();
 
 		this.#pumpQueue();
 
@@ -582,6 +803,30 @@ export class CoordinatorLookaheadManager {
 		};
 	}
 
+	/**
+	 * Queues one more preparation of an item whose freshly prepared screen the hook refused. It
+	 * repairs work already started, so the lookahead window does not apply: with two other
+	 * preparations still running the window is full and the retry would be dropped for good. The
+	 * caller allows it once per item.
+	 */
+	prepareAgain(item: RankedCoordinatorItemWithCard, enabled?: boolean): boolean {
+		if (this.#disposed || !isLookaheadEnabled(enabled)) return false;
+		if (this.#inFlight.has(item.id) || this.#pendingQueue.some(task => task.item.id === item.id)) return false;
+		this.#completedInSession.delete(item.id);
+		this.#pendingQueue.push({ item, priorityKind: "lookahead_stale", seq: ++this.#seq });
+		this.#sortPendingQueue();
+		this.#pumpQueue();
+		return true;
+	}
+
+	#sortPendingQueue(): void {
+		this.#pendingQueue.sort((a, b) => {
+			const rankDiff = prepPriorityRank(a.priorityKind) - prepPriorityRank(b.priorityKind);
+			if (rankDiff !== 0) return rankDiff;
+			return a.seq - b.seq;
+		});
+	}
+
 	#pumpQueue(): void {
 		if (this.#disposed) return;
 		while (this.#inFlight.size < this.maxConcurrent && this.#pendingQueue.length > 0) {
@@ -590,8 +835,13 @@ export class CoordinatorLookaheadManager {
 			if (this.#inFlight.has(itemId) || this.#completedInSession.has(itemId)) {
 				continue;
 			}
+			const startedAtIso = new Date().toISOString();
 			const tStart = performance.now();
-			const brief = buildCoordinatorPrepBrief(nextTask.item, this.stateDir, this.agentDir);
+			const baseBrief = buildCoordinatorPrepBrief(nextTask.item, this.stateDir, this.agentDir);
+			const prepNote = this.#prepNotes.get(itemId);
+			const brief = prepNote
+				? `${baseBrief}\n\n# Отклонение хука\nПрошлый экран отклонён хуком ask-guard:\n${prepNote}\nИсправь экран и окно выбора по этому тексту.`
+				: baseBrief;
 			const runPromise = Promise.try(() =>
 				this.#prepRunner({
 					item: nextTask.item,
@@ -608,13 +858,6 @@ export class CoordinatorLookaheadManager {
 					if (output.delta_for_writer && typeof output.delta_for_writer === "object") {
 						this.#deltasByItem.set(itemId, output.delta_for_writer);
 					}
-					recordCoordinatorMetricEvent({
-						kind: "prep_completed",
-						itemId,
-						latencyMs: durationMs,
-						tier: "background",
-						agentDir: this.agentDir,
-					});
 					const reloadedCard = loadCoordinatorCardRecord(itemId, this.stateDir, {
 						cardPath: output.card_path || nextTask.item.card.cardPath,
 						lastVerifiedAt:
@@ -622,12 +865,39 @@ export class CoordinatorLookaheadManager {
 								? output.delta_for_writer.last_verified_at
 								: nextTask.item.last_verified_at,
 					});
-					if (output.status === "ready" && reloadedCard.presentable) {
-						this.#onCardReady?.(itemId, output, reloadedCard);
-					}
+					const ready = output.status === "ready" && reloadedCard.presentable;
+					this.#outcomes.set(itemId, {
+						itemId,
+						status: ready ? "ready" : "blocked",
+						...(ready
+							? { verifiedAtIso: this.#resolveVerifiedAtIso(output, startedAtIso, durationMs) }
+							: {
+									reason:
+										output.blocked_reason ??
+										reloadedCard.notPresentableReason ??
+										"карточка не прошла проверку экрана",
+								}),
+						durationMs,
+					});
+					if (!ready) return output;
+					// A failed preparation says nothing about how long a real one takes.
+					recordCoordinatorMetricEvent({
+						kind: "prep_ready",
+						itemId,
+						latencyMs: durationMs,
+						tier: "background",
+						agentDir: this.agentDir,
+					});
+					this.#onCardReady?.(itemId, output, reloadedCard);
 					return output;
 				})
 				.catch(error => {
+					this.#outcomes.set(itemId, {
+						itemId,
+						status: "failed",
+						reason: String(error),
+						durationMs: Math.max(0, performance.now() - tStart),
+					});
 					this.#onError?.(`Coordinator preparation failed for ${itemId}: ${error}`);
 					return undefined;
 				})
@@ -635,21 +905,86 @@ export class CoordinatorLookaheadManager {
 					this.#inFlight.delete(itemId);
 					this.#completedInSession.add(itemId);
 					this.#pumpQueue();
+					this.#releaseItemWaiters();
 					if (this.#inFlight.size === 0 && this.#pendingQueue.length === 0) this.#onIdle?.();
 				});
 
 			this.#inFlight.set(itemId, runPromise);
 		}
 	}
+
+	/**
+	 * Freshness of the live read behind a ready card. The subagent cannot write `state.json`, so this
+	 * value is the only freshness the writer will ever see; a timestamp the subagent reports outside
+	 * its own run window is not evidence, and then the end of the run is the best known bound.
+	 */
+	#resolveVerifiedAtIso(output: CoordinatorPrepStructuredOutput, startedAtIso: string, durationMs: number): string {
+		const startMs = Date.parse(startedAtIso);
+		const endMs = startMs + durationMs;
+		const readMs = parseIsoTimestampMs(output.delta_for_writer?.last_verified_at);
+		if (readMs !== undefined && readMs >= startMs && readMs <= endMs) return new Date(readMs).toISOString();
+		return new Date(endMs).toISOString();
+	}
 }
+
+/**
+ * Maps a settled preparation subagent to the pipeline outcome. Only an explicit structured
+ * `ready` counts. Without a structured answer the preparation was cancelled, failed or ended
+ * without its final JSON: the card on disk can be the old one, so it proves nothing about this run,
+ * and a card the subagent did write is judged by its own `sources_read_at` on the next reload.
+ */
+export function coordinatorPrepOutputFromResult(
+	result: Pick<
+		StructuredSubagentResult["result"],
+		"structuredOutput" | "aborted" | "abortReason" | "error" | "exitCode"
+	>,
+	itemId: string,
+	stateDir: string,
+): CoordinatorPrepStructuredOutput {
+	const cardPath = path.join(stateDir, "cards", `${itemId}.md`);
+	const askPath = path.join(stateDir, "cards", `${itemId}.ask.json`);
+	const structuredData = result.structuredOutput?.data;
+	if (structuredData && typeof structuredData === "object" && "status" in structuredData) {
+		const d = structuredData as Record<string, unknown>;
+		const ready = d.status === "ready";
+		return {
+			status: ready ? "ready" : "blocked",
+			card_path: typeof d.card_path === "string" ? d.card_path : cardPath,
+			ask_path: typeof d.ask_path === "string" ? d.ask_path : askPath,
+			delta_for_writer:
+				d.delta_for_writer && typeof d.delta_for_writer === "object"
+					? (d.delta_for_writer as Record<string, unknown>)
+					: {},
+			blocked_reason:
+				typeof d.blocked_reason === "string"
+					? d.blocked_reason
+					: ready || d.status === "blocked"
+						? null
+						: `подготовка вернула статус «${String(d.status)}»`,
+		};
+	}
+	return {
+		status: "blocked",
+		card_path: cardPath,
+		ask_path: askPath,
+		delta_for_writer: {},
+		blocked_reason: result.aborted
+			? `подготовка отменена${result.abortReason ? `: ${result.abortReason}` : ""}`
+			: (result.error ?? `подготовка завершилась без структурированного ответа (код ${result.exitCode})`),
+	};
+}
+
+/** One live preparation per card file: a second request for the same item shares the running job. */
+const inFlightPrepByCardPath = new Map<string, Promise<CoordinatorPrepStructuredOutput>>();
 
 /**
  * Default production prep runner: spawns a background subagent via `runStructuredSubagent`
  * registered on the session's `AsyncJobManager` (visible in the TUI background jobs HUD).
  */
 export function createSubagentPrepRunner(toolSession: ToolSession): CoordinatorPrepRunner {
-	return async (request: CoordinatorPrepJobRequest): Promise<CoordinatorPrepStructuredOutput> => {
-		const label = `coord-prep-${request.item.id.slice(0, 28)}`;
+	const runPrepJob = async (request: CoordinatorPrepJobRequest): Promise<CoordinatorPrepStructuredOutput> => {
+		// The label is shown verbatim in the job panel; the reserved agent id keeps its own 48-char limit.
+		const label = `coord-prep-${request.item.id}`;
 		const manager = toolSession.asyncJobManager;
 		const id = await reserveStructuredSubagentId(toolSession, { label });
 		const ownerId = toolSession.getAgentId?.() ?? MAIN_AGENT_ID;
@@ -672,36 +1007,7 @@ export function createSubagentPrepRunner(toolSession: ToolSession): CoordinatorP
 					void reportProgress?.(`Preparing card ${request.item.id}...`, { progress: [progress] });
 				},
 			});
-			const structuredData = execution.result.structuredOutput?.data;
-			if (structuredData && typeof structuredData === "object" && "status" in structuredData) {
-				const d = structuredData as Record<string, unknown>;
-				return {
-					status: d.status === "blocked" ? ("blocked" as const) : ("ready" as const),
-					card_path:
-						typeof d.card_path === "string"
-							? d.card_path
-							: path.join(request.stateDir, "cards", `${request.item.id}.md`),
-					ask_path:
-						typeof d.ask_path === "string"
-							? d.ask_path
-							: path.join(request.stateDir, "cards", `${request.item.id}.ask.json`),
-					delta_for_writer:
-						d.delta_for_writer && typeof d.delta_for_writer === "object"
-							? (d.delta_for_writer as Record<string, unknown>)
-							: {},
-					blocked_reason: typeof d.blocked_reason === "string" ? d.blocked_reason : null,
-				};
-			}
-			const cardPath = path.join(request.stateDir, "cards", `${request.item.id}.md`);
-			const askPath = path.join(request.stateDir, "cards", `${request.item.id}.ask.json`);
-			const checkCard = loadCoordinatorCardRecord(request.item.id, request.stateDir, { cardPath });
-			return {
-				status: checkCard.presentable ? ("ready" as const) : ("blocked" as const),
-				card_path: cardPath,
-				ask_path: askPath,
-				delta_for_writer: {},
-				blocked_reason: checkCard.presentable ? null : "Subagent completed without valid v9 card",
-			};
+			return coordinatorPrepOutputFromResult(execution.result, request.item.id, request.stateDir);
 		};
 
 		if (!manager) {
@@ -709,23 +1015,46 @@ export function createSubagentPrepRunner(toolSession: ToolSession): CoordinatorP
 		}
 
 		const { promise, resolve, reject } = Promise.withResolvers<CoordinatorPrepStructuredOutput>();
-		manager.register(
-			"task",
-			label,
-			async ({ signal, reportProgress, markRunning }) => {
-				markRunning();
-				const combinedSignal = request.signal ? AbortSignal.any([request.signal, signal]) : signal;
-				try {
-					const out = await executeSubagent(combinedSignal, reportProgress);
-					resolve(out);
-					return `Prepared card ${request.item.id} (${out.status})`;
-				} catch (err) {
-					reject(err);
-					throw err;
-				}
-			},
-			{ id, agentId: id, ownerId },
-		);
+		const resultText = (out: CoordinatorPrepStructuredOutput) =>
+			`Prepared card ${request.item.id} (${out.status}${out.blocked_reason ? `: ${out.blocked_reason.slice(0, 200)}` : ""})`;
+		try {
+			const jobId = manager.register(
+				"task",
+				label,
+				async ({ signal, reportProgress, markRunning }) => {
+					markRunning();
+					const combinedSignal = request.signal ? AbortSignal.any([request.signal, signal]) : signal;
+					try {
+						const out = await executeSubagent(combinedSignal, reportProgress);
+						resolve(out);
+						return resultText(out);
+					} catch (err) {
+						reject(err);
+						throw err;
+					}
+				},
+				{ id, agentId: id, ownerId },
+			);
+			// Preparation is the coordinator's own bookkeeping: its completion must not wake the main model.
+			manager.acknowledgeDeliveries([jobId]);
+		} catch {
+			// The job queue is full or disposed; the preparation still has to run.
+			return executeSubagent(request.signal);
+		}
+		return promise;
+	};
+
+	return (request: CoordinatorPrepJobRequest): Promise<CoordinatorPrepStructuredOutput> => {
+		const cardPath = path.join(request.stateDir, "cards", `${request.item.id}.md`);
+		const running = inFlightPrepByCardPath.get(cardPath);
+		if (running) return running;
+		const promise = runPrepJob(request);
+		inFlightPrepByCardPath.set(cardPath, promise);
+		void promise
+			.finally(() => {
+				if (inFlightPrepByCardPath.get(cardPath) === promise) inFlightPrepByCardPath.delete(cardPath);
+			})
+			.catch(() => {});
 		return promise;
 	};
 }
@@ -926,6 +1255,11 @@ export interface CoordinatorPipelineHost {
 	runBackgroundChecks?: boolean;
 	runMetricsLogDecisionScript?: boolean;
 	preparationTimeoutMs?: number;
+	/**
+	 * Screen policy gate for one card: the `ask` hook's verdict on the exact text that would be shown.
+	 * Defaults to {@link checkCoordinatorDecisionScreen}; tests inject a fake.
+	 */
+	checkDecisionScreen?: (card: CoordinatorCardRecord) => Promise<CoordinatorDecisionScreenVerdict>;
 	/** Resume the model path read-only; a failed or stale card authorizes no outward action. */
 	fallbackToModel?: (reason: string) => void | Promise<void>;
 	/**
@@ -985,12 +1319,17 @@ export class CoordinatorPipelineSession {
 	readonly #host: CoordinatorPipelineHost;
 	readonly #dialogQueue: NonPreemptiveDialogQueue;
 	readonly #lookahead: CoordinatorLookaheadManager;
+	readonly #stateDir: string;
 	readonly #decidedInSession = new Set<string>();
-	#waitingForFirstCard = false;
-	#waitingResolve: ((itemId: string | undefined) => void) | undefined;
+	/** Screen-hook verdicts keyed per item for one exact card/ask pair. */
+	readonly #gateVerdicts = new Map<string, { key: string; verdict: CoordinatorDecisionScreenVerdict; atMs: number }>();
+	#gateUnavailableReported = false;
+	#prepEvents: Array<{ kind: "ready"; itemId: string } | { kind: "idle" }> = [];
+	#prepEventWaiter: (() => void) | undefined;
 	#commandStartedAtMs = 0;
 	#firstDialogMounted = false;
 	#firstTtfqMs: number | undefined;
+	#firstShownItemId: string | undefined;
 	#decisionsHandled = 0;
 	#backgroundChecksPromise: Promise<BackgroundChecksSummary> | undefined;
 	#failure: CoordinatorPipelineStartResult | undefined;
@@ -999,6 +1338,7 @@ export class CoordinatorPipelineSession {
 		this.#host = host;
 		this.#dialogQueue = host.dialogQueue ?? getCoordinatorDialogQueue(host.sessionId);
 		const stateDir = resolveCoordinatorStateDir({ agentDir: host.agentDir, stateDir: host.stateDir });
+		this.#stateDir = stateDir;
 		const noopRunner: CoordinatorPrepRunner = async req => ({
 			status: "blocked",
 			card_path: req.item.card.cardPath,
@@ -1013,17 +1353,8 @@ export class CoordinatorPipelineSession {
 			maxConcurrent: host.maxConcurrentPreps ?? DEFAULT_MAX_CONCURRENT_PREPS,
 			prepRunner: host.prepRunner ?? noopRunner,
 			onError: message => (host.showError ?? host.showStatus)?.(message),
-			onIdle: () => {
-				if (this.#waitingForFirstCard) this.#waitingResolve?.(undefined);
-			},
-			onCardReady: itemId => {
-				if (this.#waitingForFirstCard) {
-					this.#waitingForFirstCard = false;
-					const resolveWait = this.#waitingResolve;
-					this.#waitingResolve = undefined;
-					resolveWait?.(itemId);
-				}
-			},
+			onIdle: () => this.#pushPrepEvent({ kind: "idle" }),
+			onCardReady: itemId => this.#pushPrepEvent({ kind: "ready", itemId }),
 		});
 	}
 
@@ -1039,13 +1370,25 @@ export class CoordinatorPipelineSession {
 		return this.#backgroundChecksPromise;
 	}
 
+	#pushPrepEvent(event: { kind: "ready"; itemId: string } | { kind: "idle" }): void {
+		this.#prepEvents.push(event);
+		const waiter = this.#prepEventWaiter;
+		this.#prepEventWaiter = undefined;
+		waiter?.();
+	}
+
+	/** The single wait point for "a preparation finished or everything settled"; nothing else resolves it. */
+	#nextPrepEvent(): Promise<{ kind: "ready"; itemId: string } | { kind: "idle" }> {
+		const queued = this.#prepEvents.shift();
+		if (queued) return Promise.resolve(queued);
+		const next = Promise.withResolvers<{ kind: "ready"; itemId: string } | { kind: "idle" }>();
+		this.#prepEventWaiter = () => next.resolve(this.#prepEvents.shift()!);
+		return next.promise;
+	}
+
 	dispose(): void {
 		this.#lookahead.dispose();
-		if (this.#waitingResolve) {
-			const r = this.#waitingResolve;
-			this.#waitingResolve = undefined;
-			r(undefined);
-		}
+		this.#pushPrepEvent({ kind: "idle" });
 	}
 
 	/**
@@ -1096,98 +1439,165 @@ export class CoordinatorPipelineSession {
 			};
 		}
 
-		const firstReady = this.#pickNextPresentableItem(loaded);
-		if (!firstReady) {
-			recordCoordinatorMetricEvent({
-				kind: "lookahead_miss",
-				agentDir: this.#host.agentDir,
-			});
-			const metrics = getCoordinatorProductMetrics(this.#host.agentDir);
-			const etaText = formatCoordinatorPrepEta(metrics.prepDurationMsP50);
-			const prepTargets = loaded.rankedItems.slice(0, this.#lookahead.maxConcurrent);
-			const prepNames = prepTargets
-				.map(it => {
-					const reason = it.card.notPresentableReason ?? "нет карточки";
-					return `${it.id} (${it.priority ?? "P1"}, ${reason})`;
-				})
-				.join(", ");
-			const prepStatusMsg = `🧭 Координатор: готовых карточек v9 нет — готовлю в фоне: ${prepNames} · ETA: ${etaText}`;
-			this.#host.showStatus?.(prepStatusMsg);
-
-			this.#waitingForFirstCard = true;
-			const { promise: waitPromise, resolve: waitResolve } = Promise.withResolvers<string | undefined>();
-			this.#waitingResolve = waitResolve;
-
-			const sched = this.#lookahead.scheduleLookahead(loaded.rankedItems, {
-				zeroReadyAtLaunch: true,
-				enabled: this.#host.lookaheadEnabled,
-			});
-
-			if (sched.startedIds.length === 0 && sched.inFlightIds.length === 0) {
-				return this.#preparationFailed("Подготовка карточек не запущена.");
-			}
-
-			const finishedId = await withinPreparationDeadline(
-				waitPromise,
-				this.#host.preparationTimeoutMs ?? DEFAULT_PREPARATION_TIMEOUT_MS,
-			);
-			this.#waitingForFirstCard = false;
-			this.#waitingResolve = undefined;
-			if (!finishedId) {
-				return this.#preparationFailed("Ни одна карточка не подготовлена до срока ожидания.");
-			}
-
-			const reloadedAfterPrep = this.#reloadQueue();
-			const newlyReady =
-				reloadedAfterPrep.presentableItems.find(it => it.id === finishedId) ??
-				this.#pickNextPresentableItem(reloadedAfterPrep);
-			if (!newlyReady) {
-				return this.#preparationFailed("Подготовленная карточка не прошла проверку экрана.");
-			}
-
-			await this.#runQuestionLoop(newlyReady, reloadedAfterPrep);
-			if (this.#failure) return this.#failure;
-			return {
-				status: "presented_ready_card",
-				firstItemId: newlyReady.id,
-				ttfqMs: this.#firstTtfqMs,
-				etaText,
-				preparingItemIds: sched.startedIds,
-				decisionsHandled: this.#decisionsHandled,
-			};
+		// Reasons the screen hook gave for refusing a structurally ready card.
+		const gateRejections = new Map<string, string>();
+		let queue = loaded;
+		const firstShowable = await this.#pickNextShowableItem(queue, gateRejections);
+		if (firstShowable) {
+			const presented = await this.#presentFrom(firstShowable, queue, gateRejections);
+			if (presented) return presented;
+			// Every candidate lost its screen at the display boundary: prepare, as with none at all.
+			queue = this.#reloadQueue();
 		}
 
 		recordCoordinatorMetricEvent({
-			kind: "lookahead_hit",
-			itemId: firstReady.id,
+			kind: "lookahead_miss",
 			agentDir: this.#host.agentDir,
 		});
+		const metrics = getCoordinatorProductMetrics(this.#host.agentDir);
+		const etaText = formatCoordinatorPrepEta(metrics.prepDurationMsP50);
 
-		const higherRankedNotReady = loaded.rankedItems.filter(it => it.rank < firstReady.rank && !it.card.presentable);
-		if (higherRankedNotReady.length > 0) {
-			const waitingSummary = higherRankedNotReady
-				.slice(0, 3)
-				.map(it => `${it.id} (${it.card.notPresentableReason ?? "старый формат карточки"})`)
-				.join(", ");
-			this.#host.showStatus?.(
-				`🧭 В фоне обновляю до v9: ${waitingSummary} — пока показываю готовый пункт ${firstReady.id}`,
+		// A fresh card the hook refused is prepared again once, with the refusal in its brief.
+		const forcedOnce = new Set<string>();
+		const forcePrepIds = new Set<string>();
+		for (const [itemId, reason] of gateRejections) {
+			if (this.#lookahead.getOutcome(itemId)) continue;
+			forcePrepIds.add(itemId);
+			forcedOnce.add(itemId);
+			this.#lookahead.setPrepNote(itemId, reason);
+		}
+		const sched = this.#lookahead.scheduleLookahead(queue.rankedItems, {
+			zeroReadyAtLaunch: true,
+			enabled: this.#host.lookaheadEnabled,
+			forcePrepIds,
+		});
+		const preparingItemIds = [...sched.startedIds];
+		if (sched.startedIds.length === 0 && sched.inFlightIds.length === 0) {
+			const state = this.#prepStateSummary(gateRejections);
+			return this.#preparationFailed(
+				state ? `Подготовка карточек не запущена: ${state}` : "Подготовка карточек не запущена.",
 			);
 		}
+		const prepNames = this.#describePrepTargets(
+			sched.startedIds.length > 0 ? sched.startedIds : sched.queuedIds,
+			queue,
+		);
+		this.#host.showStatus?.(
+			`🧭 Координатор: свежих проверенных карточек нет — готовлю в фоне: ${prepNames} · экран появится сам · ETA: ${etaText}`,
+		);
 
-		await this.#runQuestionLoop(firstReady, loaded);
+		while (true) {
+			const event = await withinPreparationDeadline(this.#nextPrepEvent(), this.#host.preparationTimeoutMs);
+			if (!event) {
+				const seconds = Math.max(1, Math.round((this.#host.preparationTimeoutMs ?? 0) / 1000));
+				const state = this.#prepStateSummary(gateRejections);
+				return this.#preparationFailed(
+					`Срок ожидания подготовки (${seconds} с) истёк. Состояние: ${state ?? "подготовки не запускались"}`,
+				);
+			}
+			const reloaded = this.#reloadQueue();
+			const showable = await this.#pickNextShowableItem(reloaded, gateRejections);
+			if (showable) {
+				const presented = await this.#presentFrom(showable, reloaded, gateRejections, {
+					etaText,
+					preparingItemIds,
+				});
+				if (presented) return presented;
+			}
+			if (event.kind === "ready") {
+				// The card this preparation produced still has no showable screen: hand the hook's
+				// refusal to a second preparation, at most once per item and run.
+				const reason = gateRejections.get(event.itemId);
+				const item = reloaded.rankedItems.find(it => it.id === event.itemId);
+				if (reason && item && !forcedOnce.has(event.itemId)) {
+					forcedOnce.add(event.itemId);
+					this.#lookahead.setPrepNote(event.itemId, reason);
+					if (this.#lookahead.prepareAgain(item, this.#host.lookaheadEnabled)) {
+						preparingItemIds.push(event.itemId);
+					}
+				}
+			}
+			if (event.kind === "idle" && !this.#lookahead.isBusy()) {
+				const state = this.#prepStateSummary(gateRejections);
+				return this.#preparationFailed(
+					`Подготовка завершилась без готовой карточки. Причины: ${state ?? "причины не сообщены"}`,
+				);
+			}
+		}
+	}
+
+	/**
+	 * Runs the question loop from `item`. Returns the pipeline result, or `undefined` when no screen
+	 * was shown because every candidate lost its screen at the display boundary.
+	 */
+	async #presentFrom(
+		item: RankedCoordinatorItemWithCard,
+		loaded: CoordinatorQueueStateLoadResult,
+		gateRejections: Map<string, string>,
+		preparation?: { etaText: string; preparingItemIds: string[] },
+	): Promise<CoordinatorPipelineStartResult | undefined> {
+		recordCoordinatorMetricEvent({
+			kind: "lookahead_hit",
+			itemId: item.id,
+			agentDir: this.#host.agentDir,
+		});
+		const outcome = await this.#runQuestionLoop(item, loaded, gateRejections);
 		if (this.#failure) return this.#failure;
+		if (outcome === "nothing_showable") return undefined;
 		return {
 			status: "presented_ready_card",
-			firstItemId: firstReady.id,
+			firstItemId: this.#firstShownItemId ?? item.id,
 			ttfqMs: this.#firstTtfqMs,
+			...preparation,
 			decisionsHandled: this.#decisionsHandled,
 		};
 	}
 
+	/** `id (P1[, reason])` for the preparations actually started, not for a rank window. */
+	#describePrepTargets(ids: readonly string[], loaded: CoordinatorQueueStateLoadResult): string {
+		if (ids.length === 0) return "очередь подготовки пуста";
+		const byId = new Map(loaded.rankedItems.map(item => [item.id, item]));
+		return ids
+			.slice(0, 4)
+			.map(id => {
+				const item = byId.get(id);
+				if (!item) return id;
+				const reason = item.card.notPresentableReason;
+				return `${id} (${item.priority ?? "P1"}${reason ? `, ${reason}` : ""})`;
+			})
+			.join(", ");
+	}
+
+	/** Why each item has no showable screen: its preparation outcome, the hook's refusal, or a running job. */
+	#prepStateSummary(gateRejections: ReadonlyMap<string, string>): string | undefined {
+		const parts: string[] = [];
+		for (const outcome of this.#lookahead.getOutcomes()) {
+			const hookReason = gateRejections.get(outcome.itemId);
+			const reason = [
+				outcome.reason ??
+					(outcome.status === "ready" ? "карточка готова, но экран не прошёл проверку" : outcome.status),
+				hookReason ? `хук: ${hookReason}` : "",
+			]
+				.filter(Boolean)
+				.join("; ");
+			parts.push(`${outcome.itemId} — ${reason}`);
+		}
+		// A long list of refused cards is not news: name the highest-ranked ones and count the rest.
+		const refused = [...gateRejections].filter(([itemId]) => !this.#lookahead.getOutcome(itemId));
+		for (const [itemId, reason] of refused.slice(0, GATE_REJECTIONS_NAMED)) {
+			parts.push(`${itemId} — экран отклонён хуком: ${reason}`);
+		}
+		if (refused.length > GATE_REJECTIONS_NAMED) {
+			parts.push(`хук отклонил ещё карточек: ${refused.length - GATE_REJECTIONS_NAMED}`);
+		}
+		const inFlight = this.#lookahead.getInFlightIds();
+		if (inFlight.length > 0) parts.push(`ещё готовятся: ${inFlight.join(", ")}`);
+		return parts.length > 0 ? parts.join("; ") : undefined;
+	}
+
 	async #preparationFailed(reason: string): Promise<CoordinatorPipelineStartResult> {
-		this.#lookahead.dispose();
-		this.#waitingForFirstCard = false;
-		this.#waitingResolve = undefined;
+		// Not showing a screen is no reason to abort preparations that are still running.
+		this.#lookahead.stopScheduling();
 		const message = `Координатор: ${reason} Перехожу к модельному разбору; внешние действия не разрешены.`;
 		(this.#host.showError ?? this.#host.showStatus)?.(message);
 		await this.#host.fallbackToModel?.(message);
@@ -1200,25 +1610,80 @@ export class CoordinatorPipelineSession {
 			agentDir: this.#host.agentDir,
 			stateDir: this.#host.stateDir,
 			domain: this.#host.domain,
+			// A preparation reports its own live-read time; without it a fresh card read as stale.
+			verifiedAtOverrides: this.#lookahead.getVerifiedAtOverrides(),
 		});
 	}
 
-	#pickNextPresentableItem(loaded: CoordinatorQueueStateLoadResult): RankedCoordinatorItemWithCard | undefined {
-		return loaded.presentableItems.find(it => !this.#decidedInSession.has(it.id));
+	async #gateVerdict(card: CoordinatorCardRecord): Promise<CoordinatorDecisionScreenVerdict> {
+		const key = `${card.cardMtimeMs}:${card.askMtimeMs}`;
+		const cached = this.#gateVerdicts.get(card.itemId);
+		if (cached && cached.key === key && Date.now() - cached.atMs <= DECISION_SCREEN_VERDICT_TTL_MS) {
+			return cached.verdict;
+		}
+		let verdict: CoordinatorDecisionScreenVerdict;
+		try {
+			verdict = this.#host.checkDecisionScreen
+				? await this.#host.checkDecisionScreen(card)
+				: await checkCoordinatorDecisionScreen(card, { agentDir: this.#host.agentDir, stateDir: this.#stateDir });
+		} catch (error) {
+			// A gate defect must never block a dialog: the screen shows and the status line says why.
+			verdict = {
+				verdict: "unavailable",
+				reason: `проверка экрана упала: ${error instanceof Error ? error.message : String(error)}`,
+			};
+		}
+		this.#gateVerdicts.set(card.itemId, { key, verdict, atMs: Date.now() });
+		return verdict;
+	}
+
+	/**
+	 * First structurally ready candidate, in rank order, whose screen the hook accepts. The hook runs
+	 * for five candidates at a time and the walk goes on until one passes or none are left: stopping
+	 * after the first five let five refused cards hide every card ranked below them. Verdicts are
+	 * cached per pair of card files, so a later walk re-runs the hook only for cards that changed.
+	 */
+	async #pickNextShowableItem(
+		loaded: CoordinatorQueueStateLoadResult,
+		gateRejections: Map<string, string>,
+	): Promise<RankedCoordinatorItemWithCard | undefined> {
+		const candidates = loaded.presentableItems.filter(item => !this.#decidedInSession.has(item.id));
+		for (let offset = 0; offset < candidates.length; offset += DECISION_SCREEN_CANDIDATES) {
+			const batch = candidates.slice(offset, offset + DECISION_SCREEN_CANDIDATES);
+			const verdicts = await Promise.all(batch.map(item => this.#gateVerdict(item.card)));
+			for (const [index, verdict] of verdicts.entries()) {
+				const candidate = batch[index]!;
+				if (verdict.verdict === "rejected") {
+					gateRejections.set(candidate.id, verdict.reason);
+					continue;
+				}
+				gateRejections.delete(candidate.id);
+				if (verdict.verdict === "unavailable" && !this.#gateUnavailableReported) {
+					this.#gateUnavailableReported = true;
+					this.#host.showStatus?.(
+						`🧭 Координатор: проверка экрана хуком недоступна (${verdict.reason}) — показываю без неё.`,
+					);
+				}
+				return candidate;
+			}
+		}
+		return undefined;
 	}
 
 	async #runQuestionLoop(
 		initialItem: RankedCoordinatorItemWithCard,
 		initialLoaded: CoordinatorQueueStateLoadResult,
-	): Promise<void> {
+		gateRejections: Map<string, string>,
+	): Promise<"done" | "nothing_showable"> {
 		let currentItem: RankedCoordinatorItemWithCard | undefined = initialItem;
 		let currentLoaded = initialLoaded;
 		let previousAnswerAtPerfMs: number | undefined;
 
 		while (currentItem) {
 			let itemToPresent: RankedCoordinatorItemWithCard = currentItem;
-			let presentationError: string | undefined;
-			this.#lookahead.markShown(itemToPresent.id);
+			// Set when the card lost its showable screen while the dialog waited for its slot.
+			let notShown = false;
+			let hookRefusal: string | undefined;
 
 			let shownAtEpochMs = Date.now();
 			const dialogResult = await this.#dialogQueue.enqueue<ExtensionAskDialogResult>({
@@ -1230,10 +1695,19 @@ export class CoordinatorPipelineSession {
 					// actual display boundary, including freshness and changed files.
 					const latest = this.#reloadQueue().presentableItems.find(it => it.id === itemToPresent.id);
 					if (!latest) {
-						presentationError = "Карточка больше не проходит проверку экрана.";
+						notShown = true;
 						return;
 					}
 					itemToPresent = latest;
+					// The card files can change while the queue waits; the hook checks the text
+					// about to be shown, and its verdict is cached until either file changes.
+					const verdict = await this.#gateVerdict(itemToPresent.card);
+					if (verdict.verdict === "rejected") {
+						notShown = true;
+						hookRefusal = verdict.reason;
+						return;
+					}
+					this.#lookahead.markShown(itemToPresent.id);
 					if (itemToPresent.card.isStale) {
 						recordCoordinatorMetricEvent({
 							kind: "stale_shown",
@@ -1251,7 +1725,7 @@ export class CoordinatorPipelineSession {
 					await this.#host.renderScreenMessage(itemToPresent.card.renderedScreen, itemToPresent);
 				},
 				present: settle => {
-					if (presentationError) {
+					if (notShown) {
 						settle(undefined);
 						return;
 					}
@@ -1260,6 +1734,7 @@ export class CoordinatorPipelineSession {
 						const nowPerf = performance.now();
 						if (!this.#firstDialogMounted) {
 							this.#firstDialogMounted = true;
+							this.#firstShownItemId = itemToPresent.id;
 							const ttfqMs = Math.max(0, Math.round((nowPerf - this.#commandStartedAtMs) * 1000) / 1000);
 							this.#firstTtfqMs = ttfqMs;
 							recordCoordinatorMetricEvent({
@@ -1271,10 +1746,16 @@ export class CoordinatorPipelineSession {
 								agentDir: this.#host.agentDir,
 							});
 							// Start background lookahead and startup checks AFTER first dialog is mounted
-							this.#lookahead.scheduleLookahead(currentLoaded.rankedItems, {
+							const lookahead = this.#lookahead.scheduleLookahead(currentLoaded.rankedItems, {
 								currentShownItem: itemToPresent,
 								enabled: this.#host.lookaheadEnabled,
 							});
+							// Names come from the preparations this call started, not from a rank window.
+							if (lookahead.startedIds.length > 0) {
+								this.#host.showStatus?.(
+									`🧭 В фоне готовлю: ${this.#describePrepTargets(lookahead.startedIds, currentLoaded)} — пока показываю готовый пункт ${itemToPresent.id}`,
+								);
+							}
 							if (this.#host.runBackgroundChecks !== false) {
 								this.#backgroundChecksPromise = runCoordinatorBackgroundChecks({
 									agentDir: this.#host.agentDir,
@@ -1308,8 +1789,15 @@ export class CoordinatorPipelineSession {
 						.catch(() => settle(undefined));
 				},
 			});
-			if (presentationError) {
-				await this.#preparationFailed(presentationError);
+			if (notShown) {
+				// One card without a showable screen is one refused candidate, not a reason to hand
+				// the whole queue to the model: take the next one, and prepare when there is none.
+				if (hookRefusal) gateRejections.set(itemToPresent.id, hookRefusal);
+				currentLoaded = this.#reloadQueue();
+				currentItem = await this.#pickNextShowableItem(currentLoaded, gateRejections);
+				if (currentItem) continue;
+				if (!this.#firstDialogMounted) return "nothing_showable";
+				this.#scheduleAfterMiss(currentLoaded, gateRejections);
 				break;
 			}
 
@@ -1327,16 +1815,21 @@ export class CoordinatorPipelineSession {
 				latest.rankedItems.find(it => it.id === itemToPresent.id)?.card.isStale !== false
 			) {
 				this.#host.showStatus?.("Предварительно: выбор не разрешает внешних действий. Жду дельта-чтение.");
-				await withinPreparationDeadline(
-					this.#lookahead.waitForAll(),
-					this.#host.preparationTimeoutMs ?? DEFAULT_PREPARATION_TIMEOUT_MS,
-				);
+				// Wait for this item's own preparation: waiting for every running job let an
+				// unrelated card decide whether the refresh counted as finished.
+				await this.#lookahead.waitForItem(itemToPresent.id);
 				currentLoaded = this.#reloadQueue();
 				const refreshed: RankedCoordinatorItemWithCard | undefined = currentLoaded.presentableItems.find(
 					it => it.id === itemToPresent.id && !it.card.isStale,
 				);
 				if (!refreshed) {
-					await this.#preparationFailed("Дельта-чтение не завершено; требуется новый проверенный экран.");
+					// The refresh may have finished and failed: say why instead of "not finished".
+					const outcome = this.#lookahead.getOutcome(itemToPresent.id);
+					await this.#preparationFailed(
+						outcome?.reason
+							? `Дельта-чтение ${itemToPresent.id} не дало свежего экрана: ${outcome.reason}.`
+							: `Дельта-чтение ${itemToPresent.id} не дало свежего экрана; требуется новый проверенный экран.`,
+					);
 					break;
 				}
 				currentItem = refreshed;
@@ -1399,7 +1892,7 @@ export class CoordinatorPipelineSession {
 			// (c) Immediately present the next ready item
 			previousAnswerAtPerfMs = answeredAtPerfMs;
 			currentLoaded = this.#reloadQueue();
-			const nextReady = this.#pickNextPresentableItem(currentLoaded);
+			const nextReady = await this.#pickNextShowableItem(currentLoaded, gateRejections);
 			if (nextReady) {
 				recordCoordinatorMetricEvent({
 					kind: "lookahead_hit",
@@ -1409,18 +1902,28 @@ export class CoordinatorPipelineSession {
 				currentItem = nextReady;
 			} else {
 				const remainingUndecided = currentLoaded.rankedItems.filter(it => !this.#decidedInSession.has(it.id));
-				if (remainingUndecided.length > 0) {
-					recordCoordinatorMetricEvent({
-						kind: "lookahead_miss",
-						agentDir: this.#host.agentDir,
-					});
-					this.#lookahead.scheduleLookahead(currentLoaded.rankedItems, {
-						enabled: this.#host.lookaheadEnabled,
-					});
-				}
+				if (remainingUndecided.length > 0) this.#scheduleAfterMiss(currentLoaded, gateRejections);
 				currentItem = undefined;
 			}
 		}
+		return "done";
+	}
+
+	/** Nothing is showable right now: note the miss and prepare what comes next, refused screens included. */
+	#scheduleAfterMiss(loaded: CoordinatorQueueStateLoadResult, gateRejections: ReadonlyMap<string, string>): void {
+		recordCoordinatorMetricEvent({
+			kind: "lookahead_miss",
+			agentDir: this.#host.agentDir,
+		});
+		const forcePrepIds = new Set([...gateRejections.keys()].filter(itemId => !this.#lookahead.getOutcome(itemId)));
+		for (const itemId of forcePrepIds) {
+			const reason = gateRejections.get(itemId);
+			if (reason) this.#lookahead.setPrepNote(itemId, reason);
+		}
+		this.#lookahead.scheduleLookahead(loaded.rankedItems, {
+			enabled: this.#host.lookaheadEnabled,
+			forcePrepIds,
+		});
 	}
 }
 
@@ -1444,6 +1947,12 @@ function createCoordinatorScreenAssistantMessage(screenMarkdown: string): Assist
 	};
 }
 
+/** `/coordinator` runs one pipeline per session; a second run shares the first instead of racing it. */
+const activeCoordinatorPipelines = new Map<
+	string,
+	{ promise: Promise<CoordinatorPipelineStartResult>; domain: string; preparing: () => string }
+>();
+
 /**
  * TUI adapter for `/coordinator [domain]`: connects `InteractiveModeContext` to `CoordinatorPipelineSession`.
  */
@@ -1452,8 +1961,11 @@ export async function runCoordinatorTuiPipeline(
 		session: {
 			sessionId?: string;
 			isStreaming?: boolean;
-			settings?: unknown;
-			asyncJobManager?: unknown;
+			/**
+			 * The live tool session — the same object the `task` tool gets, so a prepared subagent
+			 * sees skills, rules and context files. Without it there is no production prep runner.
+			 */
+			toolSession?: ToolSession;
 			agent?: {
 				appendMessage?: (msg: AssistantMessage) => void;
 			};
@@ -1466,8 +1978,6 @@ export async function runCoordinatorTuiPipeline(
 		};
 		sessionManager?: {
 			getSessionId?: () => string;
-			getCwd?: () => string;
-			getSessionFile?: () => string | undefined;
 			appendMessage?: (msg: AssistantMessage) => string;
 		};
 		ui?: {
@@ -1502,89 +2012,113 @@ export async function runCoordinatorTuiPipeline(
 ): Promise<CoordinatorPipelineStartResult> {
 	const sessionId = ctx.sessionManager?.getSessionId?.() ?? ctx.session.sessionId ?? "default";
 	const dialogQueue = getCoordinatorDialogQueue(sessionId);
+	const domain = rawArgs.trim().split(/\s+/)[0] || "all";
 
-	let prepRunner = options?.prepRunner;
-	if (!prepRunner && ctx.session.settings && ctx.sessionManager?.getCwd) {
-		const toolSession: ToolSession = {
-			cwd: ctx.sessionManager.getCwd(),
-			hasUI: false,
-			getSessionFile: () => ctx.sessionManager?.getSessionFile?.() ?? null,
-			getSessionSpawns: () => "*",
-			settings: ctx.session.settings as ToolSession["settings"],
-			asyncJobManager: ctx.session.asyncJobManager as ToolSession["asyncJobManager"],
-		};
-		prepRunner = createSubagentPrepRunner(toolSession);
+	// A second `/coordinator` typed while the first still prepares would start a second pipeline,
+	// duplicate every preparation and (before the shared prep runner) collide on agent ids.
+	const running = activeCoordinatorPipelines.get(sessionId);
+	if (running) {
+		const preparing = running.preparing();
+		ctx.showStatus(
+			`🧭 Координатор уже работает в этой сессии (область: ${running.domain}; готовятся: ${preparing || "—"}). Повторный запуск не нужен: экран или причина отказа появятся сами.${preparing ? " Остановить подготовку: /jobs kill <id>." : ""}`,
+		);
+		return running.promise;
 	}
 
-	const pipeline = new CoordinatorPipelineSession({
-		sessionId,
-		agentDir: options?.agentDir,
-		stateDir: options?.stateDir,
-		domain: rawArgs.trim().split(/\s+/)[0] || "all",
-		lookaheadEnabled: options?.lookaheadEnabled,
-		dialogQueue,
-		prepRunner,
-		runBackgroundChecks: options?.runBackgroundChecks,
-		runMetricsLogDecisionScript: options?.runMetricsLogDecisionScript,
-		preparationTimeoutMs: options?.preparationTimeoutMs,
-		fallbackToModel: async reason => {
-			const prompt = `/skill:coordinator ${rawArgs}\n${reason}\nСначала дельта-чтение и полный экран решения. Ничего не отправлять и не менять во внешних системах.`;
-			if (ctx.session.isStreaming) await ctx.session.followUp(prompt, undefined, { synthetic: true });
-			else {
-				try {
-					await ctx.session.prompt(prompt, { synthetic: true });
-				} catch (error) {
-					if (!(error instanceof AgentBusyError)) throw error;
-					await ctx.session.followUp(prompt, undefined, { synthetic: true });
-				}
-			}
-		},
-		showStatus: msg => ctx.showStatus(msg),
-		showError: msg => (ctx.showError ? ctx.showError(msg) : ctx.showStatus(msg)),
-		renderScreenMessage: async screenMarkdown => {
-			const assistantMsg = createCoordinatorScreenAssistantMessage(screenMarkdown);
-			if (ctx.addMessageToChat) {
-				ctx.addMessageToChat(assistantMsg);
-				ctx.ui?.requestRender?.();
-			} else {
-				ctx.showStatus(screenMarkdown);
-			}
-			// Enter session context so the executor LLM sees the exact screen Yuri saw
-			if (!ctx.session.isStreaming && ctx.session.agent?.appendMessage) {
-				ctx.session.agent.appendMessage(assistantMsg);
-				ctx.sessionManager?.appendMessage?.(assistantMsg);
-			} else if (ctx.session.sendCustomMessage) {
-				await ctx.session.sendCustomMessage(
-					{
-						customType: "coordinator-screen",
-						content: screenMarkdown,
-						display: false,
-						attribution: "agent",
-					},
-					{ deliverAs: "nextTurn", triggerTurn: false },
-				);
-			}
-		},
-		openDecisionDialog: async (questions, _item, onMounted) => {
-			const toolUi = ctx.getToolUIContext?.();
-			if (toolUi?.askDialog) {
-				return toolUi.askDialog(questions, { [BYPASS_COORDINATOR_DIALOG_QUEUE]: true, onMounted });
-			}
-			return undefined;
-		},
-		dispatchExecutionToLlm: async execPrompt => {
-			if (ctx.session.isStreaming) {
-				await ctx.session.followUp(execPrompt, undefined, { synthetic: true });
-				return;
-			}
-			try {
-				await ctx.session.prompt(execPrompt, { synthetic: true });
-			} catch (err) {
-				if (!(err instanceof AgentBusyError)) throw err;
-				await ctx.session.followUp(execPrompt, undefined, { synthetic: true });
-			}
-		},
-	});
+	const toolSession = ctx.session.toolSession;
+	const prepRunner = options?.prepRunner ?? (toolSession ? createSubagentPrepRunner(toolSession) : undefined);
+	let pipeline: CoordinatorPipelineSession | undefined;
 
-	return pipeline.start();
+	const promise = (async () => {
+		const session = new CoordinatorPipelineSession({
+			sessionId,
+			agentDir: options?.agentDir,
+			stateDir: options?.stateDir,
+			domain,
+			lookaheadEnabled: options?.lookaheadEnabled,
+			dialogQueue,
+			prepRunner,
+			checkDecisionScreen: card =>
+				checkCoordinatorDecisionScreen(card, {
+					agentDir: options?.agentDir,
+					stateDir: options?.stateDir,
+				}),
+			runBackgroundChecks: options?.runBackgroundChecks,
+			runMetricsLogDecisionScript: options?.runMetricsLogDecisionScript,
+			preparationTimeoutMs: options?.preparationTimeoutMs,
+			fallbackToModel: async reason => {
+				const prompt = `/skill:coordinator ${rawArgs}\n${reason}\nСначала дельта-чтение и полный экран решения. Ничего не отправлять и не менять во внешних системах.`;
+				if (ctx.session.isStreaming) await ctx.session.followUp(prompt, undefined, { synthetic: true });
+				else {
+					try {
+						await ctx.session.prompt(prompt, { synthetic: true });
+					} catch (error) {
+						if (!(error instanceof AgentBusyError)) throw error;
+						await ctx.session.followUp(prompt, undefined, { synthetic: true });
+					}
+				}
+			},
+			showStatus: msg => ctx.showStatus(msg),
+			showError: msg => (ctx.showError ? ctx.showError(msg) : ctx.showStatus(msg)),
+			renderScreenMessage: async screenMarkdown => {
+				const assistantMsg = createCoordinatorScreenAssistantMessage(screenMarkdown);
+				if (ctx.addMessageToChat) {
+					ctx.addMessageToChat(assistantMsg);
+					ctx.ui?.requestRender?.();
+				} else {
+					ctx.showStatus(screenMarkdown);
+				}
+				// Enter session context so the executor LLM sees the exact screen Yuri saw
+				if (!ctx.session.isStreaming && ctx.session.agent?.appendMessage) {
+					ctx.session.agent.appendMessage(assistantMsg);
+					ctx.sessionManager?.appendMessage?.(assistantMsg);
+				} else if (ctx.session.sendCustomMessage) {
+					await ctx.session.sendCustomMessage(
+						{
+							customType: "coordinator-screen",
+							content: screenMarkdown,
+							display: false,
+							attribution: "agent",
+						},
+						{ deliverAs: "nextTurn", triggerTurn: false },
+					);
+				}
+			},
+			openDecisionDialog: async (questions, _item, onMounted) => {
+				const toolUi = ctx.getToolUIContext?.();
+				if (toolUi?.askDialog) {
+					return toolUi.askDialog(questions, { [BYPASS_COORDINATOR_DIALOG_QUEUE]: true, onMounted });
+				}
+				return undefined;
+			},
+			dispatchExecutionToLlm: async execPrompt => {
+				if (ctx.session.isStreaming) {
+					await ctx.session.followUp(execPrompt, undefined, { synthetic: true });
+					return;
+				}
+				try {
+					await ctx.session.prompt(execPrompt, { synthetic: true });
+				} catch (err) {
+					if (!(err instanceof AgentBusyError)) throw err;
+					await ctx.session.followUp(execPrompt, undefined, { synthetic: true });
+				}
+			},
+		});
+		pipeline = session;
+		return session.start();
+	})();
+
+	activeCoordinatorPipelines.set(sessionId, {
+		promise,
+		domain,
+		preparing: () => pipeline?.getLookaheadManager().getInFlightIds().join(", ") ?? "",
+	});
+	void promise
+		.finally(() => {
+			if (activeCoordinatorPipelines.get(sessionId)?.promise === promise) {
+				activeCoordinatorPipelines.delete(sessionId);
+			}
+		})
+		.catch(() => {});
+	return promise;
 }

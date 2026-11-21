@@ -84,6 +84,28 @@ export function refreshStatusLine(ctx: InteractiveModeContext): void {
 }
 
 /**
+ * Plan mode blocks both card preparation and decision execution, so `/coordinator`
+ * leaves it first. The pause is the regular `/plan` toggle (its own confirmation when a
+ * plan draft exists) and can be refused — a goal-mode conflict or a declined prompt —
+ * so the caller must re-read the flag instead of assuming the pause happened.
+ * Returns whether the coordinator pipeline may start.
+ */
+export async function pausePlanModeForCoordinator(
+	ctx: Pick<InteractiveModeContext, "planModeEnabled" | "handlePlanModeCommand" | "showStatus">,
+): Promise<boolean> {
+	if (!ctx.planModeEnabled) return true;
+	await ctx.handlePlanModeCommand();
+	if (ctx.planModeEnabled) {
+		ctx.showStatus(
+			"Координатор не запущен: режим плана остался включён, а в нём подготовка карточек и исполнение решений заблокированы.",
+		);
+		return false;
+	}
+	ctx.showStatus("Режим плана приостановлен на время работы координатора.");
+	return true;
+}
+
+/**
  * `/skill:forecast <situation>`; without a situation, bare `/skill:forecast` — the skill's stage 0
  * then takes the top decision card from the coordinator queue or asks which decision to forecast.
  */
@@ -521,7 +543,9 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 
 			runtime.ctx.updateActiveQuestionBanner?.();
-			await runCoordinatorTuiPipeline(runtime.ctx, rawArgs);
+			if (await pausePlanModeForCoordinator(runtime.ctx)) {
+				await runCoordinatorTuiPipeline(runtime.ctx, rawArgs);
+			}
 			runtime.ctx.updateActiveQuestionBanner?.();
 		},
 	},

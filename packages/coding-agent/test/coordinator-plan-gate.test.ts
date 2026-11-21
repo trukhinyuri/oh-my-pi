@@ -1,0 +1,58 @@
+import { describe, expect, it } from "bun:test";
+import type { InteractiveModeContext } from "../src/modes/types";
+import { pausePlanModeForCoordinator } from "../src/slash-commands/builtin-modes";
+
+const PAUSED_STATUS = "Режим плана приостановлен на время работы координатора.";
+const REFUSED_STATUS =
+	"Координатор не запущен: режим плана остался включён, а в нём подготовка карточек и исполнение решений заблокированы.";
+
+type GateCtx = Pick<InteractiveModeContext, "planModeEnabled" | "handlePlanModeCommand" | "showStatus">;
+
+function makeCtx(initialPlanMode: boolean, pauseTurnsPlanOff: boolean) {
+	const statuses: string[] = [];
+	let pauseCalls = 0;
+	const ctx: GateCtx = {
+		planModeEnabled: initialPlanMode,
+		handlePlanModeCommand: async () => {
+			pauseCalls += 1;
+			if (pauseTurnsPlanOff) ctx.planModeEnabled = false;
+			return false;
+		},
+		showStatus: (message: string) => {
+			statuses.push(message);
+		},
+	};
+	return { ctx, statuses, pauseCalls: () => pauseCalls };
+}
+
+describe("pausePlanModeForCoordinator", () => {
+	it("pauses plan mode and lets the coordinator start", async () => {
+		const gate = makeCtx(true, true);
+
+		const mayStart = await pausePlanModeForCoordinator(gate.ctx);
+
+		expect(mayStart).toBe(true);
+		expect(gate.pauseCalls()).toBe(1);
+		expect(gate.statuses).toEqual([PAUSED_STATUS]);
+	});
+
+	it("refuses the start when plan mode survives the pause attempt", async () => {
+		const gate = makeCtx(true, false);
+
+		const mayStart = await pausePlanModeForCoordinator(gate.ctx);
+
+		expect(mayStart).toBe(false);
+		expect(gate.pauseCalls()).toBe(1);
+		expect(gate.statuses).toEqual([REFUSED_STATUS]);
+	});
+
+	it("does nothing when plan mode is already off", async () => {
+		const gate = makeCtx(false, false);
+
+		const mayStart = await pausePlanModeForCoordinator(gate.ctx);
+
+		expect(mayStart).toBe(true);
+		expect(gate.pauseCalls()).toBe(0);
+		expect(gate.statuses).toEqual([]);
+	});
+});

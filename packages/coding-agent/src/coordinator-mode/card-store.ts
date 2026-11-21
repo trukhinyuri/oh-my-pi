@@ -1,7 +1,8 @@
 // Coordinator Ready-Card & Queue Store (`packages/coding-agent/src/coordinator-mode/card-store.ts`)
 // Loads `state.json` and `<stateDir>/cards/<id>.{md,ask.json}` with mtime-keyed caching,
 // applies `coord_ctl.py` / `references/queue-contract.md` active & owner semantics,
-// validates v9 `## Экран` + `.ask.json` (without `preview`), and detects >60 min staleness.
+// validates the `## Экран` / `## Screen` decision screen + `.ask.json` (without `preview`),
+// and detects >60 min staleness.
 
 import * as fsSync from "node:fs";
 import * as path from "node:path";
@@ -147,63 +148,31 @@ export function parseCardFrontmatter(markdown: string): CoordinatorCardFrontmatt
 }
 
 /**
- * Extracts the `## Экран` section from a v9 Coordinator card markdown file.
- * Returns empty string if the card lacks an explicit `## Экран` section.
+ * Extracts the visible decision screen from a Coordinator card markdown file.
+ * Mirrors `extractScreenSection` in `hooks/pre/ask-guard.ts`: `## Экран` / `## Screen` opens the
+ * screen, an explicit `<!-- /Экран -->` marker or the next level-2 heading closes it. Cards written
+ * without the heading show their whole body (frontmatter stripped), cut at the marker.
  */
 export function extractCardScreenSection(markdown: string): string {
-	const match = /^##[ \t]+Экран(?=[ \t\r\n]|$)[^\n]*\n/m.exec(markdown);
-	if (!match) return "";
-	const rest = markdown.slice(match.index + match[0].length);
+	// JS `\b` never finds a boundary after Cyrillic «н», so the heading is matched explicitly.
+	const heading = /^##[ \t]+(?:Экран|Screen)(?=[ \t\r\n]|$)[^\n]*(?:\n|$)/m.exec(markdown);
+	const rest = heading
+		? markdown.slice(heading.index + heading[0].length)
+		: markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "");
+	// v10.1 cards keep `## …` section headings inside the screen and close it with an explicit marker.
+	const marker = rest.search(/<!-- \/(?:Экран|Screen) -->/);
+	if (marker >= 0) return rest.slice(0, marker).trim();
+	if (!heading) return rest.trim();
 	const nextH2 = /^##[ \t]+(?!#)/m.exec(rest);
 	return (nextH2 ? rest.slice(0, nextH2.index) : rest).trim();
 }
 
-// Keep the prebuilt-card policy aligned with hooks/pre/ask-guard.ts: context
-// belongs in the visible screen, never in a selector or a send-confirmation.
-const SCREEN_PARTS: readonly RegExp[] = [
-	/Ждёт:|Никто не ждёт/i,
-	/```mermaid[\s\S]*?flowchart\s+(?:LR|TD|TB)[\s\S]*?▶[\s\S]*?🏁[\s\S]*?```/,
-	/(?:Что просят|Ситуация)/i,
-	/не повторяем/i,
-	/Почему это важно/i,
-	/Люди/i,
-	/Баланс/i,
-	/Как правильно/i,
-	/\|\s*\**A\b[\s\S]*?\|/,
-	/Рекомендую/i,
-	/передумаю/i,
-	/Риск/i,
-	/Возможност/i,
-	/Суть/i,
-	/Как защитить/i,
-	/Чему учит/i,
-	/После выбора/i,
-	/Источники/i,
-	/\]\(https?:\/\//,
-	/\]\(file:\/\/[^\s)]+\.html\)/,
-];
+// Screen content is judged by the hook itself (one policy source); these only keep ask.json labels
+// from offering a send where the card stages a draft.
 const SEND_ACTION_RE =
 	/(?:^|[^\p{L}])(?:отправ\p{L}*|опубликов\p{L}*|опублику\p{L}*|запост\p{L}*|send|post|publish|submit)(?![\p{L}])/iu;
 const SEND_DEFERRED_RE =
 	/(?:без\s+отправ|не\s+отправ|отправ\p{L}*\s*(?:[—–-]\s*)?(?:только\s+)?(?:после|по\s+твоему|когда\s+подтверд)|without\s+send|(?:don'?t|do\s+not|not)\s+send|send\s+(?:only\s+)?after)/iu;
-
-export function validateCoordinatorScreen(screen: string): string[] {
-	const errors = SCREEN_PARTS.filter(pattern => !pattern.test(screen)).map(
-		pattern => `incomplete decision screen: missing ${pattern.source}`,
-	);
-	if (/(?:набираешь сам|дальше сам|отправь сам)/i.test(screen)) {
-		errors.push("decision screen delegates execution back to Yuri");
-	}
-	// Validate the actions in the screen's options table too, not only ask.json.
-	for (const line of screen.split(/\r?\n/)) {
-		if (!/^\|\s*\**[ABC](?:\s|\b)/.test(line)) continue;
-		const action = line.split("|").slice(2, 4).join(" ");
-		if (SEND_ACTION_RE.test(action) && !SEND_DEFERRED_RE.test(action)) {
-			errors.push("decision screen offers sending instead of staging a draft");
-		}
-	}
-	return errors;
-}
 
 export function validateCoordinatorAskJson(
 	raw: unknown,
@@ -214,10 +183,13 @@ export function validateCoordinatorAskJson(
 	errors: string[];
 } {
 	const errors: string[] = [];
-	if (!raw || typeof raw !== "object" || !("questions" in raw)) {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
 		return { valid: false, questions: [], errors: ["ask.json is not a JSON object"] };
 	}
-	const questionsRaw = raw.questions;
+	const rawObject = raw as Record<string, unknown>;
+	// Cards store one selector object (`<id>.ask.json`); the hook CLI reads a payload without
+	// `questions` as a single question, so the native reader accepts the same shape.
+	const questionsRaw = "questions" in rawObject ? rawObject.questions : [rawObject];
 	if (!Array.isArray(questionsRaw) || questionsRaw.length === 0) {
 		return { valid: false, questions: [], errors: ["ask.json has no questions array"] };
 	}
@@ -326,9 +298,9 @@ function clampText(text: string, maxChars: number): string {
 }
 
 /**
- * Deterministically synthesizes an `ask` decision dialog from a v9 `## Экран`
- * section containing an options table (`| A | ... |`) when `<id>.ask.json` is
- * absent on disk. Zero LLM calls.
+ * Deterministically synthesizes an `ask` decision dialog from the options table
+ * (`| A | ... |`) of a card's extracted screen when `<id>.ask.json` is absent on
+ * disk. Zero LLM calls.
  */
 export function synthesizeCoordinatorAskFromV9Screen(
 	itemId: string,
@@ -438,15 +410,18 @@ export function synthesizeCoordinatorAskFromV9Screen(
 	};
 }
 /**
- * Formats the explicit freshness line required for stale cards (>60 min):
- * `"данные от HH:MM, N мин — обновляю в фоне"`
+ * Formats the explicit freshness line required for stale cards (>60 min). A bare clock time reads
+ * as "today", so data from another day carries its date, and an age of a day or more is in days.
  */
 export function formatStaleCardFreshnessLine(refMs: number, nowMs: number): string {
 	const dt = new Date(refMs);
-	const hh = String(dt.getHours()).padStart(2, "0");
-	const mm = String(dt.getMinutes()).padStart(2, "0");
+	const pad = (value: number) => String(value).padStart(2, "0");
+	const clock = `${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+	const sameDay = dt.toDateString() === new Date(nowMs).toDateString();
+	const when = sameDay ? clock : `${pad(dt.getDate())}.${pad(dt.getMonth() + 1)}.${dt.getFullYear()} ${clock}`;
 	const ageMinutes = Math.max(61, Math.round(Math.max(0, nowMs - refMs) / 60_000));
-	return `⚠️ Предварительно: данные от ${hh}:${mm}, ${ageMinutes} мин — обновляю в фоне. До дельта-чтения внешние действия запрещены.`;
+	const age = ageMinutes < 24 * 60 ? `${ageMinutes} мин` : `${Math.floor(ageMinutes / (24 * 60))} дн`;
+	return `⚠️ Предварительно: данные от ${when}, ${age} назад — обновляю в фоне. До дельта-чтения внешние действия запрещены.`;
 }
 
 /**
@@ -674,18 +649,12 @@ export function loadCoordinatorCardRecord(
 		.toLowerCase();
 	const statusReady = fmStatus !== "blocked" && fmStatus !== "nothing-to-do" && fmStatus !== "done";
 	const legacyFormat = cardMtimeMs > 0 && entry.screenMarkdown.length === 0;
-	const screenErrors = validateCoordinatorScreen(entry.screenMarkdown);
-	askValidation.errors.push(...screenErrors);
-	const presentable =
-		cardMtimeMs > 0 &&
-		entry.screenMarkdown.length > 0 &&
-		askValidation.valid &&
-		screenErrors.length === 0 &&
-		statusReady;
+	// Screen policy lives in the hook (`hooks/pre/ask-guard.ts`); here only structure is checked.
+	const presentable = cardMtimeMs > 0 && entry.screenMarkdown.length > 0 && askValidation.valid && statusReady;
 	const notPresentableReason = presentable
 		? undefined
 		: legacyFormat
-			? "старый формат карточки"
+			? "в карточке нет экрана"
 			: cardMtimeMs <= 0
 				? "нет карточки"
 				: !statusReady
@@ -791,6 +760,8 @@ export function loadCoordinatorQueueAndCards(options?: {
 	stateDir?: string;
 	domain?: CoordinatorDomain | string;
 	nowMs?: number;
+	/** Item id → ISO time of a fresh live read; the later of it and `last_verified_at` wins. */
+	verifiedAtOverrides?: ReadonlyMap<string, string>;
 }): CoordinatorQueueStateLoadResult {
 	const t0 = performance.now();
 	const nowMs = options?.nowMs ?? Date.now();
@@ -862,6 +833,17 @@ export function loadCoordinatorQueueAndCards(options?: {
 	const profile = loadCoordinatorProfile(options?.agentDir);
 	const cardsById = new Map<string, CoordinatorCardRecord>();
 	const supersededIds = new Set<string>();
+	const verifiedAtOverrides = options?.verifiedAtOverrides;
+	// A background prep job cannot write `state.json`, so its read time arrives as an override; the
+	// later of the two is the truth. Unparsable values never win.
+	const lastVerifiedAtFor = (id: string, rawValue: unknown): string | undefined => {
+		const rawIso = typeof rawValue === "string" && rawValue.trim() ? rawValue.trim() : undefined;
+		const overrideIso = verifiedAtOverrides?.get(id)?.trim() || undefined;
+		const overrideMs = parseIsoTimestampMs(overrideIso);
+		if (overrideMs === undefined) return rawIso;
+		const rawMs = parseIsoTimestampMs(rawIso);
+		return rawMs === undefined || overrideMs >= rawMs ? overrideIso : rawIso;
+	};
 
 	for (const rawItem of rawItems) {
 		if (!rawItem || typeof rawItem.id !== "string") continue;
@@ -869,7 +851,7 @@ export function loadCoordinatorQueueAndCards(options?: {
 		if (!id || !isCoordinatorItemActive(rawItem) || !isCoordinatorItemOwnedByYuri(rawItem, profile)) continue;
 		const card = loadCoordinatorCardRecord(id, stateDir, {
 			cardPath: typeof rawItem.card_path === "string" ? rawItem.card_path : undefined,
-			lastVerifiedAt: typeof rawItem.last_verified_at === "string" ? rawItem.last_verified_at : undefined,
+			lastVerifiedAt: lastVerifiedAtFor(id, rawItem.last_verified_at),
 			nowMs,
 		});
 		cardsById.set(id, card);
