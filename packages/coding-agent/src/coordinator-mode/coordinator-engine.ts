@@ -561,6 +561,18 @@ export function normalizeCoordinatorDomain(raw?: string): CoordinatorDomain {
 	return "all";
 }
 
+/**
+ * Whether `/coordinator <raw>` names a queue filter rather than a HUD subcommand. Only an empty
+ * argument, `all`/`все`, or a domain name opens the decision pipeline; `park`, `calibration` and
+ * unknown words belong to `runCoordinatorSlashCommand`.
+ */
+export function isCoordinatorDomainArgument(raw?: string): boolean {
+	const token = (raw ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+	if (!token) return true;
+	if (token === "all" || token === "все") return true;
+	return normalizeCoordinatorDomain(token) !== "all";
+}
+
 function resolveItemDomain(item: CoordinatorQueueItemInput): Exclude<CoordinatorDomain, "all"> {
 	const fromDomain = normalizeCoordinatorDomain(item.domain);
 	if (fromDomain !== "all") return fromDomain;

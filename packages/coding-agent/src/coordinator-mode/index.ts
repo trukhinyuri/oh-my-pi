@@ -17,6 +17,7 @@ export {
 	COORD_FORECAST_MOVED_MESSAGE,
 	type CoordinatorStyleInput,
 	NO_STYLE_DRAFT_MESSAGE,
+	isCoordinatorDomainArgument,
 	normalizeCoordinatorDomain,
 	normalizeRecipientKey,
 	type OmpAntiSlopVerification,

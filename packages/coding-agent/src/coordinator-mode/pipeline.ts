@@ -714,7 +714,7 @@ export class CoordinatorLookaheadManager {
 	 * Schedules background prep jobs for:
 	 * 1. `currentShownItem` if its card is stale (`shown_stale_refresh` — refreshed first).
 	 * 2. Up to `K = 2` next items (or up to `maxConcurrent = 3` when `nothingReady` is true)
-	 *    that lack a fresh presentable card, ordered stale-first (`lookahead_stale` before `lookahead_missing`).
+	 *    that lack a fresh presentable card, in rank order.
 	 */
 	scheduleLookahead(
 		rankedItems: readonly RankedCoordinatorItemWithCard[],
@@ -774,10 +774,9 @@ export class CoordinatorLookaheadManager {
 			// Filter to items that do NOT already have a fresh presentable card
 			const needingPrep = eligible.filter(it => forced?.has(it.id) === true || !it.card.fresh);
 
-			// Order stale cards first (fast delta refresh) before missing cards in rank order
-			const staleGroup = needingPrep.filter(it => it.card.presentable && it.card.isStale);
-			const missingGroup = needingPrep.filter(it => !(it.card.presentable && it.card.isStale));
-			const orderedCandidates = [...staleGroup, ...missingGroup].slice(0, remainingLookaheadSlots);
+			// Rank order, not stale-first: the cards prepared now are the ones the next decisions
+			// need, and a stale-first order starves a card-less top item behind every stale card.
+			const orderedCandidates = needingPrep.slice(0, remainingLookaheadSlots);
 
 			for (const candidate of orderedCandidates) {
 				const priorityKind: CoordinatorPrepPriorityKind =

@@ -6,6 +6,7 @@ import {
 	getSessionPriorityStatus,
 	getTeleprompterState,
 	getTranslateModeState,
+	isCoordinatorDomainArgument,
 	leaderCommand,
 	loadCoordinatorProfile,
 	loadLiveCoordinatorSnapshot,
@@ -505,37 +506,15 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 		handleTui: async (command, runtime) => {
 			const rawArgs = command.args.trim();
-			const firstTok = (rawArgs.split(/\s+/)[0] ?? "").toLowerCase();
 			await runtime.ctx.setModeOverlay("multitask", true, { silent: true });
 			refreshStatusLine(runtime.ctx);
 			clearSubmittedText(runtime);
 
-			if (
-				firstTok === "verify" ||
-				firstTok === "fast-ack" ||
-				firstTok === "fastack" ||
-				firstTok === "rank" ||
-				firstTok === "metrics" ||
-				firstTok === "telemetry" ||
-				firstTok === "priority" ||
-				firstTok === "prio" ||
-				firstTok === "rt" ||
-				firstTok === "situations" ||
-				firstTok === "matrix" ||
-				firstTok === "translate" ||
-				firstTok === "tr" ||
-				firstTok === "перевод" ||
-				firstTok === "concern" ||
-				firstTok === "consern" ||
-				firstTok === "сомнение" ||
-				firstTok === "critique" ||
-				firstTok === "style" ||
-				firstTok === "forecast" ||
-				firstTok === "simulate" ||
-				firstTok === "прогноз" ||
-				firstTok === "исходы" ||
-				firstTok === "status"
-			) {
+			// Only a domain filter (or no argument) opens the decision pipeline. Every other word is a
+			// HUD subcommand and belongs to the engine, which also answers `park`, `calibration` and
+			// unknown words: sending those into the pipeline would pause plan mode and prepare the
+			// whole queue for a typo.
+			if (!isCoordinatorDomainArgument(rawArgs)) {
 				const out = runCoordinatorSlashCommand(rawArgs)
 					.replace(/^#{1,6}\s+/gm, "")
 					.replace(/\*\*([^*]+)\*\*/g, "$1")

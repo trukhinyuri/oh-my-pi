@@ -435,6 +435,32 @@ describe("coordinator pipeline", () => {
 		expect(briefs.get("refused-b")).toContain("нет строки «Суть»");
 	});
 
+	it("prepares the top-ranked card-less item before lower-ranked stale refreshes", async () => {
+		const fiveDaysAgo = new Date(Date.now() - 5 * 24 * 60 * 60_000).toISOString();
+		const workspace = await makeWorkspace(
+			["missing-top", "stale-second", "stale-third", "stale-fourth"].map(id => ({
+				id,
+				lastVerifiedAt: fiveDaysAgo,
+			})),
+			["stale-second", "stale-third", "stale-fourth"],
+		);
+		const started: string[] = [];
+		const hold = Promise.withResolvers<void>();
+		const prepRunner: CoordinatorPrepRunner = async request => {
+			started.push(request.item.id);
+			await hold.promise;
+			return { ...readyOutput(workspace, request.item.id), status: "blocked", blocked_reason: "нет данных" };
+		};
+
+		const { trace } = await runPipeline(workspace, { prepRunner });
+		hold.resolve();
+
+		// The showable card is ranked second. Two lookahead slots used to go to two more stale cards,
+		// leaving the top decision without any screen while 60 stale cards waited their turn.
+		expect(trace.dialogs[0]).toBe("stale-second");
+		expect(started).toContain("missing-top");
+	});
+
 	it("counts a preparation as ready only on an answer the executor validated", () => {
 		const answer = (status: "valid" | "invalid" | "unavailable", data: unknown, error?: string) =>
 			coordinatorPrepOutputFromResult(
