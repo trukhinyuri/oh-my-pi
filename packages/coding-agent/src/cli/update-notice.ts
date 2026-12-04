@@ -25,14 +25,14 @@ export function newVersionNotice(newVersion: string, product: string = PRODUCT_N
 		return {
 			title: "Upstream Update Available",
 			lead: "Upstream update available",
-			text: `Upstream ${APP_NAME} ${newVersion} is available to merge into ${product}. This build does not update itself.`,
+			text: `Upstream omp ${newVersion} is available to merge into ${product}. This build does not update itself.`,
 		};
 	}
 	return {
 		title: "Update Available",
 		lead: "Update available",
 		text: `New version ${newVersion} is available. Run: `,
-		command: `${APP_NAME} update`,
+		command: `${product} update`,
 	};
 }
 
@@ -46,5 +46,5 @@ export function forkUpdateRefusal(
 	product: string = PRODUCT_NAME,
 ): string | undefined {
 	if (!isForkBuild(product) || options.check || options.force) return undefined;
-	return `This is ${product}, a fork of ${APP_NAME}: ${APP_NAME} update would replace it with the stock ${APP_NAME} release, so nothing was installed. Merge upstream into the fork, or run ${APP_NAME} update --force to install the stock release anyway.`;
+	return `This is ${product}, a fork of omp: ${APP_NAME} update would replace it with the stock omp release, so nothing was installed. Merge upstream into the fork, or run ${APP_NAME} update --force to install the stock release anyway.`;
 }

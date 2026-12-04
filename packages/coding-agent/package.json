@@ -25,7 +25,7 @@
 		"directory": "packages/coding-agent"
 	},
 	"bin": {
-		"omp": "src/cli.ts"
+		"holds": "src/cli.ts"
 	},
 	"files": [
 		"src",

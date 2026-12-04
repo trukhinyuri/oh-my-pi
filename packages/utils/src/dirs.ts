@@ -19,29 +19,29 @@ import { engines, version } from "../package.json" with { type: "json" };
 import { isEnoent, isEnotdir } from "./fs-error";
 import { isBunTestRunner, isBunTestRuntime } from "./test-runtime";
 
-/** App name (e.g. "omp") */
-export const APP_NAME: string = "omp";
+/** App name / CLI binary (e.g. "holds") */
+export const APP_NAME: string = "holds";
 
 /**
- * Product name of this build: omp-ng, Yuri Trukhin's fork of oh-my-pi. The command (`omp`), the config directory
- * (`~/.omp`) and the machine-readable `omp --version` line (`omp/<version>`) stay upstream's so existing installs,
- * scripts and remote-worker parity checks keep working.
+ * Product name of this build: HoldsTrue, an independent fork of oh-my-pi.
+ * Uses its own command (`holds`) and config directory (`~/.holds`) so it can
+ * be installed alongside the stock upstream `omp` without state collisions.
  */
-export const PRODUCT_NAME: string = "omp-ng";
+export const PRODUCT_NAME: string = "HoldsTrue";
 
 /**
  * Whether `productName` names a fork build: one whose product is not the stock `omp`. A fork must
  * not be offered, or handed, the stock release as its own update.
  */
 export function isForkBuild(productName: string = PRODUCT_NAME): boolean {
-	return productName !== APP_NAME;
+	return productName !== "omp";
 }
 
-/** Public homepage that inference gateways (OpenRouter, Vercel AI Gateway) credit omp traffic to. */
-export const APP_URL: string = "https://omp.sh/";
+/** Public homepage that inference gateways (OpenRouter, Vercel AI Gateway) credit traffic to. */
+export const APP_URL: string = "https://holdstrue.dev/";
 
-/** Config directory name (e.g. ".omp") */
-export const CONFIG_DIR_NAME: string = ".omp";
+/** Config directory name (e.g. ".holds") */
+export const CONFIG_DIR_NAME: string = ".holds";
 
 /** Ordered main settings filenames: canonical write target first, legacy-compatible YAML fallback second. */
 export const MAIN_CONFIG_FILENAMES = ["config.yml", "config.yaml"] as const;
@@ -49,8 +49,8 @@ export const MAIN_CONFIG_FILENAMES = ["config.yml", "config.yaml"] as const;
 /** Version (e.g. "1.0.0") */
 export const VERSION: string = version;
 
-/** Default User-Agent header string (e.g. "omp/17.2.12") */
-export const USER_AGENT = `omp/${VERSION}`;
+/** Default User-Agent header string (e.g. "holds/18.20.2") */
+export const USER_AGENT = `${APP_NAME}/${VERSION}`;
 
 /** Minimum Bun version */
 export const MIN_BUN_VERSION: string = engines.bun.replace(/[^0-9.]/g, "");

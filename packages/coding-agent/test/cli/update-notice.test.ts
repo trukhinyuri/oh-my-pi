@@ -24,17 +24,17 @@ describe("update notice and self-update of a fork build", () => {
 	});
 
 	it("refuses to install in a fork build unless forced, and never refuses a stock build or a check", () => {
-		const refusal = forkUpdateRefusal({ force: false, check: false }, "omp-ng");
-		expect(refusal).toContain("omp-ng");
-		expect(refusal).toContain("omp update --force");
+		const refusal = forkUpdateRefusal({ force: false, check: false }, "HoldsTrue");
+		expect(refusal).toContain("HoldsTrue");
+		expect(refusal).toContain("holds update --force");
 		expect(refusal?.includes("\n")).toBe(false);
 
-		expect(forkUpdateRefusal({ force: true, check: false }, "omp-ng")).toBeUndefined();
-		expect(forkUpdateRefusal({ force: false, check: true }, "omp-ng")).toBeUndefined();
+		expect(forkUpdateRefusal({ force: true, check: false }, "HoldsTrue")).toBeUndefined();
+		expect(forkUpdateRefusal({ force: false, check: true }, "HoldsTrue")).toBeUndefined();
 		expect(forkUpdateRefusal({ force: false, check: false }, "omp")).toBeUndefined();
 	});
 
-	it("omp update in this fork build installs nothing and looks nothing up", async () => {
+	it("holds update in this fork build installs nothing and looks nothing up", async () => {
 		// The contract under test is the fork's; a stock build of this source would skip it.
 		expect(isForkBuild(PRODUCT_NAME)).toBe(true);
 		const network = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected network request"));
@@ -45,7 +45,7 @@ describe("update notice and self-update of a fork build", () => {
 
 		expect(outcome.kind).toBe("unsupported");
 		expect(outcome.kind === "unsupported" ? outcome.reason : "").toContain("nothing was installed");
-		expect(printed.join("\n")).toContain("omp update --force");
+		expect(printed.join("\n")).toContain("holds update --force");
 		expect(network).not.toHaveBeenCalled();
 	});
 });
