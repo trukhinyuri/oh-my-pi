@@ -11,9 +11,9 @@
 		"openai",
 		"unified"
 	],
-	"homepage": "https://omp.sh",
+	"homepage": "https://github.com/trukhinyuri/omf",
 	"bugs": {
-		"url": "https://github.com/can1357/oh-my-pi/issues"
+		"url": "https://github.com/trukhinyuri/omf/issues"
 	},
 	"license": "MIT",
 	"author": {
@@ -21,11 +21,12 @@
 		"url": "https://stencil.so"
 	},
 	"contributors": [
+		"Yuri Trukhin <yuri@trukhin.com>",
 		"Mario Zechner"
 	],
 	"repository": {
 		"type": "git",
-		"url": "git+https://github.com/can1357/oh-my-pi.git",
+		"url": "git+https://github.com/trukhinyuri/omf.git",
 		"directory": "packages/ai"
 	},
 	"files": [

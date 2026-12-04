@@ -4,12 +4,15 @@
 	"name": "@oh-my-pi/pi-metaharness",
 	"version": "0.0.1",
 	"description": "Unified benchmark runners plus Harbor run storage, REST/SSE APIs, and a live web dashboard",
-	"homepage": "https://omp.sh",
-	"author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
+	"homepage": "https://github.com/trukhinyuri/omf",
+	"author": {
+		"name": "Stencil Labs, Inc.",
+		"url": "https://stencil.so"
+	},
 	"license": "MIT",
 	"repository": {
 		"type": "git",
-		"url": "git+https://github.com/can1357/oh-my-pi.git",
+		"url": "git+https://github.com/trukhinyuri/omf.git",
 		"directory": "packages/metaharness"
 	},
 	"bin": {
@@ -45,5 +48,8 @@
 	},
 	"engines": {
 		"bun": ">=1.4.4"
-	}
+	},
+	"contributors": [
+		"Yuri Trukhin <yuri@trukhin.com>"
+	]
 }

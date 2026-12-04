@@ -4,12 +4,15 @@
 	"version": "0.1.0",
 	"private": true,
 	"description": "Chrome extension that lets the omp browser tool drive your existing tabs (relay server lives in the omp CLI: `omp browser-relay`)",
-	"homepage": "https://omp.sh",
-	"author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
+	"homepage": "https://github.com/trukhinyuri/omf",
+	"author": {
+		"name": "Stencil Labs, Inc.",
+		"url": "https://stencil.so"
+	},
 	"license": "MIT",
 	"repository": {
 		"type": "git",
-		"url": "git+https://github.com/can1357/oh-my-pi.git",
+		"url": "git+https://github.com/trukhinyuri/omf.git",
 		"directory": "packages/browser-relay"
 	},
 	"scripts": {
@@ -26,5 +29,8 @@
 	},
 	"engines": {
 		"bun": ">=1.4.4"
-	}
+	},
+	"contributors": [
+		"Yuri Trukhin <yuri@trukhin.com>"
+	]
 }

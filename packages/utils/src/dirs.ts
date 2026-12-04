@@ -19,15 +19,15 @@ import { engines, version } from "../package.json" with { type: "json" };
 import { isEnoent, isEnotdir } from "./fs-error";
 import { isBunTestRunner, isBunTestRuntime } from "./test-runtime";
 
-/** App name / CLI binary (e.g. "holds") */
-export const APP_NAME: string = "holds";
+/** App name / CLI binary (e.g. "omf") */
+export const APP_NAME: string = "omf";
 
 /**
- * Product name of this build: HoldsTrue, an independent fork of oh-my-pi.
- * Uses its own command (`holds`) and config directory (`~/.holds`) so it can
+ * Product name of this build: omf, an independent fork of oh-my-pi (omp) by Yuri Trukhin.
+ * Uses its own command (`omf`) and config directory (`~/.omf`) so it can
  * be installed alongside the stock upstream `omp` without state collisions.
  */
-export const PRODUCT_NAME: string = "HoldsTrue";
+export const PRODUCT_NAME: string = "omf";
 
 /**
  * Whether `productName` names a fork build: one whose product is not the stock `omp`. A fork must
@@ -38,10 +38,10 @@ export function isForkBuild(productName: string = PRODUCT_NAME): boolean {
 }
 
 /** Public homepage that inference gateways (OpenRouter, Vercel AI Gateway) credit traffic to. */
-export const APP_URL: string = "https://holdstrue.dev/";
+export const APP_URL: string = "https://github.com/trukhinyuri/omf";
 
-/** Config directory name (e.g. ".holds") */
-export const CONFIG_DIR_NAME: string = ".holds";
+/** Config directory name (e.g. ".omf") */
+export const CONFIG_DIR_NAME: string = ".omf";
 
 /** Ordered main settings filenames: canonical write target first, legacy-compatible YAML fallback second. */
 export const MAIN_CONFIG_FILENAMES = ["config.yml", "config.yaml"] as const;

@@ -65,10 +65,10 @@ function getNativesDir() {
 		if (path.isAbsolute(dir)) return path.normalize(dir);
 	}
 	const xdgDataHome = process.env.XDG_DATA_HOME;
-	if (xdgDataHome && fs.existsSync(path.join(xdgDataHome, "holds"))) {
-		return path.join(xdgDataHome, "holds", "natives");
+	if (xdgDataHome && fs.existsSync(path.join(xdgDataHome, "omf"))) {
+		return path.join(xdgDataHome, "omf", "natives");
 	}
-	return path.join(os.homedir(), ".holds", "natives");
+	return path.join(os.homedir(), ".omf", "natives");
 }
 
 function resolveLeafPackageDir(platformTag) {

@@ -32,9 +32,9 @@ version = "18.20.2"
 edition = "2024"
 rust-version = "1.101"
 license = "MIT"
-authors = ["Stencil Labs, Inc."]
-homepage = "https://omp.sh/"
-repository = "https://github.com/can1357/oh-my-pi"
+authors = ["Yuri Trukhin <yuri@trukhin.com>", "Stencil Labs, Inc."]
+homepage = "https://github.com/trukhinyuri/omf"
+repository = "https://github.com/trukhinyuri/omf"
 
 [patch.crates-io]
 # portable-pty 0.9.0 pins nix 0.28, whose cfg_aliases 0.1.1 expansion emits

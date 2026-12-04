@@ -7,12 +7,9 @@
   <strong><a href="https://omp.sh">omp.sh</a></strong>
 </p>
 
-> **omp-ng** is Yuri Trukhin's fork of [oh-my-pi](https://github.com/can1357/oh-my-pi), kept on the latest upstream
-> release (currently v18.20.2) with every upstream improvement merged in. It adds lossless tool output, per-open
-> browser relays and computer-use parity, quota-aware model presets and failover, an operator guard and co-design
-> dialog, multitask and coordinator modes, advisor review, council, recursive self-improvement, remote SSH workers and
-> a desktop client. The command (`omp`), the config directory (`~/.omp`) and `omp --version` (`omp/<version>`) stay
-> upstream-compatible.
+> **omf** is an independent fork of [oh-my-pi (`omp`)](https://github.com/can1357/oh-my-pi) by Can Bölük / Stencil Labs, Inc. (itself a fork of [Pi](https://github.com/badlogic/pi-mono) by Mario Zechner), maintained by Yuri Trukhin (`<yuri@trukhin.com>`). MIT licensed; all upstream copyright notices are preserved in [LICENSE](LICENSE).
+>
+> `omf` uses its own CLI binary (`omf`) and state directory (`~/.omf`) so it can be installed and used alongside the official upstream `omp` (`~/.omp`) without conflicts. It adds lossless tool output, per-open browser relays and computer-use parity, quota-aware model presets and failover, an operator guard and co-design dialog, multitask and coordinator modes, advisor review, council, recursive self-improvement, remote SSH workers, and a desktop client.
 
 <p align="center">
   Language: <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>

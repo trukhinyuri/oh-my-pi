@@ -1,9 +1,12 @@
 {
-	"name": "omp",
+	"name": "omf",
 	"private": true,
-	"homepage": "https://omp.sh",
+	"homepage": "https://github.com/trukhinyuri/omf",
 	"license": "MIT",
-	"author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
+	"author": {
+		"name": "Stencil Labs, Inc.",
+		"url": "https://stencil.so"
+	},
 	"workspaces": {
 		"packages": [
 			"packages/*",
@@ -195,5 +198,8 @@
 	"patchedDependencies": {
 		"@ark/schema@0.56.2": "patches/@ark%2Fschema@0.56.2.patch",
 		"puppeteer-core@25.3.0": "patches/puppeteer-core@25.3.0.patch"
-	}
+	},
+	"contributors": [
+		"Yuri Trukhin <yuri@trukhin.com>"
+	]
 }

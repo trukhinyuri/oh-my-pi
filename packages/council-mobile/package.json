@@ -9,5 +9,8 @@
 		"build": "bun scripts/build.ts",
 		"test": "bun test",
 		"check:types": "bun check --no-script -p tsconfig.json"
-	}
+	},
+	"contributors": [
+		"Yuri Trukhin <yuri@trukhin.com>"
+	]
 }

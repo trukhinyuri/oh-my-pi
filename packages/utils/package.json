@@ -8,15 +8,18 @@
 		"streams",
 		"utilities"
 	],
-	"homepage": "https://omp.sh",
+	"homepage": "https://github.com/trukhinyuri/omf",
 	"bugs": {
-		"url": "https://github.com/can1357/oh-my-pi/issues"
+		"url": "https://github.com/trukhinyuri/omf/issues"
 	},
 	"license": "MIT",
-	"author": { "name": "Stencil Labs, Inc.", "url": "https://stencil.so" },
+	"author": {
+		"name": "Stencil Labs, Inc.",
+		"url": "https://stencil.so"
+	},
 	"repository": {
 		"type": "git",
-		"url": "git+https://github.com/can1357/oh-my-pi.git",
+		"url": "git+https://github.com/trukhinyuri/omf.git",
 		"directory": "packages/utils"
 	},
 	"files": [
@@ -59,5 +62,8 @@
 	},
 	"engines": {
 		"bun": ">=1.4.4"
-	}
+	},
+	"contributors": [
+		"Yuri Trukhin <yuri@trukhin.com>"
+	]
 }
