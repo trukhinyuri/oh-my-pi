@@ -40,6 +40,11 @@ import type {
 	ClientUsageSummary,
 	CredentialAvailability,
 	CredentialAvailabilityOptions,
+	CredentialBlockStatus,
+	MarkServiceTierUnavailableOptions,
+	OAuthSignOutOptions,
+	OAuthSignOutResult,
+	ServiceTier,
 	CredentialDisabledEvent,
 	CredentialHealthResult,
 	CredentialRotation,
@@ -172,6 +177,10 @@ export type AuthStorageProtocol = {
 	"credentials.remove": RpcMethod<[provider: string], void>;
 	"credentials.removeById": RpcMethod<[provider: string, credentialId: number], boolean>;
 	"credentials.disable": RpcMethod<[id: number, disabledCause: string], boolean>;
+	"credentials.disableIfWireMatches": RpcMethod<
+		[id: number, expectedWireData: string, disabledCause: string],
+		"disabled" | "mismatch" | "missing"
+	>;
 	"credentials.listDisabled": RpcMethod<[provider?: string, signal?: AbortSignal], DisabledCredentialSummary[]>;
 	"credentials.snapshot": RpcMethod<[], AuthCredentialSnapshot>;
 
@@ -236,6 +245,10 @@ export type AuthStorageProtocol = {
 		[id: number, signal?: AbortSignal, options?: OAuthRefreshByIdOptions],
 		AuthCredentialSnapshotEntry
 	>;
+	"oauth.signOut": RpcMethod<
+		[provider: string, credentialId: number, options?: OAuthSignOutOptions],
+		OAuthSignOutResult
+	>;
 
 	"sessions.pin": RpcMethod<
 		[provider: string, sessionId: string, credentialId: number, options?: { restoredAtMs?: number }],
@@ -267,6 +280,7 @@ export type AuthStorageProtocol = {
 	"usage.clientSummary": RpcMethod<[sinceMs: number], ClientUsageSummary>;
 	/** Sync hooks of the returned provider are `rpcSync` wrappers. */
 	"usage.providerFor": RpcMethod<[provider: Provider], UsageProvider | undefined>;
+	"usage.authRejection": RpcMethod<[provider: Provider, credentialId: number], number | undefined>;
 	"usage.reportingModelIds": RpcMethod<
 		[provider: Provider, modelIds: readonly string[], reports: readonly UsageReport[]],
 		string[]
@@ -281,6 +295,10 @@ export type AuthStorageProtocol = {
 		[provider: Provider, options?: CredentialAvailabilityOptions],
 		CredentialAvailability
 	>;
+	"limits.credentialBlocks": RpcMethod<
+		[provider: string, sessionId: string | undefined, modelId: string],
+		CredentialBlockStatus[]
+	>;
 	"limits.markReached": RpcMethod<
 		[provider: string, sessionId: string | undefined, options?: MarkUsageLimitOptions],
 		UsageLimitMarkResult
@@ -289,6 +307,11 @@ export type AuthStorageProtocol = {
 		[provider: string, sessionId: string | undefined, options?: RotateCredentialOptions],
 		CredentialRotation
 	>;
+	"limits.markServiceTierUnavailable": RpcMethod<
+		[provider: string, options: MarkServiceTierUnavailableOptions],
+		boolean
+	>;
+	"limits.rearmServiceTier": RpcMethod<[provider: string, serviceTier: ServiceTier, modelId: string], void>;
 	"limits.invalidateMatching": RpcMethod<
 		[provider: string, apiKey: string, options?: InvalidateCredentialMatchingOptions],
 		boolean

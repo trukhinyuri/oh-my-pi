@@ -247,6 +247,8 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"credentials.remove": (storage, provider) => storage.credentials.remove(provider),
 		"credentials.removeById": (storage, provider, id) => storage.credentials.removeById(provider, id),
 		"credentials.disable": (storage, id, cause) => storage.credentials.disable(id, cause),
+		"credentials.disableIfWireMatches": (storage, id, expectedWireData, cause) =>
+			storage.credentials.disableIfWireMatches(id, expectedWireData, cause),
 		"credentials.listDisabled": (storage, provider, signal) => storage.credentials.listDisabled(provider, signal),
 		"credentials.snapshot": storage => storage.credentials.snapshot(),
 
@@ -281,6 +283,8 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		"oauth.identity": (storage, provider, sessionId) => storage.oauth.identity(provider, sessionId),
 		"oauth.policy": (storage, provider, identity) => storage.oauth.policy(provider, identity),
 		"oauth.refresh": (storage, id, signal, options) => storage.oauth.refresh(id, signal, options),
+		"oauth.signOut": (storage, provider, credentialId, options) =>
+			storage.oauth.signOut(provider, credentialId, options),
 
 		"sessions.pin": (storage, provider, sessionId, credentialId, options) =>
 			storage.sessions.pin(provider, sessionId, credentialId, options),
@@ -325,6 +329,7 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 			const usageProvider = storage.usage.providerFor(provider);
 			return usageProvider ? usageProviderView(usageProvider) : undefined;
 		},
+		"usage.authRejection": (storage, provider, credentialId) => storage.usage.authRejection(provider, credentialId),
 		"usage.reportingModelIds": (storage, provider, modelIds, reports) =>
 			storage.usage.reportingModelIds(provider, modelIds, reports),
 		"usage.setProvider": (storage, provider, usageProvider, apiKey) =>
@@ -341,9 +346,15 @@ function serveAuthStorage(state: PeerAuthState): RpcServe<AuthStorage, AuthStora
 		},
 		"health.availability": (storage, provider, options) => storage.health.availability(provider, options),
 
+		"limits.credentialBlocks": (storage, provider, sessionId, modelId) =>
+			storage.limits.credentialBlocks(provider, sessionId, modelId),
 		"limits.markReached": (storage, provider, sessionId, options) =>
 			storage.limits.markReached(provider, sessionId, options),
 		"limits.rotate": (storage, provider, sessionId, options) => storage.limits.rotate(provider, sessionId, options),
+		"limits.markServiceTierUnavailable": (storage, provider, options) =>
+			storage.limits.markServiceTierUnavailable(provider, options),
+		"limits.rearmServiceTier": (storage, provider, serviceTier, modelId) =>
+			storage.limits.rearmServiceTier(provider, serviceTier, modelId),
 		"limits.invalidateMatching": (storage, provider, apiKey, options) =>
 			storage.limits.invalidateMatching(provider, apiKey, options),
 		"limits.hasSibling": (storage, provider, sessionId, options) =>

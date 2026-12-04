@@ -25,7 +25,7 @@ import type { AgentMessage } from "./types";
 
 const testEnv = Bun.env.NODE_ENV === "test";
 
-const NATIVE_ENCODING: Record<ModelTokenizer, natives.Encoding> = {
+const NATIVE_ENCODING: Partial<Record<ModelTokenizer, natives.Encoding>> = {
 	"claude-v3": natives.Encoding.ClaudeV3,
 	"claude-v47": natives.Encoding.ClaudeV47,
 	"claude-v5": natives.Encoding.ClaudeV5,
@@ -40,7 +40,7 @@ const NATIVE_ENCODING: Record<ModelTokenizer, natives.Encoding> = {
 
 /** Maps the catalog-resolved tokenizer family to its native implementation. */
 export function tokenizerEncodingForModel(model: Pick<Model, "tokenizer"> | null | undefined): natives.Encoding | null {
-	return model?.tokenizer ? NATIVE_ENCODING[model.tokenizer] : null;
+	return model?.tokenizer ? (NATIVE_ENCODING[model.tokenizer] ?? null) : null;
 }
 
 type TokenizerModel = Pick<Model, "tokenizer"> &

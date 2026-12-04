@@ -34,7 +34,7 @@ describe("normalized request policy descriptor", () => {
 	it("reuses Google wire level and sibling model mapping", () => {
 		const model = buildModel({
 			...common,
-			api: "google-gemini-cli",
+			api: "google-generative-ai",
 			thinking: {
 				mode: "google-level",
 				efforts: [Effort.High],
@@ -45,27 +45,6 @@ describe("normalized request policy descriptor", () => {
 		expect(descriptor.effort).toBe(Effort.High);
 		expect(descriptor.wireEffort).toBe("HIGH");
 		expect(descriptor.wireModelId).toBe("policy-fixture-high");
-	});
-	it("uses the discovered Antigravity SKU level instead of its generic budget and observes account wire overrides", () => {
-		const wireId = "claude-opus-5-5-high";
-		const model = buildModel({
-			...common,
-			id: "claude-opus-5-5",
-			provider: "google-antigravity",
-			api: "google-gemini-cli",
-			thinking: { mode: "budget", efforts: [Effort.High], effortRouting: { high: wireId } },
-			antigravityWireProfiles: { [wireId]: { thinkingLevel: "HIGH" } },
-		});
-		const options = { reasoning: Effort.High, disableServerSideFallback: true };
-		const predicted = resolveSimpleRequestPolicy(model, options);
-		expect(predicted.wireEffort).toBe("HIGH");
-		expect(predicted.thinkingBudget).toBeUndefined();
-		const actual = resolveSimpleRequestPolicy(model, options, {
-			model: wireId,
-			request: { generationConfig: { thinkingConfig: { thinkingLevel: "MEDIUM" } } },
-		});
-		expect(actual.wireEffort).toBe("MEDIUM");
-		expect(actual.thinkingBudget).toBeUndefined();
 	});
 	it("observes an Anthropic budget that actually disables thinking", () => {
 		const model = buildModel({

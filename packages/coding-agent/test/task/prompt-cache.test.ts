@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as compatAuth from "@oh-my-pi/pi-catalog/compat/auth";
 import * as fs from "node:fs";
 import type { Model, ProviderSessionState, SimpleStreamOptions } from "@oh-my-pi/pi-ai";
-import { buildRequest as buildGeminiRequest } from "@oh-my-pi/pi-ai/providers/google-gemini-cli";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { buildParams as buildResponsesParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
@@ -268,15 +267,6 @@ describe("task sibling prompt-cache routing", () => {
 								cacheOptions,
 								undefined,
 							).params.prompt_cache_key;
-						} else if (requestModel.api === "google-gemini-cli") {
-							const request = buildGeminiRequest(
-								requestModel as Model<"google-gemini-cli">,
-								context,
-								"test-project",
-								cacheOptions,
-								true,
-							);
-							wireKey = JSON.stringify(request).includes('"prompt_cache_key"');
 						}
 						requests.push({
 							modelId: requestModel.id,

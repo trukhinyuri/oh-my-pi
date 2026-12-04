@@ -45,11 +45,16 @@ import { TokenRateMeter } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
 import { type Component, Container } from "@oh-my-pi/pi-tui";
 
 import { cfgTerminalShowImages } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import type { RichText, RichTextNode } from "@oh-my-pi/pi-wire";
 
 type AnyFn = (...args: never[]) => unknown;
 
-/** Partial at every depth; function members keep their exact signature. */
-export type Deep<T> = T extends AnyFn ? T : T extends object ? { [K in keyof T]?: Deep<T[K]> } : T;
+/** Partial at every object depth; functions and recursive RichText payloads remain intact. */
+export type Deep<T> = T extends AnyFn | RichTextNode | readonly RichText[]
+	? T
+	: T extends object
+		? { [K in keyof T]?: Deep<T[K]> }
+		: T;
 
 export type ContextOverrides = Omit<Deep<InteractiveModeContext>, "viewSession"> & { viewSession?: Deep<AgentSession> };
 export type SessionOverrides = Deep<AgentSession>;
@@ -218,7 +223,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		for (const item of Array.isArray(content) ? content : [content as Component]) chatContainer.addChild(item);
 		ui.requestRender();
 	};
-	const ctx = {
+	const ctx: ContextOverrides = {
 		ui,
 		composer: { setRunActive: vi.fn() },
 		chatContainer,
@@ -310,7 +315,7 @@ export function createInteractiveModeContext(overrides: ContextOverrides = {}): 
 		flushPendingModelSwitch: vi.fn(async () => {}),
 		reloadTodos: vi.fn(async () => {}),
 		setTodos: vi.fn(),
-	} satisfies ContextOverrides;
+	};
 	layer(ctx, overrides, RESOLVED_AHEAD);
 	return ctx as unknown as InteractiveModeContext;
 }

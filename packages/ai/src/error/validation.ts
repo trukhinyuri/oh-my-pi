@@ -15,6 +15,22 @@ export class ValidationError extends Error {
 	}
 }
 
+/** Local serialized-body rejection, not a provider HTTP response. */
+export class RequestBodyTooLargeError extends ValidationError {
+	readonly status = 413;
+	readonly code = "request_body_too_large";
+
+	constructor(
+		readonly bytes: number,
+		readonly maxBytes: number,
+	) {
+		super(
+			`Local request body too large: ${bytes} UTF-8 bytes exceeds configured limit ${maxBytes}; request not sent.`,
+		);
+		this.name = "RequestBodyTooLargeError";
+	}
+}
+
 /** A referenced tool was not found in the active tool set. */
 export class ToolNotFoundError extends ValidationError {
 	constructor(toolName: string) {

@@ -159,23 +159,31 @@ export function getOAuthCredentialsForProvider(authStorage: AuthStorage, provide
  * model's access list, for the cache TTL. Aborting keeps the previous/bundled
  * catalog instead.
  */
+export interface OAuthDiscoveryAccount extends OAuthAccess {
+	apiKey: string;
+}
+
 export async function resolveOAuthDiscoveryAccounts(
 	authStorage: AuthStorage,
 	provider: string,
 	resolvedAccessToken?: string,
-): Promise<OAuthAccess[] | null> {
+): Promise<OAuthDiscoveryAccount[] | null> {
 	const accesses = await authStorage.oauth.accessAll(provider);
-	const accounts: OAuthAccess[] = [];
+	const accounts: OAuthDiscoveryAccount[] = [];
 	for (const access of accesses) {
 		if (!access.ok) return null;
 		accounts.push(access);
 	}
-	if (resolvedAccessToken !== undefined && !accounts.some(account => account.accessToken === resolvedAccessToken)) {
+	if (
+		resolvedAccessToken !== undefined &&
+		!accounts.some(account => account.accessToken === resolvedAccessToken || account.apiKey === resolvedAccessToken)
+	) {
 		const matchingCredential = getOAuthCredentialsForProvider(authStorage, provider).find(
 			credential => credential.access === resolvedAccessToken,
 		);
 		accounts.push({
 			accessToken: resolvedAccessToken,
+			apiKey: resolvedAccessToken,
 			accountId: matchingCredential?.accountId,
 			email: matchingCredential?.email,
 			projectId: matchingCredential?.projectId,

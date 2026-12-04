@@ -82,7 +82,6 @@ try {
 	if (!model) throw new Error("Missing synthetic model");
 	const waiting = Promise.withResolvers<void>();
 	if (mode === "queued") {
-		__providerInFlightForTesting.setRoot(path.join(dir.path(), "leases"));
 		configureProviderMaxInFlightRequests({ denied: 1 });
 	}
 	const first =

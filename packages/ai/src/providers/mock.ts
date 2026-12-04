@@ -90,6 +90,8 @@ export interface MockResponse {
 	stopDetails?: StopDetails | null;
 	/** In-memory fallback credit handle attached when a refusal response carries a fallback credit token. */
 	fallbackCreditHandle?: AnthropicFallbackCreditHandle;
+	/** On a refusal: how many of other models' reasoning blocks the refused request replayed as text. */
+	demotedReasoningBlocks?: number;
 	/** Error text paired with an explicit `"error"` stop reason. */
 	errorMessage?: string;
 	/** Stable recovery-classification text paired with an `"error"` stop reason. */
@@ -100,6 +102,8 @@ export interface MockResponse {
 	usage?: Partial<Omit<Usage, "cost">> & { cost?: Partial<Usage["cost"]> };
 	/** Service tier the mock reports serving the turn, as a real provider's response echo would. */
 	serviceTier?: ServiceTier;
+	/** Model the mock reports serving the turn, as a router's reply would name it. */
+	upstreamModel?: string;
 	/** Pre-set responseId. */
 	responseId?: string;
 	/** If set, the stream emits a terminal error event instead of completing. */
@@ -414,11 +418,13 @@ async function runMock(
 	partial.stopReason = reason;
 	partial.stopDetails = response.stopDetails;
 	partial.fallbackCreditHandle = response.fallbackCreditHandle;
+	partial.demotedReasoningBlocks = response.demotedReasoningBlocks;
 	partial.errorMessage = response.errorMessage;
 	partial.errorClassificationMessage = response.errorClassificationMessage;
 	partial.errorStatus = response.errorStatus;
 	partial.usage = mergeUsage(response.usage);
 	partial.serviceTier = response.serviceTier;
+	partial.upstreamModel = response.upstreamModel;
 	partial.duration = performance.now() - perfStart;
 
 	if (reason === "aborted" || reason === "error") {

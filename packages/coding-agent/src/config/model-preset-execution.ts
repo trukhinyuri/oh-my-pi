@@ -34,6 +34,7 @@ export interface ModelPresetTierSettings {
 	openai?: ServiceTierOpenAISettingValue;
 	anthropic?: ServiceTierAnthropicSettingValue;
 	google?: ServiceTierGoogleSettingValue;
+	devin?: ServiceTierOpenAISettingValue;
 }
 export interface ModelPresetThinkingPolicy {
 	mode: "fixed" | "auto";

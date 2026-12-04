@@ -23,10 +23,12 @@ const OPTION_TIERS = {
 	repetitionPenalty: "client",
 	stopSequences: "client",
 	maxTokens: "client",
+	prewarm: "client",
 	reasoning: "client",
 	disableReasoning: "client",
 	forceReasoningOff: "client",
 	hideThinkingSummary: "client",
+	thinkingProgressUpdates: "client",
 	thinkingBudgets: "client",
 	toolChoice: "client",
 	taskBudget: "client",
@@ -40,6 +42,9 @@ const OPTION_TIERS = {
 	statefulResponses: "client",
 	acceptEmptyResponse: "client",
 	loopGuard: "client",
+	// A session that learned to leave other models' reasoning out of Claude
+	// requests must keep doing so through the gateway.
+	omitDemotedReasoning: "client",
 
 	// Attribution.
 	headers: "gateway",
@@ -54,6 +59,8 @@ const OPTION_TIERS = {
 	openrouterVariant: "gateway",
 	codexAccessPrograms: "gateway",
 	cacheRetention: "gateway",
+	// Renewals spend the gateway owner's subscription.
+	anthropicCacheKeepalive: "gateway",
 	storeResponses: "gateway",
 	cachedContent: "gateway",
 	guardrailIdentifier: "gateway",
@@ -76,7 +83,9 @@ const OPTION_TIERS = {
 	cwd: "server",
 	providerOptions: "server",
 	providerSessionState: "server",
+	thinkingCapabilityDbPath: "server",
 	providerRetryWait: "server",
+	onDiscardedAttempt: "server",
 	parentSessionId: "server",
 	minimizeEffort: "server",
 	liveSteering: "server",
@@ -94,7 +103,6 @@ const OPTION_TIERS = {
 	codexSseMaxAttempts: "server",
 	fallbackCreditRedemption: "server",
 	anthropicSlowMode: "server",
-	antigravityEndpointMode: "server",
 	fallbacks: "server",
 	disableServerSideFallback: "server",
 	textVerbosity: "server",

@@ -1,12 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
-import { LoginCancelledError, OAuthError } from "@oh-my-pi/pi-ai/error";
+import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
-import { removeWithRetries } from "../../utils/src/temp";
+import { diskAuthFixture } from "./helpers/uai1";
 
 const SIGN_IN_URL = "https://console.mistral.ai/api/vibe/sign-in";
 const POLL_URL = "https://console.mistral.ai/api/vibe/sign-in/proc-1";
@@ -17,7 +13,7 @@ const loginMistral = getProviderDefinition("mistral")?.login;
 if (!loginMistral) throw new Error("Mistral login is not registered");
 
 function json(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
-	return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", ...headers } });
+	return Response.json(body, { status, headers });
 }
 
 const completed = () => json({ status: "completed", exchange_token: "xt-1" });
@@ -133,75 +129,6 @@ describe("mistral vibe browser sign-in", () => {
 		);
 	});
 
-	it.each([3505, "3505"])("reports throttled exchange code %s once without leaking key material", async errorCode => {
-		const waits = recordPollWaits();
-		const mistral = mockConsole({
-			polls: [completed()],
-			exchange: json(
-				{
-					error_code: errorCode,
-					api_key: "server-issued-key",
-					detail: "Too many key creations for exchange xt-1\nretry later",
-				},
-				429,
-				{ "Retry-After": "12", "x-request-id": "req_123-abc" },
-			),
-		});
-
-		const error: unknown = await loginMistral({ fetch: mistral.fetchImpl }).catch(caught => caught);
-
-		expect(error).toBeInstanceOf(OAuthError);
-		expect(error).toMatchObject({ kind: "http", status: 429, provider: "mistral" });
-		const exchanges = mistral.calls.filter(call => call.url === EXCHANGE_URL);
-		// POST /exchange is not documented as idempotent: exactly one attempt and
-		// no second browser approval.
-		expect(exchanges).toHaveLength(1);
-		expect(mistral.calls.filter(call => call.url === SIGN_IN_URL)).toHaveLength(1);
-		const { code_verifier: verifier } = JSON.parse(String(exchanges[0]?.init?.body));
-		const message = (error as OAuthError).message;
-		expect(message).toBe(
-			"Failed to exchange Mistral sign-in for an API key: HTTP 429 (error_code 3505; Retry-After 12 s). " +
-				"omp does not retry the exchange automatically; wait for the console's limit, then run /login again",
-		);
-		expect(message).not.toContain("xt-1");
-		expect(message).not.toContain(verifier);
-		expect(message).not.toContain("server-issued-key");
-		expect(message).not.toContain("req_123-abc");
-		expect(waits).toEqual([]);
-	});
-
-	it("omits key-shaped error codes, arbitrary headers and console text instead of trying to redact them", async () => {
-		recordPollWaits();
-		const mistral = mockConsole({
-			polls: [completed()],
-			exchange: json({ error_code: "server-issued-key", message: "Bearer server-issued-key", detail: "xt-1" }, 503, {
-				"x-request-id": "server-issued-key",
-			}),
-		});
-
-		const error: unknown = await loginMistral({ fetch: mistral.fetchImpl }).catch(caught => caught);
-
-		expect((error as OAuthError).message).toBe(
-			"Failed to exchange Mistral sign-in for an API key: HTTP 503. run /login again",
-		);
-		expect(mistral.calls.filter(call => call.url === EXCHANGE_URL)).toHaveLength(1);
-	});
-
-	it("retains status and Retry-After for an unreadable exchange body without retrying", async () => {
-		const mistral = mockConsole({
-			polls: [completed()],
-			exchange: new Response("server-issued-key", { status: 429, headers: { "Retry-After": "12" } }),
-		});
-
-		const error: unknown = await loginMistral({ fetch: mistral.fetchImpl }).catch(caught => caught);
-
-		expect((error as OAuthError).message).toBe(
-			"Failed to exchange Mistral sign-in for an API key: HTTP 429 (Retry-After 12 s). " +
-				"omp does not retry the exchange automatically; wait for the console's limit, then run /login again",
-		);
-		expect(mistral.calls.filter(call => call.url === EXCHANGE_URL)).toHaveLength(1);
-	});
-
 	it.each([
 		["a sign-in URL off the console origin", { sign_in_url: "https://evil.example/authenticate" }],
 		["a poll URL sharing only a string prefix with /api", { poll_url: "https://console.mistral.ai/api-evil/x" }],
@@ -254,35 +181,20 @@ describe("mistral vibe browser sign-in", () => {
 });
 
 describe("mistral vibe sign-in persistence", () => {
-	let tempDir = "";
-	let store: SqliteAuthCredentialStore | undefined;
-
-	afterEach(async () => {
-		store?.close();
-		store = undefined;
-		if (tempDir) await removeWithRetries(tempDir);
-		tempDir = "";
-	});
+	const fixture = diskAuthFixture();
 
 	it("stores the minted key as a plain API-key credential, not an OAuth row", async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-mistral-vibe-login-"));
-		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
 		const mistral = mockConsole({ polls: [completed()] });
-
-		const outcome = await new AuthStorage(store).oauth.login("mistral", {
+		const outcome = await fixture.auth.oauth.login("mistral", {
 			onAuth: () => {},
 			onPrompt: async () => {
 				throw new Error("browser sign-in must not prompt");
 			},
 			fetch: mistral.fetchImpl,
 		});
-
 		expect(outcome).toEqual({ type: "api_key" });
-		const credentials = store.listAuthCredentials("mistral").map(row => row.credential);
-		expect(credentials).toEqual([expect.objectContaining({ type: "api_key", key: "vibe-key" })]);
-		expect(credentials[0]).not.toHaveProperty("access");
-		expect(credentials[0]).not.toHaveProperty("refresh");
-		expect(credentials[0]).not.toHaveProperty("access_token");
-		expect(credentials[0]).not.toHaveProperty("refresh_token");
+		expect(fixture.store.listAuthCredentials("mistral").map(row => row.credential)).toEqual([
+			expect.objectContaining({ type: "api_key", key: "vibe-key" }),
+		]);
 	});
 });

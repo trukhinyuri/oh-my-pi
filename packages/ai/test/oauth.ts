@@ -7,11 +7,10 @@
  * E2E tests are disabled by default. Set E2E=1 environment variable to enable.
  */
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
 import path from "node:path";
 import { getOAuthApiKey } from "@oh-my-pi/pi-ai/oauth";
-import type { OAuthCredentials, OAuthProvider } from "@oh-my-pi/pi-ai/oauth/types";
-import { $flag, getConfigDirName, isEnoent } from "@oh-my-pi/pi-utils";
+import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
+import { $flag, getAgentDir, isEnoent } from "@oh-my-pi/pi-utils";
 
 /**
  * E2E tests require explicit opt-in via E2E=1 environment variable.
@@ -28,9 +27,7 @@ export function e2eApiKey(envVar: string): string | undefined {
 	return Bun.env[envVar];
 }
 
-// Under the developer's home, not getAgentDir(): a `bun test` process that sets
-// no agent dir runs against a temp one (see pi-utils dirs.ts).
-const AUTH_PATH = path.join(os.homedir(), getConfigDirName(), "agent", "testauth.db");
+const AUTH_PATH = path.join(getAgentDir(), "testauth.db");
 
 type ApiKeyCredential = {
 	type: "api_key";
@@ -65,8 +62,6 @@ async function saveAuthStorage(storage: AuthStorage): Promise<void> {
  *
  * For API key credentials, returns the key directly.
  * For OAuth credentials, returns the access token (refreshing if expired and saving back).
- *
- * For google-gemini-cli and google-antigravity, returns JSON-encoded { token, projectId }
  */
 export async function resolveApiKey(provider: string): Promise<string | undefined> {
 	if (!E2E_ENABLED) return undefined;
@@ -90,7 +85,7 @@ export async function resolveApiKey(provider: string): Promise<string | undefine
 			}
 		}
 
-		const result = await getOAuthApiKey(provider as OAuthProvider, oauthCredentials);
+		const result = await getOAuthApiKey(provider, oauthCredentials);
 		if (!result) return undefined;
 
 		// Save refreshed credentials back to testauth.db

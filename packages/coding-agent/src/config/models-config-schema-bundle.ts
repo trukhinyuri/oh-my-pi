@@ -47,6 +47,10 @@ function validateImageCountBudget(value: { imageCountBudget?: number }, ctx: Nar
 	return true;
 }
 
+function validateRequestBodyLimit(value: number, ctx: NarrowContext): boolean {
+	return (Number.isSafeInteger(value) && value > 0) || ctx.mustBe("maxRequestBodyBytes a positive safe integer");
+}
+
 export const getModelsConfigSchemaBundle = once(() => {
 	const OpenRouterRoutingSchema = type({
 		"only?": "string[]",
@@ -72,6 +76,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"supportsDeveloperRole?": "boolean",
 		"supportsMultipleSystemMessages?": "boolean",
 		"supportsReasoningEffort?": "boolean",
+		"trustExplicitThinkingOnly?": "boolean",
 		"reasoningEffortMap?": ReasoningEffortMapSchema,
 		"maxTokensField?": '"max_completion_tokens" | "max_tokens"',
 		"supportsUsageInStreaming?": "boolean",
@@ -96,6 +101,8 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"cacheControlFormat?": '"anthropic"',
 		"supportsStrictMode?": "boolean",
 		"toolStrictMode?": '"all_strict" | "none"',
+		"maxRequestBodyBytes?": type("number").narrow(validateRequestBodyLimit),
+		"streamFirstEventTimeoutMs?": "number >= 0",
 		"streamIdleTimeoutMs?": "number >= 0",
 		"streamMarkupHealingPattern?": '"kimi" | "dsml" | "qwen" | "thinking"',
 		"supportsLongPromptCacheRetention?": "boolean",

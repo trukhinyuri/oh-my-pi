@@ -11,9 +11,9 @@
  * JSON boundary and every `switch` keeps a tolerant `default:` branch.
  */
 
-// ═══════════════════════════════════════════════════════════════════════════
-// Content blocks
-// ═══════════════════════════════════════════════════════════════════════════
+import type { RichTextPart } from "./rich-text";
+export * from "./rich-text";
+export { DEFAULT_SPOTLIGHT_URL } from "./spotlight";
 
 export interface TextContent {
 	type: "text";

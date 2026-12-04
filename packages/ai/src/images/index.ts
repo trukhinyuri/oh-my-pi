@@ -1,9 +1,9 @@
 import { type Api, IMAGE_GENERATION_APIS, type ImageGenerationApi, type Model } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
+import { getProviderHooks } from "../provider-hooks";
 import { assertProviderEnabled } from "../registry/oauth";
 import { isFactoryDroidModel } from "../providers/factory-droid";
 import { generateFactoryDroidImage } from "./factory-droid";
-import { generateAntigravityImage } from "./google-antigravity";
 import { generateGoogleImage } from "./google-generative-ai";
 import { generateMistralImage } from "./mistral-images";
 import { generateOpenAIImage } from "./openai-images";
@@ -12,7 +12,6 @@ import { generateOpenRouterImage } from "./openrouter-images";
 import type { ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
 export * from "./factory-droid";
-export * from "./google-antigravity";
 export * from "./google-generative-ai";
 export * from "./mistral-images";
 export * from "./openai-hosted";
@@ -27,7 +26,7 @@ export function isImageGenerationApi(api: Api): api is ImageGenerationApi {
 	return (IMAGE_GENERATION_APIS as readonly Api[]).includes(api);
 }
 
-/** Generate (or edit, when `request.inputImages` is set) images through the transport selected by the model's `api`. */
+/** Generate (or edit, when `request.inputImages` is set) images through the provider's hook, else the transport selected by the model's `api`. */
 export async function generateImage(
 	model: Model<Api>,
 	request: ImageGenerationRequest,
@@ -35,6 +34,8 @@ export async function generateImage(
 ): Promise<ImageGenerationResult> {
 	// A provider turned off in its auth rules is never called, even with a key passed in directly.
 	assertProviderEnabled(model.provider);
+	const hooks = getProviderHooks(model.provider);
+	if (hooks?.generateImage) return hooks.generateImage(model, request, options);
 	if (isFactoryDroidModel(model)) return generateFactoryDroidImage(model, request, options);
 	switch (model.api) {
 		case "openai-images":
@@ -45,8 +46,6 @@ export async function generateImage(
 			return generateMistralImage(model, request, options);
 		case "google-generative-ai":
 			return generateGoogleImage(model, request, options);
-		case "google-gemini-cli":
-			return generateAntigravityImage(model, request, options);
 		case "openai-responses":
 		case "openai-codex-responses":
 			return generateHostedImage(model, request, options);

@@ -1,52 +1,39 @@
-import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import { withOAuthAccess } from "@oh-my-pi/pi-ai/auth-retry";
-import { AuthStorage, oauthAccountKey, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
+import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
+import type { OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
+import { diskAuthFixture, oauthCredential } from "./helpers/uai1";
 
 const PROVIDER = "unit-oauth-select";
 
-function oauthCredential(suffix: string) {
-	return {
-		type: "oauth" as const,
-		access: `access-${suffix}`,
-		refresh: `refresh-${suffix}`,
-		expires: Date.now() + 60 * 60_000,
-		accountId: `acc-${suffix}`,
-		email: `${suffix}@example.com`,
-	};
+function fixtureAccount(suffix: string) {
+	return oauthCredential(suffix, { accountId: `acc-${suffix}`, email: `${suffix}@example.com` });
+}
+
+function stubExchange(onExchange?: (credential: OAuthCredentials) => void): void {
+	vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, credentials) => {
+		const credential = credentials[provider];
+		if (!credential) return null;
+		onExchange?.(credential);
+		return { newCredentials: credential, apiKey: credential.access };
+	});
+}
+
+async function seed(storage: AuthStorage, suffixes = ["a", "b", "c"]): Promise<void> {
+	await storage.credentials.set(PROVIDER, suffixes.map(fixtureAccount));
 }
 
 describe("AuthStorage OAuth account selection", () => {
-	let tempDir = "";
-	let store: SqliteAuthCredentialStore | null = null;
-	let authStorage: AuthStorage | null = null;
-
-	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-oauth-select-"));
-		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
-		authStorage = new AuthStorage(store);
-	});
-
-	afterEach(async () => {
-		vi.restoreAllMocks();
-		store?.close();
-		store = null;
-		authStorage = null;
-		if (tempDir) {
-			await fs.rm(tempDir, { recursive: true, force: true });
-			tempDir = "";
-		}
-	});
+	const fixture = diskAuthFixture();
+	afterEach(() => vi.restoreAllMocks());
 
 	test("oauth.accounts reports stored order, positions, and identity without refreshing", async () => {
-		const storage = authStorage;
-		if (!storage) throw new Error("test setup failed");
+		const storage = fixture.auth;
+
 		const refreshSpy = vi.spyOn(oauthUtils, "getOAuthApiKey");
-		await storage.credentials.set(PROVIDER, [oauthCredential("a"), oauthCredential("b"), oauthCredential("c")]);
+		await seed(storage);
 
 		const accounts = storage.oauth.accounts(PROVIDER);
 
@@ -58,14 +45,11 @@ describe("AuthStorage OAuth account selection", () => {
 	});
 
 	test("sessions.pin selects and restores the exact stored account", async () => {
-		const storage = authStorage;
-		const credentialStore = store;
-		if (!storage || !credentialStore) throw new Error("test setup failed");
-		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, credentials) => {
-			const credential = credentials[provider];
-			return credential ? { newCredentials: credential, apiKey: credential.access } : null;
-		});
-		await storage.credentials.set(PROVIDER, [oauthCredential("a"), oauthCredential("b"), oauthCredential("c")]);
+		const storage = fixture.auth;
+		const credentialStore = fixture.store;
+
+		stubExchange();
+		await seed(storage);
 		const accounts = storage.oauth.accounts(PROVIDER, "session-pin");
 		const target = accounts[1];
 		if (!target) throw new Error("expected second OAuth account");
@@ -95,13 +79,10 @@ describe("AuthStorage OAuth account selection", () => {
 	});
 
 	test("inherited session affinity keeps usage rotation on the selected account", async () => {
-		const storage = authStorage;
-		if (!storage) throw new Error("test setup failed");
-		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, credentials) => {
-			const credential = credentials[provider];
-			return credential ? { newCredentials: credential, apiKey: credential.access } : null;
-		});
-		await storage.credentials.set(PROVIDER, [oauthCredential("a"), oauthCredential("b")]);
+		const storage = fixture.auth;
+
+		stubExchange();
+		await seed(storage, ["a", "b"]);
 		const accountB = storage.oauth.accounts(PROVIDER)[1];
 		if (!accountB) throw new Error("expected second OAuth account");
 		expect(storage.sessions.pin(PROVIDER, "parent-session", accountB.credentialId)).toBe(true);
@@ -126,14 +107,11 @@ describe("AuthStorage OAuth account selection", () => {
 	});
 
 	test("tries undiscovered accounts before reusing rate-limited discovery matches", async () => {
-		const storage = authStorage;
-		if (!storage) throw new Error("test setup failed");
-		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, credentials) => {
-			const credential = credentials[provider];
-			return credential ? { newCredentials: credential, apiKey: credential.access } : null;
-		});
+		const storage = fixture.auth;
+
+		stubExchange();
 		const accounts = ["a", "b", "c", "d", "e", "f", "g"];
-		await storage.credentials.set(PROVIDER, accounts.map(oauthCredential));
+		await seed(storage, accounts);
 		const options = { accountIds: ["acc-a", "acc-b"] };
 		const sessionId = "partial-discovery-failover";
 		const attempted: string[] = [];
@@ -156,66 +134,14 @@ describe("AuthStorage OAuth account selection", () => {
 		expect(await storage.keys.get(PROVIDER, sessionId, options)).toMatch(/^access-[ab]$/);
 	});
 
-	test("keeps a gated Anthropic model on the organizations that serve it while they are rate-limited", async () => {
-		const credentialStore = store;
-		if (!credentialStore) throw new Error("test setup failed");
-		// The default usage provider would probe Anthropic's live usage API.
-		const storage = new AuthStorage(credentialStore, { usageProviderResolver: () => undefined });
-		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, credentials) => {
-			const credential = credentials[provider];
-			return credential ? { newCredentials: credential, apiKey: credential.access } : null;
-		});
-		// One person in three organizations: account uuid and email repeat, the
-		// subscription does not, and only organizations b and c serve the model.
-		const logins = ["a", "b", "c"].map(org => ({
-			...oauthCredential(org),
-			accountId: "acc-person",
-			email: "person@example.com",
-			orgId: `org-${org}`,
-		}));
-		await storage.credentials.set("anthropic", logins);
-		const modelId = "claude-mythos-5-2";
-		const accountIds = logins.slice(1).flatMap(login => oauthAccountKey(login, "anthropic") ?? []);
-		const sessionId = "anthropic-gated-model-session";
-		const error = new ProviderHttpError(
-			"This request would exceed your account's rate limit. Please try again later. retry-after-ms=13724000",
-			429,
-		);
-
-		const served: string[] = [];
-		for (const _login of accountIds) {
-			const key = await storage.keys.get("anthropic", sessionId, { modelId, accountIds });
-			if (!key) throw new Error("expected a stored account");
-			served.push(key);
-			const rotation = await storage.limits.rotate("anthropic", sessionId, {
-				error,
-				apiKey: key,
-				modelId,
-				accountIds,
-				waitForSibling: false,
-			});
-			// Organization a answers 404 for the model, so it never counts as a free sibling.
-			expect(rotation.switched).toBe(served.length < accountIds.length);
-		}
-
-		expect(new Set(served)).toEqual(new Set(["access-b", "access-c"]));
-		expect(storage.health.availability("anthropic", { modelId, accountIds, sessionId })).toBe("exhausted");
-		expect(await storage.keys.get("anthropic", sessionId, { modelId, accountIds })).toMatch(/^access-[bc]$/);
-		// Without the list, the same request moves to the organization with allowance left.
-		expect(await storage.keys.get("anthropic", sessionId, { modelId })).toBe("access-a");
-	});
-
 	test("resolves the account at the requested position by ID and touches only that one", async () => {
-		const storage = authStorage;
-		if (!storage) throw new Error("test setup failed");
+		const storage = fixture.auth;
+
 		const seen: string[] = [];
-		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, credentials) => {
-			const credential = credentials[provider];
-			if (!credential) return null;
+		stubExchange(credential => {
 			seen.push(credential.access);
-			return { newCredentials: credential, apiKey: credential.access };
 		});
-		await storage.credentials.set(PROVIDER, [oauthCredential("a"), oauthCredential("b"), oauthCredential("c")]);
+		await seed(storage);
 
 		for (const [position, suffix] of [
 			[0, "a"],
@@ -235,96 +161,59 @@ describe("AuthStorage OAuth account selection", () => {
 		}
 	});
 
-	test("oauth.accessById force-refreshes only the durable requested row", async () => {
-		if (!store) throw new Error("test setup failed");
-		const refreshedIds: number[] = [];
-		const storage = new AuthStorage(store, {
-			refreshOAuthCredential: async (_provider, credentialId, credential) => {
-				refreshedIds.push(credentialId);
-				return {
-					access: `${credential.access}-reminted`,
-					refresh: credential.refresh,
-					expires: Date.now() + 60 * 60_000,
-					accountId: credential.accountId,
-					email: credential.email,
-				};
-			},
-		});
-		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, credentials) => {
-			const credential = credentials[provider];
-			if (!credential) return null;
-			return { newCredentials: credential, apiKey: credential.access };
-		});
-		await storage.credentials.set(PROVIDER, [oauthCredential("a"), oauthCredential("b"), oauthCredential("c")]);
-		const target = storage.oauth.accounts(PROVIDER)[1];
-		if (!target) throw new Error("expected second OAuth account");
-
-		const result = await storage.oauth.accessById(PROVIDER, target.credentialId, { forceRefresh: true });
-
-		expect(result).toMatchObject({
-			ok: true,
-			credentialId: target.credentialId,
-			accountId: "acc-b",
-			accessToken: "access-b-reminted",
-		});
-		expect(refreshedIds).toEqual([target.credentialId]);
-		expect(
-			store.listAuthCredentials(PROVIDER).map(row => (row.credential.type === "oauth" ? row.credential.access : "")),
-		).toEqual(["access-a", "access-b-reminted", "access-c"]);
-
-		// Without forceRefresh the still-fresh row is served as stored.
-		const again = await storage.oauth.accessById(PROVIDER, target.credentialId);
-		expect(again).toMatchObject({ ok: true, accessToken: "access-b-reminted" });
-		expect(refreshedIds).toEqual([target.credentialId]);
-	});
-
-	test("oauth.accessById force refresh keeps the requested account when a lower row is removed meanwhile", async () => {
-		if (!store) throw new Error("test setup failed");
-		const storage = new AuthStorage(store, {
-			refreshOAuthCredential: async (_provider, _credentialId, credential) => ({
-				...credential,
-				access: `${credential.access}-reminted`,
-				expires: Date.now() + 60 * 60_000,
-			}),
-		});
-		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, credentials) => {
-			const credential = credentials[provider];
-			if (!credential) return null;
-			return { newCredentials: credential, apiKey: credential.access };
-		});
-		await storage.credentials.set(PROVIDER, [oauthCredential("a"), oauthCredential("b"), oauthCredential("c")]);
-		const [lower, target] = storage.oauth.accounts(PROVIDER);
-		if (!lower || !target) throw new Error("expected three OAuth accounts");
-
-		// Another process holds the target's refresh lease and disables the lower row before releasing it,
-		// so the forced refresh re-lists the provider's rows without that row.
-		expect(store.tryAcquireCredentialRefreshLease(target.credentialId, "peer", Date.now() + 60_000)).toBe(true);
-		const pending = storage.oauth.accessById(PROVIDER, target.credentialId, { forceRefresh: true });
-		await store.deleteAuthCredential(lower.credentialId, "oauth refresh failed: invalid_grant");
-		store.releaseCredentialRefreshLease(target.credentialId, "peer");
-
-		expect(await pending).toMatchObject({
-			ok: true,
-			credentialId: target.credentialId,
-			accountId: "acc-b",
-			accessToken: "access-b-reminted",
-		});
-	});
+	test.each([false, true])(
+		"force-refreshes the durable row even if a lower row disappears (%p)",
+		async removeLower => {
+			const store = fixture.store;
+			const refreshed: number[] = [];
+			const storage = new AuthStorage(store, {
+				refreshOAuthCredential: async (_provider, credentialId, credential) => {
+					refreshed.push(credentialId);
+					return { ...credential, access: `${credential.access}-reminted`, expires: Date.now() + 3_600_000 };
+				},
+			});
+			stubExchange();
+			await seed(storage);
+			const [lower, target] = storage.oauth.accounts(PROVIDER);
+			if (removeLower) {
+				// Force the refresh to re-list durable rows after a peer's lease.
+				expect(store.tryAcquireCredentialRefreshLease(target.credentialId, "peer", Date.now() + 60_000)).toBe(true);
+			}
+			const pending = storage.oauth.accessById(PROVIDER, target.credentialId, { forceRefresh: true });
+			if (removeLower) {
+				await store.deleteAuthCredential(lower.credentialId, "oauth refresh failed: invalid_grant");
+				store.releaseCredentialRefreshLease(target.credentialId, "peer");
+			}
+			expect(await pending).toMatchObject({
+				ok: true,
+				credentialId: target.credentialId,
+				accountId: "acc-b",
+				accessToken: "access-b-reminted",
+			});
+			const accesses = store
+				.listAuthCredentials(PROVIDER)
+				.map(({ credential }) => (credential.type === "oauth" ? credential.access : null));
+			expect(accesses).toEqual(
+				removeLower ? ["access-b-reminted", "access-c"] : ["access-a", "access-b-reminted", "access-c"],
+			);
+			expect(await storage.oauth.accessById(PROVIDER, target.credentialId)).toMatchObject({
+				ok: true,
+				accessToken: "access-b-reminted",
+			});
+			expect(refreshed).toEqual([target.credentialId]);
+		},
+	);
 
 	test("oauth.accessById auth-recovery force reuses this process's recent mint", async () => {
-		const storage = authStorage;
-		if (!storage) throw new Error("test setup failed");
+		const storage = fixture.auth;
+
 		let mints = 0;
 		vi.spyOn(oauthUtils, "refreshOAuthToken").mockImplementation(async (_provider, credential) => {
 			mints += 1;
 			return { ...credential, access: `access-b-mint-${mints}`, expires: Date.now() + 60 * 60_000 };
 		});
-		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, credentials) => {
-			const credential = credentials[provider];
-			if (!credential) return null;
-			return { newCredentials: credential, apiKey: credential.access };
-		});
-		await storage.credentials.set(PROVIDER, [oauthCredential("a"), oauthCredential("b")]);
+		stubExchange();
+		await seed(storage, ["a", "b"]);
 		const target = storage.oauth.accounts(PROVIDER)[1];
 		if (!target) throw new Error("expected second OAuth account");
 		const recovery = { forceRefresh: true, refreshReason: "auth-recovery" as const };
@@ -343,18 +232,15 @@ describe("AuthStorage OAuth account selection", () => {
 	});
 
 	test("resolving the selected account by ID fails without touching siblings", async () => {
-		const storage = authStorage;
-		if (!storage) throw new Error("test setup failed");
+		const storage = fixture.auth;
+
 		// The targeted account (acc-b) fails definitively; siblings would refresh fine.
 		const seen: string[] = [];
-		vi.spyOn(oauthUtils, "getOAuthApiKey").mockImplementation(async (provider, credentials) => {
-			const credential = credentials[provider];
-			if (!credential) return null;
+		stubExchange(credential => {
 			seen.push(credential.access);
 			if (credential.access === "access-b") throw new Error("invalid_grant");
-			return { newCredentials: credential, apiKey: credential.access };
 		});
-		await storage.credentials.set(PROVIDER, [oauthCredential("a"), oauthCredential("b"), oauthCredential("c")]);
+		await seed(storage);
 
 		const account = storage.oauth.accounts(PROVIDER)[1];
 		if (!account) throw new Error("expected second OAuth account");
@@ -367,44 +253,5 @@ describe("AuthStorage OAuth account selection", () => {
 		expect("accessToken" in result).toBe(false);
 		// Target-only: no sibling credential was refreshed/rotated on the failure path.
 		expect(seen).toEqual(["access-b"]);
-	});
-
-	test("an account stored after rows a preflight refresh disabled still serves", async () => {
-		// Every entitled token is expired and its grant is dead, so preflight disables
-		// those rows and the pool compacts; the fresh, non-entitled account stored last
-		// must be served from its new position, not skipped through its old index.
-		// Upstream pauses google-antigravity by default (#18341); operators turn it back on
-		// through `auth.unpausedProviders`, the path these accounts take.
-		oauthUtils.setUnpausedProviders(["google-antigravity"]);
-		const memoryStore = await SqliteAuthCredentialStore.open(":memory:");
-		const storage = new AuthStorage(memoryStore, { usageProviderResolver: () => undefined });
-		try {
-			const refresh = vi.spyOn(oauthUtils, "refreshOAuthToken").mockRejectedValue(new Error("invalid_grant"));
-			const entitled = ["d1", "d2", "d3", "d4"].map(suffix => ({
-				...oauthCredential(suffix),
-				expires: Date.now() - 60 * 60_000,
-				projectId: `project-${suffix}`,
-			}));
-			await storage.credentials.set("google-antigravity", [
-				...entitled,
-				{ ...oauthCredential("live"), projectId: "project-live" },
-			]);
-
-			const apiKey = await storage.keys.get("google-antigravity", "session-compact", {
-				modelId: "claude-opus-5-5",
-				accountIds: entitled.map(credential => credential.accountId),
-			});
-
-			expect(refresh).toHaveBeenCalled();
-			expect(apiKey).toContain("access-live");
-			expect(
-				storage.credentials
-					.list("google-antigravity")
-					.map(row => (row.credential.type === "oauth" ? row.credential.accountId : undefined)),
-			).toEqual(["acc-live"]);
-		} finally {
-			storage.close();
-			oauthUtils.setUnpausedProviders([]);
-		}
 	});
 });

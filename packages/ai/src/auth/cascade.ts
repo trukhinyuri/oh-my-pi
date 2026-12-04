@@ -1,15 +1,25 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { $env, $envExact, logger } from "@oh-my-pi/pi-utils";
-import { type ApiKeyResolver, createOAuthProvenance, type ResolvedApiKey, resolveAfterRotation } from "../auth-retry";
+import {
+	type ApiKeyResolver,
+	createOAuthProvenance,
+	type ResolvedApiKey,
+	refreshReasonFor,
+	resolveAfterRotation,
+} from "../auth-retry";
 import { getEnvApiKey, getEnvApiKeyName } from "../env-api-key";
 import * as AIError from "../error";
+import { getProviderDefinition } from "../registry";
 import { assertProviderEnabled, providerPauseReason } from "../registry/oauth";
-import { AUTHENTICATED_SENTINEL } from "../registry/types";
-import type { SessionAffinity } from "./affinity";
+import { AUTHENTICATED_SENTINEL, type ProviderDefinition } from "../registry/types";
+import type { SessionAffinity, SessionCredential } from "./affinity";
+import { type CredentialBlocks, providerTypeKey, serviceTierBlockScope } from "./blocks";
 import type { CredentialPool } from "./pool";
+import type { ApiKeySelection } from "./rank";
 import type { CredentialSelector, OAuthResolutionResult } from "./select";
 import { resolveCredentialIdentityKey } from "./sqlite-credential-store";
 import type {
+	ApiKeyCredential,
 	AuthApiKeyOptions,
 	AuthPeekOptions,
 	AuthCredential,
@@ -20,12 +30,18 @@ import type {
 	AuthSourceOptions,
 	KeysApi,
 	LimitsApi,
+	OAuthCredential,
 	OAuthRequestIdentity,
 } from "./types";
 
+type OAuthKeyEncoder = NonNullable<ProviderDefinition["getApiKey"]>;
+
+/** A stored API key chosen for a request, and whether it leaves the request's service tier unserved. */
+type StoredApiKeyChoice = { selection: ApiKeySelection; serviceTierUnavailable: boolean };
+
 /**
  * Default config value resolver that checks env vars and treats as literal.
- * Does NOT support "!command" syntax (that requires pi-natives).
+ * Does NOT support "!command" syntax (that requires omp-natives).
  */
 async function defaultConfigValueResolver(config: string): Promise<string | undefined> {
 	const envValue = $envExact(config);
@@ -172,10 +188,13 @@ export interface KeyCascadeDeps {
 	pool: CredentialPool;
 	overrides: KeyOverrides;
 	selector: CredentialSelector;
+	blocks: CredentialBlocks;
 	affinity: SessionAffinity;
 	/** LimitsApi.rotate, injected to avoid a cascade↔rotation import cycle. */
 	rotate: LimitsApi["rotate"];
 	hasSibling?: LimitsApi["hasSibling"];
+	/** Learns a resolved key's unknown account billing mode in the background (GitHub Copilot). */
+	learnBillingMode: (provider: string, resolved: ResolvedApiKey) => void;
 	sourceLabel?: string;
 }
 
@@ -582,6 +601,19 @@ export class KeyCascade implements KeysApi {
 	}
 
 	/**
+	 * The request key a provider's `getApiKey` hook builds from a stored OAuth
+	 * row, or undefined when the hook rejects the row (an incomplete login).
+	 */
+	#encodeOAuthKey(getApiKey: OAuthKeyEncoder, credential: OAuthCredential): string | undefined {
+		try {
+			return getApiKey(credential);
+		} catch (error) {
+			logger.debug("Stored OAuth credential skipped: provider cannot build its key", { error: String(error) });
+			return undefined;
+		}
+	}
+
+	/**
 	 * True when a stored credential is the provider's KDL `empty-fallback`
 	 * keyless-mode marker — what an empty paste at an "Optional: paste API key"
 	 * login prompt stores (e.g. `lm-studio-local` for lm-studio). The wire layer
@@ -728,14 +760,21 @@ export class KeyCascade implements KeysApi {
 		// Peek never refreshes, so only an unexpired OAuth access token is usable
 		// unless the caller only needs the account it names.
 		const now = Date.now();
+		// A provider-owned key encoding (`getApiKey`) is shared with `getOAuthApiKey`, so a peek
+		// and a refresh of one row resolve the same key; a row it rejects is skipped, as `get()` does.
+		const getApiKey = getProviderDefinition(provider)?.getApiKey;
+		const servable = (credential: AuthCredential): credential is OAuthCredential =>
+			credential.type === "oauth" && (!getApiKey || this.#encodeOAuthKey(getApiKey, credential) !== undefined);
 		const oauthSelection =
 			this.#deps.selector.selectByType(
 				provider,
 				"oauth",
 				undefined,
-				credential =>
-					credential.type === "oauth" && Number.isFinite(credential.expires) && credential.expires > now,
-			) ?? (options?.includeExpired ? this.#deps.selector.selectByType(provider, "oauth") : undefined);
+				credential => servable(credential) && Number.isFinite(credential.expires) && credential.expires > now,
+			) ??
+			(options?.includeExpired
+				? this.#deps.selector.selectByType(provider, "oauth", undefined, servable)
+				: undefined);
 		if (oauthSelection) {
 			onStart?.("oauth");
 			onCredential?.(oauthSelection.credential, this.#deps.pool.entries(provider)[oauthSelection.index]?.id);
@@ -746,6 +785,7 @@ export class KeyCascade implements KeysApi {
 					apiEndpoint: oauthSelection.credential.apiEndpoint,
 				});
 			}
+			if (getApiKey) return this.#encodeOAuthKey(getApiKey, oauthSelection.credential);
 			return oauthSelection.credential.access;
 		}
 
@@ -842,35 +882,23 @@ export class KeyCascade implements KeysApi {
 			this.discoveryBinding(provider)?.identity !== options.expectedDiscoveryIdentity
 		)
 			return undefined;
-		let credentialId: number | undefined;
-		let oauthIdentity: OAuthRequestIdentity | undefined;
-		let oauthAccess: string | undefined;
 		let selectedIdentity: string | undefined;
-		const apiKey = await this.#resolve(
+		const resolved = await this.#resolve(
 			provider,
 			sessionId,
 			options,
-			(id, identity, access) => {
-				credentialId = id;
-				oauthIdentity = identity;
-				oauthAccess = access;
-			},
 			identity => {
 				selectedIdentity = identity;
 				onDiscoveryIdentity?.(identity);
 			},
 			onSource,
 		);
-		if (apiKey === undefined) return undefined;
+		if (resolved === undefined) return undefined;
+		const { apiKey, credentialId } = resolved;
 		if (options?.expectedDiscoveryIdentity !== undefined) {
 			const state = this.#discoveryState(provider);
 			const actual = selectedIdentity ?? this.#effectiveDiscoveryIdentity(provider, apiKey);
 			const current = state.binding?.identity === options.expectedDiscoveryIdentity;
-			// A session restricted to an account pool never takes the runtime or config
-			// branch that may have won the attestation; it is served only by stored OAuth
-			// accounts of this provider. While the catalog it captured is still current,
-			// its pool account serves it, and that pick says nothing about the provider's
-			// unrestricted account set, so it must not invalidate everyone's catalog.
 			const pooled =
 				credentialId !== undefined &&
 				this.#deps.affinity.isRestricted(provider, sessionId) &&
@@ -885,17 +913,14 @@ export class KeyCascade implements KeysApi {
 					);
 			const attested = state.authorizedIdentities?.has(actual) === true || pooled;
 			if (!attested || !current) {
-				// Do not rotate, disable, cool down or select a substitute for an obsolete catalog.
 				if (!attested) this.invalidateDiscovery(provider);
 				return undefined;
 			}
 		}
+		this.#deps.learnBillingMode(provider, resolved);
 		const hasSibling = this.#deps.hasSibling;
 		return {
-			apiKey,
-			credentialId,
-			...(oauthAccess ? { oauthAccess } : {}),
-			...(oauthIdentity ? { oauthIdentity } : {}),
+			...resolved,
 			...(hasSibling && credentialId !== undefined
 				? {
 						hasSiblingCredential: (signal?: AbortSignal) =>
@@ -915,6 +940,11 @@ export class KeyCascade implements KeysApi {
 	 * Get API key for a provider.
 	 * Priority (first match wins): runtime override, config override, OAuth,
 	 * login API key, environment variable, then another stored API key.
+	 * A request that names `options.serviceTier` and whose OAuth pool has no
+	 * account offering it takes an API key that may ahead of OAuth, so `/fast`
+	 * reaches a credential that can serve it: a login key, the environment
+	 * variable, then another stored key. A `models.yml` fallback keeps its
+	 * place, since its value may be an unresolved placeholder.
 	 * A session restricted by `sessions.restrict` resolves only its allowed
 	 * OAuth accounts and throws {@link AIError.MissingApiKeyError} when none
 	 * can serve or a config key (a models.yml `apiKey`, often for a proxy
@@ -928,7 +958,9 @@ export class KeyCascade implements KeysApi {
 			if (options?.expectedDiscoveryIdentity !== undefined) {
 				return (await this.getWithCredential(provider, sessionId, options))?.apiKey;
 			}
-			return await this.#resolve(provider, sessionId, options);
+			const resolved = await this.#resolve(provider, sessionId, options);
+			if (resolved) this.#deps.learnBillingMode(provider, resolved);
+			return resolved?.apiKey;
 		} catch (error) {
 			if (!(error instanceof AIError.OAuthRefreshUnavailableError)) throw error;
 			logger.debug("API key probe skipped transient OAuth refresh failure", { provider, error: error.message });
@@ -943,14 +975,124 @@ export class KeyCascade implements KeysApi {
 		await this.#deps.selector.prefetchUsage(provider, sessionId, options);
 	}
 
+	/**
+	 * The stored API key passing `filter`, preferring one that offers the
+	 * request's service tier. `serviceTierUnavailable` reports that the key in
+	 * hand was refused that tier and no other matching key could take it.
+	 */
+	async #selectStoredApiKey(
+		provider: string,
+		sessionId: string | undefined,
+		options: AuthApiKeyOptions | undefined,
+		filter: (credential: ApiKeyCredential) => boolean,
+	): Promise<StoredApiKeyChoice | undefined> {
+		const offering = await this.#deps.selector.selectServiceTierApiKey(provider, sessionId, options, filter);
+		if (offering) return { selection: offering, serviceTierUnavailable: false };
+		const selection = await this.#deps.selector.selectApiKey(provider, sessionId, options, filter);
+		const tierScope = serviceTierBlockScope(options?.serviceTier, options?.modelId);
+		return (
+			selection && {
+				selection,
+				serviceTierUnavailable:
+					tierScope !== undefined &&
+					this.#deps.blocks.isScopeBlocked(
+						provider,
+						providerTypeKey(provider, "api_key"),
+						selection.index,
+						tierScope,
+					),
+			}
+		);
+	}
+
+	/** A key with no stored row behind it, flagged while it is refused the request's service tier. */
+	#unstoredKey(
+		provider: string,
+		apiKey: string | undefined,
+		options: AuthApiKeyOptions | undefined,
+	): ResolvedApiKey | undefined {
+		if (apiKey === undefined) return undefined;
+		const tierScope = serviceTierBlockScope(options?.serviceTier, options?.modelId);
+		return tierScope !== undefined && this.#deps.blocks.isUnstoredKeyRefused(provider, tierScope)
+			? { apiKey, serviceTierUnavailable: true }
+			: { apiKey };
+	}
+
+	/** Pin a chosen stored API key to the session and resolve its bearer. */
+	async #useStoredApiKey(
+		provider: string,
+		sessionId: string | undefined,
+		options: AuthApiKeyOptions | undefined,
+		sessionBasis: SessionCredential | undefined,
+		{ selection, serviceTierUnavailable }: StoredApiKeyChoice,
+	): Promise<ResolvedApiKey | undefined> {
+		if (options?.recordAffinity !== false) {
+			this.#deps.affinity.recordSelection(provider, sessionId, "api_key", selection.index, sessionBasis);
+		}
+		const credentialId = this.#deps.pool.entries(provider)[selection.index]?.id;
+		const apiKey = await this.#deps.overrides.resolve(selection.credential.key);
+		if (apiKey === undefined) return undefined;
+		return { apiKey, credentialId, ...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}) };
+	}
+
+	/**
+	 * An API key to serve a tier-preferring request whose OAuth pool has no
+	 * account offering the tier, in the cascade's own order: a `/login` key,
+	 * the environment variable, then any other stored key. Each is presumed to
+	 * offer the tier until the provider refuses it, which steers the next
+	 * request onward and finally back to OAuth.
+	 */
+	async #resolveServiceTierApiKey(
+		provider: string,
+		sessionId: string | undefined,
+		options: AuthApiKeyOptions | undefined,
+		sessionBasis: SessionCredential | undefined,
+	): Promise<ResolvedApiKey | undefined> {
+		const tierScope = serviceTierBlockScope(options?.serviceTier, options?.modelId);
+		if (tierScope === undefined) return undefined;
+		const loginKey = await this.#deps.selector.selectServiceTierApiKey(
+			provider,
+			sessionId,
+			options,
+			credential => credential.source === "login" && !this.isKeylessFallback(provider, credential),
+		);
+		if (loginKey) {
+			return this.#useStoredApiKey(provider, sessionId, options, sessionBasis, {
+				selection: loginKey,
+				serviceTierUnavailable: false,
+			});
+		}
+
+		const envKey = getEnvApiKey(provider);
+		if (envKey && envKey !== AUTHENTICATED_SENTINEL && !this.#deps.blocks.isUnstoredKeyRefused(provider, tierScope)) {
+			// As on the ordinary environment path: the request is not
+			// OAuth-authenticated, so the session's OAuth pin must not attribute it.
+			if (sessionId) this.#deps.affinity.forget(provider, sessionId);
+			return { apiKey: envKey };
+		}
+
+		const storedKey = await this.#deps.selector.selectServiceTierApiKey(
+			provider,
+			sessionId,
+			options,
+			credential => credential.source !== "login" && !this.isKeylessFallback(provider, credential),
+		);
+		return (
+			storedKey &&
+			this.#useStoredApiKey(provider, sessionId, options, sessionBasis, {
+				selection: storedKey,
+				serviceTierUnavailable: false,
+			})
+		);
+	}
+
 	async #resolve(
 		provider: string,
 		sessionId?: string,
 		options?: AuthApiKeyOptions,
-		onCredentialId?: (id: number, identity?: OAuthRequestIdentity, oauthAccess?: string) => void,
 		onDiscoveryIdentity?: (identity: string) => void,
 		onSource?: DiscoverySourceObserver,
-	): Promise<string | undefined> {
+	): Promise<ResolvedApiKey | undefined> {
 		// A provider turned off in its auth rules is reached by no key source:
 		// runtime, models.yml, stored, env or broker.
 		if (providerPauseReason(provider) !== undefined) return undefined;
@@ -959,7 +1101,7 @@ export class KeyCascade implements KeysApi {
 		const runtimeKey = restricted ? undefined : this.#deps.overrides.runtimeKey(provider);
 		if (runtimeKey) {
 			onSource?.("runtime");
-			return runtimeKey;
+			return this.#unstoredKey(provider, runtimeKey, options);
 		}
 
 		// Config override: explicit apiKey pinned in models.yml beats the broker's
@@ -973,7 +1115,7 @@ export class KeyCascade implements KeysApi {
 		const configKey = restricted ? undefined : this.#deps.overrides.configKey(provider);
 		if (configKey !== undefined) {
 			onSource?.("config", configKey);
-			return this.#deps.overrides.resolve(configKey);
+			return this.#unstoredKey(provider, await this.#deps.overrides.resolve(configKey), options);
 		}
 
 		// Precedence: a deliberate OAuth/login credential wins, then an explicit env var,
@@ -982,13 +1124,27 @@ export class KeyCascade implements KeysApi {
 		// rethrown only when none can, so callers retry instead of reporting a missing key.
 		let oauthResolved: OAuthResolutionResult | undefined;
 		let oauthRefreshFailure: AIError.OAuthRefreshUnavailableError | undefined;
+		// A tier-preferring resolve may still hand the request to an API key, so
+		// the session pin is recorded once the choice is final.
+		const tierPreferring = options?.serviceTier !== undefined;
+		// What selection starts from; a pin installed while it runs outranks its choice.
+		const sessionBasis = this.#deps.affinity.get(provider, sessionId);
 		try {
-			oauthResolved = await this.#deps.selector.resolveOAuth(provider, sessionId, options);
+			oauthResolved = await this.#deps.selector.resolveOAuth(
+				provider,
+				sessionId,
+				tierPreferring ? { ...options, recordAffinity: false } : options,
+			);
 		} catch (error) {
 			if (!(error instanceof AIError.OAuthRefreshUnavailableError)) throw error;
 			oauthRefreshFailure = error;
 		}
 		if (oauthResolved) {
+			const serviceTierUnavailable = oauthResolved.serviceTierOffered === false;
+			if (serviceTierUnavailable && !restricted) {
+				const tierApiKey = await this.#resolveServiceTierApiKey(provider, sessionId, options, sessionBasis);
+				if (tierApiKey) return tierApiKey;
+			}
 			onSource?.("oauth");
 			onDiscoveryIdentity?.(
 				this.#effectiveDiscoveryIdentity(
@@ -998,34 +1154,38 @@ export class KeyCascade implements KeysApi {
 					oauthResolved.credentialId,
 				),
 			);
-			if (onCredentialId && oauthResolved.credentialId !== undefined) {
-				const { accountId, orgId, region, inferenceRegion } = oauthResolved.credential;
-				const identity = { accountId, orgId, region, inferenceRegion };
-				onCredentialId(oauthResolved.credentialId, identity, oauthResolved.credential.access);
+			const { credentialId, credential } = oauthResolved;
+			if (tierPreferring && options?.recordAffinity !== false && credentialId !== undefined) {
+				const index = this.#deps.pool.entries(provider).findIndex(entry => entry.id === credentialId);
+				if (index !== -1) this.#deps.affinity.recordSelection(provider, sessionId, "oauth", index, sessionBasis);
 			}
-			return oauthResolved.apiKey;
+			const oauthIdentity: OAuthRequestIdentity = {
+				accountId: credential.accountId,
+				orgId: credential.orgId,
+				region: credential.region,
+				inferenceRegion: credential.inferenceRegion,
+			};
+			return {
+				apiKey: oauthResolved.apiKey,
+				credentialId,
+				...(credentialId !== undefined && credential.access ? { oauthAccess: credential.access } : {}),
+				...(credentialId !== undefined ? { oauthIdentity } : {}),
+				...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}),
+			};
 		}
 		if (restricted) {
 			if (oauthRefreshFailure) throw oauthRefreshFailure;
 			throw restrictedPoolUnavailableError(provider, sessionId);
 		}
-		const loginApiKeySelection = await this.#deps.selector.selectApiKey(
+		const loginApiKey = await this.#selectStoredApiKey(
 			provider,
 			sessionId,
 			options,
 			credential => credential.source === "login" && !this.isKeylessFallback(provider, credential),
 		);
-		if (loginApiKeySelection) {
-			if (options?.recordAffinity !== false) {
-				this.#deps.affinity.record(provider, sessionId, "api_key", loginApiKeySelection.index);
-			}
-			const credentialId = onCredentialId
-				? this.#deps.pool.entries(provider)[loginApiKeySelection.index]?.id
-				: undefined;
-			onSource?.("login", loginApiKeySelection.credential.key);
-			const apiKey = await this.#deps.overrides.resolve(loginApiKeySelection.credential.key);
-			if (apiKey !== undefined && credentialId !== undefined) onCredentialId?.(credentialId);
-			return apiKey;
+		if (loginApiKey) {
+			onSource?.("login", loginApiKey.selection.credential.key);
+			return this.#useStoredApiKey(provider, sessionId, options, sessionBasis, loginApiKey);
 		}
 
 		// Past OAuth: the session sticky (if any) is stale — the request authenticates via
@@ -1036,29 +1196,23 @@ export class KeyCascade implements KeysApi {
 		const fallbackKey = this.#deps.overrides.fallbackKey(provider);
 		if (fallbackKey !== undefined) {
 			onSource?.("fallback", fallbackKey);
-			return this.#deps.overrides.resolve(fallbackKey);
+			return this.#unstoredKey(provider, await this.#deps.overrides.resolve(fallbackKey), options);
 		}
 
 		const envKey = getEnvApiKey(provider);
 		if (envKey) {
 			onSource?.("env");
-			return envKey;
+			return this.#unstoredKey(provider, envKey, options);
 		}
-		const apiKeySelection = await this.#deps.selector.selectApiKey(
+		const storedApiKey = await this.#selectStoredApiKey(
 			provider,
 			sessionId,
 			options,
 			credential => credential.source !== "login",
 		);
-		if (apiKeySelection) {
-			if (options?.recordAffinity !== false) {
-				this.#deps.affinity.record(provider, sessionId, "api_key", apiKeySelection.index);
-			}
-			const credentialId = onCredentialId ? this.#deps.pool.entries(provider)[apiKeySelection.index]?.id : undefined;
-			onSource?.("stored", apiKeySelection.credential.key);
-			const apiKey = await this.#deps.overrides.resolve(apiKeySelection.credential.key);
-			if (apiKey !== undefined && credentialId !== undefined) onCredentialId?.(credentialId);
-			return apiKey;
+		if (storedApiKey) {
+			onSource?.("stored", storedApiKey.selection.credential.key);
+			return this.#useStoredApiKey(provider, sessionId, options, sessionBasis, storedApiKey);
 		}
 		if (oauthRefreshFailure) throw oauthRefreshFailure;
 		return undefined;
@@ -1085,10 +1239,10 @@ export class KeyCascade implements KeysApi {
 			provenance.record(resolved);
 			return resolved;
 		};
-		return async ({ lastChance, error, signal, previousKey }) => {
+		return async ({ lastChance, error, signal, previousKey, serviceTier }) => {
 			const rejectedAccessToken = provenance.accessFor(previousKey);
 			if (error === undefined) {
-				return resolve({ signal });
+				return resolve({ signal, serviceTier });
 			}
 			const classified = AIError.classify(error);
 			if (
@@ -1105,13 +1259,14 @@ export class KeyCascade implements KeysApi {
 					signal,
 					apiKey: previousKey,
 				});
-				return resolveAfterRotation(rotation, error, () => resolve({ signal }));
+				return resolveAfterRotation(rotation, error, () => resolve({ signal, serviceTier }));
 			}
 			return resolve({
 				forceRefresh: true,
-				refreshReason: AIError.status(error) === 401 ? "auth-recovery" : undefined,
+				refreshReason: refreshReasonFor(error),
 				rejectedAccessToken,
 				signal,
+				serviceTier,
 			});
 		};
 	}

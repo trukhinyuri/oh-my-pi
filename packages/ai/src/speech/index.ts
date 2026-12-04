@@ -2,7 +2,7 @@ import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
 import { synthesizeMistralSpeech } from "./mistral-speech";
 import { synthesizeOpenAiSpeech } from "./openai-speech";
-import type { SpeechOptions, SpeechRequest, SpeechResult } from "./types";
+import type { SpeechFormat, SpeechOptions, SpeechRequest, SpeechResult } from "./types";
 import { synthesizeXaiSpeech } from "./xai-tts";
 
 export * from "./mistral-speech";
@@ -20,12 +20,21 @@ export function isSpeechApi(api: Api): api is SpeechApi {
 	return (SPEECH_APIS as readonly Api[]).includes(api);
 }
 
-/** Synthesize speech through the transport selected by the catalog model's `api`. */
+/** Whether a speech model returns `format`; a model without `speechFormats` accepts every format. */
+export function speechModelSupportsFormat(model: Model<Api>, format: SpeechFormat): boolean {
+	return model.speechFormats?.includes(format) ?? true;
+}
+
+/**
+ * Synthesize speech through the transport selected by the catalog model's `api`.
+ * A request without a voice takes the model's configured default (`voice`).
+ */
 export function synthesizeSpeech(
 	model: Model<Api>,
 	request: SpeechRequest,
 	options: SpeechOptions,
 ): Promise<SpeechResult> {
+	if (request.voice === undefined && model.voice !== undefined) request = { ...request, voice: model.voice };
 	switch (model.api) {
 		case "xai-tts":
 			return synthesizeXaiSpeech(model, request, options);

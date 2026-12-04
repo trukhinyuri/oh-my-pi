@@ -706,22 +706,25 @@ async function resolveMnemopiProviderOptions(
 										reasoning: clampThinkingLevelForModel(model, toReasoningEffort(level)),
 										disableReasoning: shouldDisableReasoning(level) ? true : undefined,
 										signal,
-										onAttempt: message =>
-											onUsage?.({
-												purpose: "memory",
-												role: "memory",
-												api: model.api,
-												provider: model.provider,
-												model: model.id,
-												usage: message.usage,
-												stopReason: message.stopReason,
-												errorMessage: message.errorMessage,
-											}),
 									},
 								),
 							);
 						},
-						{ provider: model.provider, signal },
+						{
+							provider: model.provider,
+							signal,
+							onAttempt: message =>
+								onUsage?.({
+									purpose: "memory",
+									role: "memory",
+									api: model.api,
+									provider: model.provider,
+									model: model.id,
+									usage: message.usage,
+									stopReason: message.stopReason,
+									errorMessage: message.errorMessage,
+								}),
+						},
 					);
 					if (message.stopReason === "aborted" || signal?.aborted) return null;
 					if (message.stopReason === "error") {

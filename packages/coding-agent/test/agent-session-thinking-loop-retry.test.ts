@@ -63,7 +63,7 @@ function chunkedThinkingLoopStream(model: Model<Api>, options?: SimpleStreamOpti
 		inner.push({ type: "thinking_end", contentIndex: 0, content: thinking.thinking, partial });
 		inner.push({ type: "done", reason: "stop", message: partial });
 	});
-	return withThinkingLoopGuard(model, options, () => inner);
+	return withThinkingLoopGuard(model, { messages: [] }, options, () => inner);
 }
 
 function successStream(model: Model<Api>): AssistantMessageEventStream {

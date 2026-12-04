@@ -5,7 +5,7 @@ import { getBundledModel, getBundledModels } from "../src/models";
 // provider keys into the compact object (or drops the rows) never reaches getBundledModels().
 describe("Gemini 4 Carbon bundled rows", () => {
 	it("ships gemini-4-carbon on every Google-billed host next to Argon", () => {
-		for (const provider of ["google", "google-antigravity", "google-vertex"] as const) {
+		for (const provider of ["google", "google-vertex"] as const) {
 			const ids = getBundledModels(provider).map(model => model.id);
 			expect(ids, provider).toContain("gemini-4-argon");
 			expect(ids, provider).toContain("gemini-4-carbon");
@@ -19,19 +19,14 @@ describe("Gemini 4 Carbon bundled rows", () => {
 				efforts: ["low", "medium", "high"],
 				requiresEffort: true,
 			});
-			// Same introductory card as Argon, switching to list on 2026-12-01.
 			const argon = getBundledModel(provider, "gemini-4-argon");
 			expect(carbon.cost).toEqual(argon.cost);
 		}
 	});
 
-	it("routes Antigravity Carbon efforts to the served -low/-medium/-high SKUs", () => {
-		const carbon = getBundledModel("google-antigravity", "gemini-4-carbon");
-		expect(carbon.requestModelId).toBe("gemini-4-carbon-low");
-		expect(carbon.thinking?.effortRouting).toEqual({
-			low: "gemini-4-carbon-low",
-			medium: "gemini-4-carbon-medium",
-			high: "gemini-4-carbon-high",
-		});
+	it("ships gemini-4-carbon and gemini-4-neon on antigravity-cli", () => {
+		const ids = getBundledModels("antigravity-cli").map(model => model.id);
+		expect(ids).toContain("gemini-4-carbon");
+		expect(ids).toContain("gemini-4-neon");
 	});
 });
